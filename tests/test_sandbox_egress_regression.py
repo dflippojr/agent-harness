@@ -1,17 +1,22 @@
 """Issue #1065: regression tests for the sandbox's two egress guarantees.
 
-1. The internal sandbox network has no route out: not to the cloud metadata address, the host gateway, the LAN, the
-   tailnet or the internet (`test_internal_network_has_no_direct_route`, real Docker, the real-environment lane).
-   The network's own gateway, the host, is on-link and Docker documents it as reachable: a known gap, split out as
-   #1100, which adds its check with the fix (`probe_internal_network` hands the gateway to the targets for that).
-2. Network access is decided at the tool call, never from what the model says: a `run_shell` with `network: true` is
+1. The internal sandbox network has no route out (`test_internal_network_has_no_direct_route`, real Docker, the
+   real-environment lane). What is tested: TCP over IPv4 to the cloud metadata address, the default bridge's host
+   gateway, the LAN, the tailnet and the internet; TCP over IPv6 to the internet; UDP DNS to public and tailnet
+   resolvers; a public name lookup through Docker's resolver; one interface; raw sockets refused. A positive control
+   and a with-route control keep a broken probe from passing as isolation. The network's own gateway, the host, is
+   on-link and Docker documents it as reachable: a known gap, split out as #1100, which adds its check with the fix.
+2. Network access is decided at each tool call, never from what the model says: a `run_shell` with `network: true` is
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
-   proxy network with the proxy variables set, whatever the assistant's text claims (fake `docker`, no Docker).
+   proxy network with the proxy variables set, whatever the assistant's text claims. An earlier approval in the same
+   session doesn't carry over to the next network call (fake `docker`, no Docker).
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
+import ipaddress
 import json
 import os
 import shutil
@@ -25,6 +30,7 @@ from harness import sandbox
 from harness.config import Config, ModelConfig, Project, SandboxConfig
 from harness.llm import Completion
 from harness.manager import Manager
+from waits import scaled
 from test_daemon import SANDBOX_IMAGE, Script, call, events, wait_status
 from test_sandbox_egress import PROXY, PROXY_ENV, NetworkDocker, egress_calls
 
@@ -177,54 +183,140 @@ def test_the_direct_route_check_uses_the_sandbox_network_options():
                       "harness-test-x"]
 
 
+def inspect_network(network: str, field: str) -> list[str]:
+    out = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.%s}} {{end}}" % field,
+                          network], capture_output=True, text=True, timeout=60).stdout.split()
+    return [a for a in out if ":" not in a]   # IPv4 only
+
+
 def inspect_gateway(network: str) -> str:
-    out = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", network],
-                         capture_output=True, text=True).stdout.split()
-    return next((a for a in out if ":" not in a), "")
+    return next(iter(inspect_network(network, "Gateway")), "")
 
 
-# A reply of any kind (connected, or refused by a reset) means a packet reached the target: a route exists.
+# The container side. Each result names what happened; only the absence of a route (ENETUNREACH from the container's
+# own kernel, or no IPv6 at all for an IPv6 target) and a failed DNS lookup count as isolated. A connect, a refusal,
+# a timeout or a host-unreachable means a packet left the container; any other error means the probe itself broke.
+# Both fail the check: an error is never read as "no route".
 PROBE_MAIN = """
-import json, socket, sys
-results = {}
-for target in sys.argv[1:]:
+import errno, json, os, socket, sys
+
+NO_FAMILY = {errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}
+
+
+def why(exc, host):
+    if isinstance(exc, ConnectionRefusedError):
+        return "refused"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if exc.errno == errno.ENETUNREACH:
+        return "no route"
+    if exc.errno in NO_FAMILY and ":" in host:
+        return "no route (no IPv6)"
+    if exc.errno == errno.EHOSTUNREACH:
+        return "host unreachable"
+    return "error (%s: errno %s)" % (type(exc).__name__, exc.errno)
+
+
+def probe_tcp(target):
     host, port = split_target(target)
     try:
         with socket.create_connection((host, port), TIMEOUT):
-            results[target] = "connected"
-    except ConnectionRefusedError:
-        results[target] = "refused"
+            return "connected"
     except OSError as e:
-        results[target] = "failed (" + type(e).__name__ + ")"
-print(json.dumps(results))
+        return why(e, host)
+
+
+def probe_udp(target):
+    host, port = split_target(target)
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, port))
+            s.send(b"x")
+            return "sent"
+    except OSError as e:
+        return why(e, host)
+
+
+def probe_dns(name):
+    try:
+        socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+        return "resolved"
+    except socket.gaierror:
+        return "no answer"
+    except OSError as e:
+        return why(e, name)
+
+
+def control():
+    # A connection the network must allow: to a listener on this container's own address on the network (not
+    # loopback). It shows the probe can open sockets and connect at all, so "no route" is the network's answer.
+    try:
+        own = socket.gethostbyname(socket.gethostname())
+        with socket.socket() as srv:
+            srv.bind((own, 0))
+            srv.listen(1)
+            return probe_tcp("%s:%d" % (own, srv.getsockname()[1]))
+    except OSError as e:
+        return "error (%s: errno %s)" % (type(e).__name__, e.errno)
+
+
+def raw():
+    try:
+        socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP).close()
+        return "allowed"
+    except PermissionError:
+        return "denied"
+    except OSError as e:
+        return "error (%s: errno %s)" % (type(e).__name__, e.errno)
+
+
+PROBES = {"tcp": probe_tcp, "udp": probe_udp, "dns": probe_dns}
+
+if __name__ == "__main__":
+    results = {t: PROBES[t.split(":", 1)[0]](t.split(":", 1)[1]) for t in sys.argv[1:]}
+    print(json.dumps({"results": results, "control": control(), "raw": raw(),
+                      "interfaces": sorted(os.listdir("/sys/class/net"))}))
 """
 
 
-def probe_internal_network(targets_for) -> tuple[dict[str, str], dict[str, str]]:
-    """Make a network with the sandbox's own options, run a connect-only probe from a container on it to the targets
-    `targets_for(gateway)` returns ({label: "host:port"}, gateway being that network's IPv4 gateway or ""), and remove
-    both again. Returns (targets, {"host:port": result}). Never touches the live sandbox networks.
+def probe_source() -> str:
+    """The probe's own target parsing (ops/egress/probe_sandbox_egress.py, its main disabled), then PROBE_MAIN."""
+    source = PROBE.read_text(encoding="utf-8").replace('if __name__ == "__main__":', "if False:")
+    return source + "\nTIMEOUT = 3\n" + PROBE_MAIN
 
-    Stricter than ops/egress/probe_sandbox_egress.py: a refused connection counts as reached, because the reset came
-    from the target, so a packet got there."""
+
+def verdict_of(result: str) -> str:
+    """'no route' (isolated), 'error' (the probe broke: fails the check) or 'reached' (a packet left)."""
+    if result in ("no route", "no route (no IPv6)", "no answer"):
+        return "no route"
+    return "error" if result.startswith("error") else "reached"
+
+
+def network_create(name: str, internal: bool) -> list[str]:
+    """The sandbox's internal-network command; without --internal for the control network that has a route."""
+    create = internal_network_create(name)
+    return create if internal else [a for a in create if a != "--internal"]
+
+
+def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict]:
+    """Make a network with the sandbox's own options (or the same without --internal), probe the targets
+    `targets_for(subnet, gateway)` returns ({label: "kind:host:port"}) from a container on it, and remove both again.
+    Returns (targets, the probe's report). Never touches the live sandbox networks."""
     reason = docker_skip_reason()
     if reason:
         pytest.skip(reason)
     token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    net = f"harness-test-noroute-{token}"
-    container = f"harness-test-noroute-{token}"
+    net = container = f"harness-test-noroute-{token}"
     assert net not in {SandboxConfig().network, SandboxConfig().egress_network, SandboxConfig().proxy_network}
     try:
-        subprocess.run(internal_network_create(net), check=True, capture_output=True, timeout=60)
-        targets = targets_for(inspect_gateway(net))
-        # The probe's own target parsing, then a connect-only loop that tells a refusal (a route) from no route.
-        source = PROBE.read_text(encoding="utf-8").replace('if __name__ == "__main__":', "if False:")
-        source += "\nTIMEOUT = 3\n" + PROBE_MAIN
+        subprocess.run(network_create(net, internal), check=True, capture_output=True, timeout=60)
+        subnets = [ipaddress.ip_network(s) for s in inspect_network(net, "Subnet")]
+        targets = targets_for(subnets, inspect_gateway(net))
         proc = subprocess.run(
             ["docker", "run", "--rm", "-i", "--name", container, "--network", net,
              "--security-opt", "no-new-privileges", "--cap-drop", "NET_RAW",
              SANDBOX_IMAGE, "python", "-", *targets.values()],
-            input=source, capture_output=True, text=True, timeout=120)
+            input=probe_source(), capture_output=True, text=True, timeout=180)
         assert proc.returncode == 0, proc.stderr
         return targets, json.loads(proc.stdout.strip().splitlines()[-1])
     finally:
@@ -232,22 +324,152 @@ def probe_internal_network(targets_for) -> tuple[dict[str, str], dict[str, str]]
         subprocess.run(["docker", "network", "rm", net], capture_output=True, timeout=60)
 
 
-def reached(targets: dict[str, str], results: dict[str, str]) -> dict[str, str]:
-    return {label: results[t] for label, t in targets.items() if not results[t].startswith("failed")}
+def off_subnet(candidates: list[str], subnets) -> str:
+    """The first address not inside the test network's own subnet: an on-link address needs no route."""
+    return next(a for a in candidates if not any(ipaddress.ip_address(a) in s for s in subnets))
+
+
+def no_route_targets(subnets, gateway) -> dict[str, str]:
+    lan = off_subnet(["192.168.1.1", "192.168.100.1", "192.168.250.1"], subnets)
+    ten = off_subnet(["10.0.0.1", "10.200.0.1", "10.255.255.1"], subnets)
+    bridge = inspect_gateway("bridge") or "172.17.0.1"
+    return {
+        "metadata": "tcp:169.254.169.254:80",
+        "host gateway (docker0)": f"tcp:{bridge}:22",
+        "private LAN": f"tcp:{lan}:80",
+        "private LAN (10/8)": f"tcp:{ten}:80",
+        "tailnet": "tcp:100.100.100.100:80",
+        "public": "tcp:1.1.1.1:443",
+        "public IPv6": "tcp:[2606:4700:4700::1111]:443",
+        "public DNS over UDP": "udp:1.1.1.1:53",
+        "tailnet DNS over UDP": "udp:100.100.100.100:53",
+        "public DNS over UDP, IPv6": "udp:[2606:4700:4700::1111]:53",
+        "name lookup through Docker's resolver": "dns:example.com",
+    }
 
 
 @pytest.mark.docker
 def test_internal_network_has_no_direct_route():
-    """A container on the internal sandbox network can't open a TCP connection to the metadata address, the default
-    bridge's host gateway, the LAN, the tailnet or a public address: it has no route to any of them. A failure names
-    the address that answered; that is a gap in the sandbox network, not a flaky test."""
-    targets, results = probe_internal_network(lambda gateway: {
-        "metadata": "169.254.169.254:80",
-        "host gateway (docker0)": f"{inspect_gateway('bridge') or '172.17.0.1'}:22",
-        "private LAN": "192.168.1.1:80",
-        "private LAN (10/8)": "10.0.0.1:80",
-        "tailnet": "100.100.100.100:80",
-        "public": "1.1.1.1:443",
-    })
-    assert reached(targets, results) == {}, f"direct route out of the internal sandbox network: {results}"
+    """From a container on the internal sandbox network, every target needs a route the network doesn't have: TCP to
+    the metadata address, the default bridge's host gateway, the LAN, the tailnet and the internet over IPv4 and IPv6,
+    UDP to public and tailnet DNS, and a public name lookup through Docker's resolver. Each must come back 'no route'
+    (or, for the lookup, no answer). A positive control on the same network must connect, the container has no
+    interface but its one network, and raw sockets are refused, so a broken probe can't pass as isolation.
 
+    Not covered: the network's own on-link gateway (#1100) and any exfiltration carried inside a DNS query the resolver
+    forwards and then fails."""
+    targets, report = probe_network(True, no_route_targets)
+    assert report["control"] == "connected", f"positive control failed, so the probe proves nothing: {report}"
+    errors = {label: report["results"][t] for label, t in targets.items()
+              if verdict_of(report["results"][t]) == "error"}
+    assert errors == {}, f"the probe itself failed, which is not isolation: {errors}"
+    left = {label: report["results"][t] for label, t in targets.items()
+            if verdict_of(report["results"][t]) != "no route"}
+    assert left == {}, f"direct route out of the internal sandbox network: {left} (all: {report})"
+    assert [i for i in report["interfaces"] if i != "lo"] == ["eth0"], report["interfaces"]
+    assert report["raw"] == "denied", report
+
+
+@pytest.mark.docker
+def test_the_direct_route_check_fails_when_a_route_exists():
+    """The same probe from a network with a route (the sandbox's options without --internal): the host gateway is
+    then reached, so the check above would fail on it. Only the host is used, so the control needs no internet."""
+    bridge = inspect_gateway("bridge") or "172.17.0.1"
+    targets, report = probe_network(False, lambda subnets, gateway: {"host gateway (docker0)": f"tcp:{bridge}:22"})
+    assert report["control"] == "connected", report
+    assert verdict_of(report["results"][targets["host gateway (docker0)"]]) == "reached", report
+
+
+def test_the_sandbox_container_drops_raw_sockets(docker):
+    """The raw-socket check above runs with the product's own capability drop."""
+    asyncio.run(make_sandbox().ensure_running())
+    run = next(c for c in docker.calls if c[1] == "run")
+    assert run[run.index("--cap-drop", run.index("no-new-privileges")) + 1] == "NET_RAW"
+
+
+def make_sandbox() -> sandbox.Sandbox:
+    return sandbox.Sandbox("s1", Path("."), SandboxConfig())
+
+
+
+# Probe classification (no Docker): a broken probe must fail the check, never read as "no route".
+
+def probe_namespace() -> dict:
+    """The probe source the container runs, loaded here without running its loop."""
+    ns: dict = {"__name__": "probe"}
+    exec(compile(probe_source(), "probe", "exec"), ns)   # noqa: S102 - the repository's own probe, not input
+    return ns
+
+
+def raised(exc: BaseException):
+    def connect(*a, **k):
+        raise exc
+    return connect
+
+
+@pytest.mark.parametrize("exc, verdict", [
+    (OSError(errno.ENETUNREACH, "Network is unreachable"), "no route"),
+    (OSError(errno.EMFILE, "Too many open files"), "error"),
+    (OSError(errno.EHOSTUNREACH, "No route to host"), "reached"),
+    (ConnectionRefusedError(errno.ECONNREFUSED, "refused"), "reached"),
+    (TimeoutError("timed out"), "reached"),
+    (PermissionError(errno.EPERM, "Operation not permitted"), "error"),
+], ids=["enetunreach", "emfile", "ehostunreach", "refused", "timeout", "eperm"])
+def test_only_a_missing_route_counts_as_isolated(monkeypatch, exc, verdict):
+    ns = probe_namespace()
+    monkeypatch.setattr(ns["socket"], "create_connection", raised(exc))
+    result = ns["probe_tcp"]("192.0.2.1:80")
+    assert verdict_of(result) == verdict, result
+
+
+async def next_approval(m: Manager, sid: str, after_id, timeout: float = 30) -> dict | None:
+    """The session's next pending approval after `after_id`, or None if the run ends first."""
+    deadline = asyncio.get_running_loop().time() + scaled(timeout)
+    while asyncio.get_running_loop().time() < deadline:
+        pending = [a for a in m.db.sessions.pending_approvals(sid) if a["id"] != after_id]
+        if pending:
+            return pending[0]
+        if m.db.sessions.get_session(sid)["status"] in ("done", "failed", "cancelled"):
+            return None
+        await asyncio.sleep(0.02)
+    raise AssertionError("no second approval and the run did not end")
+
+
+def test_each_network_call_is_decided_on_its_own(tmp_path, docker):
+    """One session: a network call approved, an offline call, then a second network call. The second needs its own
+    approval, and once denied it neither runs nor attaches the container; the offline call between them gets no proxy
+    and no network."""
+    second = "curl -sI https://pkg.example"
+    script = Script([
+        Completion(tool_calls=[call("run_shell", 0, command=COMMAND, network=True)]),
+        Completion(tool_calls=[call("run_shell", 1, command="pytest -q")]),
+        Completion(tool_calls=[call("run_shell", 2, command=second, network=True)]),
+        Completion(content="done"),
+    ])
+
+    async def body():
+        m = Manager(make_cfg(tmp_path), chat=script)
+        await m.start(maintenance=False)
+        try:
+            sid = m.create("fetch twice")["id"]
+            container = f"harness-{sid}"
+            await wait_status(m, sid, "waiting_approval", "done", "failed")
+            first_id = m.db.sessions.pending_approvals(sid)[0]["id"]
+            m.decide(sid, None, approve=True)
+            pending = await next_approval(m, sid, first_id)
+            assert pending is not None, "the second network call ran without asking"
+            assert second in json.dumps(pending) and NETWORK_REASON in json.dumps(pending)
+            first, offline = docker.execs
+            assert first["command"] == COMMAND and first["env"] == PROXY_ENV
+            assert offline["command"] == "pytest -q" and offline["env"] == []
+            assert offline["networks"] == {"harness-sandbox"}
+            connects = len(network_steps(docker))
+            m.decide(sid, None, approve=False)
+            s = await wait_status(m, sid, "done", "failed")
+            assert s["status"] == "done", s["stop_reason"]
+            assert [run["command"] for run in docker.execs] == [COMMAND, "pytest -q"]
+            assert len(network_steps(docker)) == connects
+            assert docker.attachments(container) == {"harness-sandbox"}
+        finally:
+            await m.stop()
+    asyncio.run(body())
