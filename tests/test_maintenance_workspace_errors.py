@@ -407,3 +407,30 @@ def test_numeric_sandbox_limits_reach_docker_as_strings(tmp_path, monkeypatch):
         assert ws.exists()
     finally:
         m.db.close()
+
+
+def test_a_refused_checkpoint_tree_never_reaches_docker(tmp_path, monkeypatch):
+    """Checkpoints are host-side and never mounted into a sandbox, so their folder is no workspace to hand back: a
+    PermissionError there keeps the session (flag and rows) without calling docker."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "ckpt")
+        _foreign(monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
+        ckpt = storage.checkpoints_dir(m.cfg, "owner") / "ckpt"
+        real = maintenance_mod.remove_tree
+
+        def remove_tree(path):
+            if Path(path) == ckpt:
+                raise PermissionError(13, "Permission denied", str(ckpt))
+            real(path)
+        monkeypatch.setattr(maintenance_mod, "remove_tree", remove_tree)
+        _, report = _cleanup(m)
+
+        assert docker_.calls == []
+        assert not ws.exists() and ckpt.exists()
+        assert report["kept"][0]["session"] == "ckpt" and "PermissionError" in report["kept"][0]["reason"]
+        assert m.db.sessions.get_session("ckpt")["workspace_removed"] == 0
+        assert [c["turn"] for c in m.db.sessions.checkpoints("ckpt", hidden=None)] == [1]
+    finally:
+        m.db.close()
