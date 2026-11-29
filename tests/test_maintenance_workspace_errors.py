@@ -2,14 +2,15 @@
 
 The sandbox runs as root, so a session's `run_shell` can leave root-owned files in its bind-mounted workspace that the
 daemon user can't unlink. One such workspace used to abort every hourly cleanup. All paths here are synthetic, under
-`tmp_path`; `docker` is a fake script or a missing command, never the real one, and nothing needs root.
+`tmp_path`; `docker` is a fake that records its arguments or a missing command, never the real one, and nothing
+needs root. The hand-back only runs on Linux hosts, but `_daemon_ids` is faked here, so these tests run on every OS.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import stat
+import subprocess
 import time
 from pathlib import Path
 
@@ -24,7 +25,6 @@ from test_app_stores import _session
 from test_daemon import Script, make_cfg
 
 OLD = time.time() - 30 * 86400
-posix_only = pytest.mark.skipif(os.name != "posix", reason="the hand-back is for POSIX hosts (#1066)")
 
 
 def _manager(tmp_path: Path, monkeypatch) -> Manager:
@@ -132,33 +132,45 @@ def test_a_workspace_outside_the_account_root_is_reported_kept(tmp_path, monkeyp
         m.db.close()
 
 
-# The hand-back (POSIX): a fake `docker` on PATH records its arguments.
-def _fake_docker(tmp_path: Path, monkeypatch, *, exit_code: int = 0) -> Path:
-    bindir = tmp_path / "fakebin"
-    bindir.mkdir()
-    log = tmp_path / "docker-calls.txt"
-    script = bindir / "docker"
-    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\necho "fake docker failed" >&2\n'
-                      f"[ {exit_code} -eq 0 ] && exit 0\nexit {exit_code}\n")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", str(bindir))
-    return log
+# The hand-back: a fake `docker` records each command line it was given.
+class FakeDocker:
+    def __init__(self, exit_code: int = 0, missing: bool = False):
+        self.exit_code, self.missing = exit_code, missing
+        self.calls: list[str] = []
+
+    def __call__(self, args: list[str], timeout: float) -> subprocess.CompletedProcess:
+        if self.missing:
+            raise FileNotFoundError(2, "No such file or directory", "docker")
+        self.calls.append(" ".join(args))
+        return subprocess.CompletedProcess(["docker", *args], self.exit_code, "", "fake docker failed")
+
+
+def _fake_docker(monkeypatch, **kwargs) -> FakeDocker:
+    fake = FakeDocker(**kwargs)
+    monkeypatch.setattr(maintenance_mod, "_docker", fake)
+    return fake
+
+
+def _link_dir(link: Path, target: Path) -> None:
+    if os.name == "nt":  # a junction needs no Developer Mode or symlink privilege
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def _foreign(monkeypatch) -> tuple[int, int]:
     """Make every file look owned by someone else: the daemon pretends to be another uid."""
-    ids = (os.getuid() + 1, os.getgid() + 1) if hasattr(os, "getuid") else (1, 1)
+    ids = (os.getuid() + 1, os.getgid() + 1) if hasattr(os, "getuid") else (1001, 1001)
     monkeypatch.setattr(maintenance_mod, "_daemon_ids", lambda: ids)
     return ids
 
 
-@posix_only
 def test_a_foreign_owned_workspace_is_handed_back_then_removed(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
     try:
         ws = _expired(m, "rooty")
         uid, gid = _foreign(monkeypatch)
-        log = _fake_docker(tmp_path, monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
         state = {"handed_back": False}
         real = maintenance_mod.remove_tree
         calls: list[Path] = []
@@ -166,14 +178,14 @@ def test_a_foreign_owned_workspace_is_handed_back_then_removed(tmp_path, monkeyp
         def remove_tree(path):
             calls.append(Path(path))
             if Path(path) == ws and not state["handed_back"]:
-                state["handed_back"] = log.exists()      # refuses until docker has run
+                state["handed_back"] = bool(docker_.calls)   # refuses until docker has run
                 if not state["handed_back"]:
                     raise PermissionError(13, "Permission denied", str(ws / "out"))
             real(path)
         monkeypatch.setattr(maintenance_mod, "remove_tree", remove_tree)
         _, report = _cleanup(m)
 
-        assert log.read_text().splitlines() == [
+        assert docker_.calls == [
             f"run --rm --network none --mount type=bind,source={ws.resolve()},target=/w {m.cfg.sandbox.image} "
             f"chown -R {uid}:{gid} /w"]
         assert calls.count(ws) == 2                       # the first try, then exactly one retry
@@ -183,7 +195,6 @@ def test_a_foreign_owned_workspace_is_handed_back_then_removed(tmp_path, monkeyp
         m.db.close()
 
 
-@posix_only
 @pytest.mark.parametrize("docker", ["fails", "missing"])
 def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, docker):
     m = _manager(tmp_path, monkeypatch)
@@ -191,18 +202,18 @@ def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, d
         ws = _expired(m, "rooty")
         _foreign(monkeypatch)
         if docker == "fails":
-            log = _fake_docker(tmp_path, monkeypatch, exit_code=1)
-        else:
+            docker_ = _fake_docker(monkeypatch, exit_code=1)
+        else:  # the real `_docker`, with no docker command to find
             (tmp_path / "emptybin").mkdir()
             monkeypatch.setenv("PATH", str(tmp_path / "emptybin"))
-            log = None
+            docker_ = None
         calls = _refuse(monkeypatch, {"rooty"})
         _, report = _cleanup(m)
 
         (kept,) = report["kept"]
         assert kept["session"] == "rooty" and "hand" in kept["reason"]
-        if log is not None:
-            assert len(log.read_text().splitlines()) == 1 and "fake docker failed" in kept["reason"]
+        if docker_ is not None:
+            assert len(docker_.calls) == 1 and "fake docker failed" in kept["reason"]
         assert calls.count(ws) == 1                       # no retry after a failed hand-back
         assert ws.exists() and m.db.sessions.get_session("rooty")["workspace_removed"] == 0
         assert m.db.sessions.checkpoints("rooty", hidden=None)
@@ -210,12 +221,11 @@ def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, d
         m.db.close()
 
 
-@posix_only
 def test_a_path_outside_the_workspace_root_never_reaches_docker(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
     try:
         _foreign(monkeypatch)
-        log = _fake_docker(tmp_path, monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
         outside = tmp_path / "elsewhere" / "victim"
         (outside / "out").mkdir(parents=True)
         root = m.cfg.workspaces_dir
@@ -224,24 +234,23 @@ def test_a_path_outside_the_workspace_root_never_reaches_docker(tmp_path, monkey
         with pytest.raises(PermissionError):
             m.maintenance._remove_contained(outside, root)
         link = root / "link"
-        link.symlink_to(outside, target_is_directory=True)
+        _link_dir(link, outside)
         with pytest.raises(PermissionError):
             m.maintenance._remove_contained(link, root)
-        assert not log.exists() and outside.exists()
+        assert docker_.calls == [] and outside.exists()
     finally:
         m.db.close()
 
 
-@posix_only
 def test_a_tree_the_daemon_owns_is_not_handed_back(tmp_path, monkeypatch):
     """A PermissionError on files the daemon already owns is not the sandbox's doing: docker is not run."""
     m = _manager(tmp_path, monkeypatch)
     try:
         ws = _expired(m, "mine")
-        log = _fake_docker(tmp_path, monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
         _refuse(monkeypatch, {"mine"})
         _, report = _cleanup(m)
-        assert not log.exists() and report["kept"][0]["session"] == "mine" and ws.exists()
+        assert docker_.calls == [] and report["kept"][0]["session"] == "mine" and ws.exists()
     finally:
         m.db.close()
 
@@ -255,26 +264,24 @@ def test_windows_and_macos_hosts_never_hand_back(monkeypatch):
     assert maintenance_mod._daemon_ids() == ((os.getuid(), os.getgid()) if hasattr(os, "getuid") else None)
 
 
-@posix_only
 def test_a_linked_workspace_root_never_reaches_docker(tmp_path, monkeypatch):
     """A member's `workspaces` folder that is a link elsewhere is no root to hand back under."""
     m = _manager(tmp_path, monkeypatch)
     try:
         _foreign(monkeypatch)
-        log = _fake_docker(tmp_path, monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
         real_root = tmp_path / "elsewhere"
         (real_root / "orphan" / "out").mkdir(parents=True)
         linked = tmp_path / "linked-workspaces"
-        linked.symlink_to(real_root, target_is_directory=True)
+        _link_dir(linked, real_root)
         _refuse(monkeypatch, {"orphan"})
         with pytest.raises(PermissionError):
             m.maintenance._remove_contained(linked / "orphan", linked)
-        assert not log.exists() and (real_root / "orphan").exists()
+        assert docker_.calls == [] and (real_root / "orphan").exists()
     finally:
         m.db.close()
 
 
-@posix_only
 def test_remove_workspace_without_hand_back_raises_and_marks_nothing(tmp_path, monkeypatch):
     """Deleting a chat runs on the event loop, so it never starts the hand-back's container: the error propagates as
     before, and the session is left for the scheduled cleanup."""
@@ -282,11 +289,11 @@ def test_remove_workspace_without_hand_back_raises_and_marks_nothing(tmp_path, m
     try:
         ws = _expired(m, "chat1")
         _foreign(monkeypatch)
-        log = _fake_docker(tmp_path, monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
         _refuse(monkeypatch, {"chat1"})
         with pytest.raises(PermissionError):
             m.maintenance.remove_workspace("chat1", hand_back=False)
-        assert not log.exists() and ws.exists()
+        assert docker_.calls == [] and ws.exists()
         assert m.db.sessions.get_session("chat1")["workspace_removed"] == 0
         assert m.db.sessions.checkpoints("chat1", hidden=None)
     finally:
