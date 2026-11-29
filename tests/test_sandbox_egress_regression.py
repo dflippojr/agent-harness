@@ -2,6 +2,7 @@
 
 1. The internal sandbox network has no route out: not to the cloud metadata address, the host gateway, the LAN, the
    tailnet or the internet (`test_internal_network_has_no_direct_route`, real Docker, the real-environment lane).
+   The network's own gateway, the host, is still reachable: a known gap, #1100, pinned by a strict xfail.
 2. Network access is decided at the tool call, never from what the model says: a `run_shell` with `network: true` is
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
    proxy network with the proxy variables set, whatever the assistant's text claims (fake `docker`, no Docker).
@@ -198,15 +199,13 @@ print(json.dumps(results))
 """
 
 
-@pytest.mark.docker
-def test_internal_network_has_no_direct_route():
-    """A container on a network created with the sandbox's own options can't open a TCP connection to the metadata
-    address, the host gateway, the LAN, the tailnet or a public address. The test makes and removes its own network
-    and container; it never touches the live sandbox networks.
+def probe_internal_network(targets_for) -> tuple[dict[str, str], dict[str, str]]:
+    """Make a network with the sandbox's own options, run a connect-only probe from a container on it to the targets
+    `targets_for(gateway)` returns ({label: "host:port"}, gateway being that network's IPv4 gateway or ""), and remove
+    both again. Returns (targets, {"host:port": result}). Never touches the live sandbox networks.
 
     Stricter than ops/egress/probe_sandbox_egress.py: a refused connection counts as reached, because the reset came
-    from the target, so a packet got there. If this fails, the failure names the address that answered: that is a
-    gap in the sandbox network (report it as its own issue unless the fix is small), not a flaky test."""
+    from the target, so a packet got there."""
     reason = docker_skip_reason()
     if reason:
         pytest.skip(reason)
@@ -216,17 +215,7 @@ def test_internal_network_has_no_direct_route():
     assert net not in {SandboxConfig().network, SandboxConfig().egress_network, SandboxConfig().proxy_network}
     try:
         subprocess.run(internal_network_create(net), check=True, capture_output=True, timeout=60)
-        gateway = inspect_gateway(net)
-        targets = {
-            "metadata": "169.254.169.254:80",
-            "host gateway (docker0)": f"{inspect_gateway('bridge') or '172.17.0.1'}:22",
-            "private LAN": "192.168.1.1:80",
-            "private LAN (10/8)": "10.0.0.1:80",
-            "tailnet": "100.100.100.100:80",
-            "public": "1.1.1.1:443",
-        }
-        if gateway:   # an internal network without an IPv4 gateway gives the host no address on it at all
-            targets["host gateway (this network)"] = f"{gateway}:22"
+        targets = targets_for(inspect_gateway(net))
         # The probe's own target parsing, then a connect-only loop that tells a refusal (a route) from no route.
         source = PROBE.read_text(encoding="utf-8").replace('if __name__ == "__main__":', "if False:")
         source += "\nTIMEOUT = 3\n" + PROBE_MAIN
@@ -236,9 +225,41 @@ def test_internal_network_has_no_direct_route():
              SANDBOX_IMAGE, "python", "-", *targets.values()],
             input=source, capture_output=True, text=True, timeout=120)
         assert proc.returncode == 0, proc.stderr
-        results = json.loads(proc.stdout.strip().splitlines()[-1])
-        reached = {label: results[t] for label, t in targets.items() if not results[t].startswith("failed")}
-        assert reached == {}, f"direct route out of the internal sandbox network: {reached} (all: {results})"
+        return targets, json.loads(proc.stdout.strip().splitlines()[-1])
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=60)
         subprocess.run(["docker", "network", "rm", net], capture_output=True, timeout=60)
+
+
+def reached(targets: dict[str, str], results: dict[str, str]) -> dict[str, str]:
+    return {label: results[t] for label, t in targets.items() if not results[t].startswith("failed")}
+
+
+@pytest.mark.docker
+def test_internal_network_has_no_direct_route():
+    """A container on the internal sandbox network can't open a TCP connection to the metadata address, the default
+    bridge's host gateway, the LAN, the tailnet or a public address: it has no route to any of them. A failure names
+    the address that answered; that is a gap in the sandbox network, not a flaky test."""
+    targets, results = probe_internal_network(lambda gateway: {
+        "metadata": "169.254.169.254:80",
+        "host gateway (docker0)": f"{inspect_gateway('bridge') or '172.17.0.1'}:22",
+        "private LAN": "192.168.1.1:80",
+        "private LAN (10/8)": "10.0.0.1:80",
+        "tailnet": "100.100.100.100:80",
+        "public": "1.1.1.1:443",
+    })
+    assert reached(targets, results) == {}, f"direct route out of the internal sandbox network: {results}"
+
+
+@pytest.mark.docker
+@pytest.mark.xfail(strict=True, reason="#1100: Docker lets an --internal network reach its own gateway, the host")
+def test_internal_network_gateway_is_unreachable():
+    """The network's own gateway is the Docker host, on-link, so no missing route stops it; Docker documents that an
+    internal network can reach it. Known gap #1100: strict xfail, so closing it turns this red and the marker must go.
+    No IPv4 gateway on the network means the host has no address there, which is skipped rather than passed."""
+    def targets_for(gateway):
+        if not gateway:
+            pytest.skip("the internal network has no IPv4 gateway, so the host has no address on it")
+        return {"host gateway (this network)": f"{gateway}:22"}
+    targets, results = probe_internal_network(targets_for)
+    assert reached(targets, results) == {}, f"the internal sandbox network reaches the host: {results}"
