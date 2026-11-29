@@ -349,7 +349,7 @@ class Maintenance:
         name = f"harness-handback-{uuid.uuid4().hex}"
         args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
                 "--label", f"agent-harness.session={name}", "--network", "none",
-                "--memory", sb.memory, "--cpus", sb.cpus, "--pids-limit", str(sb.pids),
+                "--memory", str(sb.memory), "--cpus", str(sb.cpus), "--pids-limit", str(sb.pids),
                 "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
         try:
             done = _docker(args, HAND_BACK_TIMEOUT)

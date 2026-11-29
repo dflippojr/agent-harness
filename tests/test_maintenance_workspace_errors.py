@@ -404,5 +404,6 @@ def test_numeric_sandbox_limits_reach_docker_as_strings(tmp_path, monkeypatch):
         assert run[run.index("--cpus") + 1] == "1.5" and run[run.index("--memory") + 1] == "2"
         assert run[run.index("--pids-limit") + 1] == "64"
         assert report["kept"][0]["session"] == "numeric" and "fake docker failed" in report["kept"][0]["reason"]
+        assert ws.exists()
     finally:
         m.db.close()
