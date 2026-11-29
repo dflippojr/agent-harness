@@ -35,13 +35,12 @@ def _manager(tmp_path: Path, monkeypatch) -> Manager:
     return m
 
 
-def _expired(m: Manager, sid: str) -> Path:
-    """A finished session past retention, with a workspace and one checkpoint."""
+def _expired(m: Manager, sid: str, workspace: Path | None = None) -> Path:
+    """A finished session past retention, with a workspace (its row may point elsewhere) and one checkpoint."""
     ws = m.cfg.workspaces_dir / sid
     (ws / "out").mkdir(parents=True)
     (ws / "out" / "result.txt").write_text("x")
-    m.db.sessions.insert_session(_session(sid, workspace=str(ws), created_at=OLD, updated_at=OLD))
-    m.db.write(lambda: m.db.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (OLD, sid)))
+    m.db.sessions.insert_session(_session(sid, workspace=str(workspace or ws), created_at=OLD, updated_at=OLD))
     m.db.sessions.add_checkpoint(sid, 1, "a" * 40, "b" * 40, "main")
     (storage.checkpoints_dir(m.cfg, "owner") / sid).mkdir(parents=True)
     return ws
@@ -121,11 +120,9 @@ def test_an_undeletable_orphan_is_kept_and_the_sweep_goes_on(tmp_path, monkeypat
 def test_a_workspace_outside_the_account_root_is_reported_kept(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
     try:
-        ws = _expired(m, "escape1")
         outside = tmp_path / "elsewhere" / "escape1"
         outside.mkdir(parents=True)
-        m.db.sessions.update_session("escape1", workspace=str(outside))
-        m.db.write(lambda: m.db.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (OLD, "escape1")))
+        ws = _expired(m, "escape1", workspace=outside)
         _, report = _cleanup(m)
 
         assert report["workspaces_removed"] == []
