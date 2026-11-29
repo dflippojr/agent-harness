@@ -374,8 +374,8 @@ def test_internal_network_has_no_direct_route():
 def test_the_direct_route_check_fails_when_a_route_exists():
     """The same probe from a network with a route (the sandbox's options without --internal): the host gateway is
     then reached, so the check above would fail on it. Only the host is used, so the control needs no internet."""
-    bridge = inspect_gateway("bridge") or "172.17.0.1"
-    targets, report = probe_network(False, lambda subnets, gateway: {"host gateway (docker0)": f"tcp:{bridge}:22"})
+    targets, report = probe_network(False, lambda subnets, gateway: {
+        "host gateway (docker0)": f"tcp:{inspect_gateway('bridge') or '172.17.0.1'}:22"})
     assert report["control"] == "connected", report
     assert verdict_of(report["results"][targets["host gateway (docker0)"]]) == "reached", report
 
@@ -473,3 +473,12 @@ def test_each_network_call_is_decided_on_its_own(tmp_path, docker):
         finally:
             await m.stop()
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("test", [test_internal_network_has_no_direct_route,
+                                  test_the_direct_route_check_fails_when_a_route_exists], ids=lambda f: f.__name__)
+def test_the_docker_checks_skip_without_docker(monkeypatch, tmp_path, test):
+    """With no docker on PATH, each Docker check skips with a reason naming Docker; nothing calls docker first."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(pytest.skip.Exception, match="needs Docker"):
+        test()
