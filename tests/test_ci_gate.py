@@ -261,7 +261,7 @@ def test_coverage_has_a_floor():
     assert CI_TEXT.count("fail-under") == 1
     for job in ("test", "test-linux"):
         step = next(s for s in CI["jobs"][job]["steps"] if s.get("name") == "Run tests with coverage")
-        assert all(f"--cov={pkg}" in step["run"] for pkg in ("harness", "harness_modules", "sdk", "scripts", "macrunner"))
+        assert all(f"--cov={pkg}" in step["run"] for pkg in ("harness", "harness_modules", "sdk", "scripts", "macrunner", "tools"))
 
 
 def test_publish_and_deploy_wait_for_the_guard():
