@@ -9,7 +9,9 @@ needs root. The hand-back only runs on Linux hosts, but `_daemon_ids` is faked h
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -134,15 +136,27 @@ def test_a_workspace_outside_the_account_root_is_reported_kept(tmp_path, monkeyp
 
 # The hand-back: a fake `docker` records each command line it was given.
 class FakeDocker:
-    def __init__(self, exit_code: int = 0, missing: bool = False):
-        self.exit_code, self.missing = exit_code, missing
+    def __init__(self, exit_code: int = 0, missing: bool = False, hang: bool = False):
+        self.exit_code, self.missing, self.hang = exit_code, missing, hang
         self.calls: list[str] = []
+        self.on_rm = None   # () -> None, called when the helper is removed
 
     def __call__(self, args: list[str], timeout: float) -> subprocess.CompletedProcess:
         if self.missing:
             raise FileNotFoundError(2, "No such file or directory", "docker")
         self.calls.append(" ".join(args))
+        if args[:2] == ["rm", "-f"]:
+            if self.on_rm:
+                self.on_rm()
+            return subprocess.CompletedProcess(["docker", *args], 0, args[2], "")
+        if self.hang:   # subprocess.run killed the docker CLI; the container itself runs on in the daemon
+            raise subprocess.TimeoutExpired(["docker", *args], timeout)
         return subprocess.CompletedProcess(["docker", *args], self.exit_code, "", "fake docker failed")
+
+    def helper(self) -> str:
+        """The name the hand-back gave its container."""
+        (run,) = [c for c in self.calls if c.startswith("run ")]
+        return re.search(r"--name (\S+)", run).group(1)
 
 
 def _fake_docker(monkeypatch, **kwargs) -> FakeDocker:
@@ -185,9 +199,15 @@ def test_a_foreign_owned_workspace_is_handed_back_then_removed(tmp_path, monkeyp
         monkeypatch.setattr(maintenance_mod, "remove_tree", remove_tree)
         _, report = _cleanup(m)
 
+        name = docker_.helper()
+        assert re.fullmatch(r"harness-handback-[0-9a-f]{32}", name)
+        sb = m.cfg.sandbox
         assert docker_.calls == [
-            f"run --rm --network none --mount type=bind,source={ws.resolve()},target=/w {m.cfg.sandbox.image} "
-            f"chown -R {uid}:{gid} /w"]
+            f"run --rm --name {name} --label agent-harness.handback=1 --label agent-harness.session={name} "
+            f"--network none --memory {sb.memory} "
+            f"--cpus {sb.cpus} --pids-limit {sb.pids} --mount type=bind,source={ws.resolve()},target=/w {sb.image} "
+            f"chown -R {uid}:{gid} /w",
+            f"rm -f {name}"]                              # a no-op once --rm removed it; bounded either way
         assert calls.count(ws) == 2                       # the first try, then exactly one retry
         assert report["workspaces_removed"] == ["rooty"] and report["kept"] == [] and not ws.exists()
         assert m.db.sessions.get_session("rooty")["workspace_removed"] == 1
@@ -213,7 +233,7 @@ def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, d
         (kept,) = report["kept"]
         assert kept["session"] == "rooty" and "hand" in kept["reason"]
         if docker_ is not None:
-            assert len(docker_.calls) == 1 and "fake docker failed" in kept["reason"]
+            assert len([c for c in docker_.calls if c.startswith("run ")]) == 1 and "fake docker failed" in kept["reason"]
         assert calls.count(ws) == 1                       # no retry after a failed hand-back
         assert ws.exists() and m.db.sessions.get_session("rooty")["workspace_removed"] == 0
         assert m.db.sessions.checkpoints("rooty", hidden=None)
@@ -296,5 +316,65 @@ def test_remove_workspace_without_hand_back_raises_and_marks_nothing(tmp_path, m
         assert docker_.calls == [] and ws.exists()
         assert m.db.sessions.get_session("chat1")["workspace_removed"] == 0
         assert m.db.sessions.checkpoints("chat1", hidden=None)
+    finally:
+        m.db.close()
+
+
+def test_a_timed_out_hand_back_removes_its_helper_before_keeping_the_workspace(tmp_path, monkeypatch):
+    """A timeout kills only the docker CLI: the container would chown on, unlabelled and unlimited, after the cleanup
+    reported the workspace kept. The hand-back removes exactly its own helper first."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "slow")
+        _foreign(monkeypatch)
+        docker_ = _fake_docker(monkeypatch, hang=True)
+        calls = _refuse(monkeypatch, {"slow"})
+        seen: dict = {}
+        real_workspaces = m.maintenance._workspaces
+
+        def capture(now, report):
+            docker_.on_rm = lambda: seen.setdefault("kept_at_rm", list(report["kept"]))
+            real_workspaces(now, report)
+        m.maintenance._workspaces = capture
+        asyncio.run(m.maintenance.cleanup())
+
+        name = docker_.helper()
+        assert docker_.calls[1:] == [f"rm -f {name}"]     # exactly that helper, nothing else
+        assert seen["kept_at_rm"] == []                   # removed before the workspace was reported kept
+        assert calls.count(ws) == 1 and ws.exists()       # no retry after a failed hand-back
+        assert m.db.sessions.get_session("slow")["workspace_removed"] == 0
+        assert [c["turn"] for c in m.db.sessions.checkpoints("slow", hidden=None)] == [1]
+        assert m.maintenance.last_report["kept"] == 1
+    finally:
+        m.db.close()
+
+
+def test_the_container_sweep_reclaims_a_helper_left_running(tmp_path, monkeypatch):
+    """The backstop when `docker rm -f` fails as well: the helper's session label names no session, so the next
+    sweep's container pass removes it even while it still runs."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        _foreign(monkeypatch)
+        docker_ = _fake_docker(monkeypatch, hang=True)
+        ws = _expired(m, "slow")
+        _refuse(monkeypatch, {"slow"})
+        with pytest.raises(PermissionError):
+            m.maintenance._remove_contained(ws, m.cfg.workspaces_dir)
+        name = docker_.helper()
+        run = next(c for c in docker_.calls if c.startswith("run "))
+        labels = ",".join(re.findall(r"--label (\S+)", run))
+        assert f"agent-harness.session={name}" in labels.split(",")
+
+        removed: list[list[str]] = []
+
+        async def fake_run_cmd(args, timeout=60, input_=None):
+            if args[:3] == ["docker", "ps", "-a"]:
+                return 0, json.dumps({"Names": name, "State": "running", "Labels": labels}) + "\n", ""
+            removed.append(args)
+            return 0, "", ""
+        monkeypatch.setattr(maintenance_mod, "run_cmd", fake_run_cmd)
+        report: dict = {"containers_removed": []}
+        asyncio.run(m.maintenance._containers(time.time(), report))
+        assert ["docker", "rm", "-f", name] in removed and report["containers_removed"] == [name]
     finally:
         m.db.close()
