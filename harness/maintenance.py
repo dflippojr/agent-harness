@@ -42,6 +42,7 @@ from .sandbox import egress_network, proxy_container, run_cmd
 log = logging.getLogger("harness.maintenance")
 
 HAND_BACK_TIMEOUT = 600  # seconds for the `chown -R` container: a large node_modules takes a while
+HAND_BACK_RM_TIMEOUT = 60  # seconds for removing that container afterwards
 
 
 def _daemon_ids() -> tuple[int, int] | None:
@@ -55,6 +56,14 @@ def _daemon_ids() -> tuple[int, int] | None:
 def _docker(args: list[str], timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _remove_helper(name: str) -> None:
+    """`docker rm -f` the hand-back container `name`, bounded. After a normal exit `--rm` has removed it already."""
+    try:
+        _docker(["rm", "-f", name], HAND_BACK_RM_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("could not remove hand-back container %s (the next sweep will): %s", name, e)
 
 
 def _owned_by_other(path: Path, uid: int) -> bool:
@@ -333,13 +342,22 @@ class Maintenance:
         if resolved == storage.resolve_path(root) or "," in str(resolved) or not _owned_by_other(resolved, ids[0]):
             return False  # never the root itself; a comma would end --mount's source= field
         uid, gid = ids
-        args = ["run", "--rm", "--network", "none", "--mount", f"type=bind,source={resolved},target=/w",
-                self.cfg.sandbox.image, "chown", "-R", f"{uid}:{gid}", "/w"]
+        sb = self.cfg.sandbox
+        # A timeout kills only the docker CLI, and the container would chown on. So it has a name of its own to remove
+        # it by afterwards, the limits of a sandbox, and, should that removal fail too, a session label that names no
+        # session, which the next sweep's container pass (_containers) removes as an orphan.
+        name = f"harness-handback-{uuid.uuid4().hex}"
+        args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
+                "--label", f"agent-harness.session={name}", "--network", "none",
+                "--memory", sb.memory, "--cpus", sb.cpus, "--pids-limit", str(sb.pids),
+                "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
         try:
             done = _docker(args, HAND_BACK_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise PermissionError(f"could not hand {path.name} back to the daemon user: {type(e).__name__}: {e}") \
                 from e
+        finally:
+            _remove_helper(name)
         if done.returncode != 0:
             detail = ((done.stderr or "") + (done.stdout or "")).strip()[:300]
             raise PermissionError(f"could not hand {path.name} back to the daemon user: docker exited "
