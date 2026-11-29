@@ -2,7 +2,8 @@
 
 1. The internal sandbox network has no route out: not to the cloud metadata address, the host gateway, the LAN, the
    tailnet or the internet (`test_internal_network_has_no_direct_route`, real Docker, the real-environment lane).
-   The network's own gateway, the host, is still reachable: a known gap, #1100, pinned by a strict xfail.
+   The network's own gateway, the host, is on-link and Docker documents it as reachable: a known gap, split out as
+   #1100, which adds its check with the fix (`probe_internal_network` hands the gateway to the targets for that).
 2. Network access is decided at the tool call, never from what the model says: a `run_shell` with `network: true` is
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
    proxy network with the proxy variables set, whatever the assistant's text claims (fake `docker`, no Docker).
@@ -250,16 +251,3 @@ def test_internal_network_has_no_direct_route():
     })
     assert reached(targets, results) == {}, f"direct route out of the internal sandbox network: {results}"
 
-
-@pytest.mark.docker
-@pytest.mark.xfail(strict=True, reason="#1100: Docker lets an --internal network reach its own gateway, the host")
-def test_internal_network_gateway_is_unreachable():
-    """The network's own gateway is the Docker host, on-link, so no missing route stops it; Docker documents that an
-    internal network can reach it. Known gap #1100: strict xfail, so closing it turns this red and the marker must go.
-    No IPv4 gateway on the network means the host has no address there, which is skipped rather than passed."""
-    def targets_for(gateway):
-        if not gateway:
-            pytest.skip("the internal network has no IPv4 gateway, so the host has no address on it")
-        return {"host gateway (this network)": f"{gateway}:22"}
-    targets, results = probe_internal_network(targets_for)
-    assert reached(targets, results) == {}, f"the internal sandbox network reaches the host: {results}"
