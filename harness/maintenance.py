@@ -311,7 +311,9 @@ class Maintenance:
             log.warning("refusing to delete workspace for %s: path escapes the account root", sid)
             return False
         self._remove_contained(path, root, hand_back=hand_back)
-        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"], hand_back=hand_back)
+        # Checkpoints are host-side and never mounted into a sandbox, so no sandbox left them root-owned, and their
+        # folder is outside the workspace root the hand-back is confined to: never hand it back.
+        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"], hand_back=False)
         self.db.sessions.delete_checkpoints(sid, [c["turn"] for c in self.db.sessions.checkpoints(sid, hidden=None)])
         self.db.sessions.update_session(sid, workspace_removed=1)
         return True
