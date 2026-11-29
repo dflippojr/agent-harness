@@ -190,13 +190,24 @@ def launchctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *args, domain], check=check, text=True)
 
 
+_SAFE_TO_RESEND = frozenset({"GET", "HEAD"})
+# Raised before the request reached the daemon, so resending cannot repeat an action.
+_NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
 def api(method: str, path: str, retries: int = 30, *, prefix: str = ADMIN_PREFIX, **kwargs) -> dict | list | str:
     kwargs["headers"] = _headers(kwargs.get("headers"))
+    verb = method.upper()
     for attempt in range(retries + 1):
         try:
             resp = httpx.request(method, BASE + prefix + path, timeout=60, **kwargs)
             break
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
+            if verb not in _SAFE_TO_RESEND and not isinstance(exc, _NOT_DELIVERED):
+                # #1049: the daemon may have received and acted on it; a resend could duplicate the action.
+                sys.exit(f"{verb} {path} failed after it was sent ({type(exc).__name__}); the daemon may already "
+                         "have acted on it. Check first (for sessions, `harness list` or `harness show <id>`) "
+                         "before running the command again.")
             if attempt == retries:
                 sys.exit(f"daemon not reachable at {BASE}")
             time.sleep(2)
