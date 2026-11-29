@@ -81,6 +81,7 @@ def _owner_app(tmp: Path):
     """The daemon's app with every add-on module present, so every module's owner routes are mounted."""
     cfg = make_cfg(tmp)
     cfg.allowed_logins = [LOGIN]
+    cfg.backup.dir = str(tmp / "backups")  # POST /maintenance/backup writes here, not the user's data dir (#1057)
     for field in dataclasses.fields(cfg.installed):
         setattr(cfg.installed, field.name, True)
         setattr(cfg.modules, field.name, True)
