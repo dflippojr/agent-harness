@@ -253,3 +253,41 @@ def test_windows_and_macos_hosts_never_hand_back(monkeypatch):
     assert maintenance_mod._daemon_ids() is None
     monkeypatch.setattr(maintenance_mod.sys, "platform", "linux")
     assert maintenance_mod._daemon_ids() == ((os.getuid(), os.getgid()) if hasattr(os, "getuid") else None)
+
+
+@posix_only
+def test_a_linked_workspace_root_never_reaches_docker(tmp_path, monkeypatch):
+    """A member's `workspaces` folder that is a link elsewhere is no root to hand back under."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        _foreign(monkeypatch)
+        log = _fake_docker(tmp_path, monkeypatch)
+        real_root = tmp_path / "elsewhere"
+        (real_root / "orphan" / "out").mkdir(parents=True)
+        linked = tmp_path / "linked-workspaces"
+        linked.symlink_to(real_root, target_is_directory=True)
+        _refuse(monkeypatch, {"orphan"})
+        with pytest.raises(PermissionError):
+            m.maintenance._remove_contained(linked / "orphan", linked)
+        assert not log.exists() and (real_root / "orphan").exists()
+    finally:
+        m.db.close()
+
+
+@posix_only
+def test_remove_workspace_without_hand_back_raises_and_marks_nothing(tmp_path, monkeypatch):
+    """Deleting a chat runs on the event loop, so it never starts the hand-back's container: the error propagates as
+    before, and the session is left for the scheduled cleanup."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "chat1")
+        _foreign(monkeypatch)
+        log = _fake_docker(tmp_path, monkeypatch)
+        _refuse(monkeypatch, {"chat1"})
+        with pytest.raises(PermissionError):
+            m.maintenance.remove_workspace("chat1", hand_back=False)
+        assert not log.exists() and ws.exists()
+        assert m.db.sessions.get_session("chat1")["workspace_removed"] == 0
+        assert m.db.sessions.checkpoints("chat1", hidden=None)
+    finally:
+        m.db.close()

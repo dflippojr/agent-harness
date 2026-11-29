@@ -287,10 +287,11 @@ class Maintenance:
         except projects.GitError as e:  # the branch can't be checked (on Windows, say): keep the workspace
             return f"could not check the branch: {e}"
 
-    def remove_workspace(self, sid: str) -> bool:
+    def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:
         """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root, so nothing
         was deleted. An OSError from the removal propagates, and the session keeps `workspace_removed=0` and its
-        checkpoint rows (#1066)."""
+        checkpoint rows (#1066). A caller on the event loop passes `hand_back=False`: the hand-back's container can
+        take minutes, and the scheduled cleanup hands the tree back later."""
         s = self.db.sessions.get_session(sid)
         path = Path(s["workspace"])
         dirs = storage.session_dirs(self.cfg, s)
@@ -300,19 +301,19 @@ class Maintenance:
         except storage.ContainmentError:
             log.warning("refusing to delete workspace for %s: path escapes the account root", sid)
             return False
-        self._remove_contained(path, root)
-        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"])
+        self._remove_contained(path, root, hand_back=hand_back)
+        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"], hand_back=hand_back)
         self.db.sessions.delete_checkpoints(sid, [c["turn"] for c in self.db.sessions.checkpoints(sid, hidden=None)])
         self.db.sessions.update_session(sid, workspace_removed=1)
         return True
 
-    def _remove_contained(self, path: Path, root: Path) -> None:
+    def _remove_contained(self, path: Path, root: Path, *, hand_back: bool = True) -> None:
         """remove_tree(path), handing a tree the root sandbox left behind back to the daemon user first when the
         removal is refused (#1066), then trying once more. Raises OSError when the tree stays."""
         try:
             remove_tree(path)
         except PermissionError:
-            if not self._hand_back(path, root):
+            if not hand_back or not self._hand_back(path, root):
                 raise
             remove_tree(path)
 
@@ -322,7 +323,7 @@ class Maintenance:
         or a path that isn't inside `root` (which never reaches Docker). Raises PermissionError when the hand-back
         itself fails, Docker missing included."""
         ids = _daemon_ids()
-        if ids is None:
+        if ids is None or storage.is_reparse_point(root):
             return False
         try:
             resolved = storage.require_contained(path, root, allow_missing=False)

@@ -451,7 +451,7 @@ class Manager:
             raise HarnessError(409, "cancel the running reply before deleting this chat")
         if self.snippets.running_in(s["id"]):
             raise HarnessError(409, "cancel the running snippet before deleting this chat")
-        self.maintenance.remove_workspace(s["id"])
+        self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
         self.db.sessions.delete_session(s["id"])
 
     @namespace_audit.failures("session.rename")
