@@ -378,3 +378,31 @@ def test_the_container_sweep_reclaims_a_helper_left_running(tmp_path, monkeypatc
         assert ["docker", "rm", "-f", name] in removed and report["containers_removed"] == [name]
     finally:
         m.db.close()
+
+
+def test_numeric_sandbox_limits_reach_docker_as_strings(tmp_path, monkeypatch):
+    """YAML keeps an unquoted `cpus: 1.5` or `memory: 2` numeric. subprocess refuses a non-string argument with a
+    TypeError, which no OSError handler catches, so every argument the hand-back passes must be a string."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "numeric")
+        _foreign(monkeypatch)
+        m.cfg.sandbox.cpus, m.cfg.sandbox.memory, m.cfg.sandbox.pids = 1.5, 2, 64  # type: ignore[assignment]
+        argvs: list[list] = []
+
+        def strict_docker(args, timeout):
+            argvs.append(list(args))
+            bad = [a for a in args if not isinstance(a, str)]
+            if bad:
+                raise TypeError(f"expected str, bytes or os.PathLike object, not {type(bad[0]).__name__}")
+            return subprocess.CompletedProcess(["docker", *args], 1, "", "fake docker failed")
+        monkeypatch.setattr(maintenance_mod, "_docker", strict_docker)
+        _refuse(monkeypatch, {"numeric"})
+        _, report = _cleanup(m)
+
+        run = next(a for a in argvs if a[0] == "run")
+        assert run[run.index("--cpus") + 1] == "1.5" and run[run.index("--memory") + 1] == "2"
+        assert run[run.index("--pids-limit") + 1] == "64"
+        assert report["kept"][0]["session"] == "numeric" and "fake docker failed" in report["kept"][0]["reason"]
+    finally:
+        m.db.close()
