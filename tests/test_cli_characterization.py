@@ -284,6 +284,59 @@ def test_api_gives_up_after_retries_and_reports_errors(monkeypatch):
     assert api_error(monkeypatch, old) == "error 426: old; run `harness update`"
 
 
+def _scripted_request(monkeypatch, errors):
+    """Stub httpx.request to raise each of `errors` in turn, then return JSON; returns the attempts list."""
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cli, "BASE", "http://d")
+    monkeypatch.setattr(cli, "TOKEN", "")
+    pending, attempts = list(errors), []
+
+    def request(method, url, **kw):
+        attempts.append((method, url))
+        if pending:
+            raise pending.pop(0)
+        return Resp(payload={"ok": 1})
+
+    monkeypatch.setattr(cli.httpx, "request", request)
+    return attempts
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError])
+@pytest.mark.parametrize("method", ["POST", "post", "PUT", "PATCH", "DELETE"])
+def test_api_does_not_resend_non_idempotent_request_after_delivered_transport_error(monkeypatch, method, error):
+    """#1049: a response-phase error on a POST may follow a delivered request; resending repeats the action."""
+    attempts = _scripted_request(monkeypatch, [error("x")])
+    with pytest.raises(SystemExit) as exit_:
+        cli.api(method, "/sessions", json={"task": "t"})
+    assert len(attempts) == 1
+    message = str(exit_.value.code)
+    assert f"{method.upper()} /sessions" in message
+    assert "may already have acted" in message
+    assert "harness list" in message and "harness show" in message
+    assert "before running the command again" in message
+
+
+@pytest.mark.parametrize("method", ["GET", "get", "HEAD"])
+def test_api_get_still_retries_any_transport_error(monkeypatch, method):
+    attempts = _scripted_request(monkeypatch, [httpx.ReadTimeout("x"), httpx.ConnectError("x")])
+    assert cli.api(method, "/x") == {"ok": 1}
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_api_non_idempotent_request_retries_connect_phase_errors(monkeypatch, method):
+    attempts = _scripted_request(monkeypatch, [httpx.ConnectError("x"), httpx.ConnectTimeout("x")])
+    assert cli.api(method, "/sessions", json={"task": "t"}) == {"ok": 1}
+    assert len(attempts) == 3
+
+
+def test_api_post_connect_errors_still_give_up_as_unreachable(monkeypatch):
+    attempts = _scripted_request(monkeypatch, [httpx.ConnectError("x")] * 5)
+    with pytest.raises(SystemExit, match="daemon not reachable at http://d"):
+        cli.api("POST", "/sessions", retries=2)
+    assert len(attempts) == 3
+
+
 def test_indent_truncates():
     assert cli.indent("a\nb\nc", None) == "    a\n    b\n    c"
     assert cli.indent("a\nb\nc", 2) == "    a\n    b\n    ... (1 more lines)"
