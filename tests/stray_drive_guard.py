@@ -17,15 +17,22 @@ import pytest
 
 FOLDER = "D:"
 XDG_ENV = "XDG_DATA_HOME"
-xdg_root: Path | None = None  # this run's XDG_DATA_HOME, set on the controller by pytest_configure
+xdg_root: Path | None = None  # this run's XDG_DATA_HOME, set on the controller at import
 
 
-def pytest_configure(config):
+def _point_xdg_at_a_temp_dir() -> None:
+    """Runs at import, before any harness module is imported: a module-level default such as
+    harness.config.DEFAULT_IMAGES_MODELS_DIR is fixed when its module loads, so setting the variable later leaves it
+    disagreeing with the call-time default (test_unix_installers). An xdist worker sets PYTEST_XDIST_WORKER and keeps the
+    controller's XDG_DATA_HOME instead of minting its own."""
     global xdg_root
-    if hasattr(config, "workerinput"):  # xdist workers inherit the controller's XDG_DATA_HOME; they must not replace it
+    if "PYTEST_XDIST_WORKER" in os.environ:
         return
     xdg_root = Path(tempfile.mkdtemp(prefix="harness-tests-xdg-"))
     os.environ[XDG_ENV] = str(xdg_root)
+
+
+_point_xdg_at_a_temp_dir()
 
 
 def pytest_sessionfinish(session):

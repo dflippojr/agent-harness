@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+# Imported before any harness module: the import points XDG_DATA_HOME at this run's temp dir (#1057).
+import stray_drive_guard  # noqa: F401 - the import itself sets XDG_DATA_HOME
 import response_model_capture
 
 # Every reply of a route with a documentation-only response model must match it (#1015). Installed before the
@@ -17,7 +19,7 @@ from harness import backend_state, cli_domains, manager as manager_mod, metrics,
 from harness.fileops import grant_tree_owner_access
 from harness_modules.local_model import service as gpu_guard
 from harness_modules.local_model.warmup import READY, ModelWarmer
-from stray_drive_guard import pytest_configure, pytest_sessionfinish  # noqa: F401 - pytest finds these hooks by name
+from stray_drive_guard import pytest_sessionfinish  # noqa: F401 - pytest finds this hook by name
 import sse_event_capture
 
 # Every event the Server emits during a test must match its documented SSE schema (#1014).

@@ -47,6 +47,7 @@ def test_the_backup_guard_fails_a_run_that_writes_the_default_backup_dir(tmp_pat
     env = {**os.environ, "PYTHONPATH": str(GUARD_DIR), "XDG_DATA_HOME": str(tmp_path / "xdg"),
            "TMPDIR": str(tmp_path)}
     env.pop("PYTEST_ADDOPTS", None)  # the host's basetemp is the parent of this child's cwd; it would be refused
+    env.pop("PYTEST_XDIST_WORKER", None)  # set when this test runs in an xdist worker; the child must take its own temp dir
     run = subprocess.run([*argv, "test_sample.py"], cwd=sample, capture_output=True, text=True, timeout=120, env=env)
     output = run.stdout + run.stderr
     assert run.returncode == code, output
