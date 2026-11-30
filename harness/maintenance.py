@@ -7,6 +7,12 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
   was already saved into the source repository at the end of each run, so only the checkout goes. A URL project
   with commits that were never pushed is kept;
 - deletes workspace directories that belong to no session;
+- keeps and reports a workspace it can't remove instead of aborting the sweep, and reports a pass that fails (a missing
+  docker executable, say) in `errors` while the other passes run (#1066). On a Linux host the root sandbox
+  can leave root-owned files in a workspace, so a tree owned by someone else is first handed back to the daemon user
+  by a throwaway container (`chown -R`), then removed once more. The sweep holds the session (`operations`, as a
+  rewind or fork does) from a fresh eligibility check in its own write until the removed flag is written, so no send,
+  rewind, fork or review starts on the workspace meanwhile;
 - asks runners (the MacBook) to delete their finished sessions' workspaces after the same retention, saving the
   branch into the Mac's source repository first. A runner that's offline is simply asked again next time;
 - erases App data (#330 decision 5, `app_sweep`, the manager's `sweep_app_data`): the store and folder of a revoked
@@ -16,14 +22,18 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
 import shutil
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
-from . import projects, audit_context, operation_audit
+from . import projects, audit_context, operation_audit, storage
 from .config import Config
 from .db import Database
 from .fileops import remove_tree
@@ -34,6 +44,47 @@ from .runner import ACTIVE, Runner, dir_size
 from .sandbox import egress_network, proxy_container, run_cmd
 
 log = logging.getLogger("harness.maintenance")
+
+HAND_BACK_TIMEOUT = 600  # seconds for the `chown -R` container: a large node_modules takes a while
+HAND_BACK_RM_TIMEOUT = 60  # seconds for removing that container afterwards
+
+
+def _daemon_ids() -> tuple[int, int] | None:
+    """The daemon user's uid and gid where the root sandbox can leave files it can't remove: Linux. Windows and macOS
+    run Docker Desktop, which maps a bind mount's ownership to the host user, so they need no hand-back (None)."""
+    if sys.platform in ("win32", "darwin") or not hasattr(os, "getuid"):
+        return None
+    return os.getuid(), os.getgid()
+
+
+def _docker(args: list[str], timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _remove_helper(name: str) -> None:
+    """`docker rm -f` the hand-back container `name`, bounded. After a normal exit `--rm` has removed it already."""
+    try:
+        _docker(["rm", "-f", name], HAND_BACK_RM_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("could not remove hand-back container %s (the next sweep will): %s", name, e)
+
+
+def _owned_by_other(path: Path, uid: int) -> bool:
+    """True when anything in the tree at `path` (links not followed) belongs to a user other than `uid`."""
+    try:
+        if path.lstat().st_uid != uid:
+            return True
+    except OSError:
+        return False
+    for top, dirs, files in os.walk(path, onerror=lambda _e: None):
+        for name in (*dirs, *files):
+            try:
+                if os.lstat(os.path.join(top, name)).st_uid != uid:
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 class Maintenance:
@@ -86,25 +137,37 @@ class Maintenance:
                                            scheduled=scheduled) as audit:
                 now = now or time.time()
                 report = {"at": now, "containers_removed": [], "workspaces_removed": [], "orphans_removed": [],
-                          "kept": [], "apps_erased": [], "sessions_expired": []}
+                          "kept": [], "apps_erased": [], "sessions_expired": [], "errors": []}
                 if self.app_sweep is not None:  # first, so the sweep below removes the containers of what it erased
                     try:
                         report.update(await self.app_sweep(now))
                     except Exception:  # noqa: BLE001 - the rest of the cleanup still runs
                         log.exception("App data sweep failed")
-                await self._containers(now, report)
-                await asyncio.to_thread(self._workspaces, now, report)
-                await self._remote_workspaces(now, report)
+                # One failing pass (a missing docker executable included) is reported and never stops the others,
+                # the report or the audit update (#1066).
+                await self._pass("containers", self._containers(now, report), report)
+                await self._pass("workspaces", asyncio.to_thread(self._workspaces, now, report), report)
+                await self._pass("remote workspaces", self._remote_workspaces(now, report), report)
                 if any(report[k] for k in ("containers_removed", "workspaces_removed", "orphans_removed",
                                            "apps_erased", "sessions_expired")):
                     log.info("cleanup: %s", {k: len(v) for k, v in report.items() if isinstance(v, list)})
                 # Preserve aggregate effect evidence even if audit settlement fails.
-                self.last_report = {key: len(value) if isinstance(value, list) else value
+                self.last_report = {key: len(value) if isinstance(value, list) and key != "errors" else value
                                     for key, value in report.items()}
                 audit.update(removed=sum(len(report[k]) for k in (
                     "containers_removed", "workspaces_removed", "orphans_removed", "apps_erased")),
                     kept=len(report["kept"]), expired=len(report["sessions_expired"]))
             return self.last_report
+
+    @staticmethod
+    async def _pass(name: str, work, report: dict) -> None:
+        """Await one cleanup pass; a failure is logged and recorded in `report["errors"]` as "<pass>: <Type>: <message>"
+        instead of ending the cleanup."""
+        try:
+            await work
+        except Exception as e:  # noqa: BLE001 - any pass's failure must leave the other passes running
+            log.exception("cleanup pass %s failed", name)
+            report["errors"].append(f"{name}: {type(e).__name__}: {e}"[:500])
 
     async def _containers(self, now: float, report: dict) -> None:
         if self.cfg.fake_model is not None:
@@ -168,24 +231,57 @@ class Maintenance:
             for path in sorted(root.iterdir()):
                 if not path.is_dir() or is_reparse_point(path):
                     continue
-                self._clean_workspace(path, now, retention, report)
+                try:  # one workspace that can't be removed must not abort the sweep (#1066)
+                    self._clean_workspace(path, now, retention, report, root)
+                except OSError as e:
+                    log.warning("cleanup kept workspace %s: %s: %s", path.name, type(e).__name__, e)
+                    report["kept"].append({"session": path.name,
+                                           "reason": f"could not remove the workspace: {type(e).__name__}: {e}"})
 
-    def _clean_workspace(self, path, now: float, retention: float, report: dict) -> None:
+    def _clean_workspace(self, path, now: float, retention: float, report: dict, root: Path | None = None) -> None:
         s = self.db.sessions.get_session(path.name)
         if s is None:
             if now - path.stat().st_mtime > 3600:  # never race a session being created
-                remove_tree(path)
+                self._remove_contained(path, root or path.parent)
                 report["orphans_removed"].append(path.name)
             return
-        if (s["status"] in ACTIVE or s["id"] in self.operations or s["workspace_removed"]
-                or now - s["updated_at"] < retention):
+        if not self._expired(s, now, retention):
             return
-        reason = self.unsaved_work(s)
-        if reason:
-            report["kept"].append({"session": s["id"], "reason": reason})
-            return
-        self.remove_workspace(s["id"])
-        report["workspaces_removed"].append(s["id"])
+        with self._claim(s["id"], now, retention) as s:
+            if s is None:  # it moved on since the first read: a message, another operation or a removal
+                return
+            reason = self.unsaved_work(s)
+            if reason:
+                report["kept"].append({"session": s["id"], "reason": reason})
+                return
+            if not self.remove_workspace(s["id"]):
+                report["kept"].append({"session": s["id"], "reason": "workspace path escapes the account root"})
+                return
+            report["workspaces_removed"].append(s["id"])
+
+    def _expired(self, s: dict, now: float, retention: float) -> bool:
+        return not (s["status"] in ACTIVE or s["id"] in self.operations or s["workspace_removed"]
+                    or now - s["updated_at"] < retention)
+
+    @contextlib.contextmanager
+    def _claim(self, sid: str, now: float, retention: float):
+        """Hold session `sid` as "cleanup" for the block and yield its row, or yield None when it is no longer
+        eligible. Claimed in one write with a fresh read, as `Manager._exclusive` claims a rewind: a send's write
+        lands wholly before it (the claim sees the new message) or after it (the send sees the claim, then the
+        removed flag). Released however the block ends."""
+        held: dict = {}
+
+        def claim() -> None:
+            s = self.db.sessions.get_session(sid)
+            if s is not None and self._expired(s, now, retention):
+                self.operations[sid] = "cleanup"
+                held["s"] = s
+        self.db.for_session(sid).write(claim)
+        try:
+            yield held.get("s")
+        finally:
+            if held:
+                self.operations.pop(sid, None)
 
     async def _remote_workspaces(self, now: float, report: dict) -> None:
         retention = self.cfg.cleanup.workspace_retention_days * 86400
@@ -242,8 +338,11 @@ class Maintenance:
         except projects.GitError as e:  # the branch can't be checked (on Windows, say): keep the workspace
             return f"could not check the branch: {e}"
 
-    def remove_workspace(self, sid: str) -> None:
-        from . import storage
+    def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:
+        """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root, so nothing
+        was deleted. An OSError from the removal propagates, and the session keeps `workspace_removed=0` and its
+        checkpoint rows (#1066). A caller on the event loop passes `hand_back=False`: the hand-back's container can
+        take minutes, and the scheduled cleanup hands the tree back later."""
         s = self.db.sessions.get_session(sid)
         path = Path(s["workspace"])
         dirs = storage.session_dirs(self.cfg, s)
@@ -252,11 +351,63 @@ class Maintenance:
             storage.require_contained(path, root)
         except storage.ContainmentError:
             log.warning("refusing to delete workspace for %s: path escapes the account root", sid)
-            return
-        remove_tree(path)
-        remove_tree(dirs["checkpoints"] / sid)
+            return False
+        self._remove_contained(path, root, hand_back=hand_back)
+        # Checkpoints are host-side and never mounted into a sandbox, so no sandbox left them root-owned, and their
+        # folder is outside the workspace root the hand-back is confined to: never hand it back.
+        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"], hand_back=False)
         self.db.sessions.delete_checkpoints(sid, [c["turn"] for c in self.db.sessions.checkpoints(sid, hidden=None)])
         self.db.sessions.update_session(sid, workspace_removed=1)
+        return True
+
+    def _remove_contained(self, path: Path, root: Path, *, hand_back: bool = True) -> None:
+        """remove_tree(path), handing a tree the root sandbox left behind back to the daemon user first when the
+        removal is refused (#1066), then trying once more. Raises OSError when the tree stays."""
+        try:
+            remove_tree(path)
+        except PermissionError:
+            if not hand_back or not self._hand_back(path, root):
+                raise
+            remove_tree(path)
+
+    def _hand_back(self, path: Path, root: Path) -> bool:
+        """`chown -R` the tree at `path` to the daemon user in a throwaway sandbox container, as bakeoff's
+        `give_back` does. False when there is nothing to hand back: not a Linux host, a tree the daemon already owns,
+        or a path that isn't inside `root` (which never reaches Docker). Raises PermissionError when the hand-back
+        itself fails, Docker missing included."""
+        ids = _daemon_ids()
+        if ids is None or storage.is_reparse_point(root):
+            return False
+        try:
+            resolved = storage.require_contained(path, root, allow_missing=False)
+        except storage.ContainmentError:
+            log.warning("refusing to hand back %s: path escapes the account root", path.name)
+            return False
+        if resolved == storage.resolve_path(root) or "," in str(resolved) or not _owned_by_other(resolved, ids[0]):
+            return False  # never the root itself; a comma would end --mount's source= field
+        uid, gid = ids
+        sb = self.cfg.sandbox
+        # A timeout kills only the docker CLI, and the container would chown on. So it has a name of its own to remove
+        # it by afterwards, the limits of a sandbox, and, should that removal fail too, a session label that names no
+        # session, which the next sweep's container pass (_containers) removes as an orphan.
+        name = f"harness-handback-{uuid.uuid4().hex}"
+        args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
+                "--label", f"agent-harness.session={name}", "--network", "none",
+                "--memory", str(sb.memory), "--cpus", str(sb.cpus), "--pids-limit", str(sb.pids),
+                "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
+        try:
+            done = _docker(args, HAND_BACK_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise PermissionError(f"could not hand {path.name} back to the daemon user: {type(e).__name__}: {e}") \
+                from e
+        finally:
+            _remove_helper(name)
+        if done.returncode != 0:
+            detail = ((done.stderr or "") + (done.stdout or "")).strip()[:300]
+            raise PermissionError(f"could not hand {path.name} back to the daemon user: docker exited "
+                                  f"{done.returncode}: {detail}")
+        log.info("handed workspace %s back to the daemon user", path.name)
+        return True
 
     # reporting
     async def usage(self) -> dict:
