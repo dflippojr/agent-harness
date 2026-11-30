@@ -37,6 +37,7 @@ log = logging.getLogger("harness.manager")
 TARGETS = ("tower", "macbook")
 SECRET_FIX = "Secret scan:"  # opens each Ask agent to fix draft (issue #263)
 MAX_DISMISS_REASON = 500
+WORKSPACE_REMOVED_SEND = "this session's workspace was cleaned up or discarded; run it again as a new session"
 CHECKPOINT_IDLE = "stop the session first; rewind and fork need it to be idle"
 UNSETTLED_SEND = ("the last rewind of this session failed and its files could not be put back, so they may not "
                   "match the conversation; rewind to a checkpoint (or fork from one) before sending")
@@ -971,7 +972,7 @@ class Manager:
             raise HarnessError(400, "message is empty")
         s = self.db.sessions.get_session(sid)
         if s["workspace_removed"]:
-            raise HarnessError(409, "this session's workspace was cleaned up or discarded; run it again as a new session")
+            raise HarnessError(409, WORKSPACE_REMOVED_SEND)
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
             await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
@@ -995,6 +996,8 @@ class Manager:
             # The session as it is now, not as the request first read it: another message may have restarted it
             # meanwhile (this one then joins that run), or its run ended (this one restarts it).
             current = self.db.sessions.get_session(sid)
+            if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
+                raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
             if current["status"] not in ACTIVE and ending is not None and not ending.done():
                 raise _RunStillEnding()  # nothing written: the ended run's results stay as they are until it is over
@@ -1049,7 +1052,8 @@ class Manager:
         return {"checkpoints": items, "can_rewind": supported and not hosted, "can_fork": supported, "hosted": hosted,
                 "parent_id": s.get("parent_id", ""), "fork_turn": s.get("fork_turn", 0)}
 
-    OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure"}
+    OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure",
+                        "cleanup": "a workspace cleanup"}
 
     def _refuse_during_operation(self, sid: str) -> None:
         op = self.operations.get(sid)
@@ -1069,9 +1073,12 @@ class Manager:
 
         def claim() -> None:
             nonlocal claimed
-            if self.db.sessions.get_session(sid)["status"] in ACTIVE:
+            s = self.db.sessions.get_session(sid)
+            if s["status"] in ACTIVE:
                 raise HarnessError(409, busy)
             self._refuse_during_operation(sid)
+            if op in ("rewind", "fork") and s["workspace_removed"]:  # a cleanup ran since `_idle_for_checkpoint`
+                raise HarnessError(409, "this session's workspace was cleaned up or discarded")
             self.operations[sid] = op
             claimed = True
         try:

@@ -9,7 +9,9 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
 - deletes workspace directories that belong to no session;
 - keeps and reports a workspace it can't remove instead of aborting the sweep (#1066). On a Linux host the root sandbox
   can leave root-owned files in a workspace, so a tree owned by someone else is first handed back to the daemon user
-  by a throwaway container (`chown -R`), then removed once more;
+  by a throwaway container (`chown -R`), then removed once more. The sweep holds the session (`operations`, as a
+  rewind or fork does) from a fresh eligibility check in its own write until the removed flag is written, so no send,
+  rewind, fork or review starts on the workspace meanwhile;
 - asks runners (the MacBook) to delete their finished sessions' workspaces after the same retention, saving the
   branch into the Mac's source repository first. A runner that's offline is simply asked again next time;
 - erases App data (#330 decision 5, `app_sweep`, the manager's `sweep_app_data`): the store and folder of a revoked
@@ -19,6 +21,7 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -229,17 +232,43 @@ class Maintenance:
                 self._remove_contained(path, root or path.parent)
                 report["orphans_removed"].append(path.name)
             return
-        if (s["status"] in ACTIVE or s["id"] in self.operations or s["workspace_removed"]
-                or now - s["updated_at"] < retention):
+        if not self._expired(s, now, retention):
             return
-        reason = self.unsaved_work(s)
-        if reason:
-            report["kept"].append({"session": s["id"], "reason": reason})
-            return
-        if not self.remove_workspace(s["id"]):
-            report["kept"].append({"session": s["id"], "reason": "workspace path escapes the account root"})
-            return
-        report["workspaces_removed"].append(s["id"])
+        with self._claim(s["id"], now, retention) as s:
+            if s is None:  # it moved on since the first read: a message, another operation or a removal
+                return
+            reason = self.unsaved_work(s)
+            if reason:
+                report["kept"].append({"session": s["id"], "reason": reason})
+                return
+            if not self.remove_workspace(s["id"]):
+                report["kept"].append({"session": s["id"], "reason": "workspace path escapes the account root"})
+                return
+            report["workspaces_removed"].append(s["id"])
+
+    def _expired(self, s: dict, now: float, retention: float) -> bool:
+        return not (s["status"] in ACTIVE or s["id"] in self.operations or s["workspace_removed"]
+                    or now - s["updated_at"] < retention)
+
+    @contextlib.contextmanager
+    def _claim(self, sid: str, now: float, retention: float):
+        """Hold session `sid` as "cleanup" for the block and yield its row, or yield None when it is no longer
+        eligible. Claimed in one write with a fresh read, as `Manager._exclusive` claims a rewind: a send's write
+        lands wholly before it (the claim sees the new message) or after it (the send sees the claim, then the
+        removed flag). Released however the block ends."""
+        held: dict = {}
+
+        def claim() -> None:
+            s = self.db.sessions.get_session(sid)
+            if s is not None and self._expired(s, now, retention):
+                self.operations[sid] = "cleanup"
+                held["s"] = s
+        self.db.for_session(sid).write(claim)
+        try:
+            yield held.get("s")
+        finally:
+            if held:
+                self.operations.pop(sid, None)
 
     async def _remote_workspaces(self, now: float, report: dict) -> None:
         retention = self.cfg.cleanup.workspace_retention_days * 86400
