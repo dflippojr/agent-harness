@@ -51,7 +51,7 @@ class NetworkDocker:
                 return (0, "true" if self.proxy == "running" else "false", "") if self.proxy else (1, "", "no such")
             state = self.containers.get(name)
             return (0, f"{state} owner", "") if state else (1, "", "no such")
-        name = next((a for a in args if a.startswith("harness-s")), "")
+        name = self._container(args)
         if verb == "run":
             self.containers[name] = "running"
             self.networks[args[args.index("--network") + 1]]["members"].add(name)
@@ -74,6 +74,15 @@ class NetworkDocker:
                 await asyncio.wait_for(self.barrier.wait(), 5)
             return 0, "ok", ""
         return 0, "", ""
+
+    @staticmethod
+    def _container(args: list[str]) -> str:
+        """The session container a container verb acts on (session ids are any string, so not by prefix)."""
+        if "--name" in args:
+            return args[args.index("--name") + 1]
+        if args[1] == "exec":
+            return args[args.index("-w") + 2]
+        return args[-1]
 
     def _network(self, verb: str, rest: list[str]):
         failure = self.fail.get(f"network {verb}")
