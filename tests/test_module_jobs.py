@@ -70,11 +70,11 @@ def test_validate_rejects_invalid_job(extra):
 def test_scheduler_failures_do_not_block_other_jobs(tmp_path):
     m = jobs_manager(tmp_path)
     job = service.validate({"name": "Fake", "prompt": "fake", "cron": "@daily"}, m.cfg.projects, m.cfg.models)
-    JobStore(m.db).insert_job({**job, "id": "fake-job", "next_run_at": 1})
+    now = time.time()
+    JobStore(m.db).insert_job({**job, "id": "fake-job", "next_run_at": now - 60})  # due, inside catch_up (#1102)
     def fail(*args, **kwargs):
         raise ValueError("fake failure")
     m.jobs.create = fail
-    now = time.time()
     assert m.jobs.tick(now) == []
     assert JobStore(m.db).get_job("fake-job")["last_error"] == "fake failure"
     assert JobStore(m.db).get_job("fake-job")["next_run_at"] > now
