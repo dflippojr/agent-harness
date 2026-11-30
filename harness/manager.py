@@ -452,8 +452,27 @@ class Manager:
             raise HarnessError(409, "cancel the running reply before deleting this chat")
         if self.snippets.running_in(s["id"]):
             raise HarnessError(409, "cancel the running snippet before deleting this chat")
-        self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
-        self.db.sessions.delete_session(s["id"])
+        with self._held(s["id"], "delete"):  # refused while a cleanup (or other operation) holds the chat
+            self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
+            self.db.sessions.delete_session(s["id"])
+
+    @contextlib.contextmanager
+    def _held(self, sid: str, op: str):
+        """`_exclusive` for a synchronous block: hold `op` on session `sid`, claimed in one write; refused (409) while
+        another operation holds it."""
+        claimed = False
+
+        def claim() -> None:
+            nonlocal claimed
+            self._refuse_during_operation(sid)
+            self.operations[sid] = op
+            claimed = True
+        try:
+            self.db.for_session(sid).write(claim)
+            yield
+        finally:
+            if claimed:
+                self.operations.pop(sid, None)
 
     @namespace_audit.failures("session.rename")
     def rename(self, ref: str, title: str, *, context=None) -> dict:
@@ -1053,7 +1072,7 @@ class Manager:
                 "parent_id": s.get("parent_id", ""), "fork_turn": s.get("fork_turn", 0)}
 
     OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure",
-                        "cleanup": "a workspace cleanup"}
+                        "cleanup": "a workspace cleanup", "delete": "a deletion"}
 
     def _refuse_during_operation(self, sid: str) -> None:
         op = self.operations.get(sid)
@@ -1700,9 +1719,11 @@ class Manager:
             s = self.db.sessions.get_session(sid)
             if e.status != 409 or s["base_commit"] or s["status"] in ACTIVE:
                 raise
-            await asyncio.to_thread(self.maintenance.remove_workspace, sid)
-            self.db.sessions.update_session(sid, review="discarded",
-                                   review_detail="stopped before its repository was checked out")
+            # Claimed as review claims it: the 409 may have been a workspace cleanup that still holds the session.
+            async with self._exclusive(sid, "review", REVIEW_BUSY):
+                await asyncio.to_thread(self.maintenance.remove_workspace, sid)
+                self.db.sessions.update_session(sid, review="discarded",
+                                       review_detail="stopped before its repository was checked out")
 
     async def _compare_stop(self, sid: str) -> None:
         """Cancel a member that is still running. A run that ends on its own first is just as stopped."""
