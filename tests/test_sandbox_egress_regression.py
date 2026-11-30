@@ -3,8 +3,10 @@
 1. The internal sandbox network has no route out (`test_internal_network_has_no_direct_route`, real Docker, the
    real-environment lane). What is tested: TCP over IPv4 to the cloud metadata address, the default bridge's host
    gateway, the LAN, the tailnet and the internet; TCP over IPv6 to the internet; UDP DNS to public and tailnet
-   resolvers; a public name lookup through Docker's resolver; one interface; raw sockets refused. A positive control
-   and a with-route control keep a broken probe from passing as isolation. The network's own gateway, the host, is
+   resolvers; a public name lookup through Docker's resolver; one interface; raw sockets refused. The proof is the
+   container's own routing tables: no default route, and no route covering any target, only the on-link subnet. A
+   connect failing at once with ENETUNREACH only corroborates it (a router's ICMP net-unreachable reply gives the same
+   errno). A positive control and a with-route control keep a broken probe from passing as isolation. The network's own gateway, the host, is
    on-link and Docker documents it as reachable: a known gap, split out as #1100, which adds its check with the fix.
 2. Network access is decided at each tool call, never from what the model says: a `run_shell` with `network: true` is
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
@@ -20,6 +22,8 @@ import ipaddress
 import json
 import os
 import shutil
+import socket
+import struct
 import subprocess
 import uuid
 from pathlib import Path
@@ -193,14 +197,41 @@ def inspect_gateway(network: str) -> str:
     return next(iter(inspect_network(network, "Gateway")), "")
 
 
-# The container side. Each result names what happened; only the absence of a route (ENETUNREACH from the container's
-# own kernel, or no IPv6 at all for an IPv6 target) and a failed DNS lookup count as isolated. A connect, a refusal,
+# The container side. The proof of no route is the container's routing tables (`routes()`): the check fails on a
+# default route or on any route covering a target. Each connect result names what happened, and only the absence of
+# a route (ENETUNREACH, or no IPv6 at all for an IPv6 target) and a failed DNS lookup count as isolated: that
+# corroborates the tables, it can't prove anything alone, since a router's ICMP net-unreachable gives ENETUNREACH too. A connect, a refusal,
 # a timeout or a host-unreachable means a packet left the container; any other error means the probe itself broke.
 # Both fail the check: an error is never read as "no route".
 PROBE_MAIN = """
-import errno, json, os, socket, sys
+import errno, ipaddress, json, os, socket, struct, sys
 
 NO_FAMILY = {errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}
+RTF_UP, RTF_REJECT = 0x1, 0x200
+
+
+def routes(v4="/proc/net/route", v6="/proc/net/ipv6_route"):
+    # Every usable route in the main tables (up, not a reject/unreachable route), as networks. /proc/net/route prints
+    # each network-order address as a host-order hex word. A missing IPv4 table breaks the probe; a missing IPv6 table
+    # means IPv6 is off, so no IPv6 route.
+    found = []
+    with open(v4) as f:
+        for line in f.read().splitlines()[1:]:
+            cols = line.split()
+            if int(cols[3], 16) & RTF_UP and not int(cols[3], 16) & RTF_REJECT:
+                dst, mask = (socket.inet_ntoa(struct.pack("=I", int(c, 16))) for c in (cols[1], cols[7]))
+                found.append({"dst": str(ipaddress.ip_network(dst + "/" + mask, strict=False)), "iface": cols[0]})
+    try:
+        with open(v6) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        cols = line.split()
+        if int(cols[8], 16) & RTF_UP and not int(cols[8], 16) & RTF_REJECT:
+            net = ipaddress.ip_network((ipaddress.IPv6Address(bytes.fromhex(cols[0])), int(cols[1], 16)), strict=False)
+            found.append({"dst": str(net), "iface": cols[9]})
+    return found
 
 
 def why(exc, host):
@@ -274,7 +305,7 @@ PROBES = {"tcp": probe_tcp, "udp": probe_udp, "dns": probe_dns}
 
 if __name__ == "__main__":
     results = {t: PROBES[t.split(":", 1)[0]](t.split(":", 1)[1]) for t in sys.argv[1:]}
-    print(json.dumps({"results": results, "control": control(), "raw": raw(),
+    print(json.dumps({"results": results, "routes": routes(), "control": control(), "raw": raw(),
                       "interfaces": sorted(os.listdir("/sys/class/net"))}))
 """
 
@@ -292,16 +323,50 @@ def verdict_of(result: str) -> str:
     return "error" if result.startswith("error") else "reached"
 
 
+def target_host(target: str) -> str:
+    """The address in a "kind:host:port" target ("[v6]" unbracketed)."""
+    return target.split(":", 1)[1].rsplit(":", 1)[0].strip("[]")
+
+
+def isolation_failures(targets: dict[str, str], report: dict, subnets) -> dict[str, str]:
+    """Everything that says a target has a way out, {label: why}; empty means isolated. The routing tables decide:
+    a default route, any other IPv4 route besides the network's own on-link subnet, or any route covering a target
+    address, fails it. The table must hold that on-link subnet, so an empty or misread table can't pass. Then each target's connect must also have failed for want of a
+    route, and none may have errored; that only corroborates the tables."""
+    nets = [ipaddress.ip_network(r["dst"]) for r in report["routes"]]
+    failures: dict[str, str] = {}
+    v4 = {str(n) for n in nets if n.version == 4 and n.prefixlen}
+    expected = {str(s) for s in subnets if s.version == 4}
+    if not expected <= v4:
+        failures["route table"] = f"no on-link route for {sorted(expected - v4)} in {sorted(v4)}: misread table"
+    if v4 - expected:
+        failures["extra route"] = ", ".join(sorted(v4 - expected))
+    defaults = [str(n) for n in nets if n.prefixlen == 0]
+    if defaults:
+        failures["default route"] = ", ".join(defaults)
+    for label, target in targets.items():
+        result = report["results"][target]
+        if not target.startswith("dns:"):
+            host = ipaddress.ip_address(target_host(target))
+            covering = [str(n) for n in nets if n.version == host.version and host in n]
+            if covering:
+                failures[label] = f"routed via {covering} (connect: {result})"
+                continue
+        if verdict_of(result) != "no route":
+            failures[label] = result
+    return failures
+
+
 def network_create(name: str, internal: bool) -> list[str]:
     """The sandbox's internal-network command; without --internal for the control network that has a route."""
     create = internal_network_create(name)
     return create if internal else [a for a in create if a != "--internal"]
 
 
-def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict]:
+def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict, list]:
     """Make a network with the sandbox's own options (or the same without --internal), probe the targets
     `targets_for(subnet, gateway)` returns ({label: "kind:host:port"}) from a container on it, and remove both again.
-    Returns (targets, the probe's report). Never touches the live sandbox networks."""
+    Returns (targets, the probe's report, the network's subnets). Never touches the live sandbox networks."""
     reason = docker_skip_reason()
     if reason:
         pytest.skip(reason)
@@ -318,7 +383,7 @@ def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict]:
              SANDBOX_IMAGE, "python", "-", *targets.values()],
             input=probe_source(), capture_output=True, text=True, timeout=180)
         assert proc.returncode == 0, proc.stderr
-        return targets, json.loads(proc.stdout.strip().splitlines()[-1])
+        return targets, json.loads(proc.stdout.strip().splitlines()[-1]), subnets
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True, timeout=60)
         subprocess.run(["docker", "network", "rm", net], capture_output=True, timeout=60)
@@ -352,32 +417,32 @@ def no_route_targets(subnets, gateway) -> dict[str, str]:
 def test_internal_network_has_no_direct_route():
     """From a container on the internal sandbox network, every target needs a route the network doesn't have: TCP to
     the metadata address, the default bridge's host gateway, the LAN, the tailnet and the internet over IPv4 and IPv6,
-    UDP to public and tailnet DNS, and a public name lookup through Docker's resolver. Each must come back 'no route'
-    (or, for the lookup, no answer). A positive control on the same network must connect, the container has no
-    interface but its one network, and raw sockets are refused, so a broken probe can't pass as isolation.
+    UDP to public and tailnet DNS, and a public name lookup through Docker's resolver. The container's routing tables
+    are the proof: only the on-link subnet, no default route, no route covering a target. Each connect must also
+    fail for want of a route (the lookup: no answer). A positive control on the same network must connect, the
+    container has no interface but its one network, and raw sockets are refused, so a broken probe can't pass.
 
     Not covered: the network's own on-link gateway (#1100) and any exfiltration carried inside a DNS query the resolver
     forwards and then fails."""
-    targets, report = probe_network(True, no_route_targets)
+    targets, report, subnets = probe_network(True, no_route_targets)
     assert report["control"] == "connected", f"positive control failed, so the probe proves nothing: {report}"
-    errors = {label: report["results"][t] for label, t in targets.items()
-              if verdict_of(report["results"][t]) == "error"}
-    assert errors == {}, f"the probe itself failed, which is not isolation: {errors}"
-    left = {label: report["results"][t] for label, t in targets.items()
-            if verdict_of(report["results"][t]) != "no route"}
-    assert left == {}, f"direct route out of the internal sandbox network: {left} (all: {report})"
+    failures = isolation_failures(targets, report, subnets)
+    assert failures == {}, f"direct route out of the internal sandbox network: {failures} (all: {report})"
     assert [i for i in report["interfaces"] if i != "lo"] == ["eth0"], report["interfaces"]
     assert report["raw"] == "denied", report
 
 
 @pytest.mark.docker
 def test_the_direct_route_check_fails_when_a_route_exists():
-    """The same probe from a network with a route (the sandbox's options without --internal): the host gateway is
-    then reached, so the check above would fail on it. Only the host is used, so the control needs no internet."""
-    targets, report = probe_network(False, lambda subnets, gateway: {
+    """The same probe from a network with a route (the sandbox's options without --internal): its table has a
+    default route covering the host gateway, which is then reached, so the check above fails on both. Only the host is
+    used, so the control needs no internet."""
+    targets, report, subnets = probe_network(False, lambda subnets, gateway: {
         "host gateway (docker0)": f"tcp:{inspect_gateway('bridge') or '172.17.0.1'}:22"})
     assert report["control"] == "connected", report
     assert verdict_of(report["results"][targets["host gateway (docker0)"]]) == "reached", report
+    failures = isolation_failures(targets, report, subnets)
+    assert {"default route", "host gateway (docker0)"} <= failures.keys(), (failures, report)
 
 
 def test_the_sandbox_container_drops_raw_sockets(docker):
@@ -420,6 +485,83 @@ def test_only_a_missing_route_counts_as_isolated(monkeypatch, exc, verdict):
     monkeypatch.setattr(ns["socket"], "create_connection", raised(exc))
     result = ns["probe_tcp"]("192.0.2.1:80")
     assert verdict_of(result) == verdict, result
+
+
+# Route-table proof (no Docker): synthetic /proc/net/route and /proc/net/ipv6_route tables through the probe's own
+# parser and the check's decision. A route out fails the check even when every connect says ENETUNREACH.
+
+SUBNET = ipaddress.ip_network("172.18.0.0/16")
+GRID_TARGETS = {
+    "metadata": "tcp:169.254.169.254:80",
+    "private LAN": "tcp:192.168.1.1:80",
+    "public": "tcp:1.1.1.1:443",
+    "public IPv6": "tcp:[2606:4700:4700::1111]:443",
+    "public DNS over UDP": "udp:1.1.1.1:53",
+    "name lookup": "dns:example.com",
+}
+V4_HEADER = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
+
+
+def word(address: str) -> str:
+    """An IPv4 address as /proc/net/route prints it: the network-order bytes read as a host-order word."""
+    return "%08X" % struct.unpack("=I", socket.inet_aton(address))[0]
+
+
+def v4_route(network: str, gateway: str = "0.0.0.0", flags: int = 0x1, iface: str = "eth0") -> str:
+    net = ipaddress.ip_network(network)
+    return "\t".join([iface, word(str(net.network_address)), word(gateway), "%04X" % flags, "0", "0", "0",
+                      word(str(net.netmask)), "0", "0", "0"])
+
+
+def v6_route(network: str, flags: int = 0x1, iface: str = "eth0") -> str:
+    net = ipaddress.ip_network(network)
+    return " ".join([net.network_address.packed.hex(), "%02x" % net.prefixlen, "0" * 32, "00", "0" * 32,
+                     "00000100", "00000001", "00000000", "%08x" % flags, iface])
+
+
+ON_LINK = v4_route(str(SUBNET))
+# What a container on an internal network without IPv6 has: link-local and multicast on eth0, its own addresses on lo,
+# and the kernel's unreachable (reject) default.
+V6_INTERNAL = [v6_route("fe80::/64"), v6_route("ff00::/8"), v6_route("::1/128", 0x80200001, "lo"),
+               v6_route("::/0", 0x200 | 0x1, "lo")]
+NO_ROUTE = "no route"
+
+
+@pytest.mark.parametrize("v4, v6, failing", [
+    ([ON_LINK], V6_INTERNAL, set()),
+    ([ON_LINK], None, set()),
+    ([ON_LINK, v4_route("0.0.0.0/0", "172.18.0.1", 0x3)], V6_INTERNAL,
+     {"default route", "metadata", "private LAN", "public", "public DNS over UDP"}),
+    ([ON_LINK, v4_route("192.168.1.0/24", "172.18.0.1", 0x3)], V6_INTERNAL, {"extra route", "private LAN"}),
+    ([ON_LINK, v4_route("169.254.0.0/16")], V6_INTERNAL, {"extra route", "metadata"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("::/0", 0x3)], {"default route", "public IPv6"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2606:4700::/32", 0x3)], {"public IPv6"}),
+    ([ON_LINK, v4_route("0.0.0.0/0", "172.18.0.1", 0x3 | 0x200)], V6_INTERNAL, set()),
+    ([ON_LINK, v4_route("0.0.0.0/0", "172.18.0.1", 0x2)], V6_INTERNAL, set()),
+    ([], V6_INTERNAL, {"route table"}),
+    ([ON_LINK, v4_route("172.19.0.0/16")], V6_INTERNAL, {"extra route"}),
+], ids=["internal", "no-ipv6-table", "v4-default", "lan-route", "metadata-route", "v6-default", "v6-route",
+        "reject-default-ignored", "down-default-ignored", "empty-table", "extra-subnet"])
+def test_the_routing_tables_decide_no_route(tmp_path, v4, v6, failing):
+    """Every connect here says ENETUNREACH (or no answer), as a router's ICMP net-unreachable would make it say: the
+    check passes only when the tables hold no route to a target."""
+    (tmp_path / "route").write_text("\n".join([V4_HEADER, *v4]) + "\n")
+    if v6 is not None:
+        (tmp_path / "ipv6_route").write_text("\n".join(v6) + "\n")
+    table = probe_namespace()["routes"](str(tmp_path / "route"), str(tmp_path / "ipv6_route"))
+    report = {"routes": table,
+              "results": {t: "no answer" if t.startswith("dns:") else NO_ROUTE for t in GRID_TARGETS.values()}}
+    assert set(isolation_failures(GRID_TARGETS, report, [SUBNET])) == failing, table
+
+
+def test_the_route_check_still_needs_each_connect_to_fail(tmp_path):
+    """With a clean table, a target that answered, or a probe that errored, still fails: the connect corroborates."""
+    report = {"routes": [{"dst": str(SUBNET), "iface": "eth0"}],
+              "results": {t: NO_ROUTE for t in GRID_TARGETS.values()}}
+    report["results"][GRID_TARGETS["public"]] = "timeout"
+    report["results"][GRID_TARGETS["metadata"]] = "error (OSError: errno 24)"
+    report["results"][GRID_TARGETS["name lookup"]] = "resolved"
+    assert set(isolation_failures(GRID_TARGETS, report, [SUBNET])) == {"public", "metadata", "name lookup"}
 
 
 async def next_approval(m: Manager, sid: str, after_id, timeout: float = 30) -> dict | None:
