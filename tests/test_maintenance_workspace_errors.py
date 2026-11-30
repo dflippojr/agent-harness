@@ -169,6 +169,24 @@ def _fake_docker(monkeypatch, **kwargs) -> FakeDocker:
     return fake
 
 
+def _no_docker_executable(monkeypatch) -> list[list[str]]:
+    """Every process start of `docker` fails as it does when no docker executable is installed, on every OS (an empty
+    PATH doesn't hide it on Windows, which also searches its system folders). Nothing reaches a real docker; the
+    returned list records each docker command line that was attempted."""
+    real = subprocess.Popen
+    spawned: list[list[str]] = []
+
+    class NoDocker(real):  # type: ignore[misc, valid-type]
+        def __init__(self, args, *a, **kw):
+            argv = [str(x) for x in args] if isinstance(args, (list, tuple)) else [str(args)]
+            if Path(argv[0]).stem.lower() == "docker":
+                spawned.append(argv)
+                raise FileNotFoundError(2, "No such file or directory", argv[0])
+            super().__init__(args, *a, **kw)
+    monkeypatch.setattr(subprocess, "Popen", NoDocker)
+    return spawned
+
+
 def _link_dir(link: Path, target: Path) -> None:
     if os.name == "nt":  # a junction needs no Developer Mode or symlink privilege
         subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
@@ -227,9 +245,8 @@ def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, d
         _foreign(monkeypatch)
         if docker == "fails":
             docker_ = _fake_docker(monkeypatch, exit_code=1)
-        else:  # the real `_docker`, with no docker command to find
-            (tmp_path / "emptybin").mkdir()
-            monkeypatch.setenv("PATH", str(tmp_path / "emptybin"))
+        else:  # the real `_docker`, with no docker executable to start
+            spawned = _no_docker_executable(monkeypatch)
             docker_ = None
         calls = _refuse(monkeypatch, {"rooty"})
         _, report = _cleanup(m)
@@ -238,6 +255,8 @@ def test_a_failed_or_missing_docker_keeps_the_workspace(tmp_path, monkeypatch, d
         assert kept["session"] == "rooty" and "hand" in kept["reason"]
         if docker_ is not None:
             assert len([c for c in docker_.calls if c.startswith("run ")]) == 1 and "fake docker failed" in kept["reason"]
+        else:
+            assert "FileNotFoundError" in kept["reason"] and spawned and all(a[0] == "docker" for a in spawned)
         assert calls.count(ws) == 1                       # no retry after a failed hand-back
         assert ws.exists() and m.db.sessions.get_session("rooty")["workspace_removed"] == 0
         assert m.db.sessions.checkpoints("rooty", hidden=None)
@@ -666,7 +685,7 @@ def test_a_failing_pass_is_reported_and_the_other_passes_run(tmp_path, monkeypat
 
 
 def test_a_missing_docker_executable_keeps_the_workspace_through_cleanup(tmp_path, monkeypatch):
-    """End to end with the real `run_cmd` and `_docker` and no docker on PATH: the container pass fails and is
+    """End to end with the real `run_cmd` and `_docker` and no docker executable to start: the container pass fails and is
     reported, and the root-owned workspace still reaches `kept` with the hand-back's reason."""
     m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="ok")]))
     try:
@@ -674,13 +693,13 @@ def test_a_missing_docker_executable_keeps_the_workspace_through_cleanup(tmp_pat
         ws = _expired(m, "nodocker")
         _foreign(monkeypatch)
         _refuse(monkeypatch, {"nodocker"})
-        (tmp_path / "emptybin").mkdir()
-        monkeypatch.setenv("PATH", str(tmp_path / "emptybin"))
+        spawned = _no_docker_executable(monkeypatch)
         counts = asyncio.run(m.maintenance.cleanup())
 
         (reported,) = counts["errors"]
         assert reported.startswith("containers: FileNotFoundError")
         assert counts["kept"] == 1 and ws.exists()
+        assert [a[:2] for a in spawned] == [["docker", "ps"], ["docker", "run"], ["docker", "rm"]]
         assert m.db.sessions.get_session("nodocker")["workspace_removed"] == 0
         assert [c["turn"] for c in m.db.sessions.checkpoints("nodocker", hidden=None)] == [1]
     finally:
