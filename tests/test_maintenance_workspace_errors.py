@@ -620,3 +620,78 @@ def test_a_rewind_claim_on_a_removed_workspace_is_refused(tmp_path, monkeypatch)
         assert m.operations == {}
     finally:
         m.db.close()
+
+
+# r8: one pass that fails (a missing docker executable included) never aborts the others.
+PASSES = ("containers", "workspaces", "remote workspaces")
+FAILURES = {
+    "missing-docker": lambda: FileNotFoundError(2, "No such file or directory", "docker"),
+    "oserror": lambda: PermissionError(13, "Permission denied", "/x"),
+    "typeerror": lambda: TypeError("expected str, bytes or os.PathLike object, not int"),
+    "timeout": lambda: subprocess.TimeoutExpired(["docker", "ps"], 60),
+}
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+@pytest.mark.parametrize("failing", PASSES)
+def test_a_failing_pass_is_reported_and_the_other_passes_run(tmp_path, monkeypatch, failing, failure):
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ran: list[str] = []
+        error = FAILURES[failure]()
+
+        def pass_(name, is_async):
+            if is_async:
+                async def run(now, report):
+                    ran.append(name)
+                    if name == failing:
+                        raise error
+            else:
+                def run(now, report):
+                    ran.append(name)
+                    if name == failing:
+                        raise error
+            return run
+        m.maintenance._containers = pass_("containers", True)
+        m.maintenance._workspaces = pass_("workspaces", False)
+        m.maintenance._remote_workspaces = pass_("remote workspaces", True)
+        counts = asyncio.run(m.maintenance.cleanup())          # returns normally
+
+        assert ran == list(PASSES)                              # every later pass still ran
+        (reported,) = counts["errors"]
+        assert reported.startswith(f"{failing}: {type(error).__name__}")
+        assert m.maintenance.last_report == counts and counts["kept"] == 0
+    finally:
+        m.db.close()
+
+
+def test_a_missing_docker_executable_keeps_the_workspace_through_cleanup(tmp_path, monkeypatch):
+    """End to end with the real `run_cmd` and `_docker` and no docker on PATH: the container pass fails and is
+    reported, and the root-owned workspace still reaches `kept` with the hand-back's reason."""
+    m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="ok")]))
+    try:
+        assert m.cfg.fake_model is None                         # the container pass really runs `docker ps`
+        ws = _expired(m, "nodocker")
+        _foreign(monkeypatch)
+        _refuse(monkeypatch, {"nodocker"})
+        (tmp_path / "emptybin").mkdir()
+        monkeypatch.setenv("PATH", str(tmp_path / "emptybin"))
+        counts = asyncio.run(m.maintenance.cleanup())
+
+        (reported,) = counts["errors"]
+        assert reported.startswith("containers: FileNotFoundError")
+        assert counts["kept"] == 1 and ws.exists()
+        assert m.db.sessions.get_session("nodocker")["workspace_removed"] == 0
+        assert [c["turn"] for c in m.db.sessions.checkpoints("nodocker", hidden=None)] == [1]
+    finally:
+        m.db.close()
+
+
+def test_a_clean_sweep_reports_no_errors(tmp_path, monkeypatch):
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        _expired(m, "fine")
+        counts = asyncio.run(m.maintenance.cleanup())
+        assert counts["errors"] == [] and counts["workspaces_removed"] == 1
+    finally:
+        m.db.close()
