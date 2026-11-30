@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -590,3 +591,23 @@ def test_rw_tools_checkpoint_rewind_and_quota(tmp_path, fake_transport, mode):
         finally:
             await m.stop()
     asyncio.run(body())
+
+
+def test_deeply_nested_json_fails_the_call_at_once(monkeypatch):
+    # #1104: json.loads raises RecursionError on deep nesting; the reader must treat it as a bad line.
+    monkeypatch.setattr(service, "RPC_TIMEOUT", 5)
+    client = service.StdioClient([sys.executable, "-u", str(Path(__file__).with_name("deep_json_mcp_server.py"))])
+    began = time.monotonic()
+    try:
+        with pytest.raises(ToolError) as caught:
+            client.request("tools/list", {})
+        took = time.monotonic() - began
+        client.reader.join(timeout=5)
+        assert not client.reader.is_alive()
+        assert client.proc.wait(timeout=5) is not None  # the reader killed the server
+    finally:
+        client.proc.kill()
+        client.proc.wait(timeout=5)
+    assert took < 2
+    assert "timed out" not in str(caught.value)
+    assert "nested" in str(caught.value)
