@@ -714,3 +714,94 @@ def test_a_clean_sweep_reports_no_errors(tmp_path, monkeypatch):
         assert counts["errors"] == [] and counts["workspaces_removed"] == 1
     finally:
         m.db.close()
+
+
+# Security r3: a claim lasts until every thread it awaits has settled, even when the awaiter is cancelled.
+def test_a_cancelled_compare_drop_keeps_its_claim_until_the_removal_settles(tmp_path, monkeypatch):
+    """Cancelling the coroutine doesn't stop its removal thread: the claim (and the refusal of sends) must last
+    until that thread is done, or a resumed session loses its workspace to the retry."""
+    import threading
+    from harness.manager import HarnessError
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "member")
+        _foreign(monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
+        _foreign_then_removable(monkeypatch, ws, docker_)
+        entered, release = threading.Event(), threading.Event()
+
+        def block():
+            entered.set()
+            assert release.wait(30)
+        docker_.on_run = block
+
+        async def refuse_review(*a, **kw):  # a member that was never checked out: review refuses it
+            raise HarnessError(409, "no branch")
+        monkeypatch.setattr(m, "review", refuse_review)
+        seen: dict = {}
+
+        async def scenario():
+            task = asyncio.create_task(m._compare_drop("member"))
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            seen["held"] = dict(m.operations)
+            try:
+                await m.send("member", "carry on")
+            except HarnessError as e:
+                seen["send"] = e.status
+            release.set()
+            try:
+                await task
+            except asyncio.CancelledError:
+                seen["cancelled"] = True
+        asyncio.run(scenario())
+
+        assert seen["held"] == {"member": "review"}      # still held while the removal thread runs
+        assert seen["send"] == 409
+        assert seen.get("cancelled") is True               # the cancel still reaches the caller, after the removal
+        assert m.operations == {}
+        row = m.db.sessions.get_session("member")
+        assert row["workspace_removed"] == 1 and row["status"] == "done" and not ws.exists()
+    finally:
+        m.db.close()
+
+
+def test_no_claimed_operation_awaits_a_bare_thread():
+    """Class check: every thread awaited while a session claim is held goes through `_settled_thread`, so a cancel
+    can't release the claim under a running thread. Walks every Manager method reachable from a claimed block."""
+    import ast
+    import inspect
+    from harness import manager as manager_mod
+    src = inspect.getsource(manager_mod)
+    tree = ast.parse(src)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Manager")
+    methods = {n.name: n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    claims = {"_exclusive", "_erase_claim", "_held"}
+
+    def self_calls(node) -> set[str]:
+        return {c.func.attr for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                and isinstance(c.func.value, ast.Name) and c.func.value.id == "self" and c.func.attr in methods}
+    roots: list[ast.AST] = []
+    for fn in methods.values():
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.With, ast.AsyncWith)) and any(
+                    isinstance(i.context_expr, ast.Call) and isinstance(i.context_expr.func, ast.Attribute)
+                    and i.context_expr.func.attr in claims for i in node.items):
+                roots.extend(node.body)
+    seen: set[str] = set()
+    todo = [name for r in roots for name in self_calls(r)]
+    while todo:
+        name = todo.pop()
+        if name in seen or name in claims:
+            continue
+        seen.add(name)
+        todo.extend(self_calls(methods[name]))
+    bare = []
+    for node in roots + [methods[n] for n in seen if n != "_settled_thread"]:
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "to_thread":
+                bare.append(f"manager.py:{c.lineno}")
+    assert roots and "_review_local" in seen and "_erase_session" in seen   # the walk reaches the claimed work
+    assert bare == [], f"claimed awaits of a bare thread: {sorted(set(bare))}"
