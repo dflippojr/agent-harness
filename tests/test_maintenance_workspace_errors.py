@@ -140,6 +140,7 @@ class FakeDocker:
         self.exit_code, self.missing, self.hang = exit_code, missing, hang
         self.calls: list[str] = []
         self.on_rm = None   # () -> None, called when the helper is removed
+        self.on_run = None  # () -> None, called while the helper container runs
 
     def __call__(self, args: list[str], timeout: float) -> subprocess.CompletedProcess:
         if self.missing:
@@ -149,6 +150,8 @@ class FakeDocker:
             if self.on_rm:
                 self.on_rm()
             return subprocess.CompletedProcess(["docker", *args], 0, args[2], "")
+        if self.on_run:
+            self.on_run()
         if self.hang:   # subprocess.run killed the docker CLI; the container itself runs on in the daemon
             raise subprocess.TimeoutExpired(["docker", *args], timeout)
         return subprocess.CompletedProcess(["docker", *args], self.exit_code, "", "fake docker failed")
@@ -432,5 +435,172 @@ def test_a_refused_checkpoint_tree_never_reaches_docker(tmp_path, monkeypatch):
         assert report["kept"][0]["session"] == "ckpt" and "PermissionError" in report["kept"][0]["reason"]
         assert m.db.sessions.get_session("ckpt")["workspace_removed"] == 0
         assert [c["turn"] for c in m.db.sessions.checkpoints("ckpt", hidden=None)] == [1]
+    finally:
+        m.db.close()
+
+
+# The cleanup claim (r7): the sweep holds the session, as a rewind or fork does, from its fresh eligibility check
+# until the removed flag is written, so nothing resumes or rewrites the workspace between the decision and the rm.
+def _foreign_then_removable(monkeypatch, ws: Path, docker_: FakeDocker) -> list[Path]:
+    """remove_tree refuses `ws` until docker has run (the hand-back), then removes it."""
+    real = maintenance_mod.remove_tree
+    calls: list[Path] = []
+
+    def remove_tree(path):
+        calls.append(Path(path))
+        if Path(path) == ws and not docker_.calls:
+            raise PermissionError(13, "Permission denied", str(ws / "out"))
+        real(path)
+    monkeypatch.setattr(maintenance_mod, "remove_tree", remove_tree)
+    return calls
+
+
+def _sweep_running(m: Manager, docker_: FakeDocker, action) -> tuple[dict, dict]:
+    """Run the cleanup; while its helper container runs, run `action()` on the event loop and record the outcome."""
+    outcome: dict = {}
+
+    async def sweep():
+        loop = asyncio.get_running_loop()
+
+        def on_run():
+            future = asyncio.run_coroutine_threadsafe(action(), loop)
+            try:
+                outcome["result"] = future.result(timeout=30)
+            except Exception as e:  # noqa: BLE001 - the test inspects whatever the action raised
+                outcome["error"] = e
+            outcome["held"] = dict(m.operations)
+        docker_.on_run = on_run
+        return await m.maintenance.cleanup()
+    full: dict = {}
+    real_workspaces = m.maintenance._workspaces
+
+    def capture(now, report):
+        full.update(report=report)
+        real_workspaces(now, report)
+    m.maintenance._workspaces = capture
+    asyncio.run(sweep())
+    return outcome, full["report"]
+
+
+async def _claim_rewind(m: Manager, sid: str):
+    async with m._exclusive(sid, "rewind", "busy"):
+        return "claimed"
+
+
+@pytest.mark.parametrize("action", ["send", "rewind"])
+def test_nothing_resumes_or_rewinds_a_session_during_its_hand_back(tmp_path, monkeypatch, action):
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "held")
+        _foreign(monkeypatch)
+        docker_ = _fake_docker(monkeypatch)
+        _foreign_then_removable(monkeypatch, ws, docker_)
+        act = (lambda: m.send("held", "carry on")) if action == "send" else (lambda: _claim_rewind(m, "held"))
+        outcome, report = _sweep_running(m, docker_, act)
+
+        error = outcome.get("error")
+        assert error is not None and getattr(error, "status", None) == 409, outcome
+        assert "workspace cleanup" in str(error)
+        assert outcome["held"] == {"held": "cleanup"}
+        assert report["workspaces_removed"] == ["held"] and not ws.exists()
+        row = m.db.sessions.get_session("held")
+        assert row["workspace_removed"] == 1 and row["status"] == "done"
+        assert m.operations == {}                          # released once the flag is written
+    finally:
+        m.db.close()
+
+
+def _stale_first_read(monkeypatch, m: Manager, sid: str, stale: dict, then=None) -> None:
+    """The next read of `sid` returns `stale`, as if it happened before a concurrent write (`then()`, run just after
+    it, is one); later reads are live."""
+    sessions = m.db.sessions
+    real = sessions.get_session
+    state = {"served": False}
+
+    def get_session(ref):
+        if ref == sid and not state["served"]:
+            state["served"] = True
+            if then:
+                then()
+            return dict(stale)
+        return real(ref)
+    monkeypatch.setattr(sessions, "get_session", get_session)
+
+
+@pytest.mark.parametrize("change", ["queued", "touched", "removed", "held"])
+def test_the_claim_rechecks_eligibility_in_its_own_write(tmp_path, monkeypatch, change):
+    """The sweep's first read may predate a send, a new message or another operation: the claim reads again."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        ws = _expired(m, "moved")
+        stale = m.db.sessions.get_session("moved")
+        if change == "queued":
+            m.db.sessions.update_session("moved", status="queued")
+        elif change == "touched":
+            m.db.sessions.update_session("moved", updated_at=time.time())
+        elif change == "removed":
+            m.db.sessions.update_session("moved", workspace_removed=1)
+        # "held": another operation claims right after the sweep's read, before the sweep's own claim
+        then = (lambda: m.operations.setdefault("moved", "rewind")) if change == "held" else None
+        _stale_first_read(monkeypatch, m, "moved", stale, then)
+        _, report = _cleanup(m)
+
+        assert report["workspaces_removed"] == [] and ws.exists()
+        assert m.db.sessions.checkpoints("moved", hidden=None)
+        assert m.operations == ({"moved": "rewind"} if change == "held" else {})
+    finally:
+        m.db.close()
+
+
+@pytest.mark.parametrize("ending", ["removed", "kept", "timeout", "escape"])
+def test_the_claim_is_released_however_the_removal_ends(tmp_path, monkeypatch, ending):
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        if ending == "escape":
+            outside = tmp_path / "elsewhere" / "rel"
+            outside.mkdir(parents=True)
+            _expired(m, "rel", workspace=outside)
+        else:
+            _expired(m, "rel")
+        if ending in ("kept", "timeout"):
+            _foreign(monkeypatch)
+            _fake_docker(monkeypatch, exit_code=1, hang=ending == "timeout")
+            _refuse(monkeypatch, {"rel"})
+        _, report = _cleanup(m)
+
+        assert m.operations == {}
+        assert (report["workspaces_removed"] == ["rel"]) == (ending == "removed")
+    finally:
+        m.db.close()
+
+
+def test_a_send_that_read_the_session_before_its_cleanup_is_refused(tmp_path, monkeypatch):
+    """A send that passed its first check before the cleanup claimed the session delivers after the claim is gone:
+    its write sees the removed flag rather than restarting the session on a deleted workspace."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        _expired(m, "late")
+        stale = m.db.sessions.get_session("late")
+        _cleanup(m)
+        assert m.db.sessions.get_session("late")["workspace_removed"] == 1
+        _stale_first_read(monkeypatch, m, "late", stale)
+        with pytest.raises(Exception) as e:
+            asyncio.run(m.send("late", "carry on"))
+        assert getattr(e.value, "status", None) == 409 and "cleaned up" in str(e.value)
+        assert m.db.sessions.get_session("late")["status"] == "done"
+    finally:
+        m.db.close()
+
+
+def test_a_rewind_claim_on_a_removed_workspace_is_refused(tmp_path, monkeypatch):
+    """A rewind or fork that checked the workspace before a cleanup removed it rechecks in its claim."""
+    m = _manager(tmp_path, monkeypatch)
+    try:
+        _expired(m, "gone")
+        _cleanup(m)
+        with pytest.raises(Exception) as e:
+            asyncio.run(_claim_rewind(m, "gone"))
+        assert getattr(e.value, "status", None) == 409 and "cleaned up" in str(e.value)
+        assert m.operations == {}
     finally:
         m.db.close()
