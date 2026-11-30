@@ -72,7 +72,10 @@ class StdioClient:
                 line = self.proc.stdout.readline(MAX_MESSAGE + 1)
                 if not line or len(line) > MAX_MESSAGE:
                     raise ValueError("MCP server closed stdout or exceeded the message limit")
-                message = json.loads(line)
+                try:
+                    message = json.loads(line)
+                except RecursionError:
+                    raise ValueError("MCP response is nested too deeply to parse") from None
                 if not isinstance(message, dict):
                     raise ValueError("MCP response must be an object")
                 if self._server_message(message):
