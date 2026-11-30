@@ -37,12 +37,13 @@ def _manager(tmp_path: Path, monkeypatch) -> Manager:
     return m
 
 
-def _expired(m: Manager, sid: str, workspace: Path | None = None) -> Path:
+def _expired(m: Manager, sid: str, workspace: Path | None = None, **extra) -> Path:
     """A finished session past retention, with a workspace (its row may point elsewhere) and one checkpoint."""
     ws = m.cfg.workspaces_dir / sid
     (ws / "out").mkdir(parents=True)
     (ws / "out" / "result.txt").write_text("x")
-    m.db.sessions.insert_session(_session(sid, workspace=str(workspace or ws), created_at=OLD, updated_at=OLD))
+    m.db.sessions.insert_session(_session(sid, workspace=str(workspace or ws), created_at=OLD, updated_at=OLD,
+                                                **extra))
     m.db.sessions.add_checkpoint(sid, 1, "a" * 40, "b" * 40, "main")
     (storage.checkpoints_dir(m.cfg, "owner") / sid).mkdir(parents=True)
     return ws
@@ -487,15 +488,22 @@ async def _claim_rewind(m: Manager, sid: str):
         return "claimed"
 
 
-@pytest.mark.parametrize("action", ["send", "rewind"])
+async def _delete_chat(m: Manager, sid: str):
+    return m.delete_chat(sid)
+
+
+@pytest.mark.parametrize("action", ["send", "rewind", "delete_chat", "compare_drop"])
 def test_nothing_resumes_or_rewinds_a_session_during_its_hand_back(tmp_path, monkeypatch, action):
+    """Every way into an idle session's workspace refuses while the cleanup holds it: a message, a rewind (fork and
+    review take the same claim), deleting a chat, and a compare group dropping a member it never checked out."""
     m = _manager(tmp_path, monkeypatch)
     try:
-        ws = _expired(m, "held")
+        ws = _expired(m, "held", **({"kind": "chat"} if action == "delete_chat" else {}))
         _foreign(monkeypatch)
         docker_ = _fake_docker(monkeypatch)
         _foreign_then_removable(monkeypatch, ws, docker_)
-        act = (lambda: m.send("held", "carry on")) if action == "send" else (lambda: _claim_rewind(m, "held"))
+        act = {"send": lambda: m.send("held", "carry on"), "rewind": lambda: _claim_rewind(m, "held"),
+               "delete_chat": lambda: _delete_chat(m, "held"), "compare_drop": lambda: m._compare_drop("held")}[action]
         outcome, report = _sweep_running(m, docker_, act)
 
         error = outcome.get("error")
@@ -540,9 +548,17 @@ def test_the_claim_rechecks_eligibility_in_its_own_write(tmp_path, monkeypatch, 
             m.db.sessions.update_session("moved", updated_at=time.time())
         elif change == "removed":
             m.db.sessions.update_session("moved", workspace_removed=1)
-        # "held": another operation claims right after the sweep's read, before the sweep's own claim
-        then = (lambda: m.operations.setdefault("moved", "rewind")) if change == "held" else None
-        _stale_first_read(monkeypatch, m, "moved", stale, then)
+        _stale_first_read(monkeypatch, m, "moved", stale)
+        if change == "held":  # another operation claims after the sweep's first check, before the sweep's own claim
+            real_expired, checks = m.maintenance._expired, []
+
+            def expired_then_claimed(s, now, retention):
+                answer = real_expired(s, now, retention)
+                checks.append(answer)
+                if len(checks) == 1:
+                    m.operations["moved"] = "rewind"
+                return answer
+            m.maintenance._expired = expired_then_claimed
         _, report = _cleanup(m)
 
         assert report["workspaces_removed"] == [] and ws.exists()
