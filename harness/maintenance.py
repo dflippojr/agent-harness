@@ -41,7 +41,7 @@ from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
 from .runner import ACTIVE, Runner, dir_size
-from .sandbox import egress_network, proxy_container, run_cmd
+from .sandbox import FULL_ID, SandboxUnavailable, remove_egress_network, run_cmd
 
 log = logging.getLogger("harness.maintenance")
 
@@ -174,7 +174,7 @@ class Maintenance:
             # A fake-model test instance (#588) shares the Docker engine with the real harness, whose session
             # containers it doesn't know: it must never remove them as orphans.
             return
-        code, out, _ = await run_cmd(["docker", "ps", "-a", "--filter", "label=agent-harness.session",
+        code, out, _ = await run_cmd(["docker", "ps", "-a", "--no-trunc", "--filter", "label=agent-harness.session",
                                       "--format", "{{json .}}"], timeout=60)
         if code != 0:
             return
@@ -191,12 +191,17 @@ class Maintenance:
                 continue
             if s is not None and (s["status"] in ACTIVE or now - s["updated_at"] < idle):
                 continue
-            await run_cmd(["docker", "rm", "-f", item["Names"]], timeout=60)
+            cid = str(item.get("ID", ""))
+            if not FULL_ID.fullmatch(cid):
+                log.warning("container sweep: could not read the ID of %s", item.get("Names"))
+                continue
+            await run_cmd(["docker", "rm", "-f", cid], timeout=60)   # by its full ID, never by a name
             if sid:  # a network command cut short by a crash can leave the session's proxy network behind (#671)
-                net = egress_network(self.cfg.sandbox, sid)
-                await run_cmd(["docker", "network", "disconnect", "-f", net, proxy_container(self.cfg.sandbox)],
-                              timeout=30)
-                await run_cmd(["docker", "network", "rm", net], timeout=30)
+                try:
+                    await remove_egress_network(self.cfg.sandbox, sid)   # checked: it is gone afterwards
+                except SandboxUnavailable as e:
+                    log.warning("could not remove the proxy network of %s (the next sweep tries again): %s",
+                                item["Names"], e)
             self.runner._sandboxes.pop(sid, None)
             report["containers_removed"].append(item["Names"])
 

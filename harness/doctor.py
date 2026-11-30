@@ -157,12 +157,43 @@ def check_sandbox_proxy(r: Report, cfg) -> None:
                                  f"you run: {PROXY_START}")
 
 
+def check_sandbox_network(r: Report, cfg) -> None:
+    """The session sandbox network gives containers no host address: internal, both gateway options, no gateway
+    address, the harness ownership label. Only a network Docker positively reports as missing is OK (the first
+    session creates it); any other failed inspection fails the check."""
+    import json
+    from .sandbox import MIGRATE_COMMAND, SANDBOX_ROLE, network_not_found, network_problems
+    net = cfg.sandbox.network
+    code, out = run(["docker", "network", "inspect", net])
+    if code != 0:
+        if network_not_found(out, net):
+            r.ok("Sandbox network", f"{net} not created yet: the first session creates it with the gateway options")
+        else:
+            r.fail("Sandbox network", f"could not inspect {net}: {out.strip()[:300] or f'exit {code}'}")
+        return
+    try:
+        info = json.loads(out)[0]
+        problems = network_problems(info, SANDBOX_ROLE)
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+        r.fail("Sandbox network", f"could not read the inspection of {net}")
+        return
+    if problems:
+        r.fail("Sandbox network", f"{net}: {'; '.join(problems)}. Stop the daemon and run: {MIGRATE_COMMAND}")
+    else:
+        r.ok("Sandbox network", f"{net}: internal, no host address")
+
+
 def check_docker(r: Report, cfg) -> None:
     code, out = run(["docker", "version", "--format", "{{.Server.Version}}"])
     if code != 0:
         r.fail("Docker", "engine not reachable: install and start Docker Engine or Docker Desktop")
         return
-    r.ok("Docker", f"engine {out}")
+    from .sandbox import engine_problem
+    problem = engine_problem(out)
+    if problem:
+        r.fail("Docker", f"{problem}: the sandbox networks need Docker Engine 28.0 or newer")
+    else:
+        r.ok("Docker", f"engine {out}")
     code, _ = run(["docker", "image", "inspect", cfg.sandbox.image])
     if code == 0:
         r.ok("Sandbox image", cfg.sandbox.image)
@@ -175,6 +206,7 @@ def check_docker(r: Report, cfg) -> None:
                                       "languages until you run: python -m harness.snippets pull")
     else:
         r.ok("Chat snippet runner", ", ".join(lang.tag for lang in LANGUAGES.values()))
+    check_sandbox_network(r, cfg)
     check_sandbox_proxy(r, cfg)
     if cfg.profile == "service":
         check_provider_containers(r, cfg)

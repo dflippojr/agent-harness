@@ -389,16 +389,20 @@ def test_the_container_sweep_reclaims_a_helper_left_running(tmp_path, monkeypatc
         assert f"agent-harness.session={name}" in labels.split(",")
 
         removed: list[list[str]] = []
+        helper_id = "f" * 64
 
         async def fake_run_cmd(args, timeout=60, input_=None):
             if args[:3] == ["docker", "ps", "-a"]:
-                return 0, json.dumps({"Names": name, "State": "running", "Labels": labels}) + "\n", ""
+                return 0, json.dumps({"ID": helper_id, "Names": name, "State": "running", "Labels": labels}) + "\n", ""
+            if args[1:3] == ["network", "inspect"]:
+                return 1, "[]", f"Error response from daemon: network {args[-1]} not found"
             removed.append(args)
             return 0, "", ""
         monkeypatch.setattr(maintenance_mod, "run_cmd", fake_run_cmd)
+        monkeypatch.setattr("harness.sandbox.run_cmd", fake_run_cmd)   # the proxy-network cleanup
         report: dict = {"containers_removed": []}
         asyncio.run(m.maintenance._containers(time.time(), report))
-        assert ["docker", "rm", "-f", name] in removed and report["containers_removed"] == [name]
+        assert ["docker", "rm", "-f", helper_id] in removed and report["containers_removed"] == [name]
     finally:
         m.db.close()
 

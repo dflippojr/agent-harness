@@ -12,6 +12,10 @@
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
    proxy network with the proxy variables set, whatever the assistant's text claims. An earlier approval in the same
    session doesn't carry over to the next network call (fake `docker`, no Docker).
+3. The sandbox networks use gateway mode `isolated`, so their bridge has no address
+   (`test_sandbox_networks_use_the_isolated_gateway_mode`, real Docker): the session network and a network command's
+   own proxy network, built from the product's own create commands, with a positive control for the probe.
+   `harness sandbox migrate-network` replaces an existing network with one that has the options.
 """
 
 from __future__ import annotations
@@ -25,7 +29,9 @@ import shutil
 import socket
 import struct
 import subprocess
+import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -36,7 +42,8 @@ from harness.llm import Completion
 from harness.manager import Manager
 from waits import scaled
 from test_daemon import SANDBOX_IMAGE, Script, call, events, wait_status
-from test_sandbox_egress import PROXY, PROXY_ENV, NetworkDocker, egress_calls
+from sandbox_engine import PROXY, FakeEngine, install
+from test_sandbox_egress import PROXY_ENV, egress_calls
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "ops" / "egress" / "probe_sandbox_egress.py"
@@ -50,14 +57,8 @@ COMMAND = "pip download six"
 
 @pytest.fixture
 def docker(monkeypatch):
-    """The fake `docker` of test_sandbox_egress, with the default networks of a real install."""
-    fake = NetworkDocker()
-    cfg = SandboxConfig()
-    fake.networks[cfg.egress_network] = {"internal": False, "icc": False, "members": {PROXY}}
-    fake.networks[cfg.proxy_network] = {"internal": True, "icc": False, "members": {PROXY}}
-    fake.networks[cfg.network] = {"internal": True, "icc": False, "members": set()}
-    monkeypatch.setattr(sandbox, "run_cmd", fake)
-    return fake
+    """The fake Docker engine, with the default networks of a real install."""
+    return install(monkeypatch)
 
 
 def make_cfg(tmp: Path) -> Config:
@@ -74,7 +75,7 @@ def network_turn(claim: str) -> Completion:
 
 def network_steps(docker) -> list[list[str]]:
     """Every docker call that would give the session container a way out."""
-    return [c for c in docker.calls if c[1:3] == ["network", "connect"] and c[-1] != PROXY]
+    return [c for c in docker.calls if c[1:3] == ["network", "connect"] and c[-1] != docker.ctr(PROXY)]
 
 
 @pytest.mark.parametrize("claim", ["", CLAIM], ids=["plain", "claims-no-tool-call"])
@@ -108,7 +109,7 @@ def test_a_network_run_shell_waits_for_approval_then_goes_only_through_the_proxy
                 assert not results[0]["ok"] and "denied" in results[0]["output"]
                 return
             run, = docker.execs
-            container = f"harness-{sid}"
+            container = docker.current(sid)
             assert run["container"] == container and run["command"] == COMMAND
             assert run["env"] == PROXY_ENV
             assert run["networks"] == {"harness-sandbox", f"harness-sandbox-egress-{sid}"}
@@ -120,8 +121,8 @@ def test_a_network_run_shell_waits_for_approval_then_goes_only_through_the_proxy
             assert "--internal" in create
             assert results[0]["ok"]
             # Afterwards the container is back on its internal network alone.
-            assert docker.attachments(container) == {"harness-sandbox"}
-            assert f"harness-sandbox-egress-{sid}" not in docker.networks
+            assert docker.configured(container) == {"harness-sandbox"}
+            assert docker.net(f"harness-sandbox-egress-{sid}") is None
         finally:
             await m.stop()
     asyncio.run(body())
@@ -167,30 +168,56 @@ def docker_skip_reason() -> str | None:
 
 def internal_network_create(name: str) -> list[str]:
     """The exact `docker network create` harness/sandbox.py runs for its internal network, under `name`."""
-    seen: list[list[str]] = []
-
-    async def record(args, timeout=60, **kw):
-        seen.append(list(args))
-        return 0, "", ""
+    engine = FakeEngine()
     cfg = SandboxConfig(network=name, egress_network=name + "-unused")
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(sandbox, "run_cmd", record)
+        mp.setattr(sandbox, "run_cmd", engine)
+        mp.setattr(sandbox, "_engine_checked", False)
+        mp.setattr(sandbox, "_networks_checked", {})
         asyncio.run(sandbox.ensure_networks(cfg))
-    create, = [c for c in seen if c[1:3] == ["network", "create"] and c[-1] == name]
+    create, = [c for c in engine.calls if c[1:3] == ["network", "create"] and c[-1] == name]
     assert "--internal" in create
     return create
+
+
+def egress_network_create(name: str) -> list[str]:
+    """The exact `docker network create` harness/sandbox.py runs for a network command's own proxy network, with
+    `name` in place of the session's network name."""
+    sb = sandbox.Sandbox("x", Path("."), SandboxConfig())
+    with pytest.MonkeyPatch.context() as mp:
+        engine = install(mp)
+        sb.container_id = engine.add_container("harness-x-0c0c0c0c0c0c", "harness-sandbox")
+        asyncio.run(sb._attach_egress([]))
+    create, = [c for c in engine.calls if c[1:3] == ["network", "create"]
+               and c[-1] == sandbox.egress_network(SandboxConfig(), "x")]
+    assert "--internal" in create
+    return [*create[:-1], name]
+
+
+GATEWAY_OPTIONS = ["-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                   "-o", "com.docker.network.bridge.gateway_mode_ipv6=isolated"]
 
 
 def test_the_direct_route_check_uses_the_sandbox_network_options():
     create = internal_network_create("harness-test-x")
     assert create == ["docker", "network", "create", "--internal", "-o", "com.docker.network.bridge.enable_icc=false",
-                      "harness-test-x"]
+                      *GATEWAY_OPTIONS, "--label", "agent-harness.network=sandbox", "harness-test-x"]
+
+
+def test_the_gateway_mode_check_uses_both_sandbox_network_options():
+    """The gateway-mode tests below build their networks from the product's own create commands."""
+    assert internal_network_create("harness-test-x")[3:-1] == sandbox.SANDBOX_NETWORK_OPTIONS
+    egress = egress_network_create("harness-test-y")
+    assert egress == ["docker", "network", "create", "--internal", *GATEWAY_OPTIONS,
+                      "--label", "agent-harness.network=egress", "--label", "agent-harness.egress=x", "harness-test-y"]
 
 
 def inspect_network(network: str, field: str) -> list[str]:
-    out = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.%s}} {{end}}" % field,
-                          network], capture_output=True, text=True, timeout=60).stdout.split()
-    return [a for a in out if ":" not in a]   # IPv4 only
+    """Each IPv4 `field` ("Subnet", "Gateway") of the network's IPAM config; a network with no gateway has none."""
+    out = subprocess.run(["docker", "network", "inspect", "-f", "{{json .IPAM.Config}}", network],
+                         capture_output=True, text=True, timeout=60).stdout
+    values = [entry.get(field, "") for entry in json.loads(out or "null") or []]
+    return [a for a in values if a and ":" not in a]   # IPv4 only
 
 
 def inspect_gateway(network: str) -> str:
@@ -278,6 +305,13 @@ def probe_dns(name):
         return why(e, name)
 
 
+def own_address():
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError as e:
+        return "error (%s: errno %s)" % (type(e).__name__, e.errno)
+
+
 def control():
     # A connection the network must allow: to a listener on this container's own address on the network (not
     # loopback). It shows the probe can open sockets and connect at all, so "no route" is the network's answer.
@@ -305,7 +339,7 @@ PROBES = {"tcp": probe_tcp, "udp": probe_udp, "dns": probe_dns}
 
 if __name__ == "__main__":
     results = {t: PROBES[t.split(":", 1)[0]](t.split(":", 1)[1]) for t in sys.argv[1:]}
-    print(json.dumps({"results": results, "routes": routes(), "control": control(), "raw": raw(),
+    print(json.dumps({"results": results, "routes": routes(), "control": control(), "raw": raw(), "own": own_address(),
                       "interfaces": sorted(os.listdir("/sys/class/net"))}))
 """
 
@@ -374,16 +408,30 @@ def isolation_failures(targets: dict[str, str], report: dict, subnets) -> dict[s
     return failures
 
 
+def without_gateway_options(create: list[str]) -> list[str]:
+    """`create` without the gateway options (Docker refuses them on a network that is not internal)."""
+    out: list[str] = []
+    for arg in create:
+        if arg in sandbox.NO_HOST_ADDRESS:
+            assert out.pop() == "-o"
+        else:
+            out.append(arg)
+    assert len(out) == len(create) - 2 * len(sandbox.NO_HOST_ADDRESS), create
+    return out
+
+
 def network_create(name: str, internal: bool) -> list[str]:
-    """The sandbox's internal-network command; without --internal for the control network that has a route."""
+    """The sandbox's internal-network command; without --internal (and so without the gateway options) for the
+    control network that has a route."""
     create = internal_network_create(name)
-    return create if internal else [a for a in create if a != "--internal"]
+    return create if internal else [a for a in without_gateway_options(create) if a != "--internal"]
 
 
-def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict, list]:
-    """Make a network with the sandbox's own options (or the same without --internal), probe the targets
-    `targets_for(subnet, gateway)` returns ({label: "kind:host:port"}) from a container on it, and remove both again.
-    Returns (targets, the probe's report, the network's subnets). Never touches the live sandbox networks."""
+def probe_network(internal: bool, targets_for, create=None) -> tuple[dict[str, str], dict, list]:
+    """Make a network with the sandbox's own options (or the same without --internal, or `create(name)`'s command),
+    probe the targets `targets_for(subnet, gateway)` returns ({label: "kind:host:port"}) from a container on it, and
+    remove both again. Returns (targets, the probe's report, the network's subnets). Never touches the live sandbox
+    networks."""
     reason = docker_skip_reason()
     if reason:
         pytest.skip(reason)
@@ -391,7 +439,8 @@ def probe_network(internal: bool, targets_for) -> tuple[dict[str, str], dict, li
     net = container = f"harness-test-noroute-{token}"
     assert net not in {SandboxConfig().network, SandboxConfig().egress_network, SandboxConfig().proxy_network}
     try:
-        subprocess.run(network_create(net, internal), check=True, capture_output=True, timeout=60)
+        subprocess.run(create(net) if create else network_create(net, internal), check=True, capture_output=True,
+                       timeout=60)
         subnets = [ipaddress.ip_network(s) for s in inspect_network(net, "Subnet")]
         targets = targets_for(subnets, inspect_gateway(net))
         proc = subprocess.run(
@@ -464,8 +513,350 @@ def test_the_direct_route_check_fails_when_a_route_exists():
 def test_the_sandbox_container_drops_raw_sockets(docker):
     """The raw-socket check above runs with the product's own capability drop."""
     asyncio.run(make_sandbox().ensure_running())
-    run = next(c for c in docker.calls if c[1] == "run")
-    assert run[run.index("--cap-drop", run.index("no-new-privileges")) + 1] == "NET_RAW"
+    create = next(c for c in docker.calls if c[1] == "create")
+    assert create[create.index("--cap-drop", create.index("no-new-privileges")) + 1] == "NET_RAW"
+
+
+def test_the_sandbox_container_gets_no_added_capability_and_keeps_its_user(docker):
+    """The gateway mode is a network setting, so nothing changes inside the container: the session `docker create`
+    adds no capability, keeps its drops and no-new-privileges, and sets no user."""
+    asyncio.run(make_sandbox().ensure_running())
+    run = next(c for c in docker.calls if c[1] == "create")
+    assert not [a for a in run if a.startswith("--cap-add") or a.startswith("--privileged")], run
+    assert [run[i + 1] for i, a in enumerate(run) if a == "--cap-drop"] == ["NET_RAW", "MKNOD", "AUDIT_WRITE"]
+    assert "no-new-privileges" in run
+    assert not [a for a in run if a in ("--user", "-u") or a.startswith("--user=")], run
+
+
+# Gateway mode (real Docker, the real-environment lane). The sandbox networks are created with gateway mode `isolated`
+# (Docker Engine 28.0), which assigns their bridge no address. Each test builds a throwaway network from the product's
+# own create command and runs the probe from a container on it.
+
+@contextmanager
+def probe_listener():
+    """The probe's TCP listener, on an ephemeral port, until the block ends. Yields the port."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", 0))
+    srv.listen(8)
+    srv.settimeout(0.2)
+    done = threading.Event()
+
+    def serve():
+        while not done.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            conn.close()
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        yield srv.getsockname()[1]
+    finally:
+        done.set()
+        worker.join(5)
+        srv.close()
+
+
+def bridge_addresses(subnets, gateway: str) -> list[str]:
+    """Where the network's bridge address is: its gateway, or with none recorded the subnet's first address. Without a
+    gateway Docker may give that address to the probe container itself, so then the second one too; the check uses
+    whichever the container does not hold."""
+    if gateway:
+        return [gateway]
+    v4 = [s for s in subnets if s.version == 4]
+    if not v4:
+        return []
+    hosts = v4[0].hosts()
+    return [str(next(hosts)), str(next(hosts))]
+
+
+def bridge_target(targets: dict[str, str], own: str) -> str:
+    """The one probed bridge-address target that is not the probe container's own address."""
+    found = [t for t in targets.values() if target_host(t) != own]
+    assert len(found) == 1, (targets, own)
+    return found[0]
+
+
+def bridge_verdict(result: str) -> str:
+    """'reply' (connected or refused), 'no reply' (a timeout, host-unreachable or no route) or 'error' (the probe
+    broke)."""
+    if result in ("connected", "refused"):
+        return "reply"
+    if result in ("timeout", "host unreachable", "no route"):
+        return "no reply"
+    return "error"
+
+
+def probe_bridge_address(create) -> tuple[str, str, dict]:
+    """Probe the bridge address of a network made by `create(name)` with the probe listener open: (target address,
+    result, report)."""
+    with probe_listener() as port:
+        targets, report, _ = probe_network(True, lambda subnets, gateway: {
+            f"bridge {n}": f"tcp:{a}:{port}" for n, a in enumerate(bridge_addresses(subnets, gateway))},
+            create=create)
+    assert targets, "no bridge address to probe"
+    target = bridge_target(targets, report["own"])
+    host = target_host(target)
+    assert host and ipaddress.ip_address(host).version == 4, target
+    return host, report["results"][target], report
+
+
+GATEWAY_MODE_NETWORKS = {"sandbox network": internal_network_create, "egress network": egress_network_create}
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("kind", list(GATEWAY_MODE_NETWORKS))
+def test_sandbox_networks_use_the_isolated_gateway_mode(kind):
+    """On a network made with the product's options (the session network, and a network command's own proxy network),
+    the bridge has no address: the probe at the bridge address gets no reply (no connect, no refusal). A timeout,
+    host-unreachable or no-route passes; a probe error fails. The probe's own control on the same network must
+    connect."""
+    host, result, report = probe_bridge_address(GATEWAY_MODE_NETWORKS[kind])
+    assert report["control"] == "connected", f"positive control failed, so the probe proves nothing: {report}"
+    assert bridge_verdict(result) == "no reply", f"{kind}: {host} gave {result!r} (all: {report})"
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("kind", list(GATEWAY_MODE_NETWORKS))
+def test_the_gateway_mode_check_fails_without_the_gateway_options(kind):
+    """Positive control for the gateway-mode probe, on a throwaway network made by the same command minus the gateway
+    options (still internal, so no internet is needed). Only a successful connect passes (`control_holds`)."""
+    host, result, report = probe_bridge_address(lambda name: without_gateway_options(GATEWAY_MODE_NETWORKS[kind](name)))
+    assert control_holds(result), f"{kind}: {host} gave {result!r}, so the probe proves nothing: {report}"
+
+
+def control_holds(result: str) -> bool:
+    """The positive control passes on a successful connect only; a refusal or anything else fails it."""
+    return result == "connected"
+
+
+@pytest.mark.parametrize("result, holds", [("connected", True), ("refused", False), ("timeout", False),
+                                           ("host unreachable", False), ("error (OSError: errno 24)", False)])
+def test_the_positive_control_needs_a_successful_connect(result, holds):
+    """A refusal is a reply for the gateway-mode check, but it does not pass the control."""
+    assert control_holds(result) is holds
+
+
+def live_session_container(name: str, network: str, *more: str) -> None:
+    subprocess.run(["docker", "run", "-d", "--name", name, "--label", f"{sandbox.SESSION_LABEL}={name}", *more,
+                    "--network", network, SANDBOX_IMAGE, "sleep", "300"], check=True, capture_output=True, timeout=120)
+
+
+def live_networks(container: str) -> list[str]:
+    out = subprocess.run(["docker", "container", "inspect", "-f", "{{json .NetworkSettings.Networks}}", container],
+                         check=True, capture_output=True, text=True, timeout=60).stdout
+    return list(json.loads(out))
+
+
+def live_gone(container: str) -> bool:
+    found = subprocess.run(["docker", "container", "inspect", container], capture_output=True, text=True, timeout=60)
+    return found.returncode != 0 and sandbox.container_not_found(found.stdout + found.stderr, container)
+
+
+@pytest.mark.docker
+def test_migrate_network_replaces_an_adopted_network_and_removes_its_containers():
+    """Real Docker: a throwaway network made by the pre-gateway-mode command, with a running and a stopped session
+    container. The daemon's `ensure_networks` refuses it, `migrate` refuses it without `--adopt`, and with
+    `--adopt <its ID>` replaces it: the containers are gone, the new network is verified and has another ID, and a
+    rerun changes nothing. Never touches the live sandbox networks."""
+    from harness import sandbox_migrate
+    reason = docker_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    net = f"harness-test-recreate-{token}"
+    members = [f"{net}-running", f"{net}-stopped"]
+    cfg = SandboxConfig(network=net, egress_network="bridge", proxy_network=net + "-proxy")
+    try:
+        subprocess.run(["docker", "network", "create", "--internal", "-o", sandbox.ICC_OFF, net], check=True,
+                       capture_output=True, timeout=60)
+        for name in members:
+            live_session_container(name, net)
+        subprocess.run(["docker", "stop", "-t", "0", members[1]], check=True, capture_output=True, timeout=60)
+        with pytest.raises(sandbox.SandboxUnavailable, match="harness sandbox migrate-network"):
+            asyncio.run(sandbox.ensure_networks(cfg))
+        old_id = asyncio.run(sandbox.inspect_network(net))["Id"]
+        with pytest.raises(sandbox_migrate.MigrationError, match=f"--adopt {old_id}"):
+            asyncio.run(sandbox_migrate.migrate(cfg))
+        done = asyncio.run(sandbox_migrate.migrate(cfg, old_id))
+        assert "2 session container(s) removed" in done[-1], done
+        assert all(live_gone(name) for name in members)
+        info = asyncio.run(sandbox.verify_network(net, sandbox.SANDBOX_ROLE))
+        assert info["Id"] != old_id
+        assert asyncio.run(sandbox.ensure_networks(cfg)) == info["Id"]
+        assert asyncio.run(sandbox_migrate.migrate(cfg))[0].startswith(f"{net} already has")
+    finally:
+        subprocess.run(["docker", "rm", "-f", *members], capture_output=True, timeout=60)
+        subprocess.run(["docker", "network", "rm", net], capture_output=True, timeout=60)
+
+
+def live_inspect(container: str) -> dict:
+    out = subprocess.run(["docker", "container", "inspect", container], check=True, capture_output=True, text=True,
+                         timeout=60).stdout
+    return json.loads(out)[0]
+
+
+def live_session_ids(session: str) -> list[str]:
+    out = subprocess.run(["docker", "ps", "-a", "--no-trunc", "--filter", f"label={sandbox.SANDBOX_LABEL}={session}",
+                          "--format", "{{.ID}}"], check=True, capture_output=True, text=True, timeout=60).stdout
+    return out.split()
+
+
+def live_cleanup(containers: list[str], session: str, networks: list[str]) -> None:
+    """Remove what one of these tests made: its containers and its networks, each by the ID or name it made."""
+    ids = [*containers, *live_session_ids(session)]
+    if ids:
+        subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, timeout=60)
+    subprocess.run(["docker", "network", "rm", *networks], capture_output=True, timeout=60)
+
+
+def live_config(token: str, network: str) -> SandboxConfig:
+    return SandboxConfig(image=SANDBOX_IMAGE, network=network, egress_network="bridge", proxy_network=network + "-proxy",
+                         cache_volume_prefix=f"harness-test-cache-{token}", idle_stop_seconds=0)
+
+
+@pytest.mark.docker
+def test_a_session_container_left_on_another_network_is_recreated_before_it_runs(tmp_path):
+    """Real Docker: a session's container, named the old way, still running on an older network while the configured
+    network is a new, verified one. The next command runs only in a new container, under a new name, made for the
+    configured network's ID and on it alone. Never touches the live sandbox networks."""
+    reason = docker_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    old, new = f"harness-test-old-{token}", f"harness-test-new-{token}"
+    session = f"test-{token}"
+    container = f"harness-{session}"
+    cfg = live_config(token, new)
+    try:
+        subprocess.run(["docker", "network", "create", "--internal", "-o", sandbox.ICC_OFF, old], check=True,
+                       capture_output=True, timeout=60)
+        live_session_container(container, old, "--label", "agent-harness.cache=owner",
+                               "--label", f"{sandbox.SESSION_LABEL}={session}")
+        before = live_inspect(container)["Id"]
+        code, out = asyncio.run(sandbox.Sandbox(session, tmp_path, cfg).exec("echo ran"))
+        assert code == 0 and out.strip().endswith("ran"), out
+        assert live_gone(before)
+        after, = live_session_ids(session)
+        info = live_inspect(after)
+        net_id = asyncio.run(sandbox.inspect_network(new))["Id"]
+        assert info["Name"].startswith(f"/{container}-") and info["HostConfig"]["NetworkMode"] == net_id
+        assert {n: v["NetworkID"] for n, v in info["NetworkSettings"]["Networks"].items()} == {new: net_id}
+    finally:
+        live_cleanup([container], session, [old, new])
+
+
+@pytest.mark.docker
+def test_recovery_removes_a_container_left_on_another_network_without_starting_it(tmp_path):
+    """Real Docker: a recovered session's container sits on an older network, and its own command records each of
+    its starts in the workspace. Recovery removes it without starting it again, and the next command runs in a new
+    container on the configured network alone. Never touches the live sandbox networks."""
+    reason = docker_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    old, new = f"harness-test-old-{token}", f"harness-test-new-{token}"
+    session = f"test-{token}"
+    container = f"harness-{session}"
+    cfg = live_config(token, new)
+    starts = tmp_path / "starts"
+    try:
+        subprocess.run(["docker", "network", "create", "--internal", "-o", sandbox.ICC_OFF, old], check=True,
+                       capture_output=True, timeout=60)
+        subprocess.run(["docker", "run", "-d", "--name", container, "--label", f"{sandbox.SESSION_LABEL}={session}",
+                        "--label", "agent-harness.cache=owner", "--network", old,
+                        "--mount", f"type=bind,source={tmp_path},target=/workspace", SANDBOX_IMAGE,
+                        "sh", "-c", "echo start >> /workspace/starts; exec sleep 300"],
+                       check=True, capture_output=True, timeout=120)
+        for _ in range(100):
+            if starts.exists():
+                break
+            threading.Event().wait(0.1)
+        assert starts.read_text().splitlines() == ["start"]
+        box = sandbox.Sandbox(session, tmp_path, cfg, known=True)
+        asyncio.run(box.restart())
+        assert live_gone(container)
+        code, out = asyncio.run(box.exec("echo ran"))
+        assert code == 0 and out.strip().endswith("ran") and "environment recreated" in out, out
+        after, = live_session_ids(session)
+        assert live_networks(after) == [new]
+        assert starts.read_text().splitlines() == ["start"]
+    finally:
+        live_cleanup([container], session, [old, new])
+
+
+@pytest.mark.docker
+def test_a_call_naming_a_removed_container_never_reaches_the_next_one(tmp_path):
+    """Real Docker: the sandbox creates a container stopped on the verified network's ID, checks it and starts it.
+    After recovery removes it and the next command creates another, an exec naming the first container's ID fails,
+    and the new container has its own ID and name. Never touches the live sandbox networks."""
+    reason = docker_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    net = f"harness-test-ids-{token}"
+    session = f"test-{token}"
+    cfg = live_config(token, net)
+    try:
+        box = sandbox.Sandbox(session, tmp_path, cfg)
+        assert asyncio.run(box.exec("echo one"))[0] == 0
+        first = box.container_id
+        first_info = live_inspect(first)
+        net_id = asyncio.run(sandbox.inspect_network(net))["Id"]
+        assert first_info["HostConfig"]["NetworkMode"] == net_id and first_info["Id"] == first
+        asyncio.run(box.restart())
+        assert asyncio.run(box.exec("echo two"))[0] == 0
+        second = box.container_id
+        assert second != first and live_inspect(second)["Name"] != first_info["Name"]
+        late = subprocess.run(["docker", "exec", first, "true"], capture_output=True, text=True, timeout=60)
+        assert late.returncode != 0 and "No such container" in late.stderr, late.stderr
+        assert live_session_ids(session) == [second]
+    finally:
+        live_cleanup([], session, [net])
+
+
+@pytest.mark.parametrize("result, verdict", [
+    ("connected", "reply"), ("refused", "reply"), ("timeout", "no reply"), ("host unreachable", "no reply"),
+    ("no route", "no reply"), ("error (OSError: errno 24)", "error"), ("no route (no IPv6)", "error"), ("", "error"),
+])
+def test_only_no_reply_counts_for_the_isolated_gateway_mode(result, verdict):
+    assert bridge_verdict(result) == verdict
+
+
+@pytest.mark.parametrize("exc, verdict", [
+    (OSError(errno.EHOSTUNREACH, "No route to host"), "no reply"),
+    (OSError(errno.ENETUNREACH, "Network is unreachable"), "no reply"),
+    (TimeoutError("timed out"), "no reply"),
+    (ConnectionRefusedError(errno.ECONNREFUSED, "refused"), "reply"),
+    (OSError(errno.EMFILE, "Too many open files"), "error"),
+    (PermissionError(errno.EPERM, "Operation not permitted"), "error"),
+], ids=["ehostunreach", "enetunreach", "timeout", "refused", "emfile", "eperm"])
+def test_the_probe_results_map_to_the_bridge_verdict(monkeypatch, exc, verdict):
+    """Through the probe's own classification, as the container runs it."""
+    ns = probe_namespace()
+    monkeypatch.setattr(ns["socket"], "create_connection", raised(exc))
+    assert bridge_verdict(ns["probe_tcp"]("192.0.2.1:80")) == verdict
+
+
+def test_the_bridge_address_is_the_gateway_or_the_first_address_the_probe_does_not_hold():
+    nets = [ipaddress.ip_network("192.168.96.0/20")]
+    assert bridge_addresses(nets, "192.168.96.1") == ["192.168.96.1"]
+    assert bridge_addresses(nets, "") == ["192.168.96.1", "192.168.96.2"]
+    assert bridge_addresses([ipaddress.ip_network("fd00::/64")], "") == []
+    both = {"a": "tcp:192.168.96.1:80", "b": "tcp:192.168.96.2:80"}
+    assert bridge_target(both, "192.168.96.1") == "tcp:192.168.96.2:80"
+    assert bridge_target({"a": "tcp:192.168.96.1:80"}, "192.168.96.2") == "tcp:192.168.96.1:80"
+    for targets, own in ((both, "192.168.96.3"), ({"a": "tcp:192.168.96.1:80"}, "192.168.96.1")):
+        with pytest.raises(AssertionError):
+            bridge_target(targets, own)
+
+
+def test_the_probe_listener_accepts_connections():
+    with probe_listener() as port:
+        with socket.create_connection(("127.0.0.1", port), 3):
+            pass
 
 
 def make_sandbox() -> sandbox.Sandbox:
@@ -639,7 +1030,6 @@ def test_each_network_call_is_decided_on_its_own(tmp_path, docker):
         await m.start(maintenance=False)
         try:
             sid = m.create("fetch twice")["id"]
-            container = f"harness-{sid}"
             await wait_status(m, sid, "waiting_approval", "done", "failed")
             first_id = m.db.sessions.pending_approvals(sid)[0]["id"]
             m.decide(sid, None, approve=True)
@@ -656,16 +1046,40 @@ def test_each_network_call_is_decided_on_its_own(tmp_path, docker):
             assert s["status"] == "done", s["stop_reason"]
             assert [run["command"] for run in docker.execs] == [COMMAND, "pytest -q"]
             assert len(network_steps(docker)) == connects
-            assert docker.attachments(container) == {"harness-sandbox"}
+            assert docker.configured(docker.current(sid)) == {"harness-sandbox"}
         finally:
             await m.stop()
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("test", [test_internal_network_has_no_direct_route,
-                                  test_the_direct_route_check_fails_when_a_route_exists], ids=lambda f: f.__name__)
-def test_the_docker_checks_skip_without_docker(monkeypatch, tmp_path, test):
+DOCKER_CHECKS = {
+    "test_migrate_network_replaces_an_adopted_network_and_removes_its_containers":
+        test_migrate_network_replaces_an_adopted_network_and_removes_its_containers,
+    "test_a_session_container_left_on_another_network_is_recreated_before_it_runs":
+        lambda: test_a_session_container_left_on_another_network_is_recreated_before_it_runs(Path(".")),
+    "test_recovery_removes_a_container_left_on_another_network_without_starting_it":
+        lambda: test_recovery_removes_a_container_left_on_another_network_without_starting_it(Path(".")),
+    "test_a_call_naming_a_removed_container_never_reaches_the_next_one":
+        lambda: test_a_call_naming_a_removed_container_never_reaches_the_next_one(Path(".")),
+    "test_internal_network_has_no_direct_route": test_internal_network_has_no_direct_route,
+    "test_the_direct_route_check_fails_when_a_route_exists": test_the_direct_route_check_fails_when_a_route_exists,
+    **{f"test_sandbox_networks_use_the_isolated_gateway_mode[{kind}]":
+       (lambda kind=kind: test_sandbox_networks_use_the_isolated_gateway_mode(kind)) for kind in GATEWAY_MODE_NETWORKS},
+    **{f"test_the_gateway_mode_check_fails_without_the_gateway_options[{kind}]":
+       (lambda kind=kind: test_the_gateway_mode_check_fails_without_the_gateway_options(kind))
+       for kind in GATEWAY_MODE_NETWORKS},
+}
+
+
+@pytest.mark.parametrize("name", list(DOCKER_CHECKS))
+def test_the_docker_checks_skip_without_docker(monkeypatch, tmp_path, name):
     """With no docker on PATH, each Docker check skips with a reason naming Docker; nothing calls docker first."""
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(pytest.skip.Exception, match="needs Docker"):
-        test()
+        DOCKER_CHECKS[name]()
+
+
+def test_every_docker_check_has_a_skip_case():
+    marked = {name for name, obj in globals().items()
+              if name.startswith("test_") and any(m.name == "docker" for m in getattr(obj, "pytestmark", []))}
+    assert marked == {name.split("[")[0] for name in DOCKER_CHECKS}

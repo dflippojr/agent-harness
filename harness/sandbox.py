@@ -1,9 +1,11 @@
 """Per-session Docker sandbox.
 
-Each session gets one long-lived container, named after the session, so a daemon restart can reattach to it.
+Each session gets one long-lived container, labelled with the session, so a daemon restart can find it again. Each
+container gets a name of its own, never reused, and every Docker call after its creation names its full ID.
 Only the session workspace is mounted. The container sits on an internal network with no route out. An approved
 network command (and the project setup command) gets a fresh internal network holding only this container and the
 sandbox egress proxy, and runs with the proxy variables set; the proxy forwards to public addresses only (#671).
+Both kinds of network give the bridge no address on the Docker host (`NO_HOST_ADDRESS`).
 """
 
 from __future__ import annotations
@@ -11,7 +13,11 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+import json
+import logging
 import os
+import re
+import secrets
 import select
 import subprocess
 import threading
@@ -26,6 +32,8 @@ from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
 from .fileops import CappedStream
 from .principal import OWNER_USER_ID
 
+log = logging.getLogger(__name__)
+
 
 SETUP_TIMEOUT = 600
 PUMP_WAKE_WAIT = 10
@@ -35,6 +43,15 @@ PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
 class SandboxUnavailable(Exception):
     """Docker isn't reachable or the container can't be started."""
+
+
+class ProxyNotRunning(SandboxUnavailable):
+    """The sandbox egress proxy's container is not running, so no network command (or setup command) can run."""
+
+
+class PlacementError(SandboxUnavailable):
+    """Docker does not show the sandbox container on exactly the networks the command may run with, or a detach did not
+    take. The command is refused; it is never reported as a failed setup command."""
 
 
 if os.name == "nt":
@@ -220,16 +237,206 @@ async def run_cmd(args: list[str], timeout: float = 60, input_: str | None = Non
             finished.set()
 
 
-async def ensure_networks(cfg: SandboxConfig) -> None:
+# The bridge of each sandbox network gets no address on the Docker host (gateway mode `isolated`, Docker Engine 28.0
+# or newer, internal networks only): a container on it has its own subnet and nothing else.
+NO_HOST_ADDRESS = ("com.docker.network.bridge.gateway_mode_ipv4=isolated",
+                   "com.docker.network.bridge.gateway_mode_ipv6=isolated")
+NO_HOST_ADDRESS_OPTIONS = [arg for opt in NO_HOST_ADDRESS for arg in ("-o", opt)]
+ICC_OFF = "com.docker.network.bridge.enable_icc=false"
+MIN_ENGINE = (28, 0, 0)
+# Every sandbox network the harness creates carries this label, with its role as the value: the positive ownership
+# mark `harness sandbox migrate-network` requires before it recreates a network.
+OWNER_LABEL = "agent-harness.network"
+SANDBOX_ROLE, EGRESS_ROLE = "sandbox", "egress"
+SANDBOX_NETWORK_OPTIONS = ["--internal", "-o", ICC_OFF, *NO_HOST_ADDRESS_OPTIONS,
+                           "--label", f"{OWNER_LABEL}={SANDBOX_ROLE}"]
+EGRESS_NETWORK_OPTIONS = ["--internal", *NO_HOST_ADDRESS_OPTIONS, "--label", f"{OWNER_LABEL}={EGRESS_ROLE}"]
+SESSION_LABEL = "agent-harness.session"
+SANDBOX_LABEL = "agent-harness.sandbox"   # on each session container this module creates, with the session ID
+CLIENT_DRAIN = 30   # seconds a cancelled exec client gets to end before its container is marked for removal
+FULL_ID = re.compile(r"[0-9a-f]{64}")
+MIGRATE_COMMAND = "harness sandbox migrate-network"
+_networks_checked: dict[str, str] = {}   # sandbox network name -> the full ID this process verified
+_engine_checked = False                  # this process has seen a Docker Engine new enough for the gateway options
+# A Docker server version: MAJOR.MINOR.PATCH, decimal without sign or leading zeros, optionally followed by a vendor
+# build suffix (`+dfsg1`), which is ignored. A prerelease (`28.0.0-rc.1`) or anything else is not a version this
+# accepts, so it fails closed.
+ENGINE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z][0-9A-Za-z.~-]*)?")
+
+
+def network_option_error(net: str, detail: str) -> SandboxUnavailable:
+    return SandboxUnavailable(
+        f"could not create sandbox network {net} with {' and '.join(NO_HOST_ADDRESS)} (needs Docker Engine 28.0 or "
+        f"newer): {detail.strip()[:300]}")
+
+
+def _diagnostic(text: str) -> list[str]:
+    """Docker's diagnostic lines, without the empty JSON list `inspect` prints beside an error."""
+    return [line.strip() for line in text.strip().splitlines() if line.strip() and line.strip() != "[]"]
+
+
+def network_not_found(text: str, net: str) -> bool:
+    """True only for Docker's own answer that the network `net` (as named in the request) does not exist, alone."""
+    return _diagnostic(text) in ([f"Error response from daemon: network {net} not found"],
+                                 [f"Error: No such network: {net}"])
+
+
+def container_not_found(text: str, container: str) -> bool:
+    """True only for Docker's own answer that the container `container` does not exist, alone."""
+    return _diagnostic(text) in ([f"Error response from daemon: No such container: {container}"],
+                                 [f"Error: No such container: {container}"])
+
+
+def parse_engine_version(text: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) of a Docker server version (`ENGINE_VERSION`), or None if it is not one."""
+    match = ENGINE_VERSION.fullmatch(text.strip())
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+
+
+def engine_problem(text: str) -> str | None:
+    """Why a `docker version --format {{.Server.Version}}` answer is not a supported engine, or None if it is."""
+    version = parse_engine_version(text)
+    if version is None:
+        return f"could not read the Docker Engine version from {text.strip()[:80]!r}"
+    if version < MIN_ENGINE:
+        return f"Docker Engine {text.strip()} is too old"
+    return None
+
+
+async def ensure_engine() -> None:
+    """Fail closed unless the Docker server is Engine 28.0 or newer, the first release that applies the gateway
+    options. An unavailable or unreadable version fails too. Checked once per process."""
+    global _engine_checked
+    if _engine_checked:
+        return
+    code, out, err = await run_cmd(["docker", "version", "--format", "{{.Server.Version}}"], timeout=30)
+    problem = engine_problem(out) if code == 0 else f"could not read the Docker Engine version: {(err or out).strip()[:300]}"
+    if problem:
+        raise SandboxUnavailable(f"{problem}: the sandbox networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}")
+    _engine_checked = True
+
+
+async def inspect_network(net: str) -> dict | None:
+    """`docker network inspect` of `net` (a name or an ID): its JSON object, or None if it does not exist. Any other
+    failure raises SandboxUnavailable."""
+    code, out, err = await run_cmd(["docker", "network", "inspect", net], timeout=30)
+    if code != 0:
+        if network_not_found(f"{out}\n{err}", net):
+            return None
+        raise SandboxUnavailable(f"could not inspect network {net}: {(err or out).strip()[:300]}")
+    try:
+        found = json.loads(out)
+    except ValueError:
+        found = None
+    if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict) or \
+            not FULL_ID.fullmatch(str(found[0].get("Id", ""))):
+        raise SandboxUnavailable(f"could not read the inspection of network {net}")
+    return found[0]
+
+
+def network_problems(info: dict, role: str) -> list[str]:
+    """What keeps an inspected network from being a sandbox network of `role`: empty when it is a bridge, internal,
+    carries both gateway options (and, for the session network, ICC off), has no gateway address, and carries the
+    harness ownership label for `role`."""
+    problems = []
+    options = info.get("Options") or {}
+    labels = info.get("Labels") or {}
+    if info.get("Driver") != "bridge":
+        problems.append(f"driver {info.get('Driver')!r}, not bridge")
+    if info.get("Internal") is not True:
+        problems.append("not internal")
+    for opt in NO_HOST_ADDRESS + ((ICC_OFF,) if role == SANDBOX_ROLE else ()):
+        key, value = opt.split("=", 1)
+        if options.get(key) != value:
+            problems.append(f"lacks {opt}")
+    gateways = [c.get("Gateway") for c in ((info.get("IPAM") or {}).get("Config") or []) if c.get("Gateway")]
+    if gateways:
+        problems.append(f"has a gateway address ({', '.join(gateways)})")
+    if labels.get(OWNER_LABEL) != role:
+        problems.append(f"lacks the label {OWNER_LABEL}={role}")
+    return problems
+
+
+async def verify_network(net: str, role: str) -> dict:
+    """Inspect `net` and raise SandboxUnavailable naming the gateway options unless it is a sandbox network of `role`
+    (`network_problems`). Returns the inspection."""
+    info = await inspect_network(net)
+    if info is None:
+        raise SandboxUnavailable(f"sandbox network {net} is missing after it was created")
+    problems = network_problems(info, role)
+    if problems:
+        raise SandboxUnavailable(f"sandbox network {net} is not isolated ({'; '.join(problems)}): it must be internal "
+                                 f"with {' and '.join(NO_HOST_ADDRESS)} (Docker Engine 28.0 or newer)")
+    return info
+
+
+def migrate_error(net: str, problems: list[str]) -> SandboxUnavailable:
+    return SandboxUnavailable(
+        f"sandbox network {net} was created without {' and '.join(NO_HOST_ADDRESS)} ({'; '.join(problems)}), so no "
+        f"command runs on it. Stop the daemon and run: {MIGRATE_COMMAND} (docs/INSTALL.md, Sandbox network commands)")
+
+
+async def ensure_networks(cfg: SandboxConfig) -> str:
+    """Create the sandbox network (and the proxies' `egress_network`) if missing, verify it and return its full ID.
+    The engine must be 28.0 or newer, every create is inspected, and a network that is not a verified sandbox network
+    fails the call with SandboxUnavailable: nothing creates it without the gateway options, and an existing one
+    without them is left for `harness sandbox migrate-network`."""
+    await ensure_engine()
     code, out, err = await run_cmd(["docker", "network", "ls", "--format", "{{.Name}}"], timeout=30)
     if code != 0:
         raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
     existing = set(out.split())
-    icc_off = ["-o", "com.docker.network.bridge.enable_icc=false"]
     if cfg.network not in existing:
-        await run_cmd(["docker", "network", "create", "--internal", *icc_off, cfg.network], timeout=30)
+        code, out, err = await run_cmd(["docker", "network", "create", *SANDBOX_NETWORK_OPTIONS, cfg.network],
+                                       timeout=30)
+        if code != 0 and "already exists" not in err:  # one made at the same moment by another start is checked below
+            raise network_option_error(cfg.network, err or out)
+    info = await inspect_network(cfg.network)
+    if info is None:
+        raise SandboxUnavailable(f"sandbox network {cfg.network} is missing after it was created")
+    problems = network_problems(info, SANDBOX_ROLE)
+    if problems:
+        raise migrate_error(cfg.network, problems)
+    _networks_checked[cfg.network] = info["Id"]
     if cfg.egress_network not in existing:
-        await run_cmd(["docker", "network", "create", *icc_off, cfg.egress_network], timeout=30)
+        await run_cmd(["docker", "network", "create", "-o", ICC_OFF, cfg.egress_network], timeout=30)
+    return info["Id"]
+
+
+async def verified_network_id(cfg: SandboxConfig) -> str:
+    """The full ID of the verified sandbox network: `ensure_networks` the first time this process uses `cfg.network`.
+    It is only the network's ID: a container's own attachments are checked against it on every use."""
+    return _networks_checked.get(cfg.network) or await ensure_networks(cfg)
+
+
+async def inspect_container(ref: str) -> dict | None:
+    """`docker container inspect` of `ref` (a full ID, or a name only to find an ID): its JSON object, or None if
+    Docker answers exactly that it does not exist. Any other failure raises SandboxUnavailable."""
+    code, out, err = await run_cmd(["docker", "container", "inspect", ref], timeout=30)
+    if code != 0:
+        if container_not_found(f"{out}\n{err}", ref):
+            return None
+        raise SandboxUnavailable(f"could not inspect container {ref}: {(err or out).strip()[:300]}")
+    try:
+        found = json.loads(out)
+    except ValueError:
+        found = None
+    if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict) or \
+            not FULL_ID.fullmatch(str(found[0].get("Id", ""))) or (FULL_ID.fullmatch(ref) and found[0]["Id"] != ref):
+        raise SandboxUnavailable(f"could not read the inspection of container {ref}")
+    return found[0]
+
+
+def attachments(info: dict) -> dict[str, str] | None:
+    """An inspected container's networks as {name: network ID} (the ID is empty for a container that never started),
+    or None if they can't be read."""
+    try:
+        found = (info.get("NetworkSettings") or {}).get("Networks")
+        if not isinstance(found, dict):
+            return None
+        return {str(name): str((net or {}).get("NetworkID") or "") for name, net in found.items()}
+    except (TypeError, AttributeError):
+        return None
 
 
 def proxy_container(cfg: SandboxConfig) -> str:
@@ -239,19 +446,44 @@ def proxy_container(cfg: SandboxConfig) -> str:
 
 def egress_network(cfg: SandboxConfig, session_id: str) -> str:
     """The session's own network to the proxy. Only that session's container and the proxy ever join it, so two
-    sessions with network commands running at once share no network."""
+    sessions with network commands running at once share no network. Each network command creates it again, so
+    every command's network has an ID of its own."""
     return f"{cfg.proxy_network}-{session_id}"
 
 
+async def _drop_network(net_id: str, members: list[str]) -> None:
+    """Take `members` (container IDs) off the network `net_id` and remove it, checked by what Docker shows
+    afterwards: the network with that ID is gone. Raises PlacementError otherwise."""
+    for member in members:
+        await run_cmd(["docker", "network", "disconnect", "-f", net_id, member], timeout=30)
+    code, out, err = await run_cmd(["docker", "network", "rm", net_id], timeout=30)
+    if await inspect_network(net_id) is not None:
+        raise PlacementError(f"could not remove network {net_id}: {(err or out).strip()[:300] or 'it is still there'}")
+
+
 async def remove_egress_network(cfg: SandboxConfig, session_id: str) -> None:
-    """Drop the session's proxy network, if any: take the proxy off it, then remove it. The session container must
-    already be off it (or gone)."""
+    """Drop the session's proxy network left by an earlier command, if any. It is found by name once and then handled
+    by its ID; only a network labelled as this session's proxy network is removed, with every container on it taken
+    off first. Checked: it is gone afterwards."""
     net = egress_network(cfg, session_id)
-    await run_cmd(["docker", "network", "disconnect", "-f", net, proxy_container(cfg)], timeout=30)
-    await run_cmd(["docker", "network", "rm", net], timeout=30)
+    info = await inspect_network(net)
+    if info is None:
+        return
+    if (info.get("Labels") or {}).get("agent-harness.egress") != session_id:
+        raise SandboxUnavailable(f"network {net} is not this session's proxy network, so it was left alone")
+    await _drop_network(info["Id"], sorted(info.get("Containers") or {}))
 
 
 class Sandbox:
+    """One session's sandbox container. Each container has a name used once (`harness-<session>-<random>`) and is
+    handled by its full ID from its creation on: every start, exec, stop, kill and rm names that ID, and each network
+    connect and disconnect names network and container IDs. A call that outlives its container can then only reach
+    that container, or fail. A container is created stopped, asking for the verified sandbox network's ID, and started
+    once; before the start only the image's own idle command runs, and nothing is exec'd in it until Docker shows it
+    running on exactly that network. A container is never started a second time or reused by another process: a
+    stopped one, one an earlier process made, and any doubt about where one sits remove it, and the next command
+    creates a new one under a new name."""
+
     def __init__(self, session_id: str, workspace: Path, cfg: SandboxConfig, *, project: str = "", setup: str = "",
                  known: bool = False, on_event=None, user_id: str = OWNER_USER_ID,
                  disk_limits: Callable[[], Awaitable[DiskLimits | None]] | None = None):
@@ -264,51 +496,175 @@ class Sandbox:
         self.disk_limits = disk_limits  # async () -> DiskLimits or None: each command's disk watchdog limits (#525)
         self.workspace = workspace.resolve()
         self.cfg = cfg
-        self.name = f"harness-{session_id}"
+        self.legacy_name = f"harness-{session_id}"   # the one name containers had before they were named per creation
+        self.name = ""              # the current container's name, never given to another container
+        self.container_id = ""      # the current container's full ID; every Docker call after its creation uses it
+        self._found = False         # this process has looked for containers an earlier one left
+        self._retire = False        # the current container must be removed before anything else uses it
+        self._clients: list[tuple[asyncio.Future, asyncio.Event]] = []   # exec clients and their 'gone' events
         self._lock = asyncio.Lock()
         self._idle_timer: asyncio.Task | None = None
-        self._idle_stopped = False   # we stopped it (not a crash), so the next start owes the model a notice
-        self._egress_checked = False  # a running container found by this daemon may still hold a crashed run's network
 
-    async def _inspect(self) -> tuple[str | None, str]:
-        """(container status or None, its cache label)."""
-        code, out, _ = await run_cmd(
-            ["docker", "inspect", "-f", '{{.State.Status}} {{index .Config.Labels "agent-harness.cache"}}', self.name],
-            timeout=30)
+    # -- identity ------------------------------------------------------------------------------------------------
+
+    async def _discard(self, cid: str | None = None) -> None:
+        """Remove the container `cid` (the current one by default) by its ID, ending everything running in it (its
+        durable state lives on its mounts); fail unless it is gone."""
+        cid = cid or self.container_id
+        if not cid:
+            return
+        code, out, err = await run_cmd(["docker", "rm", "-f", cid], timeout=60)
+        if code != 0 and not container_not_found(f"{out}\n{err}", cid):
+            if cid == self.container_id:
+                self._retire = True     # still removed before anything else uses the sandbox
+            await run_cmd(["docker", "kill", cid], timeout=30)   # what runs in it ends even while it stays
+            raise SandboxUnavailable(f"could not remove sandbox container {cid[:12]}: {(err or out).strip()[:300]}")
+        if cid == self.container_id:
+            self.container_id, self.name, self._retire = "", "", False
+
+    async def _inspect_held(self, cid: str) -> dict | None:
+        """`inspect_container` of a container this object made. If Docker's answer can't be read, the container is
+        removed by its ID (or stays marked for removal) and the call fails."""
+        try:
+            return await inspect_container(cid)
+        except SandboxUnavailable:
+            if cid == self.container_id:
+                self._retire = True
+            try:
+                await self._discard(cid)
+            except SandboxUnavailable as e:
+                log.warning("sandbox %s: %s", self.legacy_name, e)
+            raise
+
+    async def _left_behind(self) -> tuple[list[str], str]:
+        """(full IDs of this session's sandbox containers on the engine, the ID of one named the old way or "")."""
+        code, out, err = await run_cmd(["docker", "ps", "-a", "--no-trunc", "--filter",
+                                        f"label={SANDBOX_LABEL}={self.session_id}", "--format", "{{.ID}}"], timeout=30)
         if code != 0:
-            return None, ""
-        parts = out.split()
-        return (parts[0] if parts else None), (parts[1] if len(parts) > 1 else "")
+            raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
+        found = out.split()
+        if any(not FULL_ID.fullmatch(cid) for cid in found):
+            raise SandboxUnavailable("could not read the list of sandbox containers")
+        legacy = await inspect_container(self.legacy_name)
+        if legacy is not None and ((legacy.get("Config") or {}).get("Labels") or {}).get(SESSION_LABEL) == self.session_id:
+            return found, legacy["Id"]
+        return found, ""
 
-    async def _state(self) -> str | None:
-        return (await self._inspect())[0]
+    async def _settle(self) -> None:
+        """Before anything uses the container: remove one marked for removal, and one an exec client may still reach
+        (a cancelled client that was not seen to end). The first time in this process, also remove every container of
+        this session that this object did not make, and the proxy network an earlier command left: what an earlier
+        process knew about its containers (one marked for removal, a client not seen to end) is gone with it, so
+        none of them is ever used again."""
+        if any(not (task.done() and gone.is_set()) for task, gone in self._clients):
+            self._retire = True
+        self._clients = []
+        if self._retire:
+            await self._discard()
+        if self._found:
+            return
+        found, legacy = await self._left_behind()
+        for cid in [*found, *([legacy] if legacy else [])]:
+            if cid != self.container_id:
+                await self._discard(cid)
+        await remove_egress_network(self.cfg, self.session_id)
+        self._found = True
+
+    def _placed(self, info: dict, expected: dict[str, str], *, created: bool = False) -> bool:
+        """True if the inspected container is this session's current one, made for the verified sandbox network's ID,
+        and Docker shows it on exactly `expected` ({network name: full ID}). A container that never started
+        (`created`) shows no network ID yet: Docker assigns it at the start. It is then held to the network it asked
+        for, the verified network's ID; once started, an empty network ID fails."""
+        found = attachments(info)
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        if info.get("Id") != self.container_id or found is None or set(found) != set(expected) or \
+                labels.get(SANDBOX_LABEL) != self.session_id or \
+                (info.get("HostConfig") or {}).get("NetworkMode") != expected[self.cfg.network]:
+            return False
+        return all(found[name] == net_id or (created and name == self.cfg.network and found[name] == "")
+                   for name, net_id in expected.items())
+
+    async def _admit(self, egress: tuple[str, str] | None = None) -> str:
+        """The admission check before every exec: Docker must show the current container running on exactly the
+        verified sandbox network, by full ID, plus `egress` (name, full ID) for a network command, and on nothing else.
+        Returns the container ID the exec must name. Otherwise the container is removed, which ends whatever runs in
+        it, and PlacementError refuses the command."""
+        expected = {self.cfg.network: await verified_network_id(self.cfg)}
+        if egress is not None:
+            expected[egress[0]] = egress[1]
+        cid = self.container_id
+        info = await self._inspect_held(cid) if cid else None
+        if info is not None and (info.get("State") or {}).get("Status") == "running" and self._placed(info, expected):
+            return cid
+        await self._discard(cid)
+        raise PlacementError(f"sandbox container {cid[:12] or self.name or '(none)'} was not running on exactly "
+                             f"{', '.join(expected)}, so it was removed and the command did not run; the next command "
+                             "creates it again")
+
+    async def _start(self, cid: str, net_id: str) -> None:
+        """Start the new container `cid` by its ID and check where Docker put it. Before the start it must ask for
+        exactly the verified network's ID, and that network must still hold its name (Docker joins a container that
+        never ran to its network by name). The start runs only the image's own idle command (`--init` and
+        `sleep infinity`, under the image's entrypoint if it has one); after it, Docker must show the container
+        running on exactly the verified network's ID. Until that check passes, nothing is exec'd in it, and the
+        container is marked: any mismatch, empty network ID, unreadable answer or cancel removes it by its ID (killing
+        it if it can't be removed) and fails the call."""
+        expected = {self.cfg.network: net_id}
+        self._retire = True
+        try:
+            info = await inspect_container(cid)
+            if info is None or (info.get("State") or {}).get("Status") != "created" or \
+                    not self._placed(info, expected, created=True) or info.get("Name") != f"/{self.name}":
+                raise PlacementError(f"sandbox container {cid[:12]} did not ask for exactly {self.cfg.network} "
+                                     "before its start")
+            current = await inspect_network(self.cfg.network)
+            if current is None or current.get("Id") != net_id or network_problems(current, SANDBOX_ROLE):
+                _networks_checked.pop(self.cfg.network, None)
+                raise PlacementError(f"sandbox network {self.cfg.network} changed before the container started")
+            code, out, err = await run_cmd(["docker", "start", cid], timeout=60)
+            if code != 0:
+                raise SandboxUnavailable(f"could not start sandbox container {self.name}: {(err or out).strip()[:300]}")
+            info = await inspect_container(cid)
+            if info is None or (info.get("State") or {}).get("Status") != "running" or not self._placed(info, expected):
+                _networks_checked.pop(self.cfg.network, None)   # checked again before the next container
+                raise PlacementError(f"sandbox container {cid[:12]} was not running on exactly {self.cfg.network} "
+                                     "after its start, so it was removed and nothing ran in it")
+        except BaseException:   # a cancel too: a container that was not checked is never used
+            try:
+                await self._discard(cid)
+            except SandboxUnavailable as e:
+                log.warning("sandbox %s: %s", self.legacy_name, e)
+            raise
+        self._retire = False
 
     async def ensure_running(self) -> str:
-        """Start (or create) the container. Returns 'running', 'started', or 'created'."""
-        state, cache = await self._inspect()
-        if state is not None and self.user_id != OWNER_USER_ID and cache != self._cache_key():
-            # Created before per-principal cache volumes (#529): it may mount another principal's caches.
-            await run_cmd(["docker", "rm", "-f", self.name], timeout=30)
-            state = None
-        if state == "running":
-            if not self._egress_checked:
-                self._egress_checked = True
-                await self._network(False)
-            return "running"
-        self._egress_checked = True
-        if state is not None:
-            code, out, err = await run_cmd(["docker", "start", self.name], timeout=60)
-            if code == 0:
-                await self._network(False)  # a start keeps network attachments; egress is only ever per command
-                return "started"
-            await run_cmd(["docker", "rm", "-f", self.name], timeout=30)
-        await ensure_networks(self.cfg)
+        """Create the container, or keep the running one this object made. Returns 'running' or 'created'. A
+        container is used only while Docker shows it running on exactly the verified sandbox network; a stopped,
+        missing or misplaced one is removed by its ID and a new one created, fresh from the image. Nothing starts a
+        container a second time."""
+        await self._settle()
+        net_id = await verified_network_id(self.cfg)
+        cid = self.container_id
+        if cid:
+            info = await self._inspect_held(cid)
+            if info is not None and (info.get("State") or {}).get("Status") == "running" and \
+                    self._placed(info, {self.cfg.network: net_id}):
+                return "running"
+            await self._discard(cid)
+        self.container_id, self.name = "", ""
+        await self._create(await ensure_networks(self.cfg))
+        return "created"
+
+    async def _create(self, net_id: str) -> None:
+        """Create a stopped container under a new name on the verified network's full ID, then start and check it."""
+        name = f"{self.legacy_name}-{secrets.token_hex(6)}"
         code, out, err = await run_cmd([
-            "docker", "run", "-d", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
-            "--name", self.name,
-            "--label", f"agent-harness.session={self.session_id}",
+            "docker", "create", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
+            "--name", name,
+            "--label", f"{SESSION_LABEL}={self.session_id}",
+            "--label", f"{SANDBOX_LABEL}={self.session_id}",
             "--label", f"agent-harness.cache={self._cache_key()}",
-            "--network", self.cfg.network,
+            "--network", net_id,
             "--memory", self.cfg.memory,
             "--cpus", str(self.cfg.cpus),
             "--pids-limit", str(self.cfg.pids),
@@ -319,9 +675,12 @@ class Sandbox:
             "-w", "/workspace",
             self.cfg.image, "sleep", "infinity",
         ], timeout=120)
-        if code != 0:
-            raise SandboxUnavailable(f"could not start sandbox container: {(err or out).strip()[:500]}")
-        return "created"
+        cid = out.strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
+        if code != 0 or not FULL_ID.fullmatch(cid):
+            self._found = False   # one Docker made but did not name is found by its label and removed next time
+            raise SandboxUnavailable(f"could not create sandbox container: {(err or out).strip()[:500]}")
+        self.container_id, self.name = cid, name
+        await self._start(cid, net_id)
 
     def _cache_key(self) -> str:
         """Whose caches the container mounts: 'owner', or 'u' and a hash of the user id."""
@@ -346,62 +705,124 @@ class Sandbox:
         """`docker exec` options that send one command through the egress proxy; set for that exec only."""
         return [arg for var in PROXY_VARIABLES for arg in ("-e", f"{var}={self.cfg.proxy}")]
 
-    async def _network(self, attach: bool) -> None:
-        """Attach or detach the session's way out. It is never `egress_network`: that one reaches the host, the LAN
-        and the tailnet. A failed attach detaches again and raises; nothing falls back to a direct route."""
-        if attach:
-            try:
-                await self._attach_egress()
-            except BaseException:
-                await self._network(False)
-                raise
-        else:
-            await asyncio.shield(self._detach_egress())
+    # -- the way out ---------------------------------------------------------------------------------------------
 
-    async def _attach_egress(self) -> None:
+    async def _attach_egress(self, made: list) -> tuple[str, str]:
+        """Give the current container the session's way out for one command and return its network (name, full ID).
+        It is never `egress_network`: that one reaches the host, the LAN and the tailnet. The network is created new,
+        verified, and joined by the proxy and the container by their IDs; `made` receives (network ID, proxy ID) as
+        soon as the network exists, so the caller's detach removes it whatever fails after."""
+        if not self.container_id:
+            raise PlacementError("there is no sandbox container to attach")
         proxy = proxy_container(self.cfg)
-        code, out, _ = await run_cmd(["docker", "inspect", "-f", "{{.State.Running}}", proxy], timeout=30)
-        if code != 0 or out.strip() != "true":
-            raise SandboxUnavailable(
+        info = await inspect_container(proxy)
+        if info is None or (info.get("State") or {}).get("Running") is not True:
+            raise ProxyNotRunning(
                 f"network commands go out only through the sandbox egress proxy, and its container {proxy} is not "
                 f"running. Start it from the agent-harness checkout with: {PROXY_START}")
+        proxy_id = info["Id"]
+        await ensure_engine()
         net = egress_network(self.cfg, self.session_id)
-        create = ["docker", "network", "create", "--internal", "--label", f"agent-harness.egress={self.session_id}",
-                  net]
+        create = ["docker", "network", "create", *EGRESS_NETWORK_OPTIONS,
+                  "--label", f"agent-harness.egress={self.session_id}", net]
         code, out, err = await run_cmd(create, timeout=30)
         if code != 0 and "already exists" in err:  # left by a run that ended without its detach
-            await self._detach_egress()
+            await remove_egress_network(self.cfg, self.session_id)
             code, out, err = await run_cmd(create, timeout=30)
         if code != 0:
-            raise SandboxUnavailable(f"could not enable network: {(err or out).strip()[:300]}")
-        for member in (proxy, self.name):
-            code, out, err = await run_cmd(["docker", "network", "connect", net, member], timeout=30)
-            if code != 0 and "already exists" not in err:
+            raise network_option_error(net, err or out)
+        egress_id = out.strip().splitlines()[-1].strip() if out.strip() else ""
+        if not FULL_ID.fullmatch(egress_id):
+            raise SandboxUnavailable(f"could not read the ID of the new network {net}")
+        made.append((egress_id, proxy_id))
+        if (await verify_network(egress_id, EGRESS_ROLE)).get("Name") != net:
+            raise SandboxUnavailable(f"network {egress_id[:12]} is not {net}")
+        for member in (proxy_id, self.container_id):   # a new network has no members, so any error is a failure
+            code, out, err = await run_cmd(["docker", "network", "connect", egress_id, member], timeout=30)
+            if code != 0:
                 raise SandboxUnavailable(f"could not enable network: {(err or out).strip()[:300]}")
+        # What Docker reports, not what the connects said: the proxy on this network, and the session container on
+        # exactly its sandbox network and this one (checked by the exec's own admission).
+        proxy_networks = attachments(await inspect_container(proxy_id) or {})
+        if proxy_networks is None or proxy_networks.get(net) != egress_id:
+            raise SandboxUnavailable(f"could not enable network: the proxy {proxy} is not on {net}")
+        return net, egress_id
 
-    async def _detach_egress(self) -> None:
-        net = egress_network(self.cfg, self.session_id)
-        await run_cmd(["docker", "network", "disconnect", "-f", self.cfg.egress_network, self.name], timeout=30)
-        await run_cmd(["docker", "network", "disconnect", "-f", net, self.name], timeout=30)
-        await remove_egress_network(self.cfg, self.session_id)
+    async def _detach_egress(self, made: list, cid: str) -> None:
+        """Take container `cid` and the proxy off the networks in `made` and remove them, by ID, checked by what Docker
+        shows afterwards. Bound to `cid` and those network IDs, so a late detach never touches a newer container or
+        network. If `cid` is still the current container and Docker does not confirm it is back on exactly the sandbox
+        network, it is removed and PlacementError raised."""
+        problem = None
+        for egress_id, proxy_id in made:
+            try:
+                await _drop_network(egress_id, [cid, proxy_id])
+            except SandboxUnavailable as e:
+                problem = e
+        if not cid or cid != self.container_id:
+            if problem is not None:
+                raise PlacementError(str(problem))
+            return
+        try:
+            info = await inspect_container(cid)
+            if problem is not None or info is None or \
+                    not self._placed(info, {self.cfg.network: await verified_network_id(self.cfg)}):
+                raise PlacementError(f"could not take {cid[:12]} off its proxy network"
+                                     + (f": {problem}" if problem else ""))
+        except PlacementError:
+            await self._discard(cid)
+            raise
+        except SandboxUnavailable as e:
+            await self._discard(cid)
+            raise PlacementError(str(e)) from e
+
+    async def _with_egress(self, run: Callable[[tuple[str, str]], Awaitable]):
+        """Run `run(egress)` with the way out attached, then detach whatever was attached, shielded from a cancel."""
+        made: list = []
+        cid = self.container_id
+        try:
+            egress = await self._attach_egress(made)
+            return await run(egress)
+        finally:
+            await asyncio.shield(self._detach_egress(made, cid))
 
     async def _run_setup(self) -> str:
         """Run the project's setup command in a fresh container. Returns 'ok' or a failure description, and reports
-        it as a `sandbox_setup` session event; a failing command doesn't raise."""
+        it as a `sandbox_setup` session event. Only the command's own failure, the disk watchdog and a stopped proxy
+        are setup results; any other SandboxUnavailable (where the container sits, the proxy network, a removal) removes
+        the container, so the next call creates it and runs setup again, and is raised."""
         try:
-            await self._network(True)
-            try:
-                code, out, err = await self._watched(
-                    ["docker", "exec", *self._proxy_env(), "-w", "/workspace", self.name,
-                     "timeout", "-k", "5", str(SETUP_TIMEOUT), "sh", "-c", self.setup], timeout=SETUP_TIMEOUT + 30)
-            finally:
-                await self._network(False)
+            code, out, err = await self._with_egress(
+                lambda egress: self._run_in(self._proxy_env(), self.setup, SETUP_TIMEOUT, egress))
             detail = "" if code == 0 else f"exit {code}: {(err or out).strip()[-500:]}"
-        except (SandboxUnavailable, DiskLimitExceeded) as e:
+        except (ProxyNotRunning, DiskLimitExceeded) as e:
             code, detail = 1, str(e)
+        except SandboxUnavailable:
+            await self._discard()
+            raise
         if self.on_event:
             self.on_event("sandbox_setup", {"command": self.setup, "ok": code == 0, "detail": detail})
         return "ok" if code == 0 else f"failed ({detail})"
+
+    # -- commands ------------------------------------------------------------------------------------------------
+
+    async def _client(self, args: list[str], timeout: float) -> tuple[int, str, str]:
+        """run_cmd for a `docker exec` client, tracked until Docker's client is seen to end: one a cancel leaves
+        running past the drain marks the container for removal before the next command (`_settle`)."""
+        finished = asyncio.Event()
+        task = asyncio.ensure_future(run_cmd(args, timeout=timeout, drain=CLIENT_DRAIN, finished=finished))
+        self._clients.append((task, finished))
+        return await task
+
+    async def _run_in(self, env: list[str], command: str, timeout: int,
+                      egress: tuple[str, str] | None = None) -> tuple[int, str, str]:
+        """Run one command in the container under the disk watchdog, right after the admission check (with `egress`
+        for a network command), naming the admitted container's ID. `timeout` inside the container stops the command;
+        the host timeout is a backstop."""
+        cid = await self._admit(egress)
+        return await self._watched(
+            ["docker", "exec", *env, "-w", "/workspace", cid, "timeout", "-k", "5", str(timeout), "sh", "-c",
+             command], timeout=timeout + 30, cid=cid)
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
@@ -421,15 +842,17 @@ class Sandbox:
 
     async def stop_if_idle(self) -> bool:
         """Stop the container unless a command holds the lock (or idle stopping is off). Used when the session waits
-        on an approval or the GPU guard, and by the idle timer. exec restarts it."""
+        on an approval or the GPU guard, and by the idle timer. The next command removes the stopped container and
+        creates a new one."""
         if self.cfg.idle_stop_seconds <= 0 or self._lock.locked():
             return False
         async with self._lock:
-            if await self._state() != "running":
+            cid = self.container_id
+            info = await self._inspect_held(cid) if cid else None
+            if info is None or (info.get("State") or {}).get("Status") != "running":
                 return False
             self._cancel_idle_timer()
             await self.stop()
-            self._idle_stopped = True
             return True
 
     async def exec(self, command: str, timeout: int = 120, network: bool = False) -> tuple[int, str]:
@@ -450,44 +873,33 @@ class Sandbox:
                           + (f"The project setup command was re-run: {setup_result}."
                              if setup_result else "No project setup command is configured, so reinstall what you need.")
                           + "]\n")
-            elif self._idle_stopped and started != "running":
-                notice = ("[sandbox restarted after an idle stop: processes you started earlier (servers, watchers) "
-                          "are no longer running; /workspace is intact.]\n")
-            self._idle_stopped = False
             self.known = True
+            env = self._proxy_env() if network else []
+            # Admitted again here, after any setup: an offline command runs only on exactly the sandbox network.
             if network:
-                await self._network(True)
-            try:
-                # `timeout` inside the container stops the command; the host timeout is only a backstop.
-                code, out, err = await self._watched(
-                    ["docker", "exec", *(self._proxy_env() if network else []), "-w", "/workspace", self.name,
-                     "timeout", "-k", "5", str(timeout), "sh", "-c", command],
-                    timeout=timeout + 30,
-                )
-            finally:
-                if network:
-                    await self._network(False)
+                code, out, err = await self._with_egress(lambda egress: self._run_in(env, command, timeout, egress))
+            else:
+                code, out, err = await self._run_in(env, command, timeout)
         output = notice + out + (("\n" + err) if err else "")
         if code == 124:
             output += f"\n[command timed out after {timeout}s]"
         return code, output
 
-    async def _watched(self, args: list[str], timeout: float) -> tuple[int, str, str]:
-        """run_cmd under the disk watchdog (#525). Once the command passes a limit, or the watchdog itself fails, the
-        container is stopped, which ends the command and anything it left running in the background, and
-        DiskLimitExceeded is raised."""
+    async def _watched(self, args: list[str], timeout: float, cid: str) -> tuple[int, str, str]:
+        """The exec client under the disk watchdog (#525). Once the command passes a limit, or the watchdog itself
+        fails, the container `cid` is removed, which ends the command and anything it left running in the background,
+        and DiskLimitExceeded is raised."""
         limits = await self.disk_limits() if self.disk_limits is not None else None
         if limits is None:
-            return await run_cmd(args, timeout=timeout)
+            return await self._client(args, timeout)
         watch = DiskWatch(self.workspace, limits)
         await asyncio.to_thread(watch.start)
-        finished = asyncio.Event()
-        command = asyncio.ensure_future(run_cmd(args, timeout=timeout, drain=30, finished=finished))
+        command = asyncio.ensure_future(self._client(args, timeout))
         watcher = asyncio.ensure_future(watch.run())
         try:
             await asyncio.wait({command, watcher}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
-            command.cancel()    # the run's end stops the container, which ends the command inside it
+            command.cancel()    # the client is tracked: one that outlives its drain gets the container removed
             raise
         finally:
             watcher.cancel()
@@ -497,11 +909,11 @@ class Sandbox:
             reason = f"the disk watchdog failed ({type(e).__name__}: {e})"
         if not reason:
             return command.result()
-        # Kill the docker exec client and wait until it is gone, so an exec still starting up cannot land in the reset
-        # container. A client that outlives the wait could, so the container is then killed and left stopped.
+        # End the docker exec client (waiting up to its drain), then remove the container by its ID: a client still
+        # alive can only reach that container, which is gone, and the next command creates a new one.
         command.cancel()
         await asyncio.wait({command})
-        stopped, detail = await self._halt(restart=finished.is_set())
+        stopped, detail = await self._halt(cid)
         if self.on_event:
             self.on_event("sandbox_disk_limit", {"reason": reason, "stopped": stopped})
         if not stopped:
@@ -513,34 +925,63 @@ class Sandbox:
             "are gone; /workspace keeps what was written. Delete build artifacts or other large files before "
             "running it again.")
 
-    async def _halt(self, restart: bool = True) -> tuple[bool, str]:
-        """Stop everything running in the container: (stopped, why not). A restart leaves it ready for the next
-        command; a kill is the fallback (or the only try), and a container that is no longer running counts as
-        stopped."""
-        detail = ""
-        if restart:
-            code, out, err = await run_cmd(["docker", "restart", "-t", "0", self.name], timeout=60)
-            if code == 0:
-                return True, ""
-            detail = ((err or out).strip()[-300:] or f"docker restart exit {code}") + "; "
-        code, out, err = await run_cmd(["docker", "kill", self.name], timeout=30)
-        if code == 0 or await self._state() in ("exited", "dead", "created"):
+    async def _halt(self, cid: str) -> tuple[bool, str]:
+        """Stop everything running in the container `cid`: (stopped, why not). It is removed by ID (its durable state
+        lives on its mounts) and the next command creates a new one. A kill is the fallback when the removal fails;
+        the killed container is marked for removal, so nothing ever starts it again, and the next command removes it
+        before anything else (or fails)."""
+        code, out, err = await run_cmd(["docker", "rm", "-f", cid], timeout=60)
+        if code == 0 or container_not_found(f"{out}\n{err}", cid):
+            if cid == self.container_id:
+                self.container_id, self.name, self._retire = "", "", False
+            return True, ""
+        if cid == self.container_id:
+            self._retire = True
+        detail = ((err or out).strip()[-300:] or f"docker rm exit {code}") + "; "
+        code, out, err = await run_cmd(["docker", "kill", cid], timeout=30)
+        if code == 0:
+            return True, ""
+        try:
+            info = await inspect_container(cid)
+        except SandboxUnavailable:
+            info = {}
+        if info is None or (info.get("State") or {}).get("Status") in ("exited", "dead", "created"):
             return True, ""
         return False, detail + ((err or out).strip()[-300:] or f"docker kill exit {code}")
 
     async def stop(self) -> None:
+        """Stop the current container by its ID (the idle stop and the end of a run). It is never started again: the
+        next command removes it and creates a new one."""
         self._cancel_idle_timer()
-        self._idle_stopped = False
-        await run_cmd(["docker", "stop", "-t", "2", self.name], timeout=60)
+        if self.container_id:
+            await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
 
     async def restart(self) -> None:
-        if await self._state() is not None:
-            await run_cmd(["docker", "restart", "-t", "2", self.name], timeout=60)
-            await self._network(False)  # the interrupted command may have left egress attached
+        """After a command the daemon lost track of (a recovered run): remove every container of this session by ID,
+        ending that command and anything it left running, and its proxy network. Nothing starts a container again
+        in place: the next command creates a new one, with the project setup and the recreation notice."""
+        async with self._lock:
+            await self._remove_all()
+
+    async def _remove_all(self) -> None:
+        self._found = False
+        found, legacy = await self._left_behind()
+        ids: list[str] = []
+        for cid in (*found, legacy, self.container_id):
+            if cid and cid not in ids:
+                ids.append(cid)
+        for cid in ids:
+            await self._discard(cid)
+        self.container_id, self.name, self._retire, self._clients = "", "", False, []
+        await remove_egress_network(self.cfg, self.session_id)
 
     async def remove(self) -> None:
-        await run_cmd(["docker", "rm", "-f", self.name], timeout=60)
-        await remove_egress_network(self.cfg, self.session_id)
+        """Remove the session's containers and its proxy network for good. A failure is logged, not raised: no command
+        runs in a removed session's container, and the next creation checks everything again."""
+        try:
+            await self._remove_all()
+        except SandboxUnavailable as e:
+            log.warning("sandbox %s: removal not confirmed: %s", self.legacy_name, e)
 
 
 NO_DOCKER = ("the shell sandbox is off in fake model mode: this test instance shares the Docker engine with the real "

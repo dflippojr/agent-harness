@@ -317,7 +317,7 @@ class Runner(HostedRuns):
 
     async def _park_sandbox(self, sid: str) -> None:
         """The session is about to wait on the owner or the GPU guard: stop its idle container (#428). Best effort;
-        the next command restarts it."""
+        the next command replaces it with a new one."""
         s = self.db.sessions.get_session(sid)
         if s is None or s.get("backend", "local") != "local":
             return

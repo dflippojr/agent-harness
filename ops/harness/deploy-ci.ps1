@@ -151,7 +151,7 @@ if ($onLinux) {
     }
     $supervisor = [System.IO.Path]::Combine($InstallDir, 'bin', 'run-daemon.sh')
     $unitProperties = @{}
-    $shown = & systemctl --user show --property=LoadState --property=ExecStart $DaemonUnit
+    $shown = & systemctl --user show --property=LoadState $DaemonUnit
     if ($LASTEXITCODE -ne 0) {
         throw "could not read the user unit $DaemonUnit (systemctl --user exit code $LASTEXITCODE; is lingering on " +
             "and $env:XDG_RUNTIME_DIR this user's runtime directory?); refusing deployment"
@@ -163,12 +163,36 @@ if ($onLinux) {
     if ($unitProperties['LoadState'] -ne 'loaded') {
         throw "user unit $DaemonUnit is not installed for this user (LoadState=$($unitProperties['LoadState'])); refusing deployment"
     }
-    # A unit that runs another supervisor or checkout would never read the pointers this deployment switches.
-    $execStart = [string]$unitProperties['ExecStart']
-    if (-not ($execStart.Contains(" $supervisor ") -and $execStart.Contains(" $deploy "))) {
-        throw "$DaemonUnit does not run $supervisor for $deploy; refusing deployment. ExecStart: $execStart"
+    # A unit that runs another supervisor or checkout would never read the pointers this deployment switches. The
+    # unit's arguments come from systemd's D-Bus API as a JSON array (`busctl --json`), so a path with spaces,
+    # quotes or semicolons keeps its boundaries; the display form of ExecStart is never parsed.
+    $unitObject = & busctl --user --json=short call org.freedesktop.systemd1 /org/freedesktop/systemd1 `
+        org.freedesktop.systemd1.Manager GetUnit s $DaemonUnit
+    if ($LASTEXITCODE -ne 0) { throw "could not look up $DaemonUnit on the user bus (busctl exit code $LASTEXITCODE); refusing deployment" }
+    $unitPath = [string](([string]::Join("`n", [string[]]@($unitObject)) | ConvertFrom-Json).data[0])
+    $execProperty = & busctl --user --json=short get-property org.freedesktop.systemd1 $unitPath `
+        org.freedesktop.systemd1.Service ExecStart
+    if ($LASTEXITCODE -ne 0) { throw "could not read the ExecStart of $DaemonUnit (busctl exit code $LASTEXITCODE); refusing deployment" }
+    $execStart = [string]::Join("`n", [string[]]@($execProperty)) | ConvertFrom-Json -NoEnumerate
+    $commands = @($execStart.data)
+    if ($execStart.type -ne 'a(sasbttttuii)' -or $commands.Count -ne 1) {
+        throw "$DaemonUnit has $($commands.Count) ExecStart commands, not one; refusing deployment"
+    }
+    # The installer's unit: /bin/bash <supervisor> <checkout> <config directory> <python> <log directory>.
+    $unitArguments = [string[]]@($commands[0][1])
+    if ($unitArguments.Count -ne 6 -or $unitArguments[0] -cne '/bin/bash' -or $unitArguments[1] -cne $supervisor -or
+            $unitArguments[2] -cne $deploy) {
+        throw "$DaemonUnit does not run $supervisor for $deploy; refusing deployment. ExecStart arguments: " +
+            ($unitArguments | ConvertTo-Json -Compress)
     }
     if (-not (Test-Path -LiteralPath $supervisor)) { throw "daemon supervisor is missing: $supervisor" }
+    # The sandbox network migration reads the same config the daemon does: the whole argument, checked as a path
+    # (through .NET, which takes every character literally, as systemd does).
+    $daemonConfigDir = $unitArguments[3]
+    if (-not [System.IO.Path]::IsPathRooted($daemonConfigDir) -or
+            -not [System.IO.File]::Exists([System.IO.Path]::Combine($daemonConfigDir, 'harness.yaml'))) {
+        throw "the daemon's config directory $daemonConfigDir from $DaemonUnit holds no harness.yaml; refusing deployment"
+    }
     Write-Host "[deploy] $DaemonUnit runs $supervisor"
 }
 
@@ -398,7 +422,23 @@ function Start-DeploymentDaemon {
     }
     Start-HarnessDaemon
 }
+function Test-SandboxNetworkVerified {
+    # Whether the configured sandbox network is a verified one (labelled, internal, gateway mode isolated), by the
+    # release's own inspection; a failed or unreadable check counts as not verified.
+    $arguments = @('-m', 'harness.sandbox_migrate', '--check', '--config-dir', $daemonConfigDir)
+    if ($DryRun) { Write-Host "[dry run] $stagedPython $($arguments -join ' ')"; return $true }
+    try { Push-Location -LiteralPath $deploy }
+    catch { Write-Warning "[rollback] sandbox network check failed: $($_.Exception.Message)"; return $false }
+    try {
+        & $stagedPython @arguments | Out-Host
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        Write-Warning "[rollback] sandbox network check failed: $($_.Exception.Message)"
+        return $false
+    } finally { Pop-Location }
+}
 $stopInitiated = $false
+$networkMaintenanceInitiated = $false
 $venvSwitchInitiated = $false
 $stablesSwitchInitiated = $false
 $supervisorSwitchInitiated = $false
@@ -433,6 +473,15 @@ try {
     $imageRetagInitiated = $true
     Run docker @('tag', $sandbox, $sandboxStable)
     Run docker @('tag', $cli, $cliStable)
+    if ($onLinux) {
+        # With the daemon stopped no command is admitted: give an existing sandbox network the gateway options
+        # (docs/INSTALL.md, Sandbox network commands). It refuses while a command still runs, and a failure rolls back.
+        $networkMaintenanceInitiated = $true
+        Push-Location -LiteralPath $deploy
+        try { Run $stagedPython @('-m', 'harness.sandbox_migrate', '--config-dir', $daemonConfigDir) }
+        finally { Pop-Location }
+        Write-Host '[deploy] sandbox network checked'
+    }
     Start-DeploymentDaemon
     Write-Host '[deploy] daemon started and healthy'
     Invoke-DryRunFailure 'AfterStart'
@@ -461,6 +510,16 @@ try {
     # Whether the new release's supervisor is gone, so nothing runs the staged environment. Windows keeps its cleanup:
     # a running interpreter's files are locked there, so removing them fails instead of pulling them from under it.
     $stagedVenvReleased = (-not $onLinux) -or $daemonStopped
+
+    # Once network maintenance began, the previous daemon starts again only on a verified sandbox network: it is
+    # checked with the release that ran the maintenance, before its checkout is restored. Health is no proof of it.
+    $networkUnverified = $networkMaintenanceInitiated -and -not (Test-SandboxNetworkVerified)
+    if ($networkUnverified) {
+        $rollbackErrors.Add("sandbox network: it is not a verified sandbox network after the failed network " +
+            "maintenance, so $DaemonUnit is left stopped. Fix the cause shown above, then deploy $Commit again (its " +
+            "deployment runs harness sandbox migrate-network --config-dir $daemonConfigDir) or run that command " +
+            "from release $Commit, and start the unit with systemctl --user start $DaemonUnit")
+    }
 
     if ($mergeInitiated) {
         try {
@@ -517,7 +576,9 @@ try {
         if (-not $imageRestoreFailed) { Write-Host '[rollback] restored previous image tags' }
     }
 
-    try {
+    if ($networkUnverified) {
+        Write-Warning '[rollback] previous daemon not started: the sandbox network is not verified'
+    } else { try {
         if ($onLinux) {
             # A start is a no-op on a unit that never stopped, so that one is restarted: either way a fresh supervisor
             # reads the restored pointers.
@@ -530,7 +591,7 @@ try {
             Start-DeploymentDaemon
         }
         Write-Host '[rollback] previous daemon started and healthy'
-    } catch { $rollbackErrors.Add("daemon restart: $($_.Exception.Message)") }
+    } catch { $rollbackErrors.Add("daemon restart: $($_.Exception.Message)") } }
     # A Linux restart replaced the supervisor the stop could not, so only a stop nothing recovered from is a failure.
     if ($stopFailure -and -not ($onLinux -and $stagedVenvReleased)) {
         $rollbackErrors.Insert(0, "daemon stop: $stopFailure")

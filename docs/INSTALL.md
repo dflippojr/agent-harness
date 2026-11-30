@@ -74,7 +74,7 @@ stub launches; the end-to-end installation test waits on the real release in #54
 | GPU | Service: none. Full: NVIDIA, 12 GB VRAM, driver 580+ | RTX 4070 Ti Super 16 GB, driver 616.92 |
 | RAM | 16 GB (32 GB for the Qwen model) | 32 GB DDR5 |
 | Disk | ~20 GB (gpt-oss) or ~30 GB (Qwen) free | NVMe SSD for models |
-| Software | Docker running, Git, curl, tar | Docker 29.7; Docker Desktop on Windows/macOS |
+| Software | Docker Engine 28.0+ running, Git, curl, tar | Docker 29.7; Docker Desktop on Windows/macOS |
 
 Linux local inference also needs
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
@@ -583,6 +583,69 @@ sandbox egress proxy `harness-egress-sandbox`. The command runs with `HTTP_PROXY
 `https_proxy` set to the proxy, and the network is removed when it ends. Two sessions never share one, so they cannot
 reach each other. Session containers never join `harness-egress`, the network with a route out, which also reaches
 the host, the LAN and the tailnet; only the proxies sit on it.
+
+Both kinds of sandbox network give containers no host address: they are created with
+`com.docker.network.bridge.gateway_mode_ipv4=isolated` and `com.docker.network.bridge.gateway_mode_ipv6=isolated`,
+so the bridge has no address on the Docker host, and with the label `agent-harness.network` (`sandbox` or `egress`)
+that marks them as the harness's own. Docker Engine 28.0 added that gateway mode for internal networks, and the
+daemon checks the engine version (`MAJOR.MINOR.PATCH`, optionally with a `+vendor` suffix; a prerelease or anything
+else is refused) before it creates or uses one. Every create is inspected afterwards: a network that is not internal,
+lacks either option, has a gateway address or lacks the label is never used, and the command fails with a message
+naming the options. Each session container gets a name used only once (`harness-<session>-<random>`), and from its
+creation on every start, command, stop and removal names its full ID, as does each network connect and disconnect (by
+network ID too), so a call that outlives its container can only reach that container, or fail. A container is created
+stopped (`docker create`) asking for the verified sandbox network's ID, checked for that, and started once: the start
+runs only the image's own idle command (`sleep infinity` under `--init`, and the image's entrypoint if it has one).
+Docker assigns the network at the start, so right after it Docker must show the container running on exactly the
+verified network's ID; otherwise (another network, or no network ID) it is removed by its ID before anything is run
+in it. Before every command, again before the main command after the project setup, Docker must show the container on
+exactly the verified sandbox network, by its ID, plus the command's own proxy network for a network command. A
+container that fails the check, or whose inspection Docker does not answer readably, is removed by its ID (and killed
+if the removal fails, then removed before anything else uses the sandbox): one found on the next command is replaced
+first, and one that fails right before a command (a detach after the setup command that Docker does not confirm, for
+example) fails that call. A container is never started a second time: a stopped one (the idle stop, the end of a run)
+is removed and the next command creates a new one, and a daemon removes every session container an earlier daemon
+process made rather than using it. Every detach and
+proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
+limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
+the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the
+disk watchdog stops (when the removal fails, the container is killed and removed before the next command runs), and a
+cancelled command whose `docker exec` client is not seen to end all remove the container, and the next command
+creates a new one under a new name, with the project setup and a notice. `harness doctor`
+reports the engine and `Sandbox network`; it fails on a `harness-sandbox` without the options, and on any inspection
+error other than Docker's own "network not found" for it.
+
+An install from before this change has a `harness-sandbox` without the options, and the daemon runs no command on it:
+it says to run the migration. With the daemon stopped and no command running, run from the checkout:
+
+```
+harness sandbox migrate-network            # or: python -m harness.sandbox_migrate [--config-dir DIR]
+```
+
+`harness sandbox migrate-network --check` changes nothing and exits 1 unless the network is already a verified one.
+
+Session containers are disposable: everything a session keeps is on its mounts (the workspace and the package caches),
+and a session whose container is gone gets a new one with a notice on its next command. So the command removes the
+session containers on the network, removes the network by its ID, creates it again with the options and the label,
+and verifies it; a rerun after any failure starts over from what Docker shows. It replaces only a network that carries
+the label. A network from an older release has no label, so the command refuses it and prints its full ID; if it is
+this install's sandbox network, adopt it explicitly:
+
+```
+harness sandbox migrate-network --adopt <full network ID>
+```
+
+`--adopt` takes only the configured network's exact 64-character ID, and only a bridge that is internal, has no
+labels and has exactly the options the harness creates (ICC off, with both gateway options or neither). It never
+touches `harness-app-api`, the CLI networks or the proxy networks, refuses while a member runs a command, and checks
+every step. It also removes per-command proxy networks left from before the options. The Linux deployment
+(`ops/harness/deploy-ci.ps1`) runs the command (without `--adopt`) while the daemon is stopped, before the new daemon
+starts, with the config directory it reads from the daemon unit's arguments over systemd's D-Bus API; if the command
+fails, the deployment rolls back. Once that step has begun, the rollback starts the previous daemon again only if
+`--check` (run with the new release before its checkout is restored) finds a verified sandbox network; otherwise the
+unit is left stopped and the deployment fails with a message naming the fix: deploy again once the cause is fixed, or
+run `harness sandbox migrate-network` from the new release, then start the unit. So adopt an older release's network
+once, by hand, before deploying this change.
 
 The proxy (`harness/egress_proxy.py`, policy in `ops/egress/sandbox-proxy.conf`) allows `CONNECT` to port 443 and
 plain `http://` to port 80. It resolves the destination once and refuses it with 403, opening no connection, if any
