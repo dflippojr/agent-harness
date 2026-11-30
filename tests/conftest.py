@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+# Imported before any harness module: the import points XDG_DATA_HOME at this run's temp dir (#1057).
+import stray_drive_guard  # noqa: F401 - the import itself sets XDG_DATA_HOME
 import response_model_capture
 
 # Every reply of a route with a documentation-only response model must match it (#1015). Installed before the
