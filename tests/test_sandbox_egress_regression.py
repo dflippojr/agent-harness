@@ -554,6 +554,12 @@ def test_the_routing_tables_decide_no_route(tmp_path, v4, v6, failing):
     assert set(isolation_failures(GRID_TARGETS, report, [SUBNET])) == failing, table
 
 
+def test_an_unreadable_route_table_breaks_the_probe(tmp_path):
+    """No IPv4 table to read is the probe failing, never an empty table that would pass as no route."""
+    with pytest.raises(FileNotFoundError):
+        probe_namespace()["routes"](str(tmp_path / "missing"), str(tmp_path / "missing6"))
+
+
 def test_the_route_check_still_needs_each_connect_to_fail(tmp_path):
     """With a clean table, a target that answered, or a probe that errored, still fails: the connect corroborates."""
     report = {"routes": [{"dst": str(SUBNET), "iface": "eth0"}],
