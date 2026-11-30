@@ -7,7 +7,8 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
   was already saved into the source repository at the end of each run, so only the checkout goes. A URL project
   with commits that were never pushed is kept;
 - deletes workspace directories that belong to no session;
-- keeps and reports a workspace it can't remove instead of aborting the sweep (#1066). On a Linux host the root sandbox
+- keeps and reports a workspace it can't remove instead of aborting the sweep, and reports a pass that fails (a missing
+  docker executable, say) in `errors` while the other passes run (#1066). On a Linux host the root sandbox
   can leave root-owned files in a workspace, so a tree owned by someone else is first handed back to the daemon user
   by a throwaway container (`chown -R`), then removed once more. The sweep holds the session (`operations`, as a
   rewind or fork does) from a fresh eligibility check in its own write until the removed flag is written, so no send,
@@ -136,25 +137,37 @@ class Maintenance:
                                            scheduled=scheduled) as audit:
                 now = now or time.time()
                 report = {"at": now, "containers_removed": [], "workspaces_removed": [], "orphans_removed": [],
-                          "kept": [], "apps_erased": [], "sessions_expired": []}
+                          "kept": [], "apps_erased": [], "sessions_expired": [], "errors": []}
                 if self.app_sweep is not None:  # first, so the sweep below removes the containers of what it erased
                     try:
                         report.update(await self.app_sweep(now))
                     except Exception:  # noqa: BLE001 - the rest of the cleanup still runs
                         log.exception("App data sweep failed")
-                await self._containers(now, report)
-                await asyncio.to_thread(self._workspaces, now, report)
-                await self._remote_workspaces(now, report)
+                # One failing pass (a missing docker executable included) is reported and never stops the others,
+                # the report or the audit update (#1066).
+                await self._pass("containers", self._containers(now, report), report)
+                await self._pass("workspaces", asyncio.to_thread(self._workspaces, now, report), report)
+                await self._pass("remote workspaces", self._remote_workspaces(now, report), report)
                 if any(report[k] for k in ("containers_removed", "workspaces_removed", "orphans_removed",
                                            "apps_erased", "sessions_expired")):
                     log.info("cleanup: %s", {k: len(v) for k, v in report.items() if isinstance(v, list)})
                 # Preserve aggregate effect evidence even if audit settlement fails.
-                self.last_report = {key: len(value) if isinstance(value, list) else value
+                self.last_report = {key: len(value) if isinstance(value, list) and key != "errors" else value
                                     for key, value in report.items()}
                 audit.update(removed=sum(len(report[k]) for k in (
                     "containers_removed", "workspaces_removed", "orphans_removed", "apps_erased")),
                     kept=len(report["kept"]), expired=len(report["sessions_expired"]))
             return self.last_report
+
+    @staticmethod
+    async def _pass(name: str, work, report: dict) -> None:
+        """Await one cleanup pass; a failure is logged and recorded in `report["errors"]` as "<pass>: <Type>: <message>"
+        instead of ending the cleanup."""
+        try:
+            await work
+        except Exception as e:  # noqa: BLE001 - any pass's failure must leave the other passes running
+            log.exception("cleanup pass %s failed", name)
+            report["errors"].append(f"{name}: {type(e).__name__}: {e}"[:500])
 
     async def _containers(self, now: float, report: dict) -> None:
         if self.cfg.fake_model is not None:
