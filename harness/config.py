@@ -1198,6 +1198,13 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
     from .smart_approvals import load_smart_config
     config_dir = resolve_config_dir(config_dir)
     raw = _read_raw_config(config_dir)
+    retired_models = sorted({name for name in [raw.get("default_model", ""), *(raw.get("models") or {})]
+                             if isinstance(name, str) and name.startswith("qwen3.8-")})
+    if retired_models:
+        logging.getLogger(__name__).warning(
+            "Configured Qwen3.8 model(s) %s are retired; the shipped default is qwen3.6-35b-a3b. "
+            "Local configuration remains supported; continuing unchanged.", ", ".join(retired_models),
+        )
     _apply_windows_defaults(raw)
     if "fake_model" in raw:
         raise ValueError("fake_model is not a config key: fake model mode is opt-in through HARNESS_FAKE_MODEL only "
