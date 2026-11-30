@@ -4,10 +4,10 @@
    real-environment lane). What is tested: TCP over IPv4 to the cloud metadata address, the default bridge's host
    gateway, the LAN, the tailnet and the internet; TCP over IPv6 to the internet; UDP DNS to public and tailnet
    resolvers; a public name lookup through Docker's resolver; one interface; raw sockets refused. The proof is the
-   container's own routing tables: no default route, and no route covering any target, only the on-link subnet. A
-   connect failing at once with ENETUNREACH only corroborates it (a router's ICMP net-unreachable reply gives the same
-   errno). A positive control and a with-route control keep a broken probe from passing as isolation. The network's own gateway, the host, is
-   on-link and Docker documents it as reachable: a known gap, split out as #1100, which adds its check with the fix.
+   container's own routing tables: no default route and no IPv4 or IPv6 route besides the expected on-link,
+   link-local, multicast and loopback ones. A connect failing with ENETUNREACH only corroborates it (a router's ICMP
+   net-unreachable reply gives the same errno). A positive control and a with-route control keep a broken probe from
+   passing as isolation.
 2. Network access is decided at each tool call, never from what the model says: a `run_shell` with `network: true` is
    held for approval, runs nothing while held or after a deny, and once approved runs only through the session's own
    proxy network with the proxy variables set, whatever the assistant's text claims. An earlier approval in the same
@@ -328,19 +328,36 @@ def target_host(target: str) -> str:
     return target.split(":", 1)[1].rsplit(":", 1)[0].strip("[]")
 
 
+LINK_LOCAL6 = ipaddress.ip_network("fe80::/64")
+MULTICAST6 = ipaddress.ip_network("ff00::/8")
+LOOPBACK6 = ipaddress.ip_network("::1/128")
+
+
+def expected_route(net, subnets) -> bool:
+    """A route that is no way out: the network's own on-link subnet or an address inside it (the container's own,
+    which the kernel lists as a /128); for IPv6 also link-local (the container's own fe80:: address included),
+    multicast and loopback."""
+    if any(net.version == s.version and net.subnet_of(s) for s in subnets):
+        return True
+    return net.version == 6 and (net.subnet_of(LINK_LOCAL6) or net.subnet_of(MULTICAST6) or net == LOOPBACK6)
+
+
 def isolation_failures(targets: dict[str, str], report: dict, subnets) -> dict[str, str]:
     """Everything that says a target has a way out, {label: why}; empty means isolated. The routing tables decide:
-    a default route, any other IPv4 route besides the network's own on-link subnet, or any route covering a target
-    address, fails it. The table must hold that on-link subnet, so an empty or misread table can't pass. Then each target's connect must also have failed for want of a
-    route, and none may have errored; that only corroborates the tables."""
+    a default route, any other usable route (IPv4 or IPv6) besides the expected ones (`expected_route`), or any route
+    covering a target address, fails it, whether or not it covers a probed address. The table must hold the
+    network's IPv4 on-link subnet, so an empty or misread table can't pass. Then each target's connect must also have
+    failed for want of a route, and none may have errored; that only corroborates the tables."""
     nets = [ipaddress.ip_network(r["dst"]) for r in report["routes"]]
     failures: dict[str, str] = {}
     v4 = {str(n) for n in nets if n.version == 4 and n.prefixlen}
     expected = {str(s) for s in subnets if s.version == 4}
     if not expected <= v4:
         failures["route table"] = f"no on-link route for {sorted(expected - v4)} in {sorted(v4)}: misread table"
-    if v4 - expected:
-        failures["extra route"] = ", ".join(sorted(v4 - expected))
+    extra = sorted({f"{n} dev {r['iface']}" for r, n in zip(report["routes"], nets, strict=True)
+                    if n.prefixlen and not expected_route(n, subnets)})
+    if extra:
+        failures["extra route"] = ", ".join(extra)
     defaults = [str(n) for n in nets if n.prefixlen == 0]
     if defaults:
         failures["default route"] = ", ".join(defaults)
@@ -422,8 +439,7 @@ def test_internal_network_has_no_direct_route():
     fail for want of a route (the lookup: no answer). A positive control on the same network must connect, the
     container has no interface but its one network, and raw sockets are refused, so a broken probe can't pass.
 
-    Not covered: the network's own on-link gateway (#1100) and any exfiltration carried inside a DNS query the resolver
-    forwards and then fails."""
+    Not covered: any exfiltration carried inside a DNS query the resolver forwards and then fails."""
     targets, report, subnets = probe_network(True, no_route_targets)
     assert report["control"] == "connected", f"positive control failed, so the probe proves nothing: {report}"
     failures = isolation_failures(targets, report, subnets)
@@ -513,16 +529,17 @@ def v4_route(network: str, gateway: str = "0.0.0.0", flags: int = 0x1, iface: st
                       word(str(net.netmask)), "0", "0", "0"])
 
 
-def v6_route(network: str, flags: int = 0x1, iface: str = "eth0") -> str:
+def v6_route(network: str, flags: int = 0x1, iface: str = "eth0", via: str = "::") -> str:
     net = ipaddress.ip_network(network)
-    return " ".join([net.network_address.packed.hex(), "%02x" % net.prefixlen, "0" * 32, "00", "0" * 32,
-                     "00000100", "00000001", "00000000", "%08x" % flags, iface])
+    return " ".join([net.network_address.packed.hex(), "%02x" % net.prefixlen, "0" * 32, "00",
+                     ipaddress.ip_address(via).packed.hex(), "00000100", "00000001", "00000000", "%08x" % flags, iface])
 
 
 ON_LINK = v4_route(str(SUBNET))
-# What a container on an internal network without IPv6 has: link-local and multicast on eth0, its own addresses on lo,
-# and the kernel's unreachable (reject) default.
+# What a container on an internal network without IPv6 has: link-local and multicast on eth0, its own link-local
+# address, loopback on lo, and the kernel's unreachable (reject) default.
 V6_INTERNAL = [v6_route("fe80::/64"), v6_route("ff00::/8"), v6_route("::1/128", 0x80200001, "lo"),
+               v6_route("fe80::42:acff:fe12:2/128", 0x80200001),
                v6_route("::/0", 0x200 | 0x1, "lo")]
 NO_ROUTE = "no route"
 
@@ -535,13 +552,21 @@ NO_ROUTE = "no route"
     ([ON_LINK, v4_route("192.168.1.0/24", "172.18.0.1", 0x3)], V6_INTERNAL, {"extra route", "private LAN"}),
     ([ON_LINK, v4_route("169.254.0.0/16")], V6_INTERNAL, {"extra route", "metadata"}),
     ([ON_LINK], V6_INTERNAL + [v6_route("::/0", 0x3)], {"default route", "public IPv6"}),
-    ([ON_LINK], V6_INTERNAL + [v6_route("2606:4700::/32", 0x3)], {"public IPv6"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2606:4700::/32", 0x3)], {"extra route", "public IPv6"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2001:4860::/32", 0x3, via="fe80::1")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2001:4860::/32")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("fd7a:115c:a1e0::/48", 0x3, via="fe80::1")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("fd7a:115c:a1e0::/48", iface="tailscale0")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("fc00::/7", 0x3, via="fe80::1")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2001:db8::/64", iface="lo")], {"extra route"}),
+    ([ON_LINK], V6_INTERNAL + [v6_route("2001:4860:4860::8888/128", 0x80200001, "lo")], {"extra route"}),
     ([ON_LINK, v4_route("0.0.0.0/0", "172.18.0.1", 0x3 | 0x200)], V6_INTERNAL, set()),
     ([ON_LINK, v4_route("0.0.0.0/0", "172.18.0.1", 0x2)], V6_INTERNAL, set()),
     ([], V6_INTERNAL, {"route table"}),
     ([ON_LINK, v4_route("172.19.0.0/16")], V6_INTERNAL, {"extra route"}),
 ], ids=["internal", "no-ipv6-table", "v4-default", "lan-route", "metadata-route", "v6-default", "v6-route",
-        "reject-default-ignored", "down-default-ignored", "empty-table", "extra-subnet"])
+        "v6-public-via-link-local", "v6-public-on-link", "v6-tailnet-via-link-local", "v6-tailnet-interface",
+        "v6-ula-via-link-local", "v6-prefix-on-lo", "v6-public-host-route", "reject-default-ignored", "down-default-ignored", "empty-table", "extra-subnet"])
 def test_the_routing_tables_decide_no_route(tmp_path, v4, v6, failing):
     """Every connect here says ENETUNREACH (or no answer), as a router's ICMP net-unreachable would make it say: the
     check passes only when the tables hold no route to a target."""
@@ -552,6 +577,20 @@ def test_the_routing_tables_decide_no_route(tmp_path, v4, v6, failing):
     report = {"routes": table,
               "results": {t: "no answer" if t.startswith("dns:") else NO_ROUTE for t in GRID_TARGETS.values()}}
     assert set(isolation_failures(GRID_TARGETS, report, [SUBNET])) == failing, table
+
+
+def test_a_network_with_ipv6_may_have_its_own_on_link_ipv6_route(tmp_path):
+    """The network's own IPv6 subnet (when it has one) and the container's own addresses on lo are not a way out;
+    the same table with any other IPv6 prefix fails."""
+    subnet6 = ipaddress.ip_network("fd00:1::/64")
+    own = [v6_route(str(subnet6)), v6_route("fd00:1::2/128", 0x80200001)]
+    (tmp_path / "route").write_text("\n".join([V4_HEADER, ON_LINK]) + "\n")
+    results = {t: "no answer" if t.startswith("dns:") else NO_ROUTE for t in GRID_TARGETS.values()}
+    for extra, failing in [([], set()), ([v6_route("fd00:2::/64")], {"extra route"})]:
+        (tmp_path / "ipv6_route").write_text("\n".join(V6_INTERNAL + own + extra) + "\n")
+        table = probe_namespace()["routes"](str(tmp_path / "route"), str(tmp_path / "ipv6_route"))
+        report = {"routes": table, "results": results}
+        assert set(isolation_failures(GRID_TARGETS, report, [SUBNET, subnet6])) == failing, table
 
 
 def test_an_unreadable_route_table_breaks_the_probe(tmp_path):
