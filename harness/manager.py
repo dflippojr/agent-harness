@@ -37,6 +37,7 @@ log = logging.getLogger("harness.manager")
 TARGETS = ("tower", "macbook")
 SECRET_FIX = "Secret scan:"  # opens each Ask agent to fix draft (issue #263)
 MAX_DISMISS_REASON = 500
+WORKSPACE_REMOVED_SEND = "this session's workspace was cleaned up or discarded; run it again as a new session"
 CHECKPOINT_IDLE = "stop the session first; rewind and fork need it to be idle"
 UNSETTLED_SEND = ("the last rewind of this session failed and its files could not be put back, so they may not "
                   "match the conversation; rewind to a checkpoint (or fork from one) before sending")
@@ -451,8 +452,27 @@ class Manager:
             raise HarnessError(409, "cancel the running reply before deleting this chat")
         if self.snippets.running_in(s["id"]):
             raise HarnessError(409, "cancel the running snippet before deleting this chat")
-        self.maintenance.remove_workspace(s["id"])
-        self.db.sessions.delete_session(s["id"])
+        with self._held(s["id"], "delete"):  # refused while a cleanup (or other operation) holds the chat
+            self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
+            self.db.sessions.delete_session(s["id"])
+
+    @contextlib.contextmanager
+    def _held(self, sid: str, op: str):
+        """`_exclusive` for a synchronous block: hold `op` on session `sid`, claimed in one write; refused (409) while
+        another operation holds it."""
+        claimed = False
+
+        def claim() -> None:
+            nonlocal claimed
+            self._refuse_during_operation(sid)
+            self.operations[sid] = op
+            claimed = True
+        try:
+            self.db.for_session(sid).write(claim)
+            yield
+        finally:
+            if claimed:
+                self.operations.pop(sid, None)
 
     @namespace_audit.failures("session.rename")
     def rename(self, ref: str, title: str, *, context=None) -> dict:
@@ -971,7 +991,7 @@ class Manager:
             raise HarnessError(400, "message is empty")
         s = self.db.sessions.get_session(sid)
         if s["workspace_removed"]:
-            raise HarnessError(409, "this session's workspace was cleaned up or discarded; run it again as a new session")
+            raise HarnessError(409, WORKSPACE_REMOVED_SEND)
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
             await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
@@ -995,6 +1015,8 @@ class Manager:
             # The session as it is now, not as the request first read it: another message may have restarted it
             # meanwhile (this one then joins that run), or its run ended (this one restarts it).
             current = self.db.sessions.get_session(sid)
+            if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
+                raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
             if current["status"] not in ACTIVE and ending is not None and not ending.done():
                 raise _RunStillEnding()  # nothing written: the ended run's results stay as they are until it is over
@@ -1049,7 +1071,8 @@ class Manager:
         return {"checkpoints": items, "can_rewind": supported and not hosted, "can_fork": supported, "hosted": hosted,
                 "parent_id": s.get("parent_id", ""), "fork_turn": s.get("fork_turn", 0)}
 
-    OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure"}
+    OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure",
+                        "cleanup": "a workspace cleanup", "delete": "a deletion"}
 
     def _refuse_during_operation(self, sid: str) -> None:
         op = self.operations.get(sid)
@@ -1069,9 +1092,12 @@ class Manager:
 
         def claim() -> None:
             nonlocal claimed
-            if self.db.sessions.get_session(sid)["status"] in ACTIVE:
+            s = self.db.sessions.get_session(sid)
+            if s["status"] in ACTIVE:
                 raise HarnessError(409, busy)
             self._refuse_during_operation(sid)
+            if op in ("rewind", "fork") and s["workspace_removed"]:  # a cleanup ran since `_idle_for_checkpoint`
+                raise HarnessError(409, "this session's workspace was cleaned up or discarded")
             self.operations[sid] = op
             claimed = True
         try:
@@ -1080,6 +1106,14 @@ class Manager:
         finally:
             if claimed:
                 self.operations.pop(sid, None)
+
+    @staticmethod
+    async def _settled_thread(fn, /, *args, **kwargs):
+        """`asyncio.to_thread` for work under a session claim: a cancel of the awaiter waits for the thread to finish
+        before it propagates, so the claim (released by the cancelled block's `finally`) never ends while the thread
+        still acts on the session (#1066). `tests/test_maintenance_workspace_errors.py` checks no claimed block awaits
+        a bare thread."""
+        return await finish_then_cancel(asyncio.to_thread(fn, *args, **kwargs))
 
     async def _idle_for_checkpoint(self, sid: str) -> dict:
         s = self.db.sessions.get_session(sid)
@@ -1107,7 +1141,7 @@ class Manager:
                                            {"session_id": sid, "turn": int(turn)},
                                            enabled=operation_audit.owner_session(s)):
                 try:
-                    done = await asyncio.to_thread(cp.restore, sid, int(turn))
+                    done = await self._settled_thread(cp.restore, sid, int(turn))
                 except projects.GitError as e:
                     raise HarnessError(e.status, str(e)) from e
                 # All or nothing: the files are restored; if recording that fails, they are put back before the hold
@@ -1118,12 +1152,12 @@ class Manager:
                 try:
                     await self.db.for_session(sid).awrite(record)
                 except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
-                    error, undone = await asyncio.to_thread(cp.undo_rewind, done, e)
+                    error, undone = await self._settled_thread(cp.undo_rewind, done, e)
                     if not undone:
                         await self._unsettle(sid)
                     raise HarnessError(error.status, str(error)) from e
                 finally:
-                    await asyncio.to_thread(cp.release, done)
+                    await self._settled_thread(cp.release, done)
         return self.db.sessions.get_session(sid)
 
     async def _unsettle(self, sid: str) -> None:
@@ -1217,7 +1251,7 @@ class Manager:
         self._check_free_space(False, owner_id != OWNER_USER_ID, "tower", owner_id, app_id)
         cp = self.runner.checkpointer
         try:
-            await asyncio.to_thread(cp.refuse_host_git_fork, parent, int(turn))  # before a workspace is allocated
+            await self._settled_thread(cp.refuse_host_git_fork, parent, int(turn))  # before a workspace is allocated
         except projects.GitError as e:
             raise HarnessError(e.status, str(e)) from e
         new_sid = uuid.uuid4().hex[:10]
@@ -1226,10 +1260,10 @@ class Manager:
         # both start from a transcript digest.
         use_digest = parent.get("backend", "local") != "local" or (choice is not None and not choice["same"])
         try:
-            git_fields = await asyncio.to_thread(cp.prepare_fork, parent, int(turn), new_sid, workspace)
-            saved_context, carried = await asyncio.to_thread(cp.store(parent).load_turn, int(turn))
+            git_fields = await self._settled_thread(cp.prepare_fork, parent, int(turn), new_sid, workspace)
+            saved_context, carried = await self._settled_thread(cp.store(parent).load_turn, int(turn))
             if use_digest:
-                log_digest = "" if parent.get("backend", "local") == "local" else await asyncio.to_thread(
+                log_digest = "" if parent.get("backend", "local") == "local" else await self._settled_thread(
                     cp.summary, parent, int(turn))
                 context, base_context = self._digest_context(parent, saved_context, log_digest, prompt)
             else:
@@ -1282,7 +1316,7 @@ class Manager:
             self.db.sessions.add_checkpoint(new_sid, int(turn), ckpt["sha"], ckpt["head"], session["branch"])
             self.bus.emit(new_sid, "forked", forked)
         try:
-            await asyncio.to_thread(cp.store(session).save_context, int(turn), base_context, carried)
+            await self._settled_thread(cp.store(session).save_context, int(turn), base_context, carried)
             await self.db.for_session(sid).awrite(insert_fork)
         except Exception:              # nothing recorded (the write is one transaction): leave no half-made fork
             remove_tree(workspace)
@@ -1452,7 +1486,7 @@ class Manager:
     async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
         """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
         await self._scanner_waited()
-        result = self._public_scan(sid, await asyncio.to_thread(self.secret_scanner.scan, diffs, sid))
+        result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
         if result["status"] != "ok":
             raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
                                     "Fix the gitleaks install (python -m harness.doctor) and retry.",
@@ -1693,9 +1727,11 @@ class Manager:
             s = self.db.sessions.get_session(sid)
             if e.status != 409 or s["base_commit"] or s["status"] in ACTIVE:
                 raise
-            await asyncio.to_thread(self.maintenance.remove_workspace, sid)
-            self.db.sessions.update_session(sid, review="discarded",
-                                   review_detail="stopped before its repository was checked out")
+            # Claimed as review claims it: the 409 may have been a workspace cleanup that still holds the session.
+            async with self._exclusive(sid, "review", REVIEW_BUSY):
+                await self._settled_thread(self.maintenance.remove_workspace, sid)
+                self.db.sessions.update_session(sid, review="discarded",
+                                       review_detail="stopped before its repository was checked out")
 
     async def _compare_stop(self, sid: str) -> None:
         """Cancel a member that is still running. A run that ends on its own first is just as stopped."""
@@ -1774,7 +1810,7 @@ class Manager:
         except projects.GitError as e:
             await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
             raise HarnessError(e.status, str(e)) from e
-        head = "" if action == "discard" else await asyncio.to_thread(projects.head, ws)
+        head = "" if action == "discard" else await self._settled_thread(projects.head, ws)
 
         def record_review() -> None:
             self.db.sessions.update_session(sid, review=state, review_detail=detail)
@@ -1787,23 +1823,23 @@ class Manager:
         """Run a review action on the tower; returns the resulting review state and detail."""
         if action in ("merge", "push"):
             # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
-            await asyncio.to_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
-            diffs = await asyncio.to_thread(repo_diffs, ws, s["base_commit"] or None)
+            await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
+            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
             await self._secret_gate(sid, diffs, action)
         if action == "merge":
-            result = await asyncio.to_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
+            result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"])
             return ("merged" if result["merged"] else ""), result["message"]
         if action == "push":
             github = self._member_github_project(s, project)
             if github is not None:
                 return "pushed", await self._push_member_github(s, project, ws, github)
-            return "pushed", await asyncio.to_thread(projects.push, project, ws, s["branch"])
+            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"])
         if action == "discard":
-            await asyncio.to_thread(projects.discard, project, s["branch"])
+            await self._settled_thread(projects.discard, project, s["branch"])
             await self.runner.sandbox(s).remove()
             if not s["workspace_removed"]:
-                await asyncio.to_thread(self.maintenance.remove_workspace, sid)
+                await self._settled_thread(self.maintenance.remove_workspace, sid)
             return "discarded", "branch deleted and workspace removed"
         raise HarnessError(404, f"unknown review action {action!r}")
 
@@ -1822,9 +1858,9 @@ class Manager:
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        await asyncio.to_thread(projects.publish_local, project, ws, s["branch"])
+        await self._settled_thread(projects.publish_local, project, ws, s["branch"])
         try:
-            return await asyncio.to_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
+            return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
                                            storage.repos_dir(self.cfg, uid), s["branch"])
         except GitHubAuthError as e:
             raise projects.GitError(str(e), e.status) from None
@@ -1932,12 +1968,12 @@ class Manager:
             raise HarnessError(409, f"session is {s['status']}, nothing to cancel")
         if task is None:  # no live task (shouldn't happen); fix the record anyway
             await self.runner.aset_status(sid, "cancelled", stop_reason="cancelled")
-            await asyncio.to_thread(namespace_audit.record, self.db, s, context, "session.cancel")
+            await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
             return self.db.sessions.get_session(sid)
         self.runner.user_cancelled.add(sid)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await asyncio.to_thread(namespace_audit.record, self.db, s, context, "session.cancel")
+        await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
         return self.db.sessions.get_session(sid)
 
     # erasing App data (#330 decision 5)
@@ -1988,8 +2024,8 @@ class Manager:
             await sandbox.remove()
         await self._erase_cli_history(s)
         await self._erase_remote_app_branch(s)
-        await asyncio.to_thread(self._erase_files, s)
-        await asyncio.to_thread(self.db.sessions.delete_session, sid)
+        await self._settled_thread(self._erase_files, s)
+        await self._settled_thread(self.db.sessions.delete_session, sid)
         log.info("session erasure completed")
         return True
 
