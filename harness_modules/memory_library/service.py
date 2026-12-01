@@ -27,7 +27,7 @@ import re
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, harness_tool_names, run_cmd, truncate_middle,
+from harness.modules import (MemoryLibraryConfig, ToolError, harness_tool_names, run_cmd, split_file_lines, truncate_middle,
                              write_text_within)
 
 log = logging.getLogger("harness.memory_library")
@@ -284,7 +284,8 @@ class MemoryLibrary:
             raise ToolError(f"bad regular expression: {e}") from e
         hits = []
         for f in self.allowed_files():
-            for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+            for n, line in enumerate(split_file_lines(text), 1):
                 if rx.search(line):
                     hits.append(f"{self._rel(f)}:{n}: {line[:300]}")
                     if len(hits) >= 100:
@@ -293,7 +294,7 @@ class MemoryLibrary:
 
     def memory_read(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         f = self._resolve(path)
-        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = split_file_lines(f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n"))
         start = max(1, int(start_line))
         end = min(len(lines), int(end_line) if end_line else len(lines))
         out, size = [], 0

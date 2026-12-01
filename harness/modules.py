@@ -84,6 +84,7 @@ _PUBLIC = {
     'RemoteWorkspaceContract': ('harness.runner_contract', 'RemoteWorkspace'),
     "MemoryLibraryConfig": ("harness.config", "MemoryLibraryConfig"),
     "truncate_middle": ("harness.fileops", "truncate_middle"),
+    "split_file_lines": ("harness.fileops", "split_file_lines"),
     "write_text_within": ("harness.fileops", "write_text_within"),
     "HomelabConfig": ("harness.config", "HomelabConfig"),
     "app_allows": ("harness.settings", "app_allows"),

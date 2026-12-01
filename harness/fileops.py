@@ -59,6 +59,14 @@ def truncate_middle(text: str, limit: int) -> str:
     return f"{text[:half]}\n... [{len(text) - limit} characters truncated] ...\n{tail}"
 
 
+def split_file_lines(text: str) -> list[str]:
+    """Split text whose CRLFs are already normalized, without a phantom line after a final LF.
+
+    Bare CR and Unicode separators stay inside the line, matching grep/sed line numbers (#1105).
+    """
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def cap_command_output(text: str, limit: int = OUTPUT_CAP) -> str:
     """Hard capture ceiling so a runaway command cannot exhaust memory."""
     if len(text) <= limit:
@@ -607,13 +615,13 @@ class FileOps:
         return fd
 
     def read_checked(self, p: Path, shown: str, errors: str = "strict") -> str:
-        """UTF-8 text (universal newlines) of the resolved path `p`, read through a checked descriptor."""
+        """UTF-8 text (CRLF normalized, bare CR preserved), read through a checked descriptor."""
         fd = self._open_checked(p, shown)
         try:
             data = _read_all(fd)
         finally:
             os.close(fd)
-        return data.decode("utf-8", errors).replace("\r\n", "\n").replace("\r", "\n")
+        return data.decode("utf-8", errors).replace("\r\n", "\n")
 
     def write_replacing(self, p: Path, shown: str, data: bytes) -> None:
         """Replace the file at the resolved path `p` with `data`, creating its parent directories."""
@@ -645,7 +653,7 @@ class FileOps:
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None, max_lines=None) -> str:
         p = self.resolve(path)
-        lines = self.read_checked(p, path, errors="replace").splitlines()
+        lines = split_file_lines(self.read_checked(p, path, errors="replace"))
         start = max(1, start_line)
         if lines and start > len(lines):
             return f"start_line={start} is past the end of the file ({len(lines)} lines total)"
@@ -695,7 +703,7 @@ class FileOps:
                 text = self.read_checked(resolve_path(f) if f.is_symlink() else f, str(f))
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
-            for n, line in enumerate(text.splitlines(), 1):
+            for n, line in enumerate(split_file_lines(text), 1):
                 if not regex.search(line):
                     continue
                 if seen < skip:

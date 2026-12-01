@@ -41,6 +41,7 @@ def test_line_numbers_agree_with_newline_counting(numbered_file, sep, newline):
     (b"one\nlast", ["one", "last"]),
     (b"one\r\n\r\n", ["one", ""]),
     (b"one\r", ["one\r"]),
+    (b"one\r\r\nlast\r\r\n", ["one\r", "last\r"]),
 ])
 def test_empty_final_and_unterminated_lines(numbered_file, content, lines):
     target, path, read, search, marker = numbered_file
