@@ -382,11 +382,13 @@ def test_apply_is_decided_and_previewed_as_an_edit_of_each_file(tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["oserror", "other-exception"])
-def test_apply_rolls_back_earlier_files_and_raises_tool_error_when_a_write_fails(tmp_path, monkeypatch, failure):
-    (tmp_path / "a.py").write_text("X = 1\n", encoding="utf-8")
-    (tmp_path / "b.py").write_text("Y = 1\n", encoding="utf-8")
+@pytest.mark.parametrize("ending", [b"\n", b"\r\r\n"])
+def test_apply_rolls_back_earlier_files_and_raises_tool_error_when_a_write_fails(tmp_path, monkeypatch, failure, ending):
+    original_a, original_b = b"X = 1" + ending, b"Y = 1" + ending
+    (tmp_path / "a.py").write_bytes(original_a)
+    (tmp_path / "b.py").write_bytes(original_b)
     files = FileOps(tmp_path, 8000)
-    texts = {"a.py": "X = 1\n", "b.py": "Y = 1\n"}
+    texts = delegate_edit.read_inputs(files, ["a.py", "b.py"], 8000)
     edits = [{"path": "a.py", "old_text": "X = 1", "new_text": "X = 2"},
              {"path": "b.py", "old_text": "Y = 1", "new_text": "Y = 2"}]
     _, proposal = delegate_edit.new_proposal(texts, edits, "k", "s")
@@ -401,11 +403,12 @@ def test_apply_rolls_back_earlier_files_and_raises_tool_error_when_a_write_fails
     if failure == "oserror":
         monkeypatch.setattr(files, "write_replacing", flaky)
     else:   # a surrogate fails the write with something that is not an OSError
-        monkeypatch.setattr(delegate_edit, "apply_to_texts", lambda t, e: {"a.py": "X = 2\n", "b.py": "Y = \ud800"})
+        monkeypatch.setattr(delegate_edit, "apply_to_texts",
+                            lambda t, e, **kw: {"a.py": "X = 2\n", "b.py": "Y = \ud800"})
     with pytest.raises(ToolError, match="rolled back"):
         delegate_edit.apply(files, proposal)
-    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "X = 1\n"
-    assert (tmp_path / "b.py").read_text(encoding="utf-8") == "Y = 1\n"
+    assert (tmp_path / "a.py").read_bytes() == original_a
+    assert (tmp_path / "b.py").read_bytes() == original_b
 
 
 def test_surrogate_text_is_rejected_before_any_file_is_touched(tmp_path):

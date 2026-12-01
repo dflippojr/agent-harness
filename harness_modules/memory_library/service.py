@@ -21,14 +21,14 @@ changes to it like any other memory write; they apply from the next session.
 from __future__ import annotations
 
 import asyncio
-import difflib
 import logging
+import os
 import re
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, harness_tool_names, run_cmd, truncate_middle,
-                             write_text_within)
+from harness.modules import (MemoryLibraryConfig, ToolError, file_diff, harness_tool_names, replace_file_spans, run_cmd,
+                             split_file_lines, truncate_middle, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -100,7 +100,10 @@ def schemas(cfg: MemoryLibraryConfig) -> list[dict]:
 
 def sensitive_hits(diff: str) -> list[str]:
     """Kinds of sensitive detail that lines added by a unified diff seem to mention."""
-    added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    lines = split_file_lines(diff)
+    if len(lines) >= 2 and lines[0].startswith("--- ") and lines[1].startswith("+++ "):
+        lines = lines[2:]
+    added = "\n".join(line[1:] for line in lines if line.startswith("+"))
     return [kind for kind, pattern in SENSITIVE if re.search(pattern, added, re.IGNORECASE)]
 
 
@@ -266,7 +269,8 @@ class MemoryLibrary:
         for f in self.allowed_files():
             title = ""
             try:
-                for line in f.read_text(encoding="utf-8", errors="replace").splitlines()[:20]:
+                text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+                for line in split_file_lines(text)[:20]:
                     if line.startswith("#"):
                         title = line.lstrip("#").strip()
                         break
@@ -284,7 +288,8 @@ class MemoryLibrary:
             raise ToolError(f"bad regular expression: {e}") from e
         hits = []
         for f in self.allowed_files():
-            for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+            for n, line in enumerate(split_file_lines(text), 1):
                 if rx.search(line):
                     hits.append(f"{self._rel(f)}:{n}: {line[:300]}")
                     if len(hits) >= 100:
@@ -293,7 +298,7 @@ class MemoryLibrary:
 
     def memory_read(self, path: str, start_line: int = 1, end_line: int | None = None) -> str:
         f = self._resolve(path)
-        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = split_file_lines(f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n"))
         start = max(1, int(start_line))
         end = min(len(lines), int(end_line) if end_line else len(lines))
         out, size = [], 0
@@ -315,25 +320,36 @@ class MemoryLibrary:
         """(file, relative path, old text, new text) for a write, or ToolError."""
         f = self._resolve(args.get("path", ""), must_exist=(name == "memory_edit"))
         rel = self._rel(f)
-        old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        data = f.read_bytes() if f.is_file() else b""
+        try:
+            old = data.decode("utf-8", "strict" if name == "memory_edit" else "replace")
+        except UnicodeDecodeError:
+            raise ToolError(f"{rel} is not UTF-8 text; memory_edit cannot preserve its bytes") from None
+        matching = old.replace("\r\n", "\n")
         if name == "memory_edit":
             old_text = args.get("old_text", "")
             if not old_text:
                 raise ToolError("old_text is empty")
-            count = old.count(old_text)
+            count = matching.count(old_text)
             if count != 1:
                 raise ToolError(f"old_text appears {count} times in {rel}; it must appear exactly once "
                                 "(read the file and include more surrounding text)")
-            new = old.replace(old_text, args.get("new_text", ""))
+            start = matching.index(old_text)
+            new = replace_file_spans(old, [(start, start + len(old_text), args.get("new_text", ""))])
         else:
             if f.suffix.lower() not in TEXT_SUFFIXES:
                 raise ToolError(f"only {', '.join(sorted(TEXT_SUFFIXES))} files can be written")
-            new = args.get("content", "")
-        if new == old:
+            content = args.get("content", "")
+            # Plan the existing platform translation here so preview and write-back see identical bytes.
+            new = content.replace("\n", os.linesep)
+        new_view = new.replace("\r\n", "\n")
+        if new_view == matching:
             raise ToolError("the change makes no difference to the file")
         limit = self.cfg.profile_max_chars if rel == self.profile_rel else MAX_FILE_CHARS
-        if len(new) > limit:
-            raise ToolError(f"{rel} would be {len(new)} characters; the limit is {limit}" +
+        # Every memory write retains raw bytes for write-back and measures the resulting read view.
+        size = len(new_view)
+        if size > limit:
+            raise ToolError(f"{rel} would be {size} characters; the limit is {limit}" +
                             (" (the profile must stay short: move detail into a category file)"
                              if rel == self.profile_rel else ""))
         if not args.get("summary", "").strip():
@@ -342,7 +358,8 @@ class MemoryLibrary:
 
     @staticmethod
     def _diff(rel: str, old: str, new: str) -> str:
-        diff = difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{rel}", f"b/{rel}", lineterm="")
+        # Proposal strings retain raw newline bytes. Normalize each once at the presentation boundary.
+        diff = file_diff(old.replace("\r\n", "\n"), new.replace("\r\n", "\n"), f"a/{rel}", f"b/{rel}")
         return "\n".join(diff)
 
     async def preview(self, name: str, args: dict) -> tuple[str, str]:
@@ -374,7 +391,7 @@ class MemoryLibrary:
             if truncate_middle(diff, 12000) != approved_diff:
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
-            write_text_within(self.root, f, new)
+            write_text_within(self.root, f, new, preserve_newlines=True)
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
             for step in (("add", "--", rel), ("commit", "-q", "-m", message)):
@@ -432,7 +449,7 @@ class MemoryLibrary:
         f = self.profile_file()
         if f is None or not f.is_file():
             return ""
-        text = f.read_text(encoding="utf-8", errors="replace").strip()
+        text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n").strip()
         if len(text) > self.cfg.profile_max_chars:
             text = text[: self.cfg.profile_max_chars] + "\n[... profile cut at its size limit]"
         return text
@@ -445,7 +462,7 @@ class MemoryLibrary:
         async with self._lock:
             await self._sync_for_write()
             f, rel, _, new = self._proposal("memory_write", args)
-            write_text_within(self.root, f, new)
+            write_text_within(self.root, f, new, preserve_newlines=True)
             message = f"{' '.join(summary.split())[:150]}\n\nSaved from Stables Settings."
             for step in (("add", "--", rel), ("commit", "-q", "-m", message)):
                 code, out, err = await self._git(*step)
