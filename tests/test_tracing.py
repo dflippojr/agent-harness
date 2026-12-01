@@ -547,3 +547,49 @@ def test_ops_observability_files_are_valid_and_documented():
         assert span in docs
     for key in telemetry.ALLOWED_ATTRIBUTES:
         assert key in docs
+
+
+def _fork_traces(tmp_path, *, off_before_fork: bool = False):
+    """Run a traced parent, fork it at turn 1 and run the fork. Returns the parent's and the fork's run traces, the
+    fork's `created_at` and the finished spans (#1107)."""
+    async def body():
+        script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="one\n")]),
+                         Completion(content="ok"), Completion(content="forked")])
+        m, exporter = _traced_manager(make_cfg(tmp_path), script)
+        await m.start(maintenance=False)
+        try:
+            parent = await wait_status(m, m.create("go")["id"], "done")
+            await asyncio.gather(*m.tasks.values())
+            if off_before_fork:
+                telemetry.configure(None)
+            fork = await m.fork(parent["id"], 1, "next")
+            fork = await wait_status(m, fork["id"], "done")
+            await asyncio.gather(*m.tasks.values())
+            parent = m.db.sessions.get_session(parent["id"])
+            return (parent["run"].get("trace"), fork["run"].get("trace"), fork["created_at"],
+                    exporter.get_finished_spans())
+        finally:
+            await m.stop()
+    return asyncio.run(body())
+
+
+def test_fork_gets_its_own_trace(tmp_path):
+    ptrace, ftrace, fcreated, spans = _fork_traces(tmp_path)
+    assert ftrace["trace_id"] != ptrace["trace_id"], f"fork shares trace {ptrace['trace_id']} with its parent"
+    assert ftrace["span_id"] != ptrace["span_id"]
+    assert ftrace["started_at"] == fcreated
+    assert "last_stop" not in ftrace or ftrace["last_stop"] > fcreated  # none carried from the parent's run
+    by_trace = {}
+    for sp in spans:
+        by_trace.setdefault(format(sp.context.trace_id, "032x"), []).append(sp)
+    assert set(by_trace) == {ptrace["trace_id"], ftrace["trace_id"]}
+    fork_roots = [sp for sp in by_trace[ftrace["trace_id"]] if sp.name == "session"]
+    assert len(fork_roots) == 1
+    assert fork_roots[0].start_time == int(fcreated * 1e9)
+    assert not [sp for sp in by_trace[ftrace["trace_id"]] if sp.name == "idle"]  # no idle span from the parent's stop
+
+
+def test_fork_without_tracing_has_no_trace(tmp_path):
+    ptrace, ftrace, _, _ = _fork_traces(tmp_path, off_before_fork=True)
+    assert ptrace and ptrace["trace_id"]
+    assert ftrace is None
