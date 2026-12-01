@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -31,24 +33,41 @@ BACKUP_MARKER = ".harness-backup"
 _BACKUP_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(\.partial)?", re.ASCII)
 
 
+def _entry_kind(path: Path) -> str:
+    """``absent``, ``dir``, ``file``, ``link`` or ``other`` for ``path`` itself, from one ``os.lstat`` (#1103).
+
+    The only way this module decides what a backup path is: nothing here follows a link. A symlink, or on Windows any
+    reparse point (a junction, a mount point), is ``link``; a path that does not exist, or whose parent does not, is
+    ``absent``.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "link"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    return "file" if stat.S_ISREG(st.st_mode) else "other"
+
+
 def _is_own_backup(path: Path) -> bool:
-    """A real folder (never a link or junction) holding the database copy or the marker: one this backup wrote."""
-    return (not storage.is_reparse_point(path) and path.is_dir()
-            and ((path / "harness.sqlite3").is_file() or (path / BACKUP_MARKER).is_file()))
+    """A real folder holding the database copy or the marker as a real file: one this backup wrote. A link or
+    junction at any of those names is no evidence."""
+    return _entry_kind(path) == "dir" and "file" in (_entry_kind(path / "harness.sqlite3"),
+                                                     _entry_kind(path / BACKUP_MARKER))
 
 
 def _check_own_folder(path: Path) -> bool:
     """Whether today's folder ``path`` exists and may be replaced: absent is fine, as is one the backup made or an
     empty real folder. Anything else with that exact name (a user's folder, a link) fails the backup (#1103)."""
-    linked = storage.is_reparse_point(path)
-    if not (linked or path.exists()):
+    kind = _entry_kind(path)
+    if kind == "absent":
         return False
-    if not linked and path.is_dir() and not any(path.iterdir()):
+    if kind == "dir" and (_is_own_backup(path) or not any(path.iterdir())):
         return True
-    if not _is_own_backup(path):
-        raise RuntimeError(f"{path} is in the way and is not a backup this daemon made; move or rename it "
-                           f"(a backup folder holds harness.sqlite3 or {BACKUP_MARKER})")
-    return True
+    raise RuntimeError(f"{path} is in the way and is not a backup this daemon made; move or rename it "
+                       f"(a backup folder holds harness.sqlite3 or {BACKUP_MARKER})")
 
 
 def _clear_own_folder(path: Path) -> None:
@@ -303,7 +322,7 @@ class BackupService:
         removed = []
         for old in sorted(root.iterdir()):
             match = _BACKUP_NAME.fullmatch(old.name)
-            if match is None or old == dest or storage.is_reparse_point(old) or not old.is_dir():
+            if match is None or old == dest or _entry_kind(old) != "dir":
                 continue
             try:
                 stamp = time.mktime(time.strptime(match.group(1), "%Y-%m-%d"))

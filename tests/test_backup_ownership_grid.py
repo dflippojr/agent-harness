@@ -170,9 +170,9 @@ def test_ownership_never_follows_a_link(service, tmp_path, monkeypatch):
     """Ownership and pruning decide by lstat alone: no call that follows a link (is_dir, is_file, exists, stat)."""
     root = Path(service.cfg.backup.dir)
     outside = _outside(tmp_path)
+    asyncio.run(service.backup())       # today's folder exists from here on
     _build(root / "2020-01-01", ("real", "real", "absent"), outside)
     _build(root / "2020-01-02", ("link", "-", "-"), outside)
-    asyncio.run(service.backup())       # today's folder exists from here on
     following, removed = [], []
     monkeypatch.setattr(backup_service, "remove_tree", removed.append)   # the decision, not the removal
     for name in ("is_dir", "is_file", "exists", "stat"):
