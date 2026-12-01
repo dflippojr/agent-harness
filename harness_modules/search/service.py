@@ -72,6 +72,11 @@ def schemas() -> list[dict]:
 def fts_query(query: str, any_term: bool = False) -> str:
     """User or model text -> a safe FTS5 query: "quoted phrases" stay phrases, words become quoted terms (a trailing
     * keeps prefix matching). All terms must match unless any_term, which also drops stopwords."""
+    return (" OR " if any_term else " ").join(_fts_terms(query, any_term))
+
+
+def _fts_terms(query: str, any_term: bool = False) -> list[str]:
+    """Keep term boundaries for coverage: an FTS operator can also be literal text inside a phrase."""
     phrases = re.findall(r'"([^"]+)"', query)
     rest = re.sub(r'"[^"]*"', " ", query).replace('"', " ")
     words = re.findall(r"[\w][\w'.:/-]*\*?", rest, re.UNICODE)
@@ -86,14 +91,14 @@ def fts_query(query: str, any_term: bool = False) -> str:
         if not w or (any_term and w.lower() in STOPWORDS):
             continue
         terms.append(f'"{w}"' + ("*" if prefix else ""))
-    return (" OR " if any_term else " ").join(terms)
+    return terms
 
 
 # ---------- search ----------
-def _term_coverage(db, query: str, exclude: str, user_id: str | None, app_id: str | None,
+def _term_coverage(db, terms: list[str], exclude: str, user_id: str | None, app_id: str | None,
                    session_kind: str | None = "agent") -> dict[str, int]:
     coverage: dict[str, int] = {}
-    for term in query.split(" OR "):
+    for term in terms:
         for sid in {r["session_id"] for r in db.sessions.search_events(term, exclude=exclude, max_rows=2000,
                                                              user_id=user_id, app_id=app_id,
                                                              session_kind=session_kind)}:
@@ -117,15 +122,16 @@ def search(db, query: str, project: str = "", limit: int = 20, exclude: str = ""
         return {"query": query, "mode": "all", "results": []}
     results, mode = [], "all"
     for any_term in (False, True):
-        q = fts_query(query, any_term)
-        if not q:
+        terms = _fts_terms(query, any_term)
+        if not terms:
             continue
+        q = (" OR " if any_term else " ").join(terms)
         rows = db.sessions.search_events(q, exclude=exclude, max_rows=600, user_id=user_id, app_id=app_id,
                                 session_kind=session_kind)
         if not rows:
             continue
         mode = "any" if any_term else "all"
-        coverage = _term_coverage(db, q, exclude, user_id, app_id, session_kind) if any_term else None
+        coverage = _term_coverage(db, terms, exclude, user_id, app_id, session_kind) if any_term else None
         results = _group(db, rows, project, limit, coverage, user_id=user_id, session_kind=session_kind,
                          with_taint=with_taint)
         if results:
