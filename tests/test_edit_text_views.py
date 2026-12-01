@@ -91,13 +91,18 @@ def test_memory_warning_does_not_confuse_added_content_with_a_diff_header():
 
 
 @pytest.mark.parametrize("kind", ["direct", "delegated", "memory"])
-def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind):
+@pytest.mark.parametrize("original, snippet", [
+    (b"one\r\ntwo\r\n", "one\ntwo"),
+    (b"one\r\r\ntwo\r\r\n", "one\r\ntwo"),
+    (b"one\rtwo\r\nthree\r", "one\rtwo"),
+    (b"one\rtwo\r", "one\rtwo"),
+])
+def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind, original, snippet):
     path = "categories/work/a.txt"
     target = tmp_path / path
     target.parent.mkdir(parents=True)
-    original = b"one\r\ntwo\r\n"
     target.write_bytes(original)
-    args = {"path": path, "old_text": "one\ntwo", "new_text": "one\ntwo", "summary": "no change"}
+    args = {"path": path, "old_text": snippet, "new_text": snippet, "summary": "no change"}
     files = FileOps(tmp_path, 8000)
     if kind == "direct":
         files.edit_file(path, args["old_text"], args["new_text"])
@@ -165,10 +170,27 @@ def test_delegate_input_limits_and_errors_count_the_read_view(tmp_path):
         delegate_edit.read_inputs(files, ["a.txt"], 5)
 
 
-def test_profile_display_preserves_internal_cr_and_uses_normalized_size(tmp_path):
-    cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), profile_path="profile.md", profile_max_chars=7)
-    (tmp_path / "profile.md").write_bytes(b"one\rtwo")
-    assert MemoryLibrary(cfg).profile_text() == "one\rtwo"
+@pytest.mark.parametrize("raw, view", [(b"one\rtwo", "one\rtwo"),
+                                      (b"one\r\r\ntwo", "one\r\ntwo"),
+                                      (b"one\r\ntwo", "one\ntwo")])
+def test_profile_display_preserves_internal_cr_and_uses_normalized_size(tmp_path, raw, view):
+    cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), profile_path="profile.md", profile_max_chars=len(view))
+    (tmp_path / "profile.md").write_bytes(raw)
+    assert MemoryLibrary(cfg).profile_text() == view
+
+
+def test_delegated_staleness_accepts_equivalent_raw_crlf_changes(tmp_path):
+    target = tmp_path / "a.txt"
+    original = b"one\rpart\r\ntwo\r\n"
+    target.write_bytes(original)
+    files = FileOps(tmp_path, 8000)
+    texts = delegate_edit.read_inputs(files, ["a.txt"], 8000)
+    _, proposal = delegate_edit.new_proposal(texts, [{"path": "a.txt", "old_text": "two", "new_text": "TWO"}],
+                                             "key", "edit")
+    changed = original.replace(b"\r\n", b"\n")
+    target.write_bytes(changed)
+    delegate_edit.apply(files, proposal)
+    assert target.read_bytes() == changed.replace(b"two", b"TWO")
 
 
 def test_memory_index_title_scan_counts_lf_lines_only(tmp_path):
@@ -196,3 +218,59 @@ def test_write_file_preview_uses_the_written_normalized_view(tmp_path):
     (tmp_path / "a.txt").write_bytes(b"old\r\n")
     diff = files.preview_diff("write_file", {"path": "a.txt", "content": "new\r\n"})
     assert diff == "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("owner", [False, True])
+def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline, owner):
+    monkeypatch.setattr("harness.fileops.os.linesep", newline)
+    target = tmp_path / "categories/work/a.txt"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old\n")
+    approval = {}
+    db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
+    library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], writes=True), db)
+
+    async def no_sync(*a):
+        pass
+
+    async def git(*a):
+        return 0, "head", ""
+
+    async def pushed():
+        return True, ""
+
+    for name in ("_refresh", "_sync_for_write"):
+        monkeypatch.setattr(library, name, no_sync)
+    monkeypatch.setattr(library, "_git", git)
+    monkeypatch.setattr(library, "_push", pushed)
+    content = "one\r\ntwo\n"
+    args = {"path": "categories/work/a.txt", "content": content, "summary": "replace"}
+    expected_raw = content.replace("\n", newline).encode()
+    _, _, _, planned_raw = library._proposal("memory_write", args)
+    assert planned_raw.encode() == expected_raw
+
+    async def check():
+        detail, _ = await library.preview("memory_write", args)
+        expected_line = "+one\r\n" if newline == "\r\n" else "+one\n"
+        assert expected_line in detail
+        if owner:
+            await library.owner_write(args["path"], content, args["summary"])
+        else:
+            approval.update(status="approved", detail=detail)
+            await library.apply("memory_write", args, "session", "call")
+        assert target.read_bytes() == expected_raw
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_memory_write_no_change_is_a_normalized_view_decision(tmp_path, monkeypatch, newline):
+    monkeypatch.setattr("harness.fileops.os.linesep", newline)
+    target = tmp_path / "categories/work/a.txt"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"one\r\ntwo\r\n")
+    library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]))
+    with pytest.raises(ToolError, match="makes no difference"):
+        library._proposal("memory_write", {"path": "categories/work/a.txt", "content": "one\ntwo\n",
+                                          "summary": "no change"})
