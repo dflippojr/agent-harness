@@ -663,14 +663,16 @@ def test_an_unrelated_not_found_from_a_container_inspect_is_an_error(docker):
 
 @pytest.mark.parametrize("stays", [False, True])
 def test_cleanup_removes_a_left_over_container_and_proxy_network_by_id(monkeypatch, caplog, stays):
-    """The sweep removes a dead session's container by its full ID and the proxy network a crashed command left, by
+    """The sweep removes a dead session's container (labelled as this install's) by its full ID and the proxy network a crashed command left, by
     the network's ID with its members taken off first, checked by inspecting it afterwards; one that stays is logged
     for the next sweep. A container labelled as another install's is left alone."""
     docker = install(monkeypatch)
-    gone = existing(docker, "exited", session="gone1")
+    ours = {"agent-harness.session": "gone1", "agent-harness.sandbox": "gone1",
+            "agent-harness.install": sandbox.install_identity(Path("."))}
+    gone = existing(docker, "exited", session="gone1", labels=ours)
     theirs = existing(docker, "exited", session="gone1", labels={"agent-harness.session": "gone1",
                                                                  "agent-harness.install": "another-install"})
-    net = leave_attached(docker, existing(docker, "running", session="gone1"), session="gone1")
+    net = leave_attached(docker, existing(docker, "running", session="gone1", labels=ours), session="gone1")
     member = next(iter(docker.members(net) - {docker.ctr(PROXY)}))
     if stays:
         fail(docker, lambda a: a[1:3] == ["network", "rm"])
@@ -688,6 +690,43 @@ def test_cleanup_removes_a_left_over_container_and_proxy_network_by_id(monkeypat
     assert (net in docker.networks) is stays
     assert ("could not remove the proxy network of harness-gone1" in caplog.text) is stays
     assert docker.by_name == []
+
+
+def sweep(monkeypatch, docker: FakeEngine, sessions: dict) -> dict:
+    """Run the maintenance container pass against `docker`, with `sessions` ({id: session row}) as this install's
+    database."""
+    monkeypatch.setattr(maintenance, "run_cmd", docker)
+    service = SimpleNamespace(
+        cfg=SimpleNamespace(fake_model=None, cleanup=SimpleNamespace(container_idle_hours=24), sandbox=SandboxConfig(),
+                            data_dir=Path(".")),
+        db=SimpleNamespace(sessions=SimpleNamespace(get_session=sessions.get)), runner=SimpleNamespace(_sandboxes={}))
+    report = {"containers_removed": []}
+    asyncio.run(maintenance.Maintenance._containers(service, time.time(), report))
+    return report
+
+
+def test_the_sweep_leaves_an_unlabelled_container_of_an_unknown_session_alone(monkeypatch, caplog):
+    """A container without the install label whose session this install does not know may belong to another install
+    on the same engine (one whose containers carry no install label), so the sweep leaves it running and logs it."""
+    docker = install(monkeypatch)
+    theirs = docker.add_container("harness-elsewhere-0123456789ab", "harness-sandbox",
+                                  labels={"agent-harness.session": "elsewhere", "agent-harness.sandbox": "elsewhere"})
+    caplog.set_level("INFO", logger="harness.maintenance")
+    report = sweep(monkeypatch, docker, {})
+    assert theirs in docker.containers and docker.containers[theirs]["state"] == "running"
+    assert not [c for c in docker.calls if c[1] == "rm"] and report["containers_removed"] == []
+    assert "harness-elsewhere-0123456789ab" in caplog.text
+
+
+def test_the_sweep_still_removes_an_unlabelled_idle_container_of_a_known_session(monkeypatch):
+    """A container from before the install label, of a session this install knows that has been idle past the limit,
+    is still removed by its full ID."""
+    docker = install(monkeypatch)
+    old = docker.add_container("harness-old1-0123456789ab", "harness-sandbox", state="exited",
+                               labels={"agent-harness.session": "old1", "agent-harness.sandbox": "old1"})
+    report = sweep(monkeypatch, docker, {"old1": {"status": "done", "updated_at": time.time() - 48 * 3600}})
+    assert ["docker", "rm", "-f", old] in docker.calls and old not in docker.containers
+    assert report["containers_removed"] == ["harness-old1-0123456789ab"]
 
 
 # One admission check before anything starts or runs in a session container, and every call after a container's

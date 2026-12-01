@@ -610,7 +610,9 @@ settled before anything else: the container made under that attempt's name is re
 `docker create` client has not ended, no new container is made. Only this install's containers are ever removed:
 each carries the label `agent-harness.install` with an identity taken from the data directory, and one made before
 containers carried it counts as this install's only if it mounts the session's workspace. Another install on the
-same engine keeps its containers even when its session IDs are the same. Every detach and
+same engine keeps its containers even when its session IDs are the same.
+The maintenance sweep follows the same rule: it removes a container labelled as this install's, or an
+unlabelled one only when its session is this install's, and leaves every other container alone. Every detach and
 proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
 limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
 the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the

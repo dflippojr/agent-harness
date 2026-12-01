@@ -190,6 +190,12 @@ class Maintenance:
             if labels.get(INSTALL_LABEL, install) != install:   # another install's, on the same engine
                 continue
             s = self.db.sessions.get_session(sid) if sid else None
+            if INSTALL_LABEL not in labels and s is None:
+                # No install label and a session this install does not know: it may be another install's (one that
+                # does not label its containers), so it is left alone.
+                log.info("container sweep: %s has no install label and its session is not this install's, so it was "
+                         "left alone", item.get("Names"))
+                continue
             if item.get("State") == "running" and s is not None:
                 continue
             if s is not None and (s["status"] in ACTIVE or now - s["updated_at"] < idle):
@@ -396,11 +402,13 @@ class Maintenance:
         uid, gid = ids
         sb = self.cfg.sandbox
         # A timeout kills only the docker CLI, and the container would chown on. So it has a name of its own to remove
-        # it by afterwards, the limits of a sandbox, and, should that removal fail too, a session label that names no
-        # session, which the next sweep's container pass (_containers) removes as an orphan.
+        # it by afterwards, the limits of a sandbox, and, should that removal fail too, this install's label and a
+        # session label that names no session, which the next sweep's container pass (_containers) removes as an
+        # orphan.
         name = f"harness-handback-{uuid.uuid4().hex}"
         args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
-                "--label", f"agent-harness.session={name}", "--network", "none",
+                "--label", f"agent-harness.session={name}", "--label", f"{INSTALL_LABEL}={install_identity(self.cfg.data_dir)}",
+                "--network", "none",
                 "--memory", str(sb.memory), "--cpus", str(sb.cpus), "--pids-limit", str(sb.pids),
                 "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
         try:

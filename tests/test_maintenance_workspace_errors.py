@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from harness import maintenance as maintenance_mod
+from harness.sandbox import install_identity
 from harness import storage
 from harness.llm import Completion
 from harness.manager import Manager
@@ -226,7 +227,7 @@ def test_a_foreign_owned_workspace_is_handed_back_then_removed(tmp_path, monkeyp
         sb = m.cfg.sandbox
         assert docker_.calls == [
             f"run --rm --name {name} --label agent-harness.handback=1 --label agent-harness.session={name} "
-            f"--network none --memory {sb.memory} "
+            f"--label agent-harness.install={install_identity(m.cfg.data_dir)} --network none --memory {sb.memory} "
             f"--cpus {sb.cpus} --pids-limit {sb.pids} --mount type=bind,source={ws.resolve()},target=/w {sb.image} "
             f"chown -R {uid}:{gid} /w",
             f"rm -f {name}"]                              # a no-op once --rm removed it; bounded either way
@@ -373,8 +374,8 @@ def test_a_timed_out_hand_back_removes_its_helper_before_keeping_the_workspace(t
 
 
 def test_the_container_sweep_reclaims_a_helper_left_running(tmp_path, monkeypatch):
-    """The backstop when `docker rm -f` fails as well: the helper's session label names no session, so the next
-    sweep's container pass removes it even while it still runs."""
+    """The backstop when `docker rm -f` fails as well: the helper carries this install's label and a session label
+    that names no session, so the next sweep's container pass removes it even while it still runs."""
     m = _manager(tmp_path, monkeypatch)
     try:
         _foreign(monkeypatch)
@@ -387,6 +388,7 @@ def test_the_container_sweep_reclaims_a_helper_left_running(tmp_path, monkeypatc
         run = next(c for c in docker_.calls if c.startswith("run "))
         labels = ",".join(re.findall(r"--label (\S+)", run))
         assert f"agent-harness.session={name}" in labels.split(",")
+        assert f"agent-harness.install={install_identity(m.cfg.data_dir)}" in labels.split(",")
 
         removed: list[list[str]] = []
         helper_id = "f" * 64
