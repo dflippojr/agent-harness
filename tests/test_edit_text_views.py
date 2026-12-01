@@ -8,7 +8,7 @@ import pytest
 from harness import delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
-from harness_modules.memory_library.service import MemoryLibrary, sensitive_hits
+from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary, sensitive_hits
 
 
 SEPARATORS = ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
@@ -274,3 +274,22 @@ def test_memory_write_no_change_is_a_normalized_view_decision(tmp_path, monkeypa
     with pytest.raises(ToolError, match="makes no difference"):
         library._proposal("memory_write", {"path": "categories/work/a.txt", "content": "one\ntwo\n",
                                           "summary": "no change"})
+
+
+@pytest.mark.parametrize("kind", ["profile", "category"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_memory_write_size_and_error_measure_the_resulting_read_view(tmp_path, monkeypatch, kind, newline):
+    monkeypatch.setattr("harness.fileops.os.linesep", newline)
+    cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], profile_path="profile.md")
+    library = MemoryLibrary(cfg)
+    path = "profile.md" if kind == "profile" else "categories/work/a.txt"
+    limit = cfg.profile_max_chars if kind == "profile" else MAX_FILE_CHARS
+    content = "A\r\n" + "x" * (limit - 2)
+    args = {"path": path, "content": content, "summary": "replace"}
+    if newline == "\n":
+        _, _, _, raw = library._proposal("memory_write", args)
+        assert raw == content
+        assert len(raw.replace("\r\n", "\n")) == limit
+        args["content"] += "x"
+    with pytest.raises(ToolError, match=f"would be {limit + 1} characters; the limit is {limit}"):
+        library._proposal("memory_write", args)
