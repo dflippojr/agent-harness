@@ -60,7 +60,7 @@ def test_ordinary_files_read_write_edit_and_search_as_before(tmp_path):
     assert files.read_file("empty.txt", start_line=5) == "(empty file)"
     assert files.search("tw") == "deep/new/a.txt:2: two"
     assert files.edit_file("deep/new/a.txt", "two", "three") == "edited deep/new/a.txt"
-    assert (tmp_path / "deep" / "new" / "a.txt").read_bytes() == b"one\nthree\n"
+    assert (tmp_path / "deep" / "new" / "a.txt").read_bytes() == b"one\r\nthree\n"
     assert files.write_bytes("deep/new/b.bin", b"\x00\xff") == "wrote 2 bytes to deep/new/b.bin"
     assert (tmp_path / "deep" / "new" / "b.bin").read_bytes() == b"\x00\xff"
     assert _names(tmp_path / "deep" / "new") == ["a.txt", "b.bin"]  # no temp file left behind

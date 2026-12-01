@@ -6,6 +6,7 @@ Stdlib only and Python 3.9 compatible: the runner copies this file to the Mac, w
 from __future__ import annotations
 
 import contextlib
+from bisect import bisect_left
 import difflib
 import errno
 import functools
@@ -65,6 +66,32 @@ def split_file_lines(text: str) -> list[str]:
     Bare CR and Unicode separators stay inside the line, matching grep/sed line numbers (#1105).
     """
     return text.removesuffix("\n").split("\n") if text else []
+
+
+def replace_file_spans(original: str, spans: list[tuple[int, int, str]]) -> str:
+    """Apply sorted, disjoint spans indexed in the CRLF-normalized read view to original text.
+
+    Untouched slices retain their original newline bytes. Replacement text uses the read convention: LF is a
+    delimiter and CR is literal content. Escape any new CR/LF adjacency so a later read cannot consume that CR.
+    Callers validate bounds, uniqueness and overlap before passing spans here.
+    """
+    crlfs = [match.start() - n for n, match in enumerate(re.finditer("\r\n", original))]
+    parts, pos = [], 0
+    for start, end, new in spans:
+        raw_start = start + bisect_left(crlfs, start)
+        raw_end = end + bisect_left(crlfs, end)
+        parts.extend((original[pos:raw_start], new.replace("\r\n", "\r\r\n")))
+        pos = raw_end
+    parts.append(original[pos:])
+    out, last = [], ""
+    for part in parts:
+        if not part:
+            continue
+        if last == "\r" and part.startswith("\n"):
+            out.append("\r")
+        out.append(part)
+        last = part[-1]
+    return "".join(out)
 
 
 def cap_command_output(text: str, limit: int = OUTPUT_CAP) -> str:
@@ -286,9 +313,9 @@ def _replace_within(root: Path, dest: Path, data: bytes, refusal: str) -> None:
             os.close(dfd)
 
 
-def write_text_within(root: Path, target: Path, text: str) -> Path:
+def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines: bool = False) -> Path:
     """Replace the file `target` inside `root` with `text` (UTF-8, platform line endings) and return the resolved
-    path written.
+    path written. Set preserve_newlines for an edit already mapped onto the file's original text.
 
     `target` is resolved first and must land inside the resolved `root`, so neither `..` nor a symlink can move
     the write elsewhere. The text goes to a new file beside the target that then replaces it, so a hard link at
@@ -299,7 +326,7 @@ def write_text_within(root: Path, target: Path, text: str) -> Path:
     refusal = f"{target} is outside {root}"
     if dest == root_r or not dest.is_relative_to(root_r):
         raise ToolError(refusal)
-    data = text.replace("\n", os.linesep).encode("utf-8")
+    data = (text if preserve_newlines else text.replace("\n", os.linesep)).encode("utf-8")
     dest.parent.mkdir(parents=True, exist_ok=True)
     _replace_within(root_r, dest, data, refusal)
     return dest
@@ -614,14 +641,15 @@ class FileOps:
             raise
         return fd
 
-    def read_checked(self, p: Path, shown: str, errors: str = "strict") -> str:
-        """UTF-8 text (CRLF normalized, bare CR preserved), read through a checked descriptor."""
+    def read_checked(self, p: Path, shown: str, errors: str = "strict", *, normalize_newlines: bool = True) -> str:
+        """Checked UTF-8 text: CRLF normalized and bare CR preserved, or original text for edit write-back."""
         fd = self._open_checked(p, shown)
         try:
             data = _read_all(fd)
         finally:
             os.close(fd)
-        return data.decode("utf-8", errors).replace("\r\n", "\n")
+        text = data.decode("utf-8", errors)
+        return text.replace("\r\n", "\n") if normalize_newlines else text
 
     def write_replacing(self, p: Path, shown: str, data: bytes) -> None:
         """Replace the file at the resolved path `p` with `data`, creating its parent directories."""
@@ -738,16 +766,20 @@ class FileOps:
         return f"wrote {len(data)} bytes to {self.rel(p)}"
 
     def edit_file(self, path: str, old_text: str, new_text: str) -> str:
+        """Match the CRLF-normalized read view; retain original text outside the replacement span."""
         p = self.resolve(path)
-        text = self.read_checked(p, path)
+        original = self.read_checked(p, path, normalize_newlines=False)
+        text = original.replace("\r\n", "\n")
         count = text.count(old_text)
         if count != 1:
             raise ToolError(f"old_text must appear exactly once, found {count} occurrences")
-        self.write_replacing(p, path, text.replace(old_text, new_text).encode("utf-8"))
+        start = text.index(old_text)
+        new = replace_file_spans(original, [(start, start + len(old_text), new_text)])
+        self.write_replacing(p, path, new.encode("utf-8"))
         return f"edited {self.rel(p)}"
 
     def preview_diff(self, name: str, args: dict) -> str:
-        """Unified diff of what a write/edit would change, for approval requests."""
+        """Approval diff: match the read view; retain the existing splitlines-based diff layout."""
         try:
             p = self.resolve(args.get("path"))
             old = self.read_checked(p, str(args.get("path")), errors="replace") if p.is_file() else ""

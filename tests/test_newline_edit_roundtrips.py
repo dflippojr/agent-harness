@@ -74,8 +74,11 @@ def editor(tmp_path, request, monkeypatch):
     b"one\rtwo\rthree\r",
     b"one\r\r\ntwo\r\r\n",
     b"one\rtwo\r\nthree\rfour\nlast\r",
+    b"one\r\ntwo\r\n",
 ])
-def test_two_edits_preserve_untouched_bytes_and_numbered_reads(editor, content):
+@pytest.mark.parametrize("platform_newline", ["\n", "\r\n"])
+def test_two_edits_preserve_untouched_bytes_and_numbered_reads(editor, content, monkeypatch, platform_newline):
+    monkeypatch.setattr("harness.fileops.os.linesep", platform_newline)
     target, read, _, edit, _ = editor
     target.write_bytes(content)
     original_read = read()
@@ -100,6 +103,7 @@ def test_copied_snippets_match_and_lf_cannot_replace_a_bare_cr(editor, content, 
         edit(snippet.replace("\r", "\n"), snippet.upper())
     assert target.read_bytes() == content
     edit(snippet, snippet.upper())
+    assert target.read_bytes() == content.replace(b"one", b"ONE").replace(b"two", b"TWO")
     assert read() == before.replace("one", "ONE").replace("two", "TWO")
 
 
@@ -136,3 +140,61 @@ def test_memory_write_back_avoids_platform_newline_translation(tmp_path, monkeyp
     target = tmp_path / "a.txt"
     fileops.write_text_within(tmp_path, target, "one\r\r\ntwo\n", preserve_newlines=True)
     assert target.read_bytes() == b"one\r\r\ntwo\n"
+
+
+def test_multiple_delegated_spans_preserve_unicode_and_mixed_endings(tmp_path):
+    target = tmp_path / "a.txt"
+    original = "α\r\r\none\r\nβ\rtwo\r\r\nlast\r".encode()
+    target.write_bytes(original)
+    files = FileOps(tmp_path, 8000)
+    texts = delegate_edit.read_inputs(files, ["a.txt"], 8000)
+    edits = [{"path": "a.txt", "old_text": old, "new_text": old.upper()} for old in ("two", "one")]
+    _, proposal = delegate_edit.new_proposal(texts, edits, "key", "summary")
+    delegate_edit.apply(files, proposal)
+    assert target.read_bytes() == original.replace(b"one", b"ONE").replace(b"two", b"TWO")
+
+
+def test_delegated_bare_cr_content_change_makes_proposal_stale(tmp_path):
+    target = tmp_path / "a.txt"
+    target.write_bytes(b"one\rtwo\r\n")
+    files = FileOps(tmp_path, 8000)
+    texts = delegate_edit.read_inputs(files, ["a.txt"], 8000)
+    _, proposal = delegate_edit.new_proposal(
+        texts, [{"path": "a.txt", "old_text": "two", "new_text": "TWO"}], "key", "summary")
+    target.write_bytes(b"one\ntwo\r\n")
+    assert delegate_edit.preview(files, proposal) == ""
+    with pytest.raises(ToolError, match="stale proposal"):
+        delegate_edit.apply(files, proposal)
+    assert target.read_bytes() == b"one\ntwo\r\n"
+
+
+def test_normalized_multiline_snippets_preserve_untouched_crlf(editor):
+    target, read, _, edit, _ = editor
+    target.write_bytes(b"prefix\r\none\r\ntwo\r\nsuffix\r\n")
+    before = read()
+    edit("one\ntwo", "ONE\nTWO")
+    assert target.read_bytes() == b"prefix\r\nONE\nTWO\r\nsuffix\r\n"
+    assert read() == before.replace("one", "ONE").replace("two", "TWO")
+
+
+@pytest.mark.parametrize("kind", ["direct", "delegated", "memory"])
+def test_approval_diffs_keep_the_existing_splitlines_layout(tmp_path, kind):
+    # Diff layout is intentionally unchanged; matching uses CRLF-normalized text with literal bare CR.
+    path = "categories/work/a.txt"
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"one\rtwo\r\nthree\r")
+    args = {"path": path, "old_text": "one\rtwo", "new_text": "ONE\rTWO", "summary": "edit"}
+    files = FileOps(tmp_path, 8000)
+    if kind == "direct":
+        diff = files.preview_diff("edit_file", args)
+    elif kind == "delegated":
+        texts = delegate_edit.read_inputs(files, [path], 8000)
+        _, proposal = delegate_edit.new_proposal(texts, [args], "key", "summary")
+        diff = delegate_edit.preview(files, proposal)
+    else:
+        library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]))
+        _, rel, old, new = library._proposal("memory_edit", args)
+        diff = library._diff(rel, old, new)
+    assert diff == (f"--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n"
+                    "-one\n-two\n+ONE\n+TWO\n three")

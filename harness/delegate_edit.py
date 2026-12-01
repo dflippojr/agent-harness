@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 from .digests import sha256_hex
-from .fileops import FileOps, ToolError, normalize_path, truncate_middle
+from .fileops import FileOps, ToolError, normalize_path, replace_file_spans, truncate_middle
 
 PROPOSE = "delegate_edit"
 APPLY = "apply_delegated_edit"
@@ -79,13 +79,13 @@ def edit_key(paths: list[str], task_id: str | None = None) -> str:
     return "paths:" + "\n".join(sorted(set(paths)))
 
 
-def _read_strict(files: FileOps, path: str) -> tuple[str, Path, str]:
+def _read_strict(files: FileOps, path: str, *, normalize_newlines: bool = True) -> tuple[str, Path, str]:
     """(workspace-relative path, resolved path, text) of an existing UTF-8 text file in the workspace."""
     p = files.resolve(path)  # follows symlinks, then refuses anything outside the workspace
     if not p.is_file():
         raise ToolError(f"no such file: {path} (delegate_edit only edits existing files; use write_file to create)")
     try:
-        text = files.read_checked(p, path)  # universal newlines, as edit_file reads
+        text = files.read_checked(p, path, normalize_newlines=normalize_newlines)
     except UnicodeDecodeError:
         raise ToolError(f"binary file: {path} is not UTF-8 text") from None
     if "\x00" in text:
@@ -173,9 +173,11 @@ def parse_reply(content: str, finish_reason: str, texts: dict[str, str]) -> tupl
     return summary, edits
 
 
-def apply_to_texts(texts: dict[str, str], edits: list[dict]) -> dict[str, str]:
+def apply_to_texts(texts: dict[str, str], edits: list[dict], *, originals: dict[str, str] | None = None) -> dict[str, str]:
     """New text for every edited file, validating all edits first: each old_text occurs exactly once in the
-    original file and no two edits in a file overlap. Raises on the first problem, having changed nothing."""
+    original file and no two edits in a file overlap. Raises on the first problem, having changed nothing.
+    When originals are supplied, map those validated spans onto the unnormalized file text for write-back.
+    """
     spans: dict[str, list[tuple[int, int, str]]] = {}
     for n, e in enumerate(edits, 1):
         original = texts.get(e["path"])
@@ -198,7 +200,7 @@ def apply_to_texts(texts: dict[str, str], edits: list[dict]) -> dict[str, str]:
             out.append(new)
             pos = end
         out.append(original[pos:])
-        result[path] = "".join(out)
+        result[path] = replace_file_spans(originals[path], items) if originals is not None else "".join(out)
         _require_utf8(0, result[path])
     return result
 
@@ -223,14 +225,14 @@ def new_proposal(texts: dict[str, str], edits: list[dict], key: str, summary: st
 
 
 def _current(files: FileOps, proposal: dict) -> dict[str, tuple[Path, str]]:
-    """Each proposal file's resolved path and current text; a changed file is a stale-proposal error."""
+    """Each file's resolved path and original text; hashes still cover the normalized read view."""
     current = {}
     for path, digest in proposal["hashes"].items():
         try:
-            _, p, text = _read_strict(files, path)
+            _, p, text = _read_strict(files, path, normalize_newlines=False)
         except ToolError as e:
             raise ToolError(f"stale proposal: {e}. Nothing was written; delegate again.") from None
-        if text_digest(text) != digest:
+        if text_digest(text.replace("\r\n", "\n")) != digest:
             raise ToolError(f"stale proposal: {path} changed since the edit was proposed. Nothing was written; "
                             "delegate again.")
         current[path] = (p, text)
@@ -241,12 +243,13 @@ def preview(files: FileOps, proposal: dict) -> str:
     """Unified diff of the whole proposal against the files as they are now, for approval requests."""
     try:
         current = _current(files, proposal)
-        new_texts = apply_to_texts({p: t for p, (_, t) in current.items()}, proposal["edits"])
+        texts = {p: t.replace("\r\n", "\n") for p, (_, t) in current.items()}
+        new_texts = apply_to_texts(texts, proposal["edits"])
     except ToolError:
         return ""
     out = []
     for path, new in new_texts.items():
-        out.extend(difflib.unified_diff(current[path][1].splitlines(), new.splitlines(), f"a/{path}", f"b/{path}",
+        out.extend(difflib.unified_diff(texts[path].splitlines(), new.splitlines(), f"a/{path}", f"b/{path}",
                                         lineterm=""))
     return truncate_middle("\n".join(out), 12000)
 
@@ -254,7 +257,9 @@ def preview(files: FileOps, proposal: dict) -> str:
 def apply(files: FileOps, proposal: dict) -> str:
     """Write the whole proposal or nothing: hashes and every edit are checked before the first write."""
     current = _current(files, proposal)
-    new_texts = apply_to_texts({p: t for p, (_, t) in current.items()}, proposal["edits"])
+    originals = {p: t for p, (_, t) in current.items()}
+    texts = {p: t.replace("\r\n", "\n") for p, t in originals.items()}
+    new_texts = apply_to_texts(texts, proposal["edits"], originals=originals)
     done: list[str] = []
     try:
         for path, new in new_texts.items():

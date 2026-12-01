@@ -85,6 +85,7 @@ _PUBLIC = {
     "MemoryLibraryConfig": ("harness.config", "MemoryLibraryConfig"),
     "truncate_middle": ("harness.fileops", "truncate_middle"),
     "split_file_lines": ("harness.fileops", "split_file_lines"),
+    "replace_file_spans": ("harness.fileops", "replace_file_spans"),
     "write_text_within": ("harness.fileops", "write_text_within"),
     "HomelabConfig": ("harness.config", "HomelabConfig"),
     "app_allows": ("harness.settings", "app_allows"),

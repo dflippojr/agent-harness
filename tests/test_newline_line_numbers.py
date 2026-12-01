@@ -56,4 +56,4 @@ def test_checked_reads_and_edits_preserve_bare_carriage_returns(tmp_path):
     files = FileOps(tmp_path, 8000)
     assert files.read_checked(target, "a.txt") == "one\rstill one\ntwo\n"
     files.edit_file("a.txt", "one\rstill one", "ONE\rstill one")
-    assert target.read_bytes() == b"ONE\rstill one\ntwo\n"
+    assert target.read_bytes() == b"ONE\rstill one\r\ntwo\n"

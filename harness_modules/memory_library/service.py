@@ -27,8 +27,8 @@ import re
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, harness_tool_names, run_cmd, split_file_lines, truncate_middle,
-                             write_text_within)
+from harness.modules import (MemoryLibraryConfig, ToolError, harness_tool_names, replace_file_spans, run_cmd,
+                             split_file_lines, truncate_middle, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -316,16 +316,18 @@ class MemoryLibrary:
         """(file, relative path, old text, new text) for a write, or ToolError."""
         f = self._resolve(args.get("path", ""), must_exist=(name == "memory_edit"))
         rel = self._rel(f)
-        old = f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
+        old = f.read_bytes().decode("utf-8", "replace") if f.is_file() else ""
         if name == "memory_edit":
             old_text = args.get("old_text", "")
             if not old_text:
                 raise ToolError("old_text is empty")
-            count = old.count(old_text)
+            matching = old.replace("\r\n", "\n")
+            count = matching.count(old_text)
             if count != 1:
                 raise ToolError(f"old_text appears {count} times in {rel}; it must appear exactly once "
                                 "(read the file and include more surrounding text)")
-            new = old.replace(old_text, args.get("new_text", ""))
+            start = matching.index(old_text)
+            new = replace_file_spans(old, [(start, start + len(old_text), args.get("new_text", ""))])
         else:
             if f.suffix.lower() not in TEXT_SUFFIXES:
                 raise ToolError(f"only {', '.join(sorted(TEXT_SUFFIXES))} files can be written")
@@ -375,7 +377,7 @@ class MemoryLibrary:
             if truncate_middle(diff, 12000) != approved_diff:
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
-            write_text_within(self.root, f, new)
+            write_text_within(self.root, f, new, preserve_newlines=(name == "memory_edit"))
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
             for step in (("add", "--", rel), ("commit", "-q", "-m", message)):
