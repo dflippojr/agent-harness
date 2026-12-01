@@ -10,8 +10,11 @@ Notifications (user decision: quiet unless attention): the job prompt asks the a
 task; OK sends a low-priority notification, or none when the job's `notify` is `attention`. Approval requests always
 notify.
 
-Runs don't pile up: a job whose previous session is still active skips that slot. After downtime, a job whose last
-slot was missed by less than `catch_up_minutes` runs once when the daemon starts; older misses are skipped.
+Runs don't pile up: a job whose previous session is still active skips that slot. A job whose last slot was missed
+by less than `catch_up_minutes` runs once; older misses are skipped with a `last_skip` note and the next slot is
+planned. The limit applies whenever the miss is noticed (#1102, owner decision): when the daemon starts after
+downtime, and on any tick after the daemon stayed up without ticking (the host suspended, the event loop stalled).
+A tick that lands within two poll intervals of the slot is on time, so `catch_up_minutes: 0` still runs.
 
 Daylight-saving changes follow vixie-cron (#932, owner decision): a fixed time in the hour that repeats when clocks
 fall back runs once, at the first pass (or the second, for a job created then); a schedule with `*` in the minute or
@@ -43,6 +46,7 @@ DOW_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 
 MONTH_NAMES = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
                                            "nov", "dec"], 1)}
 CATCH_UP_MAX_MINUTES = 525600  # one year (owner decision on #934)
+MISSED_NOTE = "missed while the tower or daemon was down"  # last_skip of a slot older than catch_up_minutes
 PRESETS = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *"}
 
 
@@ -330,9 +334,13 @@ class JobScheduler:
                 continue
             if not self._schedule_ok(job):
                 continue
-            if now - job["next_run_at"] <= job["catch_up_minutes"] * 60:
-                continue  # tick() runs it
-            self._reschedule(job, now, skipped="missed while the tower or daemon was down")
+            if self._missed_too_long(job, now):
+                self._reschedule(job, now, skipped=MISSED_NOTE)
+            # else tick() runs it
+
+    def _missed_too_long(self, job: dict, now: float) -> bool:
+        """The slot passed more than `catch_up_minutes` ago, beyond the lateness of an ordinary tick (#1102)."""
+        return now - job["next_run_at"] > max(job["catch_up_minutes"] * 60, 2 * self.poll_seconds)
 
     def tick(self, now: float) -> list[str]:
         started = []
@@ -340,6 +348,9 @@ class JobScheduler:
             if not job["enabled"] or not job["next_run_at"] or job["next_run_at"] > now:
                 continue
             if not self._schedule_ok(job):
+                continue
+            if self._missed_too_long(job, now):  # the daemon stayed up but did not tick (#1102)
+                self._reschedule(job, now, skipped=MISSED_NOTE)
                 continue
             if job["last_session_id"] and self.active(job["last_session_id"]):
                 self._reschedule(job, now, skipped="the previous run was still going")
