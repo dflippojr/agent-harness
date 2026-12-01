@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from sandbox_engine import PROXY, FakeEngine, full_id, install, make
+from sandbox_engine import PROXY, SANDBOX_NET_OPTIONS, FakeEngine, full_id, install, make
 
 from harness import doctor, maintenance, sandbox
 from harness.config import SandboxConfig, sandbox_for_project
@@ -665,20 +665,24 @@ def test_an_unrelated_not_found_from_a_container_inspect_is_an_error(docker):
 def test_cleanup_removes_a_left_over_container_and_proxy_network_by_id(monkeypatch, caplog, stays):
     """The sweep removes a dead session's container by its full ID and the proxy network a crashed command left, by
     the network's ID with its members taken off first, checked by inspecting it afterwards; one that stays is logged
-    for the next sweep."""
+    for the next sweep. A container labelled as another install's is left alone."""
     docker = install(monkeypatch)
     gone = existing(docker, "exited", session="gone1")
+    theirs = existing(docker, "exited", session="gone1", labels={"agent-harness.session": "gone1",
+                                                                 "agent-harness.install": "another-install"})
     net = leave_attached(docker, existing(docker, "running", session="gone1"), session="gone1")
     member = next(iter(docker.members(net) - {docker.ctr(PROXY)}))
     if stays:
         fail(docker, lambda a: a[1:3] == ["network", "rm"])
     monkeypatch.setattr(maintenance, "run_cmd", docker)
     service = SimpleNamespace(
-        cfg=SimpleNamespace(fake_model=None, cleanup=SimpleNamespace(container_idle_hours=24), sandbox=SandboxConfig()),
+        cfg=SimpleNamespace(fake_model=None, cleanup=SimpleNamespace(container_idle_hours=24), sandbox=SandboxConfig(),
+                            data_dir=Path(".")),
         db=SimpleNamespace(sessions=SimpleNamespace(get_session=lambda sid: None)), runner=SimpleNamespace(_sandboxes={}))
     report = {"containers_removed": []}
     asyncio.run(maintenance.Maintenance._containers(service, time.time(), report))
     assert ["docker", "rm", "-f", gone] in docker.calls and ["docker", "rm", "-f", member] in docker.calls
+    assert theirs in docker.containers   # another install's, on the same engine
     assert ["docker", "network", "disconnect", "-f", net, docker.ctr(PROXY)] in docker.calls
     assert ["docker", "network", "rm", net] in docker.calls
     assert (net in docker.networks) is stays
@@ -819,6 +823,130 @@ def test_an_unreadable_inspection_removes_the_container_and_fails_closed(docker,
     new = docker.current()
     assert new != cid
     assert [e["command"] for e in docker.execs if e["container"] == new] == ["pip install -e .", "main marker"]
+
+
+def test_a_raised_error_inspecting_the_held_container_removes_it(docker):
+    """An inspection that fails with an error of its own (here the Docker client could not be started) is treated
+    like an unreadable answer: the container is removed by its ID, nothing runs in the failed call, and the next call
+    creates a new container and runs the project setup in it."""
+    sb = make(setup="pip install -e .")
+    asyncio.run(sb.exec("true"))
+    cid = docker.current()
+    seen = []
+
+    def broken(args):
+        if args[1:3] == ["container", "inspect"] and args[-1] == cid and not seen:
+            seen.append(args)
+            raise OSError("resource temporarily unavailable")
+        return None
+    docker.hook = broken
+    execs = len(docker.execs)
+    with pytest.raises(OSError):
+        asyncio.run(sb.exec("main marker"))
+    assert seen and len(docker.execs) == execs
+    assert ["docker", "rm", "-f", cid] in docker.calls and cid not in docker.containers
+    docker.hook = None
+    assert asyncio.run(sb.exec("main marker"))[0] == 0
+    new = docker.current()
+    assert new != cid
+    assert [e["command"] for e in docker.execs if e["container"] == new] == ["pip install -e .", "main marker"]
+
+
+@pytest.mark.parametrize("which", ["the proxy by name", "the proxy by ID", "the new proxy network"])
+def test_a_failed_proxy_inspection_removes_the_session_container(docker, which):
+    """A network command whose inspection of the egress proxy (or of its new proxy network) fails runs nothing, and the
+    session container is removed by its ID; the next command gets a new one. The proxy itself is left alone."""
+    sb = make()
+    asyncio.run(sb.exec("true"))
+    cid, proxy = docker.current(), docker.ctr(PROXY)
+    ref = PROXY if which == "the proxy by name" else proxy
+
+    def broken(args):
+        if which == "the new proxy network":
+            hit = args[1:3] == ["network", "inspect"] and docker.networks.get(args[-1], {}).get("name") == EGRESS
+        else:
+            hit = args[1:3] == ["container", "inspect"] and args[-1] == ref
+        return (1, "", "Error response from daemon: inspection unavailable") if hit else None
+    docker.hook = broken
+    execs = len(docker.execs)
+    with pytest.raises(sandbox.SandboxUnavailable, match="inspection unavailable"):
+        asyncio.run(sb.exec("pip download six", network=True))
+    assert len(docker.execs) == execs
+    assert ["docker", "rm", "-f", cid] in docker.calls and cid not in docker.containers
+    assert proxy in docker.containers and not [c for c in docker.calls if c[1] == "rm" and c[-1] == proxy]
+    docker.hook = None
+    assert asyncio.run(sb.exec("true"))[0] == 0
+    assert docker.current() != cid
+
+
+@pytest.mark.parametrize("client_ends", [True, False])
+def test_a_creation_cancelled_after_docker_made_the_container_is_settled_first(docker, client_ends):
+    """A cancel that lands after Docker made the container, but before the daemon read its ID, leaves nothing behind:
+    the next call finds that container by the name it was given, removes it by its full ID, and only then creates a
+    new one. While the cancelled `docker create` client is not seen to end, no new container is made, and recovery
+    still removes everything of this session it finds (by its label) before it reports the creation not settled."""
+    sb = make()
+    made = []
+
+    async def create_then_hang(args):
+        if args[1] == "create" and not made:
+            made.append(docker._create(args[2:])[1].strip())
+            await asyncio.Event().wait()
+        return None
+    docker.hook = create_then_hang
+    if not client_ends:
+        docker.outlives = lambda args: args[1] == "create"
+
+    async def go():
+        task = asyncio.ensure_future(sb.exec("true"))
+        while not made:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        docker.hook = None
+        calls = len(docker.calls)
+        if not client_ends:
+            with pytest.raises(sandbox.SandboxUnavailable, match="has not ended"):
+                await sb.exec("true")
+            assert "create" not in [c[1] for c in docker.calls[calls:]]
+            with pytest.raises(sandbox.SandboxUnavailable, match="has not ended"):
+                await sb.restart()
+            return calls
+        assert (await sb.exec("true"))[0] == 0
+        return calls
+    calls = asyncio.run(go())
+    first, = made
+    assert ["docker", "start", first] not in docker.calls and first not in [e["container"] for e in docker.execs]
+    rest = docker.calls[calls:]
+    assert first not in docker.containers and ["docker", "rm", "-f", first] in rest
+    if not client_ends:
+        return
+    assert rest.index(["docker", "rm", "-f", first]) < [c[1] for c in rest].index("create")
+    assert docker.current() != first
+
+
+@pytest.mark.parametrize("kind", ["labelled by another install", "labelled by another install, this workspace",
+                                  "unlabelled, another workspace", "named the old way, another workspace"])
+def test_a_container_of_another_install_with_the_same_session_id_is_left_alone(docker, kind):
+    """Two installs can share a Docker engine and a session ID (a restored copy of the session database, say).
+    Only a container this install owns is ever removed: one carrying this install's label, or, for one made before
+    containers carried it, one mounting this session's workspace. Another install's container survives."""
+    other_net = docker.add_network("harness-sandbox-b", options=dict(SANDBOX_NET_OPTIONS),
+                                   labels={sandbox.OWNER_LABEL: sandbox.SANDBOX_ROLE})
+    labels = {"agent-harness.session": "s1", "agent-harness.sandbox": "s1"}
+    name, workspace = "harness-s1-0123456789ab", "/srv/other-harness/workspaces/s1"
+    if kind.startswith("labelled by another install"):
+        labels["agent-harness.install"] = "another-install"
+        workspace = None if kind.endswith("this workspace") else workspace   # the label decides, not the mount
+    elif kind == "named the old way, another workspace":
+        labels, name = {"agent-harness.session": "s1"}, "harness-s1"
+    theirs = docker.add_container(name, "harness-sandbox-b", labels=labels, mode=other_net, workspace=workspace)
+    sb = make()
+    assert asyncio.run(sb.exec("true"))[0] == 0
+    assert theirs in docker.containers and docker.containers[theirs]["state"] == "running"
+    assert not [c for c in docker.calls if c[1] in ("rm", "kill", "stop", "start", "exec") and theirs in c]
+    assert sb.container_id != theirs and docker.execs[-1]["container"] == sb.container_id
 
 
 def test_a_container_left_by_an_earlier_process_is_never_adopted(docker):

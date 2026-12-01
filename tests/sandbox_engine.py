@@ -9,6 +9,8 @@ commands the sandbox, the maintenance sweep and the network migration send, the 
   anything but its full ID is recorded in `by_name`, so a test can assert there are none.
 - `hook(args)` may answer any command first (a tuple), or return None to let the engine answer it. `exec_result`
   answers each exec (default exit 0, "ok"). `version` is the server version, "" for an unreachable daemon.
+- Each container shows the workspace bind mount it was created with; one added with `add_container` shows the
+  workspace `make()` mounts unless given another.
 
 Use `install(monkeypatch)` to put it in place of `harness.sandbox.run_cmd` with a real install's networks."""
 
@@ -62,14 +64,15 @@ class FakeEngine:
         return nid
 
     def add_container(self, name: str, network: str, *, state: str = "running", labels: dict | None = None,
-                      mode: str | None = None) -> str:
+                      mode: str | None = None, workspace: str | None = None) -> str:
         """A container that already exists (created by someone else, or by an older release), on network `network`
-        (a name), running or stopped."""
+        (a name), running or stopped, with `workspace` (default: the one `make()` mounts) bound at /workspace."""
         cid = full_id(f"container {name} {next(self._serial)}")
         nid = self.net(network)
         self.containers[cid] = {"name": name, "labels": dict(labels or {}), "state": state, "mode": mode or network,
                                 "nets": {network: nid if state != "created" else ""}, "image": "",
-                                "endpoints": {nid} if state == "running" else set()}
+                                "endpoints": {nid} if state == "running" else set(),
+                                "workspace": str(Path(".").resolve()) if workspace is None else workspace}
         return cid
 
     # -- lookups ---------------------------------------------------------------------------------------------------
@@ -223,10 +226,12 @@ class FakeEngine:
         if nid is None:
             return 1, "", f"Error response from daemon: network {mode} not found"
         labels = dict(rest[i + 1].split("=", 1) for i, a in enumerate(rest) if a == "--label")
+        mounts = [dict(part.split("=", 1) for part in rest[i + 1].split(",")) for i, a in enumerate(rest) if a == "--mount"]
+        workspace = next((m["source"] for m in mounts if m.get("target") == "/workspace"), "")
         cid = full_id(f"container {name} {next(self._serial)}")
         self.containers[cid] = {"name": name, "labels": labels, "state": "created", "mode": mode,
                                 "nets": {self.networks[nid]["name"]: ""}, "endpoints": set(), "image": "",
-                                "args": rest}
+                                "args": rest, "workspace": workspace}
         return 0, cid + "\n", ""
 
     def container_json(self, cid: str) -> dict:
@@ -234,6 +239,7 @@ class FakeEngine:
         return {"Id": cid, "Name": f"/{c['name']}",
                 "State": {"Status": c["state"], "Running": c["state"] == "running"},
                 "Config": {"Labels": dict(c["labels"])}, "HostConfig": {"NetworkMode": c["mode"]},
+                "Mounts": [{"Type": "bind", "Source": c["workspace"], "Destination": "/workspace"}] if c["workspace"] else [],
                 "NetworkSettings": {"Networks": {name: {"NetworkID": nid} for name, nid in c["nets"].items()}}}
 
     def _inspect(self, rest: list[str]):

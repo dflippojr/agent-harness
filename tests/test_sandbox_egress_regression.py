@@ -719,8 +719,8 @@ def live_config(token: str, network: str) -> SandboxConfig:
 
 @pytest.mark.docker
 def test_a_session_container_left_on_another_network_is_recreated_before_it_runs(tmp_path):
-    """Real Docker: a session's container, named the old way, still running on an older network while the configured
-    network is a new, verified one. The next command runs only in a new container, under a new name, made for the
+    """Real Docker: a session's container, named the old way (mounting the session's workspace, as that release did),
+    still running on an older network while the configured network is a new, verified one. The next command runs only in a new container, under a new name, made for the
     configured network's ID and on it alone. Never touches the live sandbox networks."""
     reason = docker_skip_reason()
     if reason:
@@ -734,7 +734,8 @@ def test_a_session_container_left_on_another_network_is_recreated_before_it_runs
         subprocess.run(["docker", "network", "create", "--internal", "-o", sandbox.ICC_OFF, old], check=True,
                        capture_output=True, timeout=60)
         live_session_container(container, old, "--label", "agent-harness.cache=owner",
-                               "--label", f"{sandbox.SESSION_LABEL}={session}")
+                               "--label", f"{sandbox.SESSION_LABEL}={session}",
+                               "--mount", f"type=bind,source={tmp_path.resolve()},target=/workspace")
         before = live_inspect(container)["Id"]
         code, out = asyncio.run(sandbox.Sandbox(session, tmp_path, cfg).exec("echo ran"))
         assert code == 0 and out.strip().endswith("ran"), out

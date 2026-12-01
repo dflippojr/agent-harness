@@ -600,12 +600,17 @@ Docker assigns the network at the start, so right after it Docker must show the 
 verified network's ID; otherwise (another network, or no network ID) it is removed by its ID before anything is run
 in it. Before every command, again before the main command after the project setup, Docker must show the container on
 exactly the verified sandbox network, by its ID, plus the command's own proxy network for a network command. A
-container that fails the check, or whose inspection Docker does not answer readably, is removed by its ID (and killed
+container that fails the check, or whose inspection (or the egress proxy's, for a network command) fails in any way, is removed by its ID (and killed
 if the removal fails, then removed before anything else uses the sandbox): one found on the next command is replaced
 first, and one that fails right before a command (a detach after the setup command that Docker does not confirm, for
 example) fails that call. A container is never started a second time: a stopped one (the idle stop, the end of a run)
 is removed and the next command creates a new one, and a daemon removes every session container an earlier daemon
-process made rather than using it. Every detach and
+process made rather than using it. A creation cancelled or failed before the daemon read the new container's ID is
+settled before anything else: the container made under that attempt's name is removed by its ID, and while that
+`docker create` client has not ended, no new container is made. Only this install's containers are ever removed:
+each carries the label `agent-harness.install` with an identity taken from the data directory, and one made before
+containers carried it counts as this install's only if it mounts the session's workspace. Another install on the
+same engine keeps its containers even when its session IDs are the same. Every detach and
 proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
 limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
 the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the

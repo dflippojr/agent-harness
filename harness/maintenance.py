@@ -41,7 +41,7 @@ from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
 from .runner import ACTIVE, Runner, dir_size
-from .sandbox import FULL_ID, SandboxUnavailable, remove_egress_network, run_cmd
+from .sandbox import FULL_ID, INSTALL_LABEL, SandboxUnavailable, install_identity, remove_egress_network, run_cmd
 
 log = logging.getLogger("harness.maintenance")
 
@@ -179,6 +179,7 @@ class Maintenance:
         if code != 0:
             return
         idle = self.cfg.cleanup.container_idle_hours * 3600
+        install = install_identity(self.cfg.data_dir)
         for line in out.splitlines():
             try:
                 item = json.loads(line)
@@ -186,6 +187,8 @@ class Maintenance:
                 continue
             labels = {k: v for k, _, v in (kv.partition("=") for kv in item.get("Labels", "").split(",") if "=" in kv)}
             sid = labels.get("agent-harness.session", "")
+            if labels.get(INSTALL_LABEL, install) != install:   # another install's, on the same engine
+                continue
             s = self.db.sessions.get_session(sid) if sid else None
             if item.get("State") == "running" and s is not None:
                 continue

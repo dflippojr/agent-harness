@@ -212,12 +212,13 @@ def _run_blocking(args: list[str], input_: str | None, timeout: float, env: dict
 
 async def run_cmd(args: list[str], timeout: float = 60, input_: str | None = None,
                   env: dict | None = None, drain: float = 0,
-                  finished: asyncio.Event | None = None) -> tuple[int, str, str]:
+                  finished: asyncio.Event | None = None, late: bool = False) -> tuple[int, str, str]:
     """subprocess.run that can be cancelled: cancelling the awaiting task kills the process, including one that is
     still being spawned. With `drain`, the cancelled task also waits (up to that many seconds) until the process is
-    gone, so a client still starting up cannot act after the cancel, and `finished` is set once it really is gone.
-    `env` is merged over the daemon's environment. Deliberately thread-based rather than asyncio subprocesses: on
-    Python 3.12 the asyncio subprocess machinery left a cancelled call hanging when the loop shut down (#207)."""
+    gone, so a client still starting up cannot act after the cancel, and `finished` is set once it really is gone
+    (with `late`, also later, if it outlives the drain). `env` is merged over the daemon's environment. Deliberately thread-based
+    rather than asyncio subprocesses: on Python 3.12 the asyncio subprocess machinery left a cancelled call hanging
+    when the loop shut down (#207)."""
     started: list = []
     cancelled = threading.Event()
     work = asyncio.ensure_future(asyncio.to_thread(_run_blocking, args, input_, timeout, env, started, cancelled))
@@ -231,6 +232,8 @@ async def run_cmd(args: list[str], timeout: float = 60, input_: str | None = Non
             await asyncio.wait({work}, timeout=drain)
             if work.done():
                 work.exception()    # retrieved, so a failure here is not logged as unhandled
+            elif finished is not None and late:
+                work.add_done_callback(lambda w: (w.cancelled() or w.exception(), finished.set()))
         raise
     finally:
         if finished is not None and work.done() and not work.cancelled():  # the worker thread has returned
@@ -253,6 +256,7 @@ SANDBOX_NETWORK_OPTIONS = ["--internal", "-o", ICC_OFF, *NO_HOST_ADDRESS_OPTIONS
 EGRESS_NETWORK_OPTIONS = ["--internal", *NO_HOST_ADDRESS_OPTIONS, "--label", f"{OWNER_LABEL}={EGRESS_ROLE}"]
 SESSION_LABEL = "agent-harness.session"
 SANDBOX_LABEL = "agent-harness.sandbox"   # on each session container this module creates, with the session ID
+INSTALL_LABEL = "agent-harness.install"   # with the install's identity (`install_identity`): whose container it is
 CLIENT_DRAIN = 30   # seconds a cancelled exec client gets to end before its container is marked for removal
 FULL_ID = re.compile(r"[0-9a-f]{64}")
 MIGRATE_COMMAND = "harness sandbox migrate-network"
@@ -262,6 +266,12 @@ _engine_checked = False                  # this process has seen a Docker Engine
 # build suffix (`+dfsg1`), which is ignored. A prerelease (`28.0.0-rc.1`) or anything else is not a version this
 # accepts, so it fails closed.
 ENGINE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z][0-9A-Za-z.~-]*)?")
+
+
+def install_identity(data_dir: Path) -> str:
+    """The install's identity on a shared Docker engine, from its data directory: two installs never share one, even
+    with the same session IDs (a restored copy of the session database, say)."""
+    return "i" + hashlib.sha256(str(Path(data_dir).resolve()).encode("utf-8")).hexdigest()[:24]
 
 
 def network_option_error(net: str, detail: str) -> SandboxUnavailable:
@@ -482,11 +492,12 @@ class Sandbox:
     once; before the start only the image's own idle command runs, and nothing is exec'd in it until Docker shows it
     running on exactly that network. A container is never started a second time or reused by another process: a
     stopped one, one an earlier process made, and any doubt about where one sits remove it, and the next command
-    creates a new one under a new name."""
+    creates a new one under a new name. Only containers of this install (`install`) are ever removed: another install
+    on the same engine may have sessions with the same IDs."""
 
     def __init__(self, session_id: str, workspace: Path, cfg: SandboxConfig, *, project: str = "", setup: str = "",
                  known: bool = False, on_event=None, user_id: str = OWNER_USER_ID,
-                 disk_limits: Callable[[], Awaitable[DiskLimits | None]] | None = None):
+                 disk_limits: Callable[[], Awaitable[DiskLimits | None]] | None = None, install: str = ""):
         self.session_id = session_id
         self.project = project      # names the per-project pip/npm cache volumes (#429)
         self.user_id = user_id      # with the project, so principals never share a writable cache (#529)
@@ -495,12 +506,14 @@ class Sandbox:
         self.on_event = on_event    # on_event(type, data): session events from here (setup result, disk limit)
         self.disk_limits = disk_limits  # async () -> DiskLimits or None: each command's disk watchdog limits (#525)
         self.workspace = workspace.resolve()
+        self.install = install or install_identity(self.workspace.parent)   # the daemon passes its data directory's
         self.cfg = cfg
         self.legacy_name = f"harness-{session_id}"   # the one name containers had before they were named per creation
         self.name = ""              # the current container's name, never given to another container
         self.container_id = ""      # the current container's full ID; every Docker call after its creation uses it
         self._found = False         # this process has looked for containers an earlier one left
         self._retire = False        # the current container must be removed before anything else uses it
+        self._attempts: list[tuple[str, asyncio.Event]] = []   # creations not settled: (name, the client has ended)
         self._clients: list[tuple[asyncio.Future, asyncio.Event]] = []   # exec clients and their 'gone' events
         self._lock = asyncio.Lock()
         self._idle_timer: asyncio.Task | None = None
@@ -522,22 +535,43 @@ class Sandbox:
         if cid == self.container_id:
             self.container_id, self.name, self._retire = "", "", False
 
-    async def _inspect_held(self, cid: str) -> dict | None:
-        """`inspect_container` of a container this object made. If Docker's answer can't be read, the container is
-        removed by its ID (or stays marked for removal) and the call fails."""
+    async def _inspect_held(self, cid: str, ref: str = "") -> dict | None:
+        """`inspect_container` of `ref` (default: `cid`, a container this object made) while `cid` is in use
+        (`_while_held`)."""
+        return await self._while_held(cid, inspect_container(ref or cid))
+
+    async def _while_held(self, cid: str, read: Awaitable):
+        """Await the inspection `read` made while container `cid` is in use. If it fails in any way, `cid` is removed
+        by its ID (or stays marked for removal) and the call fails; a cancel marks it and goes on at once."""
         try:
-            return await inspect_container(cid)
-        except SandboxUnavailable:
-            if cid == self.container_id:
+            return await read
+        except BaseException as e:
+            if cid and cid == self.container_id:
                 self._retire = True
-            try:
-                await self._discard(cid)
-            except SandboxUnavailable as e:
-                log.warning("sandbox %s: %s", self.legacy_name, e)
+            if cid and isinstance(e, Exception):
+                try:
+                    await self._discard(cid)
+                except Exception as d:
+                    log.warning("sandbox %s: %s", self.legacy_name, d)
             raise
 
-    async def _left_behind(self) -> tuple[list[str], str]:
-        """(full IDs of this session's sandbox containers on the engine, the ID of one named the old way or "")."""
+    def _owned(self, info: dict) -> bool:
+        """True if the inspected container is a sandbox container of this session made by this install: it carries
+        this install's label or, made before containers carried one, mounts this session's workspace."""
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        if self.session_id not in (labels.get(SANDBOX_LABEL), labels.get(SESSION_LABEL)):
+            return False
+        if INSTALL_LABEL in labels:
+            return labels[INSTALL_LABEL] == self.install
+        mounts = info.get("Mounts")
+        return isinstance(mounts, list) and any(
+            isinstance(m, dict) and m.get("Type") == "bind" and m.get("Destination") == "/workspace"
+            and m.get("Source") == str(self.workspace) for m in mounts)
+
+    async def _left_behind(self) -> list[str]:
+        """Full IDs of this session's sandbox containers on the engine that this install owns (`_owned`), including
+        one named the old way. Each candidate is inspected; one of another install is left alone. Nothing is removed
+        here, so a failure only fails the call."""
         code, out, err = await run_cmd(["docker", "ps", "-a", "--no-trunc", "--filter",
                                         f"label={SANDBOX_LABEL}={self.session_id}", "--format", "{{.ID}}"], timeout=30)
         if code != 0:
@@ -545,26 +579,44 @@ class Sandbox:
         found = out.split()
         if any(not FULL_ID.fullmatch(cid) for cid in found):
             raise SandboxUnavailable("could not read the list of sandbox containers")
-        legacy = await inspect_container(self.legacy_name)
-        if legacy is not None and ((legacy.get("Config") or {}).get("Labels") or {}).get(SESSION_LABEL) == self.session_id:
-            return found, legacy["Id"]
-        return found, ""
+        owned: list[str] = []
+        for ref in [*found, self.legacy_name]:
+            info = await inspect_container(ref)
+            if info is not None and self._owned(info) and info["Id"] not in owned:
+                owned.append(info["Id"])
+            elif info is not None and info["Id"] not in owned:
+                log.info("sandbox %s: container %s is not this install's, so it was left alone", self.legacy_name,
+                         info["Id"][:12])
+        return owned
+
+    async def _settle_attempts(self) -> None:
+        """Settle each creation whose result this object did not read (a cancel, a failed or unreadable answer): the
+        container Docker may have made under that attempt's name is removed by its full ID, if this install owns it.
+        While an attempt's `docker create` client is not seen to end, nothing new is created."""
+        for name, ended in list(self._attempts):
+            if not ended.is_set():
+                raise SandboxUnavailable(f"the creation of sandbox container {name} has not ended yet, so no new "
+                                         "container is made")
+            info = await inspect_container(name)
+            if info is not None and self._owned(info):
+                await self._discard(info["Id"])
+            self._attempts.remove((name, ended))
 
     async def _settle(self) -> None:
         """Before anything uses the container: remove one marked for removal, and one an exec client may still reach
         (a cancelled client that was not seen to end). The first time in this process, also remove every container of
         this session that this object did not make, and the proxy network an earlier command left: what an earlier
         process knew about its containers (one marked for removal, a client not seen to end) is gone with it, so
-        none of them is ever used again."""
+        none of them is ever used again. A creation not settled (`_settle_attempts`) is settled first."""
         if any(not (task.done() and gone.is_set()) for task, gone in self._clients):
             self._retire = True
         self._clients = []
         if self._retire:
             await self._discard()
+        await self._settle_attempts()
         if self._found:
             return
-        found, legacy = await self._left_behind()
-        for cid in [*found, *([legacy] if legacy else [])]:
+        for cid in await self._left_behind():
             if cid != self.container_id:
                 await self._discard(cid)
         await remove_egress_network(self.cfg, self.session_id)
@@ -578,7 +630,7 @@ class Sandbox:
         found = attachments(info)
         labels = (info.get("Config") or {}).get("Labels") or {}
         if info.get("Id") != self.container_id or found is None or set(found) != set(expected) or \
-                labels.get(SANDBOX_LABEL) != self.session_id or \
+                labels.get(SANDBOX_LABEL) != self.session_id or labels.get(INSTALL_LABEL) != self.install or \
                 (info.get("HostConfig") or {}).get("NetworkMode") != expected[self.cfg.network]:
             return False
         return all(found[name] == net_id or (created and name == self.cfg.network and found[name] == "")
@@ -656,13 +708,19 @@ class Sandbox:
         return "created"
 
     async def _create(self, net_id: str) -> None:
-        """Create a stopped container under a new name on the verified network's full ID, then start and check it."""
+        """Create a stopped container under a new name on the verified network's full ID, then start and check it.
+        The attempt is kept by that name until its ID is read: a cancel, a failure or an answer that can't be read
+        leaves it for `_settle_attempts`, which runs before anything else uses the sandbox."""
         name = f"{self.legacy_name}-{secrets.token_hex(6)}"
+        ended = asyncio.Event()
+        self._attempts.append((name, ended))
+        self._found = False     # until this attempt is settled, the next call also looks for what it left
         code, out, err = await run_cmd([
             "docker", "create", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
             "--name", name,
             "--label", f"{SESSION_LABEL}={self.session_id}",
             "--label", f"{SANDBOX_LABEL}={self.session_id}",
+            "--label", f"{INSTALL_LABEL}={self.install}",
             "--label", f"agent-harness.cache={self._cache_key()}",
             "--network", net_id,
             "--memory", self.cfg.memory,
@@ -674,12 +732,16 @@ class Sandbox:
             *self._cache_mounts(),
             "-w", "/workspace",
             self.cfg.image, "sleep", "infinity",
-        ], timeout=120)
+        ], timeout=120, drain=CLIENT_DRAIN, finished=ended, late=True)
         cid = out.strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
         if code != 0 or not FULL_ID.fullmatch(cid):
-            self._found = False   # one Docker made but did not name is found by its label and removed next time
+            try:
+                await self._settle_attempts()
+            except Exception as e:
+                log.warning("sandbox %s: %s", self.legacy_name, e)
             raise SandboxUnavailable(f"could not create sandbox container: {(err or out).strip()[:500]}")
-        self.container_id, self.name = cid, name
+        self._attempts.remove((name, ended))
+        self.container_id, self.name, self._found = cid, name, True
         await self._start(cid, net_id)
 
     def _cache_key(self) -> str:
@@ -711,11 +773,13 @@ class Sandbox:
         """Give the current container the session's way out for one command and return its network (name, full ID).
         It is never `egress_network`: that one reaches the host, the LAN and the tailnet. The network is created new,
         verified, and joined by the proxy and the container by their IDs; `made` receives (network ID, proxy ID) as
-        soon as the network exists, so the caller's detach removes it whatever fails after."""
-        if not self.container_id:
+        soon as the network exists, so the caller's detach removes it whatever fails after. A failed inspection of the
+        proxy or of the new network removes the session container too (`_while_held`)."""
+        cid = self.container_id
+        if not cid:
             raise PlacementError("there is no sandbox container to attach")
         proxy = proxy_container(self.cfg)
-        info = await inspect_container(proxy)
+        info = await self._inspect_held(cid, proxy)
         if info is None or (info.get("State") or {}).get("Running") is not True:
             raise ProxyNotRunning(
                 f"network commands go out only through the sandbox egress proxy, and its container {proxy} is not "
@@ -735,15 +799,15 @@ class Sandbox:
         if not FULL_ID.fullmatch(egress_id):
             raise SandboxUnavailable(f"could not read the ID of the new network {net}")
         made.append((egress_id, proxy_id))
-        if (await verify_network(egress_id, EGRESS_ROLE)).get("Name") != net:
+        if (await self._while_held(cid, verify_network(egress_id, EGRESS_ROLE))).get("Name") != net:
             raise SandboxUnavailable(f"network {egress_id[:12]} is not {net}")
-        for member in (proxy_id, self.container_id):   # a new network has no members, so any error is a failure
+        for member in (proxy_id, cid):   # a new network has no members, so any error is a failure
             code, out, err = await run_cmd(["docker", "network", "connect", egress_id, member], timeout=30)
             if code != 0:
                 raise SandboxUnavailable(f"could not enable network: {(err or out).strip()[:300]}")
         # What Docker reports, not what the connects said: the proxy on this network, and the session container on
         # exactly its sandbox network and this one (checked by the exec's own admission).
-        proxy_networks = attachments(await inspect_container(proxy_id) or {})
+        proxy_networks = attachments(await self._inspect_held(cid, proxy_id) or {})
         if proxy_networks is None or proxy_networks.get(net) != egress_id:
             raise SandboxUnavailable(f"could not enable network: the proxy {proxy} is not on {net}")
         return net, egress_id
@@ -757,7 +821,7 @@ class Sandbox:
         for egress_id, proxy_id in made:
             try:
                 await _drop_network(egress_id, [cid, proxy_id])
-            except SandboxUnavailable as e:
+            except Exception as e:
                 problem = e
         if not cid or cid != self.container_id:
             if problem is not None:
@@ -772,7 +836,7 @@ class Sandbox:
         except PlacementError:
             await self._discard(cid)
             raise
-        except SandboxUnavailable as e:
+        except Exception as e:  # any failed inspection: the container is removed by its ID
             await self._discard(cid)
             raise PlacementError(str(e)) from e
 
@@ -943,7 +1007,7 @@ class Sandbox:
             return True, ""
         try:
             info = await inspect_container(cid)
-        except SandboxUnavailable:
+        except Exception:
             info = {}
         if info is None or (info.get("State") or {}).get("Status") in ("exited", "dead", "created"):
             return True, ""
@@ -965,15 +1029,15 @@ class Sandbox:
 
     async def _remove_all(self) -> None:
         self._found = False
-        found, legacy = await self._left_behind()
-        ids: list[str] = []
-        for cid in (*found, legacy, self.container_id):
-            if cid and cid not in ids:
-                ids.append(cid)
-        for cid in ids:
-            await self._discard(cid)
+        ids = [self.container_id] if self.container_id else []
+        try:
+            ids += [cid for cid in await self._left_behind() if cid not in ids]
+        finally:
+            for cid in ids:
+                await self._discard(cid)
         self.container_id, self.name, self._retire, self._clients = "", "", False, []
         await remove_egress_network(self.cfg, self.session_id)
+        await self._settle_attempts()   # last: one not settled yet fails the call, after everything else is gone
 
     async def remove(self) -> None:
         """Remove the session's containers and its proxy network for good. A failure is logged, not raised: no command
