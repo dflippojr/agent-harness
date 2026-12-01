@@ -1,5 +1,6 @@
 """Qwen3.8 is retired from shipped choices, but local configurations remain usable (#1112)."""
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -70,6 +71,48 @@ def test_qwen38_default_warns_even_when_local_models_are_disabled(tmp_path, capl
     assert len(warnings) == 1
     assert RETIRED in warnings[0].getMessage()
     assert SHIPPED_DEFAULT in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("name", [RETIRED, "qwen3.8-local-test"])
+def test_undefined_retired_default_falls_back_and_warns(tmp_path, caplog, name):
+    cfg_dir = _write_base(tmp_path)
+    (cfg_dir / "harness.yaml").write_text(
+        (ROOT / "config" / "harness.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    (cfg_dir / "harness.local.yaml").write_text(f"default_model: {name}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="harness.config"):
+        cfg = config.load(cfg_dir, data_dir=tmp_path / "data")
+    assert cfg.default_model == SHIPPED_DEFAULT
+    assert set(cfg.models) == {SHIPPED_DEFAULT}
+    warnings = [record for record in caplog.records if record.name == "harness.config"
+                and record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert name in warnings[0].getMessage()
+    assert SHIPPED_DEFAULT in warnings[0].getMessage()
+    assert "falling back" in warnings[0].getMessage().lower()
+
+
+def test_previously_documented_one_line_override_starts_daemon(tmp_path, caplog):
+    from harness.manager import Manager
+
+    cfg_dir = _write_base(tmp_path)
+    (cfg_dir / "harness.local.yaml").write_text(f"default_model: {RETIRED}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="harness.config"):
+        cfg = config.load(cfg_dir, data_dir=tmp_path / "data")
+
+    assert len([record for record in caplog.records if record.name == "harness.config"
+                and record.levelno == logging.WARNING]) == 1
+
+    async def body():
+        manager = Manager(cfg)
+        try:
+            await manager.start()
+            assert manager.cfg.default_model == SHIPPED_DEFAULT
+            assert manager.settings is not None
+        finally:
+            await manager.stop()
+            manager.db.close()
+
+    asyncio.run(body())
 
 
 @pytest.mark.parametrize("name", [SHIPPED_DEFAULT, "qwen3.80-local-test"])
