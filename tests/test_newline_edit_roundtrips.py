@@ -228,11 +228,15 @@ def test_memory_edit_at_character_limit_counts_the_read_view(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("kind", ["profile", "category"])
-def test_memory_write_limit_still_counts_supplied_text(tmp_path, kind):
+def test_memory_write_limit_counts_the_normalized_result(tmp_path, kind, monkeypatch):
+    monkeypatch.setattr("harness.fileops.os.linesep", "\n")
     cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], profile_path="profile.md")
     library = MemoryLibrary(cfg)
     path = "profile.md" if kind == "profile" else "categories/work/a.txt"
     limit = cfg.profile_max_chars if kind == "profile" else MAX_FILE_CHARS
     content = "A\r\n" + "x" * (limit - 2)
+    args = {"path": path, "content": content, "summary": "at limit"}
+    _, _, _, raw = library._proposal("memory_write", args)
+    assert len(raw.replace("\r\n", "\n")) == limit
     with pytest.raises(ToolError, match=f"would be {limit + 1} characters; the limit is {limit}"):
-        library._proposal("memory_write", {"path": path, "content": content, "summary": "over limit"})
+        library._proposal("memory_write", {**args, "content": content + "x"})

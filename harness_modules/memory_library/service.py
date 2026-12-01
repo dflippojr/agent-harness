@@ -326,7 +326,6 @@ class MemoryLibrary:
         except UnicodeDecodeError:
             raise ToolError(f"{rel} is not UTF-8 text; memory_edit cannot preserve its bytes") from None
         matching = old.replace("\r\n", "\n")
-        supplied_size = 0
         if name == "memory_edit":
             old_text = args.get("old_text", "")
             if not old_text:
@@ -341,15 +340,14 @@ class MemoryLibrary:
             if f.suffix.lower() not in TEXT_SUFFIXES:
                 raise ToolError(f"only {', '.join(sorted(TEXT_SUFFIXES))} files can be written")
             content = args.get("content", "")
-            supplied_size = len(content)
             # Plan the existing platform translation here so preview and write-back see identical bytes.
             new = content.replace("\n", os.linesep)
         new_view = new.replace("\r\n", "\n")
         if new_view == matching:
             raise ToolError("the change makes no difference to the file")
         limit = self.cfg.profile_max_chars if rel == self.profile_rel else MAX_FILE_CHARS
-        # Edits retain raw newline bytes for write-back; limits measure the normalized read view.
-        size = len(new_view) if name == "memory_edit" else supplied_size
+        # Every memory write retains raw bytes for write-back and measures the resulting read view.
+        size = len(new_view)
         if size > limit:
             raise ToolError(f"{rel} would be {size} characters; the limit is {limit}" +
                             (" (the profile must stay short: move detail into a category file)"

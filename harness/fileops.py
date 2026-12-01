@@ -780,7 +780,8 @@ class FileOps:
     def write_file(self, path: str, content: str) -> str:
         p = self.resolve(path)
         self.write_replacing(p, path, content.encode("utf-8"))
-        return f"wrote {len(content)} characters to {self.rel(p)}"
+        size = len(content.replace("\r\n", "\n"))
+        return f"wrote {size} characters to {self.rel(p)}"
 
     def write_bytes(self, path: str, data: bytes) -> str:
         if len(data) > MAX_PUT_BYTES:
