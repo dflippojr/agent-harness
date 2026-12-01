@@ -605,6 +605,34 @@ def test_model_call_retries_when_the_server_was_parked_under_it(tmp_path):
     asyncio.run(body())
 
 
+def test_guard_retry_tells_clients_to_drop_the_cut_off_text(tmp_path, monkeypatch):
+    """#1108: the guard's own retry (a model server parked mid-call) also voids the text the cut-off call streamed."""
+    from harness import runner
+    from harness.llm import LLMError
+    monkeypatch.setattr(runner, "DELTA_FLUSH_SECONDS", -1)  # every token flushes as it arrives
+    calls = []
+
+    async def body():
+        m = guarded_manager(tmp_path)
+        control = m.guard.control
+
+        async def chat(model, messages, tools, on_delta=None, **kwargs):
+            calls.append(1)
+            await on_delta("content", "The answer ")
+            if len(calls) == 1:
+                control.flag = True  # parked mid-call
+                raise LLMError("model server unreachable: ConnectError")
+            await on_delta("content", "is 42.")
+            return Completion(content="The answer is 42.")
+        m.runner.chat = chat
+        await m.start(maintenance=False)
+        s = m.create("hello")
+        await wait_status(m, s["id"], "done")
+        assert [r["discard_partial"] for r in events(m, s["id"], "llm_retry")] == [True]
+        await m.stop()
+    asyncio.run(body())
+
+
 def test_count_tokens_wakes_a_parked_model_and_gets_503_during_a_hold(tmp_path):
     import httpx
     from fastapi.testclient import TestClient

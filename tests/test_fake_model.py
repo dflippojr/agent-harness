@@ -262,7 +262,7 @@ def test_abandoned_retry_backoff_is_cleaned_up(monkeypatch, fake_manager, tmp_pa
             retries.append(data["attempt"])
 
     monkeypatch.setattr(runner.bus, "aemit", capture)
-    stream = SimpleNamespace(on_delta=None, flush=lambda: None)
+    stream = SimpleNamespace(on_delta=None, flush=lambda: None, discard=lambda: False)
 
     async def scenario():
         entered = asyncio.Event()
