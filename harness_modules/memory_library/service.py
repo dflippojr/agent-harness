@@ -335,8 +335,10 @@ class MemoryLibrary:
         if new == old:
             raise ToolError("the change makes no difference to the file")
         limit = self.cfg.profile_max_chars if rel == self.profile_rel else MAX_FILE_CHARS
-        if len(new) > limit:
-            raise ToolError(f"{rel} would be {len(new)} characters; the limit is {limit}" +
+        # Edits retain raw newline bytes for write-back; limits measure the normalized read view.
+        size = len(new.replace("\r\n", "\n")) if name == "memory_edit" else len(new)
+        if size > limit:
+            raise ToolError(f"{rel} would be {size} characters; the limit is {limit}" +
                             (" (the profile must stay short: move detail into a category file)"
                              if rel == self.profile_rel else ""))
         if not args.get("summary", "").strip():
