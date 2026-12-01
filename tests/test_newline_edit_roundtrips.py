@@ -9,7 +9,7 @@ import pytest
 from harness import delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
-from harness_modules.memory_library.service import MemoryLibrary
+from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary
 
 
 @pytest.fixture(params=["direct", "delegated", "memory"])
@@ -198,3 +198,41 @@ def test_approval_diffs_keep_the_existing_splitlines_layout(tmp_path, kind):
         diff = library._diff(rel, old, new)
     assert diff == (f"--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n"
                     "-one\n-two\n+ONE\n+TWO\n three")
+
+
+@pytest.mark.parametrize("kind", ["profile", "category"])
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r"])
+def test_memory_edit_at_character_limit_counts_the_read_view(tmp_path, monkeypatch, kind, separator):
+    from harness.fileops import write_text_within
+
+    cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], profile_path="profile.md")
+    library = MemoryLibrary(cfg)
+    path = "profile.md" if kind == "profile" else "categories/work/a.txt"
+    limit = cfg.profile_max_chars if kind == "profile" else MAX_FILE_CHARS
+    content = "A" + separator + "x" * (limit - 1 - len(separator))
+    # The existing writer translates LF on Windows; CR in content remains literal.
+    monkeypatch.setattr("harness.fileops.os.linesep", "\r\n")
+    target = write_text_within(tmp_path, tmp_path / path, content)
+    original = target.read_bytes()
+    assert original == content.replace("\n", "\r\n").encode()
+    if kind == "profile":
+        assert len(library.profile_text()) == limit
+    args = {"path": path, "old_text": "A", "new_text": "B", "summary": "same-size edit"}
+    _, _, old, new = library._proposal("memory_edit", args)
+    assert old.encode() == original
+    assert new.encode() == original.replace(b"A", b"B")
+    assert new.replace("\r\n", "\n") == content.replace("A", "B")
+    assert target.read_bytes() == original  # proposing does not write
+    with pytest.raises(ToolError, match=f"would be {limit + 1} characters; the limit is {limit}"):
+        library._proposal("memory_edit", {**args, "new_text": "BB"})
+
+
+@pytest.mark.parametrize("kind", ["profile", "category"])
+def test_memory_write_limit_still_counts_supplied_text(tmp_path, kind):
+    cfg = MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], profile_path="profile.md")
+    library = MemoryLibrary(cfg)
+    path = "profile.md" if kind == "profile" else "categories/work/a.txt"
+    limit = cfg.profile_max_chars if kind == "profile" else MAX_FILE_CHARS
+    content = "A\r\n" + "x" * (limit - 2)
+    with pytest.raises(ToolError, match=f"would be {limit + 1} characters; the limit is {limit}"):
+        library._proposal("memory_write", {"path": path, "content": content, "summary": "over limit"})
