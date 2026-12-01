@@ -178,8 +178,8 @@ def test_normalized_multiline_snippets_preserve_untouched_crlf(editor):
 
 
 @pytest.mark.parametrize("kind", ["direct", "delegated", "memory"])
-def test_approval_diffs_keep_the_existing_splitlines_layout(tmp_path, kind):
-    # Diff layout is intentionally unchanged; matching uses CRLF-normalized text with literal bare CR.
+def test_approval_diffs_follow_the_normalized_lf_layout(tmp_path, kind):
+    # The close-the-class decision extends the numbered-read convention to approval diffs.
     path = "categories/work/a.txt"
     target = tmp_path / path
     target.parent.mkdir(parents=True)
@@ -196,8 +196,8 @@ def test_approval_diffs_keep_the_existing_splitlines_layout(tmp_path, kind):
         library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]))
         _, rel, old, new = library._proposal("memory_edit", args)
         diff = library._diff(rel, old, new)
-    assert diff == (f"--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,3 @@\n"
-                    "-one\n-two\n+ONE\n+TWO\n three")
+    assert diff == (f"--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,2 @@\n"
+                    "-one\rtwo\n+ONE\rTWO\n three\r\n\\ No newline at end of file")
 
 
 @pytest.mark.parametrize("kind", ["profile", "category"])

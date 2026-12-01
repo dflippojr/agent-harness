@@ -9,14 +9,13 @@ whole proposal, or nothing, through the same preview and approval path as `edit_
 
 from __future__ import annotations
 
-import difflib
 import json
 import posixpath
 import uuid
 from pathlib import Path
 
 from .digests import sha256_hex
-from .fileops import FileOps, ToolError, normalize_path, replace_file_spans, truncate_middle
+from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, truncate_middle
 
 PROPOSE = "delegate_edit"
 APPLY = "apply_delegated_edit"
@@ -210,9 +209,9 @@ def summarize(summary: str, edits: list[dict], new_texts: dict[str, str], texts:
     lines = [summary[:500]] if summary else []
     for path, new in new_texts.items():
         n = sum(1 for e in edits if e["path"] == path)
-        diff = list(difflib.unified_diff(texts[path].splitlines(), new.splitlines(), lineterm="", n=0))
-        added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
-        removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+        diff = file_diff(texts[path], new, "", "", n=0)
+        added = sum(1 for d in diff[2:] if d.startswith("+"))
+        removed = sum(1 for d in diff[2:] if d.startswith("-"))
         lines.append(f"{path}: {n} edit{'s' if n != 1 else ''}, +{added} -{removed} lines")
     return "\n".join(lines)
 
@@ -249,8 +248,7 @@ def preview(files: FileOps, proposal: dict) -> str:
         return ""
     out = []
     for path, new in new_texts.items():
-        out.extend(difflib.unified_diff(texts[path].splitlines(), new.splitlines(), f"a/{path}", f"b/{path}",
-                                        lineterm=""))
+        out.extend(file_diff(texts[path], new, f"a/{path}", f"b/{path}"))
     return truncate_middle("\n".join(out), 12000)
 
 

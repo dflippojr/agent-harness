@@ -68,6 +68,27 @@ def split_file_lines(text: str) -> list[str]:
     return text.removesuffix("\n").split("\n") if text else []
 
 
+def file_diff(old: str, new: str, fromfile: str, tofile: str, n: int = 3) -> list[str]:
+    """Diff normalized views using only LF boundaries, retaining CR content and final-LF differences.
+
+    Inputs are already normalized: normalizing here again could consume a literal CR next to LF.
+    The returned display lines have no LF terminators; EOF markers distinguish unterminated data lines.
+    """
+    def lines(text: str) -> list[str]:
+        parts = text.split("\n")
+        return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+    out = []
+    for i, line in enumerate(difflib.unified_diff(lines(old), lines(new), fromfile, tofile, n=n, lineterm="")):
+        if i < 2 or line.startswith("@@"):
+            out.append(line)
+        elif line.endswith("\n"):
+            out.append(line[:-1])
+        else:
+            out.extend((line, "\\ No newline at end of file"))
+    return out
+
+
 def replace_file_spans(original: str, spans: list[tuple[int, int, str]]) -> str:
     """Apply sorted, disjoint spans indexed in the CRLF-normalized read view to original text.
 
@@ -80,7 +101,10 @@ def replace_file_spans(original: str, spans: list[tuple[int, int, str]]) -> str:
     for start, end, new in spans:
         raw_start = start + bisect_left(crlfs, start)
         raw_end = end + bisect_left(crlfs, end)
-        parts.extend((original[pos:raw_start], new.replace("\r\n", "\r\r\n")))
+        replacement = original[raw_start:raw_end]
+        if replacement.replace("\r\n", "\n") != new:
+            replacement = new.replace("\r\n", "\r\r\n")
+        parts.extend((original[pos:raw_start], replacement))
         pos = raw_end
     parts.append(original[pos:])
     out, last = [], ""
@@ -779,20 +803,20 @@ class FileOps:
         return f"edited {self.rel(p)}"
 
     def preview_diff(self, name: str, args: dict) -> str:
-        """Approval diff: match the read view; retain the existing splitlines-based diff layout."""
+        """Approval diff of normalized views, with the same LF boundaries as numbered reads."""
         try:
             p = self.resolve(args.get("path"))
             old = self.read_checked(p, str(args.get("path")), errors="replace") if p.is_file() else ""
         except ToolError:
             return ""
         if name == "write_file":
-            new = args.get("content", "")
+            new = args.get("content", "").replace("\r\n", "\n")
         elif name == "edit_file" and old.count(args.get("old_text", "")) == 1:
             new = old.replace(args["old_text"], args.get("new_text", ""))
         else:
             return ""
         rel = normalize_path(args.get("path"), self.prefixes)
-        diff = difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{rel}", f"b/{rel}", lineterm="")
+        diff = file_diff(old, new, f"a/{rel}", f"b/{rel}")
         return truncate_middle("\n".join(diff), 12000)
 
 
