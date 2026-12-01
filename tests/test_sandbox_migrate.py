@@ -9,6 +9,9 @@ idempotent."""
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -56,8 +59,22 @@ def members(docker, **states: str) -> None:
                              labels={"agent-harness.session": name.removeprefix("harness-")})
 
 
+# Members made by these tests mount the workspace `make()` uses, as a session this install knows.
+OWNS = sandbox.install_owner("test-install", lambda sid: str(Path(".").resolve()))
+
+
+def cli_members(docker, tmp_path, **states: str) -> SimpleNamespace:
+    """Session containers carrying the install label of an install whose data directory is `tmp_path`, and that
+    install's config as the command loads it."""
+    for name, state in states.items():
+        docker.add_container(name, "harness-sandbox", state=state, labels={
+            "agent-harness.session": name.removeprefix("harness-"),
+            "agent-harness.install": sandbox.install_identity(tmp_path)})
+    return SimpleNamespace(sandbox=SandboxConfig(), data_dir=tmp_path, db_path=tmp_path / "harness.sqlite3")
+
+
 def run(docker, adopt: str | None = None, cfg: SandboxConfig | None = None) -> list[str]:
-    return asyncio.run(migrate(cfg or SandboxConfig(), adopt))
+    return asyncio.run(migrate(cfg or SandboxConfig(), adopt, owns=OWNS))
 
 
 def verified(docker) -> dict:
@@ -172,6 +189,42 @@ def test_a_foreign_member_leaves_the_network_alone(docker):
     with pytest.raises(MigrationError, match="someone-else on harness-sandbox is not a session container"):
         run(docker)
     assert destructive(docker.calls) == []
+
+
+def known_sessions(tmp_path, **workspaces: str):
+    """This install's session database at `tmp_path`, knowing the sessions `workspaces` names ({id: workspace})."""
+    with closing(sqlite3.connect(tmp_path / "harness.sqlite3")) as db:
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace TEXT)")
+        db.executemany("INSERT INTO sessions VALUES (?, ?)", workspaces.items())
+        db.commit()
+    return SimpleNamespace(sandbox=SandboxConfig(), data_dir=tmp_path, db_path=tmp_path / "harness.sqlite3")
+
+
+def test_members_not_provably_this_installs_make_it_refuse_naming_them(docker, tmp_path, monkeypatch, capsys):
+    """Only containers this install owns are removed: its label, or a workspace mount of a session it knows. One of
+    another install, or one nothing proves is this install's, makes the migration refuse, naming them, before it
+    changes anything."""
+    ws = tmp_path / "workspaces" / "mine"
+    ws.mkdir(parents=True)
+    cfg = known_sessions(tmp_path, mine=str(ws))
+    monkeypatch.setattr("harness.config.load", lambda c, d: cfg)
+    docker.add_container("harness-mine", "harness-sandbox", labels={"agent-harness.session": "mine"},
+                         workspace=str(ws.resolve()))
+    docker.add_container("harness-theirs", "harness-sandbox", labels={"agent-harness.session": "theirs",
+                                                                       "agent-harness.install": "another-install"})
+    docker.add_container("harness-unknown", "harness-sandbox", labels={"agent-harness.session": "unknown"},
+                         workspace="/srv/somewhere/unknown")
+    assert sandbox_migrate.main(["--config-dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "harness-theirs" in err and "harness-unknown" in err and "harness-mine" not in err
+    assert destructive(docker.calls) == []
+    for name in ("harness-theirs", "harness-unknown"):
+        asyncio.run(docker.answer(["docker", "rm", "-f", docker.ctr(name)]))   # the test's own cleanup of them
+    docker.add_container("harness-labelled", "harness-sandbox", labels={
+        "agent-harness.session": "gone", "agent-harness.install": sandbox.install_identity(tmp_path)})
+    assert sandbox_migrate.main(["--config-dir", str(tmp_path)]) == 0
+    assert docker.ctr("harness-mine") is None and docker.ctr("harness-labelled") is None
+    assert "2 session container(s) removed" in capsys.readouterr().out
 
 
 # Adoption: no heuristics. Without the label, only an explicit --adopt of the exact ID with exact options.
@@ -290,9 +343,9 @@ def test_the_cli_runs_it_locally(monkeypatch, tmp_path):
 
 
 def test_the_command_reports_a_failure_and_exits_1(docker, tmp_path, monkeypatch, capsys):
-    members(docker, **{"harness-a": "running"})
+    cfg = cli_members(docker, tmp_path, **{"harness-a": "running"})
     docker.busy.add(docker.ctr("harness-a"))
-    monkeypatch.setattr("harness.config.load", lambda c, d: SimpleNamespace(sandbox=SandboxConfig(), data_dir=tmp_path))
+    monkeypatch.setattr("harness.config.load", lambda c, d: cfg)
     assert sandbox_migrate.main(["--config-dir", str(tmp_path)]) == 1
     assert "a command is running in harness-a" in capsys.readouterr().err
     docker.busy.clear()
@@ -327,8 +380,8 @@ def test_the_cli_passes_check(monkeypatch, tmp_path):
 def test_a_create_that_fails_after_the_removal_leaves_check_failing(docker, tmp_path, monkeypatch, capsys):
     """What the Linux deployment's rollback relies on: a migration whose create fails after it removed the network
     exits 1, and `--check` then exits 1 too, so the previous daemon is not started on a network that is not verified."""
-    members(docker, **{"harness-a": "exited"})
-    monkeypatch.setattr("harness.config.load", lambda c, d: SimpleNamespace(sandbox=SandboxConfig(), data_dir=tmp_path))
+    cfg = cli_members(docker, tmp_path, **{"harness-a": "exited"})
+    monkeypatch.setattr("harness.config.load", lambda c, d: cfg)
     docker.hook = lambda args: (1, "", "Error response from daemon: an unexpected failure") \
         if args[1:3] == ["network", "create"] else None
     assert sandbox_migrate.main(["--config-dir", str(tmp_path)]) == 1

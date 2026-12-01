@@ -988,6 +988,35 @@ def test_a_container_of_another_install_with_the_same_session_id_is_left_alone(d
     assert sb.container_id != theirs and docker.execs[-1]["container"] == sb.container_id
 
 
+def test_the_run_end_stop_after_a_crash_removes_what_the_earlier_process_left(docker):
+    """A daemon that restarted holds no container ID for the session, so the stop at the end of a recovered run finds
+    this install's containers of the session and removes each by its full ID."""
+    asyncio.run(make().exec("true"))
+    old = docker.current()
+    assert docker.containers[old]["state"] == "running"
+    asyncio.run(make().stop())    # a new object, as after a crash
+    assert ["docker", "rm", "-f", old] in docker.calls and old not in docker.containers
+    assert docker.by_name == []
+
+
+def test_another_installs_proxy_network_with_the_same_session_id_is_left_alone(docker, caplog):
+    """The session's proxy network is found by name, so another install with the same session ID can hold one. Its
+    members are not this install's containers, so it is left alone (and logged), and the offline command still runs."""
+    docker.add_network("harness-sandbox-b", options=dict(SANDBOX_NET_OPTIONS),
+                       labels={sandbox.OWNER_LABEL: sandbox.SANDBOX_ROLE})
+    theirs = docker.add_container("harness-s1-0123456789ab", "harness-sandbox-b", workspace="/srv/other-harness/s1",
+                                  labels={**LABELS, "agent-harness.install": "another-install"})
+    net = docker.add_network(EGRESS, options={o.split("=")[0]: "isolated" for o in GATEWAY},
+                             labels={"agent-harness.egress": "s1", sandbox.OWNER_LABEL: sandbox.EGRESS_ROLE})
+    for member in (theirs, docker.ctr(PROXY)):
+        asyncio.run(docker.answer(["docker", "network", "connect", net, member]))
+    caplog.set_level("INFO", logger="harness.sandbox")
+    assert asyncio.run(make().exec("true"))[0] == 0
+    assert net in docker.networks and docker.members(net) == {theirs, docker.ctr(PROXY)}
+    assert not [c for c in docker.calls if c[1:3] in (["network", "disconnect"], ["network", "rm"]) and net in c]
+    assert EGRESS in caplog.text
+
+
 def test_a_container_left_by_an_earlier_process_is_never_adopted(docker):
     """A daemon restart forgets what it knew about its containers (one marked for removal, an exec client not seen
     to end), so a container an earlier process made is removed by its ID, even one placed exactly right, and the
@@ -1178,7 +1207,7 @@ def test_a_proxy_network_that_stays_is_an_error(docker):
     asyncio.run(docker.answer(["docker", "network", "connect", net, docker.ctr(PROXY)]))
     fail(docker, lambda a: a[1:3] in (["network", "rm"], ["network", "disconnect"]), (0, "", ""))
     with pytest.raises(sandbox.PlacementError, match=f"could not remove network {net}"):
-        asyncio.run(sandbox.remove_egress_network(SandboxConfig(), "s1"))
+        asyncio.run(sandbox.remove_egress_network(SandboxConfig(), "s1", lambda info: True))
 
 
 def test_a_stopped_container_on_an_earlier_network_is_removed_never_started(docker):

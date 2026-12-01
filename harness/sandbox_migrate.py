@@ -18,6 +18,11 @@ It replaces only a network that is positively the harness's:
 `--check` changes nothing and exits 1 unless the network is already a verified sandbox network; the Linux deployment
 uses it before restarting a rolled-back daemon after a failed migration.
 
+Only session containers this install owns are removed: ones carrying its install label, or, made before containers
+carried one, ones mounting the workspace of a session in its own database (read, never written). A member that is
+another install's, or that nothing proves is this install's, makes it refuse, naming the members, before anything
+changes; a per-command proxy network holding one is left alone.
+
 Anything else is refused with a message saying what to do. Docker's own networks, `harness-app-api`, the CLI
 networks and the proxy networks are never replaced. Per-command proxy networks (`<proxy_network>-<session id>`) made
 before the options are removed after their members are taken off; each command makes a new one.
@@ -27,7 +32,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sqlite3
 import sys
+from contextlib import closing
+from pathlib import Path
+from typing import Callable
 
 from . import sandbox
 from .config import SandboxConfig
@@ -119,6 +128,31 @@ async def check_members(net: str, members: list[str], allowed: frozenset[str] = 
                                  "to end and run the command again. Nothing was changed")
 
 
+async def foreign_members(members: list[str], owns: Callable[[dict], bool]) -> list[str]:
+    """The names of the members that are not provably this install's (`owns(inspection)`). An inspection that fails
+    raises SandboxUnavailable, before anything changes."""
+    foreign = []
+    for member in members:
+        info = await sandbox.inspect_container(member)
+        if info is not None and not owns(info):
+            foreign.append(str(info.get("Name") or member).lstrip("/"))
+    return foreign
+
+
+def workspace_reader(db_path: Path) -> Callable[[str], str | None]:
+    """A session's resolved workspace from the install's database, opened read-only; None if it is not there."""
+    def workspace_of(sid: str) -> str | None:
+        if not db_path.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT workspace FROM sessions WHERE id = ?", (sid,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return str(Path(row[0]).resolve()) if row and row[0] else None
+    return workspace_of
+
+
 async def _remove_container(net: str, member: str) -> None:
     code, out, err = await _docker("rm", "-f", member)
     if code == 0:
@@ -145,9 +179,9 @@ async def _create_verified(net: str, replaced: str | None = None) -> dict:
     return info
 
 
-async def remove_old_proxy_networks(cfg: SandboxConfig) -> list[str]:
+async def remove_old_proxy_networks(cfg: SandboxConfig, owns: Callable[[dict], bool]) -> list[str]:
     """Remove each per-command proxy network the harness made before the gateway options (its members taken off
-    first). Returns their names."""
+    first), unless a member other than the proxy is not this install's. Returns a line for each: removed or left."""
     code, out, err = await _docker("network", "ls", "--no-trunc", "--filter", "label=agent-harness.egress",
                                    "--format", "{{.ID}} {{.Name}}")
     if code != 0:
@@ -162,6 +196,10 @@ async def remove_old_proxy_networks(cfg: SandboxConfig) -> list[str]:
             continue
         members = await members_of(network_id)
         await check_members(name, members, allowed=frozenset({sandbox.proxy_container(cfg)}))
+        foreign = [m for m in await foreign_members(members, owns) if m != sandbox.proxy_container(cfg)]
+        if foreign:
+            removed.append(f"left {name} alone: {', '.join(foreign)} not this install's")
+            continue
         for member in members:
             code, out, err = await _docker("network", "disconnect", "-f", network_id, member)
             if code != 0:
@@ -169,13 +207,14 @@ async def remove_old_proxy_networks(cfg: SandboxConfig) -> list[str]:
         code, out, err = await _docker("network", "rm", network_id)
         if code != 0:
             raise _stopped(f"removing {name}", err or out)
-        removed.append(name)
+        removed.append(f"removed {name}, a per-command proxy network without the options")
     return removed
 
 
-async def migrate(cfg: SandboxConfig, adopt: str | None = None) -> list[str]:
+async def migrate(cfg: SandboxConfig, adopt: str | None = None, *, owns: Callable[[dict], bool]) -> list[str]:
     """Replace the install's sandbox network with one carrying the gateway options and the ownership label, if it
-    is not one already. Returns what was done, one line each. Raises MigrationError or SandboxUnavailable."""
+    is not one already. `owns(container inspection)` says whether a member is this install's (`install_owner`).
+    Returns what was done, one line each. Raises MigrationError or SandboxUnavailable."""
     await sandbox.ensure_engine()
     check_protected(cfg)
     net = cfg.network
@@ -198,6 +237,11 @@ async def migrate(cfg: SandboxConfig, adopt: str | None = None) -> list[str]:
         old = info["Id"]
         members = await members_of(old)
         await check_members(net, members)
+        foreign = await foreign_members(members, owns)
+        if foreign:
+            raise MigrationError(f"{', '.join(foreign)} on {net} not provably this install's (no install label of "
+                                 "this install and no workspace mount of a session it knows), so nothing was changed. "
+                                 "Remove them, or the install that owns them, first")
         for member in members:
             await _remove_container(net, member)
         left = await members_of(old)
@@ -209,8 +253,7 @@ async def migrate(cfg: SandboxConfig, adopt: str | None = None) -> list[str]:
         await _create_verified(net, replaced=old)
         done.append(f"{net} replaced with {' and '.join(NO_HOST_ADDRESS)}; {len(members)} session container(s) "
                     "removed, created again on next use")
-    done += [f"removed {name}, a per-command proxy network without the options"
-             for name in await remove_old_proxy_networks(cfg)]
+    done += await remove_old_proxy_networks(cfg, owns)
     return done
 
 
@@ -251,7 +294,8 @@ def run(args) -> int:
         if getattr(args, "check", False):
             lines = [asyncio.run(check(cfg.sandbox))]
         else:
-            lines = asyncio.run(migrate(cfg.sandbox, getattr(args, "adopt", None)))
+            owns = sandbox.install_owner(sandbox.install_identity(cfg.data_dir), workspace_reader(Path(cfg.db_path)))
+            lines = asyncio.run(migrate(cfg.sandbox, getattr(args, "adopt", None), owns=owns))
     except (MigrationError, SandboxUnavailable) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

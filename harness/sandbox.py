@@ -274,6 +274,33 @@ def install_identity(data_dir: Path) -> str:
     return "i" + hashlib.sha256(str(Path(data_dir).resolve()).encode("utf-8")).hexdigest()[:24]
 
 
+def owned_by(info: dict, session_id: str, install: str, workspace: str | None) -> bool:
+    """True if the inspected container is a sandbox container of `session_id` made by the install `install`: it
+    carries that install's label or, made before containers carried one, has a bind mount of `workspace` (the
+    session's resolved workspace, None if the install does not know the session) at /workspace."""
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    if session_id not in (labels.get(SANDBOX_LABEL), labels.get(SESSION_LABEL)):
+        return False
+    if INSTALL_LABEL in labels:
+        return labels[INSTALL_LABEL] == install
+    mounts = info.get("Mounts")
+    return bool(workspace) and isinstance(mounts, list) and any(
+        isinstance(m, dict) and m.get("Type") == "bind" and m.get("Destination") == "/workspace"
+        and m.get("Source") == workspace for m in mounts)
+
+
+def install_owner(install: str, workspace_of: Callable[[str], str | None]) -> Callable[[dict], bool]:
+    """`owned_by` for a container of any session: `workspace_of(session id)` is that session's resolved workspace, or
+    None if the install does not know it."""
+    def owns(info: dict) -> bool:
+        labels = (info.get("Config") or {}).get("Labels") or {}
+        sid = labels.get(SANDBOX_LABEL) or labels.get(SESSION_LABEL) or ""
+        if not sid:
+            return False
+        return owned_by(info, sid, install, None if INSTALL_LABEL in labels else workspace_of(sid))
+    return owns
+
+
 def network_option_error(net: str, detail: str) -> SandboxUnavailable:
     return SandboxUnavailable(
         f"could not create sandbox network {net} with {' and '.join(NO_HOST_ADDRESS)} (needs Docker Engine 28.0 or "
@@ -471,17 +498,32 @@ async def _drop_network(net_id: str, members: list[str]) -> None:
         raise PlacementError(f"could not remove network {net_id}: {(err or out).strip()[:300] or 'it is still there'}")
 
 
-async def remove_egress_network(cfg: SandboxConfig, session_id: str) -> None:
+async def remove_egress_network(cfg: SandboxConfig, session_id: str, owns: Callable[[dict], bool]) -> bool:
     """Drop the session's proxy network left by an earlier command, if any. It is found by name once and then handled
     by its ID; only a network labelled as this session's proxy network is removed, with every container on it taken
-    off first. Checked: it is gone afterwards."""
+    off first. Checked: it is gone afterwards. Another install on the same engine can hold a network of that name, so
+    it is removed only if every member but the proxy is this install's (`owns(inspection)`); otherwise it is left
+    alone, logged, and False returned. True when there is no such network any more."""
     net = egress_network(cfg, session_id)
     info = await inspect_network(net)
     if info is None:
-        return
+        return True
     if (info.get("Labels") or {}).get("agent-harness.egress") != session_id:
         raise SandboxUnavailable(f"network {net} is not this session's proxy network, so it was left alone")
-    await _drop_network(info["Id"], sorted(info.get("Containers") or {}))
+    members = info.get("Containers") or {}
+    foreign = []
+    for member in sorted(members):
+        if (members[member] or {}).get("Name") == proxy_container(cfg):
+            continue
+        found = await inspect_container(member)
+        if found is not None and not owns(found):
+            foreign.append(str(found.get("Name") or member).lstrip("/"))
+    if foreign:
+        log.info("proxy network %s holds containers that are not this install's (%s), so it was left alone", net,
+                 ", ".join(foreign))
+        return False
+    await _drop_network(info["Id"], sorted(members))
+    return True
 
 
 class Sandbox:
@@ -558,15 +600,7 @@ class Sandbox:
     def _owned(self, info: dict) -> bool:
         """True if the inspected container is a sandbox container of this session made by this install: it carries
         this install's label or, made before containers carried one, mounts this session's workspace."""
-        labels = (info.get("Config") or {}).get("Labels") or {}
-        if self.session_id not in (labels.get(SANDBOX_LABEL), labels.get(SESSION_LABEL)):
-            return False
-        if INSTALL_LABEL in labels:
-            return labels[INSTALL_LABEL] == self.install
-        mounts = info.get("Mounts")
-        return isinstance(mounts, list) and any(
-            isinstance(m, dict) and m.get("Type") == "bind" and m.get("Destination") == "/workspace"
-            and m.get("Source") == str(self.workspace) for m in mounts)
+        return owned_by(info, self.session_id, self.install, str(self.workspace))
 
     async def _left_behind(self) -> list[str]:
         """Full IDs of this session's sandbox containers on the engine that this install owns (`_owned`), including
@@ -619,7 +653,7 @@ class Sandbox:
         for cid in await self._left_behind():
             if cid != self.container_id:
                 await self._discard(cid)
-        await remove_egress_network(self.cfg, self.session_id)
+        await remove_egress_network(self.cfg, self.session_id, self._owned)
         self._found = True
 
     def _placed(self, info: dict, expected: dict[str, str], *, created: bool = False) -> bool:
@@ -791,7 +825,9 @@ class Sandbox:
                   "--label", f"agent-harness.egress={self.session_id}", net]
         code, out, err = await run_cmd(create, timeout=30)
         if code != 0 and "already exists" in err:  # left by a run that ended without its detach
-            await remove_egress_network(self.cfg, self.session_id)
+            if not await remove_egress_network(self.cfg, self.session_id, self._owned):
+                raise SandboxUnavailable(f"network {net} holds containers that are not this install's, so it was "
+                                         "left alone and the network command did not run")
             code, out, err = await run_cmd(create, timeout=30)
         if code != 0:
             raise network_option_error(net, err or out)
@@ -1015,10 +1051,18 @@ class Sandbox:
 
     async def stop(self) -> None:
         """Stop the current container by its ID (the idle stop and the end of a run). It is never started again: the
-        next command removes it and creates a new one."""
+        next command removes it and creates a new one. With no current container (a new object, as after a daemon
+        restart), this install's containers of the session are found and removed by their full IDs instead, so the
+        end of a recovered run leaves nothing running; a failure there is logged."""
         self._cancel_idle_timer()
         if self.container_id:
             await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
+            return
+        try:
+            for cid in await self._left_behind():
+                await self._discard(cid)
+        except SandboxUnavailable as e:
+            log.warning("sandbox %s: could not remove what an earlier process left: %s", self.legacy_name, e)
 
     async def restart(self) -> None:
         """After a command the daemon lost track of (a recovered run): remove every container of this session by ID,
@@ -1036,7 +1080,7 @@ class Sandbox:
             for cid in ids:
                 await self._discard(cid)
         self.container_id, self.name, self._retire, self._clients = "", "", False, []
-        await remove_egress_network(self.cfg, self.session_id)
+        await remove_egress_network(self.cfg, self.session_id, self._owned)
         await self._settle_attempts()   # last: one not settled yet fails the call, after everything else is gone
 
     async def remove(self) -> None:

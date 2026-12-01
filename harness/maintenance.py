@@ -41,7 +41,8 @@ from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
 from .runner import ACTIVE, Runner, dir_size
-from .sandbox import FULL_ID, INSTALL_LABEL, SandboxUnavailable, install_identity, remove_egress_network, run_cmd
+from .sandbox import (FULL_ID, INSTALL_LABEL, SandboxUnavailable, install_identity, install_owner,
+                      remove_egress_network, run_cmd)
 
 log = logging.getLogger("harness.maintenance")
 
@@ -60,6 +61,12 @@ def _daemon_ids() -> tuple[int, int] | None:
 def _docker(args: list[str], timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _session_workspace(db, sid: str) -> str | None:
+    """The resolved workspace of the session `sid`, or None if this install does not know it."""
+    s = db.sessions.get_session(sid)
+    return str(Path(s["workspace"]).resolve()) if s and s.get("workspace") else None
 
 
 def _remove_helper(name: str) -> None:
@@ -206,8 +213,9 @@ class Maintenance:
                 continue
             await run_cmd(["docker", "rm", "-f", cid], timeout=60)   # by its full ID, never by a name
             if sid:  # a network command cut short by a crash can leave the session's proxy network behind (#671)
-                try:
-                    await remove_egress_network(self.cfg.sandbox, sid)   # checked: it is gone afterwards
+                try:   # checked: it is gone afterwards; one holding another install's containers is left alone
+                    owns = install_owner(install, lambda sid_: _session_workspace(self.db, sid_))
+                    await remove_egress_network(self.cfg.sandbox, sid, owns)
                 except SandboxUnavailable as e:
                     log.warning("could not remove the proxy network of %s (the next sweep tries again): %s",
                                 item["Names"], e)

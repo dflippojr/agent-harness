@@ -658,7 +658,7 @@ def live_gone(container: str) -> bool:
 @pytest.mark.docker
 def test_migrate_network_replaces_an_adopted_network_and_removes_its_containers():
     """Real Docker: a throwaway network made by the pre-gateway-mode command, with a running and a stopped session
-    container. The daemon's `ensure_networks` refuses it, `migrate` refuses it without `--adopt`, and with
+    container, both carrying the install label. The daemon's `ensure_networks` refuses it, `migrate` refuses it without `--adopt`, and with
     `--adopt <its ID>` replaces it: the containers are gone, the new network is verified and has another ID, and a
     rerun changes nothing. Never touches the live sandbox networks."""
     from harness import sandbox_migrate
@@ -669,24 +669,25 @@ def test_migrate_network_replaces_an_adopted_network_and_removes_its_containers(
     net = f"harness-test-recreate-{token}"
     members = [f"{net}-running", f"{net}-stopped"]
     cfg = SandboxConfig(network=net, egress_network="bridge", proxy_network=net + "-proxy")
+    owns = sandbox.install_owner(f"test-install-{token}", lambda sid: None)   # members carry its label
     try:
         subprocess.run(["docker", "network", "create", "--internal", "-o", sandbox.ICC_OFF, net], check=True,
                        capture_output=True, timeout=60)
         for name in members:
-            live_session_container(name, net)
+            live_session_container(name, net, "--label", f"{sandbox.INSTALL_LABEL}=test-install-{token}")
         subprocess.run(["docker", "stop", "-t", "0", members[1]], check=True, capture_output=True, timeout=60)
         with pytest.raises(sandbox.SandboxUnavailable, match="harness sandbox migrate-network"):
             asyncio.run(sandbox.ensure_networks(cfg))
         old_id = asyncio.run(sandbox.inspect_network(net))["Id"]
         with pytest.raises(sandbox_migrate.MigrationError, match=f"--adopt {old_id}"):
-            asyncio.run(sandbox_migrate.migrate(cfg))
-        done = asyncio.run(sandbox_migrate.migrate(cfg, old_id))
+            asyncio.run(sandbox_migrate.migrate(cfg, owns=owns))
+        done = asyncio.run(sandbox_migrate.migrate(cfg, old_id, owns=owns))
         assert "2 session container(s) removed" in done[-1], done
         assert all(live_gone(name) for name in members)
         info = asyncio.run(sandbox.verify_network(net, sandbox.SANDBOX_ROLE))
         assert info["Id"] != old_id
         assert asyncio.run(sandbox.ensure_networks(cfg)) == info["Id"]
-        assert asyncio.run(sandbox_migrate.migrate(cfg))[0].startswith(f"{net} already has")
+        assert asyncio.run(sandbox_migrate.migrate(cfg, owns=owns))[0].startswith(f"{net} already has")
     finally:
         subprocess.run(["docker", "rm", "-f", *members], capture_output=True, timeout=60)
         subprocess.run(["docker", "network", "rm", net], capture_output=True, timeout=60)

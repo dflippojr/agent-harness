@@ -612,7 +612,10 @@ each carries the label `agent-harness.install` with an identity taken from the d
 containers carried it counts as this install's only if it mounts the session's workspace. Another install on the
 same engine keeps its containers even when its session IDs are the same.
 The maintenance sweep follows the same rule: it removes a container labelled as this install's, or an
-unlabelled one only when its session is this install's, and leaves every other container alone. Every detach and
+unlabelled one only when its session is this install's, and leaves every other container alone. A session's proxy
+network left by an earlier command is removed only when every member but the proxy is this install's; one holding
+another install's containers is left alone (and a network command of that session refuses). The stop at the end of
+a run that a restarted daemon recovers finds this install's containers of the session and removes them by ID. Every detach and
 proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
 limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
 the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the
@@ -645,7 +648,10 @@ harness sandbox migrate-network --adopt <full network ID>
 `--adopt` takes only the configured network's exact 64-character ID, and only a bridge that is internal, has no
 labels and has exactly the options the harness creates (ICC off, with both gateway options or neither). It never
 touches `harness-app-api`, the CLI networks or the proxy networks, refuses while a member runs a command, and checks
-every step. It also removes per-command proxy networks left from before the options. The Linux deployment
+every step. It removes only session containers this install owns (its install label, or a workspace mount of a
+session in its database, which it reads but never writes) and refuses, naming them, if any member is another
+install's or not provably this one's. It also removes per-command proxy networks left from before the options,
+leaving alone one that holds another install's containers. The Linux deployment
 (`ops/harness/deploy-ci.ps1`) runs the command (without `--adopt`) while the daemon is stopped, before the new daemon
 starts, with the config directory it reads from the daemon unit's arguments over systemd's D-Bus API; if the command
 fails, the deployment rolls back. Once that step has begun, the rollback starts the previous daemon again only if
