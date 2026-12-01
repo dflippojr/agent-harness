@@ -115,6 +115,13 @@ def test_previously_documented_one_line_override_starts_daemon(tmp_path, caplog)
     asyncio.run(body())
 
 
+def test_undefined_other_default_still_fails_validation(tmp_path):
+    cfg_dir = _write_base(tmp_path)
+    (cfg_dir / "harness.local.yaml").write_text("default_model: unknown-model\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="default_model 'unknown-model' is not in models"):
+        config.load(cfg_dir, data_dir=tmp_path / "data")
+
+
 @pytest.mark.parametrize("name", [SHIPPED_DEFAULT, "qwen3.80-local-test"])
 def test_other_models_do_not_warn(tmp_path, caplog, name):
     cfg_dir = _write_base(tmp_path, name)

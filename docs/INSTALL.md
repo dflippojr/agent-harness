@@ -417,6 +417,9 @@ On Linux and macOS, `git pull`, then run `install/install.sh` again. The tower's
 The `qwen3.8-35b-a3b-distill` entry was retired; configuring a Qwen3.8-family model locally remains supported and
 logs a warning naming the retired model and the shipped default when the config loads.
 
+A previous one-line override selecting a retired model without a local model definition falls back to
+`qwen3.6-35b-a3b`; an explicitly defined local model keeps its configuration and selection.
+
 On the Ubuntu tower, the model file is fixed in the `agent-harness-main-llama.service` user unit's `ExecStart`
 (`install/run-server.sh` with `~/.local/share/agent-harness/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`), so changing
 `default_model` alone does not change the file it loads; changing the unit is an owner step.

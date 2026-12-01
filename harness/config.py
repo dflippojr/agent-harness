@@ -37,6 +37,7 @@ MODULE_NAMES = (
 # Opt-in even on a full profile: the Qwen-Image-Edit weights are ~20 GB and must not arrive with an ordinary install.
 OPT_IN_MODULES = frozenset({"image_edit", "mcp_client"})
 WINDOWS_IMAGES_MODELS_DIR = "C:/AI/comfy-models"
+SHIPPED_DEFAULT_MODEL = "qwen3.6-35b-a3b"
 
 
 def _platform_path(windows: str, *elsewhere: str) -> str:
@@ -1201,9 +1202,18 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
     retired_models = sorted({name for name in [raw.get("default_model", ""), *(raw.get("models") or {})]
                              if isinstance(name, str) and name.startswith("qwen3.8-")})
     if retired_models:
+        model_specs = raw.get("models") or {}
+        # Previously documented local overrides selected the now-removed shipped entry with only one line.
+        # Keep those installs startable; explicitly defined local models retain their selection and settings.
+        fallback = (raw.get("default_model") in retired_models
+                    and raw["default_model"] not in model_specs and SHIPPED_DEFAULT_MODEL in model_specs)
+        if fallback:
+            raw["default_model"] = SHIPPED_DEFAULT_MODEL
         logging.getLogger(__name__).warning(
-            "Configured Qwen3.8 model(s) %s are retired; the shipped default is qwen3.6-35b-a3b. "
-            "Local configuration remains supported; continuing unchanged.", ", ".join(retired_models),
+            "Configured Qwen3.8 model(s) %s are retired; the shipped default is %s. %s",
+            ", ".join(retired_models), SHIPPED_DEFAULT_MODEL,
+            "Undefined retired default; falling back to the shipped default." if fallback else
+            "Local configuration remains supported; continuing unchanged.",
         )
     _apply_windows_defaults(raw)
     if "fake_model" in raw:
