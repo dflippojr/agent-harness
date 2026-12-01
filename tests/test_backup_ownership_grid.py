@@ -160,10 +160,13 @@ def test_entry_kind_treats_the_windows_reparse_attribute_as_a_link(tmp_path, mon
         st_mode = real.st_mode
         st_file_attributes = stat.FILE_ATTRIBUTE_DIRECTORY
 
-    monkeypatch.setattr(backup_service.os, "lstat", lambda _path: Junction())
-    assert backup_service._entry_kind(tmp_path) == "link"
-    monkeypatch.setattr(backup_service.os, "lstat", lambda _path: PlainDir())
-    assert backup_service._entry_kind(tmp_path) == "dir"
+    real_lstat = os.lstat
+    for fake, kind in ((Junction, "link"), (PlainDir, "dir")):
+        # os is shared, so the fake answers only for this one path and is undone before teardown.
+        with monkeypatch.context() as m:
+            m.setattr(backup_service.os, "lstat",
+                      lambda path, _fake=fake: _fake() if Path(path) == tmp_path else real_lstat(path))
+            assert backup_service._entry_kind(tmp_path) == kind
 
 
 def test_ownership_never_follows_a_link(service, tmp_path, monkeypatch):
