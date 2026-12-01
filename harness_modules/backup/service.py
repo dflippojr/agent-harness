@@ -1,9 +1,9 @@
 """The nightly backup: the module's service (#334; docs/modules.md).
 
 Online copy of the SQLite databases plus transcripts and project config into ``backup.dir/<date>``, then pruning of
-dated folders older than ``backup.keep_days``. It was ``Maintenance``'s backup section; the cleanup sweep stays in
-the core. ``backup.enabled`` schedules the nightly run; POST /maintenance/backup runs one on demand whenever the
-module is present.
+the backup's own dated folders older than ``backup.keep_days`` (#1103, ``_prune_old_backups``). It was
+``Maintenance``'s backup section; the cleanup sweep stays in the core. ``backup.enabled`` schedules the nightly run;
+POST /maintenance/backup runs one on demand whenever the module is present.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -23,6 +24,11 @@ from .audit import AUDIT_FILE, AuditError, stable_prefix
 from .member_key import WARNING, snapshot_key
 
 log = logging.getLogger("harness.backup")
+
+# A backup's own folder (#1103 decision): exactly YYYY-MM-DD or YYYY-MM-DD.partial, holding the database copy or the
+# marker the backup writes before anything else. Pruning leaves everything else under backup.dir alone.
+BACKUP_MARKER = ".harness-backup"
+_BACKUP_NAME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(\.partial)?")
 
 
 class BackupService:
@@ -129,6 +135,7 @@ class BackupService:
         tmp = root / (dest.name + ".partial")
         remove_tree(tmp)
         tmp.mkdir(parents=True)
+        (tmp / BACKUP_MARKER).write_text("agent-harness backup\n", encoding="utf-8")
         db_copy = tmp / "harness.sqlite3"
         self._backup_db(db_copy)
         warnings: list[str] = []
@@ -265,14 +272,21 @@ class BackupService:
 
     @staticmethod
     def _prune_old_backups(root: Path, dest: Path, cutoff: float) -> list:
+        """Remove the backup's own dated folders (and stale ``.partial`` ones) older than ``cutoff`` (#1103)."""
         removed = []
         for old in sorted(root.iterdir()):
-            if old.is_dir() and old != dest and len(old.name) >= 10 and old.name[:4].isdigit():
-                try:
-                    stamp = time.mktime(time.strptime(old.name[:10], "%Y-%m-%d"))
-                except ValueError:
-                    continue
-                if stamp < cutoff:
-                    remove_tree(old)
-                    removed.append(old.name)
+            match = _BACKUP_NAME.fullmatch(old.name)
+            if match is None or old == dest or old.is_symlink() or not old.is_dir():
+                continue
+            try:
+                stamp = time.mktime(time.strptime(match.group(1), "%Y-%m-%d"))
+            except ValueError:
+                continue
+            if stamp >= cutoff:
+                continue
+            if not ((old / "harness.sqlite3").is_file() or (old / BACKUP_MARKER).is_file()):
+                log.warning("backup pruning left %s: it holds neither harness.sqlite3 nor %s", old, BACKUP_MARKER)
+                continue
+            remove_tree(old)
+            removed.append(old.name)
         return removed

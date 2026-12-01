@@ -16,10 +16,8 @@ import pytest
 
 from harness.config import BackupConfig
 from harness.db import Database
-from harness_modules.backup.service import BackupService
+from harness_modules.backup.service import BACKUP_MARKER, BackupService
 from test_daemon import make_cfg
-
-BACKUP_MARKER = ".harness-backup"   # named in the #1103 decision
 
 
 @pytest.fixture
