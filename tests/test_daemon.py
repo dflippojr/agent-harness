@@ -733,11 +733,14 @@ def test_sandbox_shell_local_clone_and_network_gate(tmp_path):
         else:  # fails closed: no direct route instead
             assert s["status"] == "failed" and f"{proxy_name} is not running" in s["stop_reason"]
         await asyncio.gather(*m.tasks.values())  # "done" is committed before the container is stopped
-        state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", f"harness-{s['id']}"],
+        found = subprocess.run(["docker", "ps", "-a", "--no-trunc", "--filter", f"label=agent-harness.sandbox={s['id']}",
+                                "--format", "{{.ID}}"], capture_output=True, text=True).stdout.split()
+        assert len(found) == 1, found   # one container for the session, found by its label
+        state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", found[0]],
                                capture_output=True, text=True).stdout.strip()
         assert state == "false"  # stopped at the end of the run
         await m.stop()
-        subprocess.run(["docker", "rm", "-f", f"harness-{s['id']}"], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", found[0]], capture_output=True)
     try:
         asyncio.run(body())
     finally:

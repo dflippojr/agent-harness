@@ -75,10 +75,9 @@ if [[ -z $XDG_RUNTIME_DIR ]]; then
 fi
 echo "$XDG_RUNTIME_DIR" >"$FAKE_RUNTIME_DIR_SEEN"
 if [[ $1 == show ]]; then
-    [[ $2 == --property=LoadState && $3 == --property=ExecStart && $4 == "$FAKE_UNIT" ]] || exit 93
-    if [[ $FAKE_UNIT_MISSING == 1 ]]; then echo LoadState=not-found; echo ExecStart=; exit 0; fi
+    [[ $2 == --property=LoadState && $3 == "$FAKE_UNIT" ]] || exit 93
+    if [[ $FAKE_UNIT_MISSING == 1 ]]; then echo LoadState=not-found; exit 0; fi
     echo LoadState=loaded
-    echo "ExecStart=$FAKE_EXEC_START"
     exit 0
 fi
 [[ $2 == "$FAKE_UNIT" ]] || exit 95
@@ -104,6 +103,45 @@ esac
 exit 0
 """
 
+# The release's sandbox network migration, as the deploy checkout's `python -m harness.sandbox_migrate` finds it: it
+# records its arguments. A migration leaves the network as $FAKE_MIGRATE_LEAVES says ("verified", or "missing" when
+# its create failed after the removal, or "legacy" when it changed nothing) in $FAKE_NETWORK_STATE and exits with
+# $FAKE_MIGRATE_EXIT; `--check` exits 0 only for a verified network.
+FAKE_MIGRATE = """import json, os, sys
+with open(os.environ["FAKE_MIGRATE_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+state = os.environ["FAKE_NETWORK_STATE"]
+if "--check" in sys.argv:
+    with open(state, encoding="utf-8") as f:
+        network = f.read().strip()
+    print(f"harness-sandbox: {network}")
+    sys.exit(0 if network == "verified" else 1)
+with open(state, "w", encoding="utf-8") as f:
+    f.write(os.environ.get("FAKE_MIGRATE_LEAVES", "verified"))
+sys.exit(int(os.environ.get("FAKE_MIGRATE_EXIT", "0")))
+"""
+
+# systemd's D-Bus API as `busctl --user --json=short` answers: the unit's object path, and its ExecStart as the
+# structured JSON in $FAKE_EXEC_JSON.
+FAKE_BUSCTL = r"""#!/usr/bin/env bash
+[[ $1 == --user && $2 == --json=short ]] || exit 98
+case $3 in
+    call)
+        [[ $4 == org.freedesktop.systemd1 && $7 == GetUnit && $8 == s && $9 == "$FAKE_UNIT" ]] || exit 99
+        echo '{"type":"o","data":["/org/freedesktop/systemd1/unit/agent_2dharness_2dmain_2ddaemon_2eservice"]}' ;;
+    get-property)
+        [[ $5 == /org/freedesktop/systemd1/unit/agent_2dharness_2dmain_2ddaemon_2eservice && $7 == ExecStart ]] || exit 100
+        cat "$FAKE_EXEC_JSON" ;;
+    *) exit 101 ;;
+esac
+"""
+
+
+def exec_json(argv: list[str]) -> str:
+    """The ExecStart property as busctl --json=short prints it, for one command line."""
+    return json.dumps({"type": "a(sasbttttuii)", "data": [[argv[0], argv, False, 0, 0, 0, 0, 0, 0, 0]]})
+
+
 FAKE_SUDO = r"""#!/usr/bin/env bash
 echo "$*" >>"$FAKE_SUDO_LOG"
 exit 97
@@ -116,7 +154,8 @@ def _executable(path: Path, text: str) -> None:
 
 
 def _layout(
-    tmp_path: Path, *, python: Path | None = None, exec_start: str | None = None, home: Path | None = None
+    tmp_path: Path, *, python: Path | None = None, exec_argv: list[str] | None = None, home: Path | None = None,
+    config: Path | None = None,
 ) -> dict[str, object]:
     """A release checkout, a live checkout, an installer layout, and fake commands on PATH.
 
@@ -127,6 +166,9 @@ def _layout(
     install = tmp_path / "install" if home is None else home / ".local" / "share" / "agent-harness"
     (release / ".git").mkdir(parents=True)
     (deploy / ".git").mkdir(parents=True)
+    (deploy / "harness").mkdir()
+    (deploy / "harness" / "__init__.py").write_text("", encoding="utf-8")
+    (deploy / "harness" / "sandbox_migrate.py").write_text(FAKE_MIGRATE, encoding="utf-8")
     (release / "requirements.txt").write_text("# intentionally empty\n", encoding="utf-8")
     (release / "install").mkdir()
     shutil.copy2(ROOT / "install/run-daemon.sh", release / "install/run-daemon.sh")
@@ -151,10 +193,11 @@ def _layout(
     _executable(bin_dir / "docker", FAKE_DOCKER)
     _executable(bin_dir / "systemctl", FAKE_SYSTEMCTL)
     _executable(bin_dir / "sudo", FAKE_SUDO)
+    _executable(bin_dir / "busctl", FAKE_BUSCTL)
 
     state = {name: tmp_path / f"{name}.txt"
              for name in ("checkout", "unit", "supervisor_venv", "supervisor_stables", "systemctl_log", "sudo_log",
-                          "runtime_dir", "sandbox", "cli")}
+                          "runtime_dir", "sandbox", "cli", "migrate", "network")}
     state["checkout"].write_text(PREVIOUS_COMMIT, encoding="utf-8")
     state["unit"].write_text("active", encoding="utf-8")
     state["supervisor_venv"].write_text("installer", encoding="utf-8")
@@ -163,11 +206,15 @@ def _layout(
     state["sudo_log"].write_text("", encoding="utf-8")
     state["sandbox"].write_text("sha256:old-sandbox", encoding="utf-8")
     state["cli"].write_text("sha256:old-cli", encoding="utf-8")
-    if exec_start is None:
-        exec_start = (
-            f"{{ path=/bin/bash ; argv[]=/bin/bash {supervisor} {deploy} {install}/config {python} {install}/logs ;"
-            " ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
-        )
+    state["migrate"].write_text("", encoding="utf-8")
+    state["network"].write_text("legacy", encoding="utf-8")
+    config = install / "config" if config is None else config
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "harness.yaml").write_text("# the daemon's config\n", encoding="utf-8")
+    if exec_argv is None:
+        exec_argv = ["/bin/bash", str(supervisor), str(deploy), str(config), str(python), f"{install}/logs"]
+    exec_file = tmp_path / "exec-start.json"
+    exec_file.write_text(exec_json(exec_argv), encoding="utf-8")
     env = {
         **{key: value for key, value in os.environ.items() if key != "DBUS_SESSION_BUS_ADDRESS"},
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -189,18 +236,22 @@ def _layout(
         "XDG_RUNTIME_DIR": str(tmp_path / "runtime"),
         "FAKE_SANDBOX_STATE": str(state["sandbox"]),
         "FAKE_CLI_STATE": str(state["cli"]),
-        "FAKE_EXEC_START": exec_start,
+        "FAKE_EXEC_JSON": str(exec_file),
         "FAKE_UNIT_MISSING": "0",
         "FAKE_NOT_ANCESTOR": "0",
         "FAKE_FAIL_MERGE": "0",
         "FAKE_FAIL_STOP_CALLS": "",
         "FAKE_FAIL_RESTART": "0",
+        "FAKE_MIGRATE_LOG": str(state["migrate"]),
+        "FAKE_MIGRATE_EXIT": "0",
+        "FAKE_MIGRATE_LEAVES": "verified",
+        "FAKE_NETWORK_STATE": str(state["network"]),
     }
     if home is not None:
         env["HOME"] = str(home)
     return {
         "release": release, "deploy": deploy, "install": install, "supervisor": supervisor,
-        "stables": stables, "env": env, "state": state,
+        "stables": stables, "env": env, "state": state, "config": config,
     }
 
 
@@ -306,10 +357,13 @@ def test_linux_dry_run_plans_systemd_steps_against_linux_paths_without_restartin
     selected = plan.index("[deploy] Stables v9.9.9 selected")
     supervisor = plan.index("[deploy] supervisor updated")
     merge = plan.index("[deploy] checkout fast-forwarded")
+    migrate = plan.index(f"[dry run] {tmp_path}/.agent-harness.venv.deploy-{COMMIT}/bin/python -m harness.sandbox_migrate "
+                         f"--config-dir {layout['config']}")
+    checked = plan.index("[deploy] sandbox network checked")
     start = plan.index(f"[dry run] systemctl --user start {UNIT}")
     started = plan.index("[deploy] daemon started and healthy")
     assert unit < guards < verified < resolve < staged < stop < stopped < swap < selected < supervisor < merge
-    assert merge < start < started
+    assert merge < migrate < checked < start < started
 
     # The installer's environment builds the side-by-side one, which holds the release's requirements.
     install = layout["install"]
@@ -361,7 +415,7 @@ def test_linux_default_paths_follow_the_user_home_not_the_owner(tmp_path):
 
 
 def test_linux_deploy_refuses_a_unit_that_does_not_run_the_installed_supervisor(tmp_path):
-    layout = _layout(tmp_path, exec_start="{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -m harness }")
+    layout = _layout(tmp_path, exec_argv=["/usr/bin/python3", "-m", "harness"])
     result, status = invoke(tmp_path, layout)
     assert result.returncode != 0
     assert status["error"].startswith(f"{UNIT} does not run {layout['supervisor']} for {layout['deploy']}")
@@ -462,6 +516,11 @@ def test_linux_real_deploy_switches_environment_stables_and_supervisor(tmp_path,
     assert os.access(layout["supervisor"], os.X_OK)
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == COMMIT
     assert layout["state"]["sandbox"].read_text(encoding="utf-8").strip().endswith(f"agent-harness-sandbox:sha-{COMMIT}")
+    # The sandbox network migration ran once, from the new release, with the daemon's config, before the start.
+    assert migrations(layout) == [["--config-dir", str(layout["config"])]]
+    out = output(result)
+    assert out.index("[deploy] checkout fast-forwarded") < out.index("[deploy] sandbox network checked") < \
+        out.index("[deploy] daemon started and healthy")
     # The installer's environment is never a managed deployment environment, so it stays for rollback.
     assert (layout["install"] / "venv" / "bin" / "python").exists()
 
@@ -489,6 +548,98 @@ def test_linux_real_rollback_restores_previous_deployment(tmp_path, deploy_venv,
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
     assert layout["state"]["sandbox"].read_text(encoding="utf-8").strip() == "sha256:old-sandbox"
     assert layout["state"]["cli"].read_text(encoding="utf-8").strip() == "sha256:old-cli"
+
+
+def test_linux_failed_sandbox_network_migration_rolls_back(tmp_path, deploy_venv):
+    """A migration that fails after the network is verified (a later step stopped) fails the deployment before the
+    new daemon starts: the network is checked, and the previous release is restored and restarted."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"]["FAKE_MIGRATE_EXIT"] = "1"
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "failed with exit code 1" in status["error"], status["error"]
+    assert "[deploy] sandbox network checked" not in output(result)
+    assert "[deploy] daemon started and healthy" not in output(result)
+    assert status["systemctl"][0] == "stop" and status["systemctl"][-1] in ("start", "restart")
+    assert status["unit_state"] == "active"
+    assert status["supervisor_venv"] == "installer"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert migrations(layout) == [["--config-dir", str(layout["config"])],
+                                  ["--check", "--config-dir", str(layout["config"])]]
+
+
+@pytest.mark.parametrize("leaves", ["missing", "legacy"])
+def test_linux_rollback_leaves_the_daemon_stopped_without_a_verified_sandbox_network(tmp_path, deploy_venv, leaves):
+    """The migration removed the network and its create failed ("missing"), or it changed nothing ("legacy"). The
+    previous release is restored but not started: its daemon would run on a network that is not verified."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"].update(FAKE_MIGRATE_EXIT="1", FAKE_MIGRATE_LEAVES=leaves)
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "rollback also failed" in status["error"], status["error"]
+    assert "left stopped" in status["error"] and "harness sandbox migrate-network --config-dir" in status["error"]
+    assert "[rollback] previous daemon started and healthy" not in output(result)
+    assert status["systemctl"][0] == "stop"
+    assert not {"start", "restart"} & set(status["systemctl"][1:]), status["systemctl"]
+    assert status["unit_state"] == "inactive"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert status["supervisor_venv"] == "installer"
+    assert migrations(layout)[-1] == ["--check", "--config-dir", str(layout["config"])]
+
+
+def migrations(layout: dict[str, object]) -> list[list[str]]:
+    """The argument lists each sandbox network migration ran with."""
+    return [json.loads(line) for line in layout["state"]["migrate"].read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("name", ["my config", "it's \"quoted\"", "semi;colon dir", "back\\slash $HOME"],
+                         ids=["spaces", "quotes", "semicolon", "backslash-dollar"])
+def test_linux_deploy_passes_the_whole_config_directory_from_the_unit(tmp_path, deploy_venv, name):
+    """The config directory is one argument of the unit, whatever it holds. A prefix of it that holds another
+    install's harness.yaml is never what the migration reads."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    prefix = tmp_path / name.split(" ")[0].split(";")[0]
+    prefix.mkdir(exist_ok=True)
+    (prefix / "harness.yaml").write_text("# another install\n", encoding="utf-8")
+    layout = _layout(tmp_path, python=venv / "bin" / "python", config=tmp_path / name)
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode == 0, output(result)
+    assert migrations(layout) == [["--config-dir", str(tmp_path / name)]]
+
+
+@pytest.mark.parametrize("change", ["extra argument", "missing argument", "no harness.yaml", "relative", "two commands"])
+def test_linux_deploy_refuses_a_unit_it_cannot_read_exactly(tmp_path, change):
+    """An ExecStart that is not the installer's six arguments, or a config directory without its harness.yaml, stops
+    the deployment before the daemon is touched."""
+    layout = _layout(tmp_path)
+    argv = ["/bin/bash", str(layout["supervisor"]), str(layout["deploy"]), str(layout["config"]), "/usr/bin/python3",
+            "/logs"]
+    if change == "extra argument":
+        argv.append("--extra")
+    elif change == "missing argument":
+        argv = argv[:4]
+    elif change == "no harness.yaml":
+        (layout["config"] / "harness.yaml").unlink()
+    elif change == "relative":
+        argv[3] = "config"
+    exec_file = Path(layout["env"]["FAKE_EXEC_JSON"])
+    if change == "two commands":
+        data = json.loads(exec_json(argv))
+        data["data"].append(data["data"][0])
+        exec_file.write_text(json.dumps(data), encoding="utf-8")
+    else:
+        exec_file.write_text(exec_json(argv), encoding="utf-8")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "refusing deployment" in status["error"], status["error"]
+    assert status["systemctl"] == []
+    assert migrations(layout) == []
+    assert "[deploy] guards passed" not in output(result)
 
 
 def test_linux_failed_fast_forward_restarts_the_previous_daemon(tmp_path, deploy_venv):

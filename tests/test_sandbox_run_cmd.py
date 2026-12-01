@@ -162,6 +162,32 @@ def test_drain_returns_only_once_a_process_cancelled_mid_spawn_is_gone(spawned, 
     assert _wait_until(lambda: bool(spawned) and spawned[0].poll() is not None)
 
 
+def test_a_drain_that_timed_out_reports_the_process_gone_once_it_is(spawned, monkeypatch):
+    """With `late`, `finished` is still set when a client that outlived the drain ends later, so a sandbox creation the
+    daemon gave up waiting for is settled on a later call rather than blocking the session for good. Exec clients do
+    not ask for it: one that outlived its drain keeps its container marked for removal."""
+    real = sandbox._spawn
+
+    def slow_spawn(*args, **kwargs):
+        time.sleep(0.5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sandbox, "_spawn", slow_spawn)
+
+    async def scenario():
+        finished = asyncio.Event()
+        task = asyncio.ensure_future(sandbox.run_cmd(SLEEPER, drain=0.05, finished=finished, late=True))
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not finished.is_set()
+        await asyncio.wait_for(finished.wait(), 10)
+
+    asyncio.run(scenario())
+    assert spawned and spawned[0].poll() is not None
+
+
 def test_run_cmd_returns_when_detached_child_holds_the_pipe(tmp_path, monkeypatch):
     """Parent exits while a grandchild still holds stdout; pumps must not wait out the join timeout."""
     sh = shutil.which("sh")

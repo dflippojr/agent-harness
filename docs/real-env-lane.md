@@ -91,9 +91,9 @@ The disposable daemon:
 - Has a sandbox proxy that doesn't exist, so a network command fails closed instead of going through the live
   egress proxy.
 
-When the run ends, the lane removes its own session containers by name: `harness-<its session id>` and
-`harness-<its session id>-<suffix>` (the CLI and relay containers), matched in full against each of its own session
-ids. It also removes its own networks. It never sweeps by label or by any wider pattern.
+When the run ends, the lane removes its own session containers by name: `harness-<its session id>` (a sandbox
+container named by an older release) and `harness-<its session id>-<suffix>` (the sandbox, CLI and relay containers),
+matched in full against each of its own session ids. It also removes its own networks. It never sweeps by label or by any wider pattern.
 
 The `docker`-marked tests run in a separate pytest process on the same engine. None of them may start a Manager with
 maintenance on: `test_docker_marked_tests_never_start_maintenance` fails if one does.

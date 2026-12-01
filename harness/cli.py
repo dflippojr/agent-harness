@@ -748,6 +748,17 @@ def _build_parser() -> argparse.ArgumentParser:
     logs = runner.add_parser("logs")
     logs.add_argument("--follow", action="store_true")
     logs.add_argument("--lines", type=int, default=80)
+    sandbox_cmds = sub.add_parser("sandbox", help="this machine's sandbox (local maintenance)").add_subparsers(
+        dest="sandbox_cmd", required=True)
+    migrate = sandbox_cmds.add_parser(
+        "migrate-network", help="replace the sandbox network with one carrying the gateway options (daemon stopped)")
+    migrate.add_argument("--check", action="store_true",
+                         help="change nothing; exit 1 unless the sandbox network is already a verified one")
+    migrate.add_argument("--adopt", metavar="NETWORK_ID",
+                         help="replace the sandbox network even without the harness label: its full ID, after checking it")
+    migrate.add_argument("--config-dir", help="the install's config directory (default: as the daemon resolves it)")
+    migrate.add_argument("--data-dir", help="the install's data directory (default: from the config)")
+    migrate.set_defaults(local_handler=_cmd_sandbox_migrate)
     groups = {"projects": projects, "runner": runner}
     _add_admin_commands(sub, groups)
     private = groups["audit"].add_parser("private", help="read this App/member's private operational trail")
@@ -948,6 +959,11 @@ def _cmd_queue(args) -> int:
     for q in api("GET", "/queue"):
         print(f"{q['position']}  {q['session_id']}")
     return 0
+
+
+def _cmd_sandbox_migrate(args) -> int:
+    from .sandbox_migrate import run
+    return run(args)
 
 
 _COMMANDS = {"pair": _cmd_pair, "version": _cmd_version, "update": _cmd_update, "projects": _cmd_projects,
