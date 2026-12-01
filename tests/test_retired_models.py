@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,10 @@ from harness import config
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED_DEFAULT = "qwen3.6-35b-a3b"
 RETIRED = "qwen3.8-35b-a3b-distill"
+HISTORICAL_SPEC = {
+    "base_url": "http://127.0.0.1:8090", "context_tokens": 65536, "max_tokens": 8192,
+    "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+}
 
 
 def test_shipped_config_has_no_qwen38_model():
@@ -36,7 +41,8 @@ def _write_base(tmp_path, name=SHIPPED_DEFAULT):
 ])
 def test_local_qwen38_override_loads_and_warns_once(tmp_path, caplog, names, select_retired):
     cfg_dir = _write_base(tmp_path)
-    models = {name: {"base_url": "http://127.0.0.1:18090", "context_tokens": 4096} for name in names}
+    models = {name: {"base_url": "http://127.0.0.1:18090", "context_tokens": 4096, "max_tokens": 123,
+                     "sampling": {"temperature": 0.25}} for name in names}
     default = names[0] if select_retired else SHIPPED_DEFAULT
     overlay = {"default_model": default, "models": models}
     (cfg_dir / "harness.local.yaml").write_text(yaml.safe_dump(overlay), encoding="utf-8")
@@ -46,8 +52,7 @@ def test_local_qwen38_override_loads_and_warns_once(tmp_path, caplog, names, sel
 
     assert cfg.default_model == default
     for name in names:
-        assert cfg.models[name].base_url == models[name]["base_url"]
-        assert cfg.models[name].context_tokens == 4096
+        assert asdict(cfg.models[name]) == {"name": name, **models[name]}
     warnings = [record for record in caplog.records if record.name == "harness.config"
                 and record.levelno == logging.WARNING]
     assert len(warnings) == 1
@@ -73,22 +78,39 @@ def test_qwen38_default_warns_even_when_local_models_are_disabled(tmp_path, capl
     assert SHIPPED_DEFAULT in warnings[0].getMessage()
 
 
-@pytest.mark.parametrize("name", [RETIRED, "qwen3.8-local-test"])
-def test_undefined_retired_default_falls_back_and_warns(tmp_path, caplog, name):
-    cfg_dir = _write_base(tmp_path)
-    (cfg_dir / "harness.yaml").write_text(
-        (ROOT / "config" / "harness.yaml").read_text(encoding="utf-8"), encoding="utf-8")
-    (cfg_dir / "harness.local.yaml").write_text(f"default_model: {name}\n", encoding="utf-8")
+@pytest.mark.parametrize("base_model", [SHIPPED_DEFAULT, "my-existing-model"])
+def test_legacy_default_only_override_preserves_historical_definition(tmp_path, caplog, base_model):
+    cfg_dir = _write_base(tmp_path, base_model)
+    if base_model == SHIPPED_DEFAULT:
+        (cfg_dir / "harness.yaml").write_text(
+            (ROOT / "config" / "harness.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    (cfg_dir / "harness.local.yaml").write_text(f"default_model: {RETIRED}\n", encoding="utf-8")
+    before = {path: path.read_bytes() for path in cfg_dir.iterdir()}
     with caplog.at_level(logging.WARNING, logger="harness.config"):
         cfg = config.load(cfg_dir, data_dir=tmp_path / "data")
-    assert cfg.default_model == SHIPPED_DEFAULT
-    assert set(cfg.models) == {SHIPPED_DEFAULT}
+    assert cfg.default_model == RETIRED
+    assert set(cfg.models) == {base_model, RETIRED}
+    assert asdict(cfg.models[RETIRED]) == {"name": RETIRED, **HISTORICAL_SPEC}
+    assert all(path.read_bytes() == contents for path, contents in before.items())
     warnings = [record for record in caplog.records if record.name == "harness.config"
                 and record.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert name in warnings[0].getMessage()
+    assert RETIRED in warnings[0].getMessage()
     assert SHIPPED_DEFAULT in warnings[0].getMessage()
-    assert "falling back" in warnings[0].getMessage().lower()
+    assert "retired" in warnings[0].getMessage().lower()
+
+
+def test_unknown_qwen38_default_requires_explicit_definition(tmp_path, caplog):
+    cfg_dir = _write_base(tmp_path)
+    (cfg_dir / "harness.local.yaml").write_text("default_model: qwen3.8-local-test\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="harness.config"):
+        with pytest.raises(ValueError, match="default_model 'qwen3.8-local-test' is not in models"):
+            config.load(cfg_dir, data_dir=tmp_path / "data")
+    warnings = [record for record in caplog.records if record.name == "harness.config"
+                and record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "qwen3.8-local-test" in warnings[0].getMessage()
+    assert SHIPPED_DEFAULT in warnings[0].getMessage()
 
 
 def test_previously_documented_one_line_override_starts_daemon(tmp_path, caplog):
@@ -106,7 +128,7 @@ def test_previously_documented_one_line_override_starts_daemon(tmp_path, caplog)
         manager = Manager(cfg)
         try:
             await manager.start()
-            assert manager.cfg.default_model == SHIPPED_DEFAULT
+            assert manager.cfg.default_model == RETIRED
             assert manager.settings is not None
         finally:
             await manager.stop()
@@ -128,5 +150,6 @@ def test_other_models_do_not_warn(tmp_path, caplog, name):
     with caplog.at_level(logging.WARNING, logger="harness.config"):
         cfg = config.load(cfg_dir, data_dir=tmp_path / "data")
     assert cfg.default_model == name
+    assert RETIRED not in cfg.models
     assert not [record for record in caplog.records if record.name == "harness.config"
                 and record.levelno >= logging.WARNING]
