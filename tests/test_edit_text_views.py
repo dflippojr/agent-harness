@@ -293,3 +293,10 @@ def test_memory_write_size_and_error_measure_the_resulting_read_view(tmp_path, m
         args["content"] += "x"
     with pytest.raises(ToolError, match=f"would be {limit + 1} characters; the limit is {limit}"):
         library._proposal("memory_write", args)
+
+
+@pytest.mark.parametrize("content, count", [("one\r\ntwo\r", 8), ("one\r\r\ntwo\r\n", 9)])
+def test_write_file_character_report_measures_the_read_view(tmp_path, content, count):
+    files = FileOps(tmp_path, 8000)
+    assert files.write_file("a.txt", content) == f"wrote {count} characters to a.txt"
+    assert (tmp_path / "a.txt").read_bytes() == content.encode()
