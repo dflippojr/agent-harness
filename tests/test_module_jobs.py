@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
+from harness.db import Database
 from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.jobs import settings, service
@@ -69,11 +70,11 @@ def test_validate_rejects_invalid_job(extra):
 def test_scheduler_failures_do_not_block_other_jobs(tmp_path):
     m = jobs_manager(tmp_path)
     job = service.validate({"name": "Fake", "prompt": "fake", "cron": "@daily"}, m.cfg.projects, m.cfg.models)
-    JobStore(m.db).insert_job({**job, "id": "fake-job", "next_run_at": 1})
+    now = time.time()
+    JobStore(m.db).insert_job({**job, "id": "fake-job", "next_run_at": now - 60})  # due, inside catch_up (#1102)
     def fail(*args, **kwargs):
         raise ValueError("fake failure")
     m.jobs.create = fail
-    now = time.time()
     assert m.jobs.tick(now) == []
     assert JobStore(m.db).get_job("fake-job")["last_error"] == "fake failure"
     assert JobStore(m.db).get_job("fake-job")["next_run_at"] > now
@@ -287,3 +288,57 @@ def test_job_integer_fields_fit_sqlite():
         if field.annotation is int:
             with pytest.raises(ValidationError):
                 Job.model_validate({**base, name: 2**63})
+
+
+# #1102 (owner decision): the catch_up_minutes limit applies on every tick, not only at daemon start.
+def _scheduler_with_daily_job(tmp_path, catch_up_minutes):
+    db = Database(tmp_path / "h.sqlite3")
+    started = []
+    scheduler = service.JobScheduler(db, lambda prompt, **kw: started.append(kw["job_id"]) or {"id": "s1"},
+                                     lambda _s: False)
+    store = JobStore(db)
+    t0 = 1_800_000_000.0
+    store.insert_job({"id": "j", "name": "j", "prompt": "p", "project": "scratch", "backend": "local", "model": "",
+                      "notify": "low", "enabled": True, "catch_up_minutes": catch_up_minutes, "cron": "0 3 * * *",
+                      "next_run_at": service.Cron("0 3 * * *").next_after(t0)})
+    return db, scheduler, store, started
+
+
+def test_tick_skips_a_slot_missed_for_longer_than_catch_up(tmp_path):
+    db, scheduler, store, started = _scheduler_with_daily_job(tmp_path, 60)
+    slot = store.get_job("j")["next_run_at"]
+    scheduler._catch_up(slot - 3600)  # the daemon starts an hour before the slot: nothing is due
+    now = slot + 2 * 86400
+    assert scheduler.tick(now) == []  # two days without a tick, no restart
+    job = store.get_job("j")
+    db.close()
+    assert started == []
+    assert "missed" in job["last_skip"]
+    assert job["next_run_at"] == service.Cron("0 3 * * *").next_slot(now, job.get("created_at")) > now
+
+
+def test_tick_runs_a_slot_missed_within_catch_up(tmp_path):
+    db, scheduler, store, started = _scheduler_with_daily_job(tmp_path, 60)
+    slot = store.get_job("j")["next_run_at"]
+    assert len(scheduler.tick(slot + 59 * 60)) == 1  # a 59-minute stall is inside the limit
+    db.close()
+    assert started == ["j"]
+
+
+@pytest.mark.parametrize("late", [0, 1, 30, 59])
+def test_tick_runs_a_job_without_catch_up_on_an_ordinary_late_tick(tmp_path, late):
+    """catch_up_minutes 0 never catches up a real miss, but a tick that lands within one poll of the slot is on time."""
+    db, scheduler, store, started = _scheduler_with_daily_job(tmp_path, 0)
+    slot = store.get_job("j")["next_run_at"]
+    scheduler.tick(slot + late)
+    db.close()
+    assert started == ["j"]
+
+
+def test_tick_skips_a_job_without_catch_up_after_a_stall(tmp_path):
+    db, scheduler, store, started = _scheduler_with_daily_job(tmp_path, 0)
+    slot = store.get_job("j")["next_run_at"]
+    scheduler.tick(slot + 600)
+    job = store.get_job("j")
+    db.close()
+    assert started == [] and "missed" in job["last_skip"]
