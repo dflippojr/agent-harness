@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from sandbox_engine import FakeEngine, install
+
 from harness import disk_watch, sandbox
 from harness.config import SandboxConfig
 from harness.fileops import ToolError
@@ -17,20 +19,19 @@ MB = 2**20
 TOTAL = 1000 * MB   # the simulated data drive
 
 
-class FakeDocker:
-    """A running container whose exec writes `chunks` 1 MB files into the workspace, one every `pace` seconds, until
-    it finishes or the container is restarted. Once `paced` (`_pace_by_the_watch`), it holds each next chunk until a
-    watchdog check has seen the last one under its limits (`clear`), so what it writes depends on the watchdog's
-    checks, not on the clock (#906)."""
+class FakeDocker(FakeEngine):
+    """A fake engine with a running session container whose exec writes `chunks` 1 MB files into the workspace, one
+    every `pace` seconds, until it finishes or the container is removed or killed. Once `paced`
+    (`_pace_by_the_watch`), it holds each next chunk until a watchdog check has seen the last one under its limits
+    (`clear`), so what it writes depends on the watchdog's checks, not on the clock (#906)."""
 
     def __init__(self, workspace: Path, chunks: int = 0, pace: float = 0.01, fail: tuple = (), stuck: bool = False):
+        super().__init__()
         self.workspace = workspace
         self.chunks = chunks
         self.pace = pace
         self.fail = fail        # docker verbs that fail without stopping anything
         self.stuck = stuck      # a cancelled exec client that is never gone (still being spawned past the drain)
-        self.state = "running"  # what inspect reports
-        self.calls: list[str] = []
         self.restarted = asyncio.Event()
         self.written = 0
         self.other = 0          # bytes something else used on the drive
@@ -58,38 +59,38 @@ class FakeDocker:
             self.unchecked = True
             raise
 
-    async def __call__(self, args, timeout=60, input_=None, env=None, drain=0, finished=None):
-        if args[1] != "exec":
-            return await self._docker(args)
-        self.drain = drain
-        try:
-            return await self._docker(args)
-        finally:
-            if finished is not None and not self.stuck:
-                finished.set()
+    async def __call__(self, args, timeout=60, input_=None, env=None, drain=0, finished=None, **kw):
+        if args[1] == "exec":
+            self.drain = drain
+        return await super().__call__(args, timeout, input_, env, drain=drain, finished=finished)
 
-    async def _docker(self, args):
+    def outlives(self, args: list[str]) -> bool:
+        return self.stuck and args[1] == "exec"
+
+    async def answer(self, args):
         verb = args[1]
-        self.calls.append(verb)
         if verb in self.fail:
             return 1, "", f"{verb} failed"
-        if verb == "inspect":
-            return 0, "true" if args[-1] == "harness-egress-sandbox" else f"{self.state} owner", ""
-        if verb in ("restart", "kill"):
+        if verb in ("rm", "kill"):
             self.restarted.set()
-        elif verb == "exec":
-            for name in args[-1].split()[2:] if args[-1].startswith("rm -f ") else ():
-                (self.workspace / name).unlink()
-            for _ in range(self.chunks):
-                if self.restarted.is_set():
-                    return 137, "", ""
-                (self.workspace / f"blob{self.written}").write_bytes(b"\0" * MB)
-                self.written += 1
-                await asyncio.sleep(self.pace)
-                if self.paced:
-                    await self._wait_cleared()
-            return 0, "built", ""
-        return 0, "", ""
+        if verb != "exec":
+            return await super().answer(args)
+        result = await super().answer(args)    # the container must exist and run
+        return result if result[0] != 0 else await self.write(args)
+
+    async def write(self, args):
+        """What the exec does in the workspace."""
+        for name in args[-1].split()[2:] if args[-1].startswith("rm -f ") else ():
+            (self.workspace / name).unlink()
+        for _ in range(self.chunks):
+            if self.restarted.is_set():
+                return 137, "", ""
+            (self.workspace / f"blob{self.written}").write_bytes(b"\0" * MB)
+            self.written += 1
+            await asyncio.sleep(self.pace)
+            if self.paced:
+                await self._wait_cleared()
+        return 0, "built", ""
 
     def free(self) -> int:
         used = sum(p.stat().st_size for p in self.workspace.iterdir())
@@ -103,8 +104,7 @@ def fast(monkeypatch):
 
 
 def make(monkeypatch, tmp_path, limits, **kw):
-    fake = FakeDocker(tmp_path, **kw)
-    monkeypatch.setattr(sandbox, "run_cmd", fake)
+    fake = install(monkeypatch, FakeDocker(tmp_path, **kw))
     monkeypatch.setattr(disk_watch.DiskWatch, "_free", lambda self: fake.free())
     events = []
 
@@ -112,7 +112,17 @@ def make(monkeypatch, tmp_path, limits, **kw):
         return limits
     box = sandbox.Sandbox("s1", tmp_path, SandboxConfig(), disk_limits=disk_limits,
                           on_event=lambda t, d: events.append((t, d)))
+    fail, fake.fail = fake.fail, ()
+    asyncio.run(box.ensure_running())   # the session's container, made by this daemon
+    fake.fail = fail
+    fake.calls.clear()
     return box, fake, events
+
+
+def restarted_daemon(box: sandbox.Sandbox, **kw) -> sandbox.Sandbox:
+    """The same session's Sandbox in a new daemon process: it knows nothing the old one knew."""
+    return sandbox.Sandbox(box.session_id, box.workspace, box.cfg, setup=box.setup, known=True,
+                           disk_limits=box.disk_limits, **kw)
 
 
 def test_command_writing_past_quota_is_stopped_during_the_run(monkeypatch, tmp_path):
@@ -121,7 +131,7 @@ def test_command_writing_past_quota_is_stopped_during_the_run(monkeypatch, tmp_p
         asyncio.run(box.exec("make huge"))
     assert isinstance(err.value, ToolError)    # reaches the model as a tool error
     assert "past its 10 MB quota" in str(err.value) and "background processes are gone" in str(err.value)
-    assert "restart" in fake.calls
+    assert "rm" in fake.verbs() and "restart" not in fake.verbs()
     assert fake.written < 20                   # stopped while it ran, not after all 200 MB
     assert events and events[0][0] == "sandbox_disk_limit" and events[0][1]["stopped"]
 
@@ -138,7 +148,7 @@ def test_free_space_floor_is_kept(monkeypatch, tmp_path):
 def test_command_under_quota_is_unaffected(monkeypatch, tmp_path):
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(50 * MB, 100 * MB), chunks=20)
     assert asyncio.run(box.exec("make")) == (0, "built")
-    assert "restart" not in fake.calls and not events and fake.written == 20
+    assert "rm" not in fake.verbs() and not events and fake.written == 20
 
 
 def test_no_limits_runs_unwatched(monkeypatch, tmp_path):
@@ -204,18 +214,25 @@ def test_concurrent_member_commands_share_the_account_quota(monkeypatch, tmp_pat
     # Two sessions of one member start with 100 MB of account quota left and each writes 150 MB. A fixed budget per
     # command would let each write 100 MB; measuring the account while they run stops them near the quota.
     roots = [tmp_path / "a", tmp_path / "b"]
-    fakes = {}
+    engine = install(monkeypatch)
+    writers = {}
     for name, root in zip("ab", roots, strict=True):
         root.mkdir()
-        fakes[f"harness-{name}"] = FakeDocker(root, chunks=150, pace=0.02)
+        writers[name] = FakeDocker(root, chunks=150, pace=0.02)
 
-    async def docker(args, **kw):
-        # The egress proxy's calls name no session container.
-        return await next((f for n, f in fakes.items() if n in args), fakes["harness-a"])(args, **kw)
+    def hook(args):
+        if args[1] in ("rm", "kill"):   # ends that session's writer
+            cid = engine.ctr(args[-1])
+            if cid is not None:
+                writers[engine.containers[cid]["labels"][sandbox.SANDBOX_LABEL]].restarted.set()
+        if args[1] == "exec":
+            cid = engine.ctr(args[args.index("-w") + 2])
+            return writers[engine.containers[cid]["labels"][sandbox.SANDBOX_LABEL]].write(args)
+        return None
+    engine.hook = hook
 
     def used() -> int:
         return sum(p.stat().st_size for r in roots for p in r.iterdir())
-    monkeypatch.setattr(sandbox, "run_cmd", docker)
     monkeypatch.setattr(disk_watch.DiskWatch, "_free", lambda self: TOTAL - used())
     limits = disk_watch.DiskLimits(500 * MB, 100 * MB, disk_watch.AccountLimit(100 * MB, used))
 
@@ -267,7 +284,10 @@ def test_growth_during_a_scan_counts_as_lost_space(tmp_path, monkeypatch):
 def test_failed_setup_from_the_watchdog_is_reported_not_raised(monkeypatch, tmp_path):
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(5 * MB, 100 * MB), chunks=200)
     box.setup = "npm install"
-    assert asyncio.run(box._run_setup()).startswith("failed (the command was stopped")
+    async def go():
+        assert await box.ensure_running() == "running"
+        return await box._run_setup()
+    assert asyncio.run(go()).startswith("failed (the command was stopped")
     assert [t for t, _ in events].count("sandbox_setup") == 1
 
 
@@ -314,30 +334,31 @@ def test_watchdog_error_stops_the_command_in_the_container(monkeypatch, tmp_path
     monkeypatch.setattr(disk_watch.DiskWatch, "_free", broken)
     with pytest.raises(disk_watch.DiskLimitExceeded, match=r"disk watchdog failed \(OSError: drive gone\)"):
         asyncio.run(box.exec("make huge"))
-    assert "restart" in fake.calls and fake.written < 20 and events[0][1]["stopped"]
+    assert "rm" in fake.verbs() and fake.written < 20 and events[0][1]["stopped"]
 
 
-def test_failed_restart_falls_back_to_kill(monkeypatch, tmp_path):
+def test_failed_removal_falls_back_to_kill(monkeypatch, tmp_path):
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200,
-                             fail=("restart",))
+                             fail=("rm",))
     with pytest.raises(disk_watch.DiskLimitExceeded, match="was stopped because"):
         asyncio.run(box.exec("make huge"))
-    assert fake.calls[-2:] == ["restart", "kill"] and fake.written < 20 and events[0][1]["stopped"]
+    verbs = fake.verbs()
+    assert verbs[-2:] == ["rm", "kill"] and fake.written < 20 and events[0][1]["stopped"]
 
 
 def test_exec_client_outliving_the_drain_leaves_the_container_stopped(monkeypatch, tmp_path):
-    # A client still being spawned after the drain could exec into a restarted container, so it is killed instead.
+    # A client still being spawned after the drain finds no container to exec into: it is removed, never restarted.
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200, stuck=True)
     with pytest.raises(disk_watch.DiskLimitExceeded, match="was stopped because"):
         asyncio.run(box.exec("make huge"))
-    assert "kill" in fake.calls and "restart" not in fake.calls and events[0][1]["stopped"]
+    assert "rm" in fake.verbs() and not {"restart", "start"} & set(fake.verbs()) and events[0][1]["stopped"]
 
 
 def test_container_that_cannot_be_stopped_is_not_reported_stopped(monkeypatch, tmp_path):
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=40,
-                             fail=("restart", "kill"))
+                             fail=("rm", "kill"))
     with pytest.raises(disk_watch.DiskLimitExceeded,
-                       match=r"could not be stopped \(restart failed; kill failed\)") as err:
+                       match=r"could not be stopped \(rm failed; kill failed\)") as err:
         asyncio.run(box.exec("make huge"))
     assert "may still be running" in str(err.value) and "background processes are gone" not in str(err.value)
     assert events[0][1]["stopped"] is False
@@ -345,12 +366,12 @@ def test_container_that_cannot_be_stopped_is_not_reported_stopped(monkeypatch, t
 
 def test_container_already_stopped_counts_as_stopped(monkeypatch, tmp_path):
     box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=40,
-                             fail=("restart", "kill"))
+                             fail=("rm", "kill"))
     docker = sandbox.run_cmd
 
     async def dies_before_the_kill(args, **kw):
         if args[1] == "kill":
-            fake.state = "exited"
+            fake._stop(fake.ctr(args[-1]))
         return await docker(args, **kw)
     monkeypatch.setattr(sandbox, "run_cmd", dies_before_the_kill)
     with pytest.raises(disk_watch.DiskLimitExceeded, match="was stopped because"):
@@ -384,7 +405,7 @@ def test_limit_seen_as_the_command_ends_still_stops_the_container(monkeypatch, t
     monkeypatch.setattr(disk_watch.DiskWatch, "run", at_once)
     with pytest.raises(disk_watch.DiskLimitExceeded, match="past its 10 MB quota"):
         asyncio.run(box.exec("make & exit"))
-    assert "restart" in fake.calls and events[0][0] == "sandbox_disk_limit"
+    assert "rm" in fake.verbs() and events[0][0] == "sandbox_disk_limit"
 
 
 @pytest.mark.parametrize("limits, match", [
@@ -396,7 +417,7 @@ def test_burst_between_polls_is_caught_when_the_command_ends(monkeypatch, tmp_pa
     box, fake, events = make(monkeypatch, tmp_path, limits, chunks=60, pace=0)
     with pytest.raises(disk_watch.DiskLimitExceeded, match=match):
         asyncio.run(box.exec("make burst"))
-    assert fake.written == 60 and "restart" in fake.calls and events[0][0] == "sandbox_disk_limit"
+    assert fake.written == 60 and "rm" in fake.verbs() and events[0][0] == "sandbox_disk_limit"
 
 
 def test_final_scan_catches_growth_free_space_does_not_show(monkeypatch, tmp_path):
@@ -460,13 +481,13 @@ def test_free_space_is_checked_after_a_quick_final_scan(monkeypatch, tmp_path):
 
 def test_exec_still_starting_cannot_land_in_the_reset_container(monkeypatch, tmp_path):
     # Another session trips the free-space floor while this exec is still starting. Were its client left alive
-    # through the restart, the command would start in the fresh container with nothing watching it.
+    # through the reset, the command would start in a fresh container with nothing watching it.
     box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(500 * MB, 950 * MB))
     restarts = []
     docker = sandbox.run_cmd
 
     async def slow_exec(args, **kw):
-        if args[1] in ("restart", "kill"):
+        if args[1] in ("rm", "kill"):
             restarts.append(args[1])
         if args[1] != "exec":
             return await docker(args, **kw)
@@ -486,10 +507,167 @@ def test_exec_still_starting_cannot_land_in_the_reset_container(monkeypatch, tmp
     monkeypatch.setattr(sandbox, "run_cmd", slow_exec)
     with pytest.raises(disk_watch.DiskLimitExceeded, match="data drive"):
         asyncio.run(box.exec("make"))
-    assert restarts == ["restart"] and fake.written == 0
+    assert restarts == ["rm"] and fake.written == 0
 
 
 def test_watched_exec_drains_its_client_on_cancel(monkeypatch, tmp_path):
     box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(500 * MB, 100 * MB), chunks=1)
     asyncio.run(box.exec("true"))
     assert fake.drain > 0
+
+
+def _execs_into(fake, cid: str) -> list[list[str]]:
+    return [c for c in fake.calls if c[1] == "exec" and c[c.index("-w") + 2] == cid]
+
+
+def test_an_exec_client_outliving_the_drain_cannot_run_in_the_next_container(monkeypatch, tmp_path):
+    """The watchdog's drain ends while the old exec client is still alive; the container is removed and the next
+    command (a network command, so the new container gets a proxy network) creates a new one. When the old client
+    finally sends its exec, it names the removed container's ID: Docker refuses it, and nothing runs in the new
+    container but the new command."""
+    box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200, stuck=True)
+    old = fake.current()
+    old_name = fake.containers[old]["name"]
+    with pytest.raises(disk_watch.DiskLimitExceeded):
+        asyncio.run(box.exec("make huge"))
+    late = _execs_into(fake, old)[0]
+    assert old not in fake.containers
+    fake.chunks = 0
+    assert asyncio.run(box.exec("pip download six", network=True))[0] == 0
+    new = fake.current()
+    assert new != old and fake.containers[new]["name"] != old_name
+    assert fake.execs[-1]["container"] == new and fake.execs[-1]["networks"] == {
+        "harness-sandbox", "harness-sandbox-egress-s1"}
+    code, _, err = asyncio.run(fake.answer(late))    # the old client acts only now
+    assert code != 0 and f"No such container: {old}" in err
+    assert [e["command"] for e in fake.execs if e["container"] == new] == ["pip download six"]
+    assert fake.by_name == []
+
+
+def test_the_kill_fallback_never_lets_the_old_container_run_again(monkeypatch, tmp_path):
+    """The removal fails and the watchdog kills the container instead. The next command removes that container by
+    ID before anything else and creates a new one (with the project setup again); it never starts the old one."""
+    box, fake, events = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200,
+                             fail=("rm",))
+    box.setup = "pip install -e ."
+    old = fake.current()
+    with pytest.raises(disk_watch.DiskLimitExceeded, match="was stopped because"):
+        asyncio.run(box.exec("make huge"))
+    assert fake.containers[old]["state"] == "exited" and events[0][1]["stopped"]
+    fake.fail, fake.chunks = (), 0
+    _, out = asyncio.run(box.exec("true"))
+    assert ["docker", "start", old] not in fake.calls and old not in fake.containers
+    assert fake.verbs().index("rm", fake.verbs().index("kill")) < fake.verbs().index("create")
+    new = fake.current()
+    assert new != old and "environment recreated" in out and "setup command was re-run" in out
+    assert [e["command"] for e in fake.execs if e["container"] == new] == ["pip install -e .", "true"]
+
+
+def test_a_killed_container_that_still_cannot_be_removed_runs_nothing(monkeypatch, tmp_path):
+    box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200, fail=("rm",))
+    old = fake.current()
+    with pytest.raises(disk_watch.DiskLimitExceeded):
+        asyncio.run(box.exec("make huge"))
+    calls = len(fake.calls)
+    with pytest.raises(sandbox.SandboxUnavailable, match="could not remove"):
+        asyncio.run(box.exec("true"))
+    assert [c[1] for c in fake.calls[calls:]] == ["rm", "kill"]   # by its ID, and nothing else
+    assert fake.containers[old]["state"] == "exited" and len(fake.containers) == 2   # the proxy and the old one
+
+
+def test_a_cancelled_exec_client_not_seen_to_end_gets_its_container_replaced(monkeypatch, tmp_path):
+    """Without the watchdog too: a cancelled command whose client is not seen to end leaves its container marked,
+    and the next command removes it by ID and creates a new one before running anything."""
+    box, fake, _ = make(monkeypatch, tmp_path, None, stuck=True)
+    old = fake.current()
+    hang = asyncio.Event()
+
+    async def held(args):
+        await hang.wait()
+        return 0, "late", ""
+    fake.hook = lambda args: held(args) if args[1] == "exec" and "sleep" in args[-1] else None
+
+    async def go():
+        task = asyncio.create_task(box.exec("sleep 100"))
+        while not _execs_into(fake, old):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return await box.exec("true")
+    assert asyncio.run(go())[0] == 0
+    assert old not in fake.containers and fake.current() != old
+    assert fake.verbs().index("rm") < fake.verbs().index("create")
+
+
+def test_a_cancelled_exec_client_seen_to_end_keeps_its_container(monkeypatch, tmp_path):
+    box, fake, _ = make(monkeypatch, tmp_path, None)
+    old = fake.current()
+    hang = asyncio.Event()
+
+    async def held(args):
+        await hang.wait()
+        return 0, "late", ""
+    fake.hook = lambda args: held(args) if args[1] == "exec" and "sleep" in args[-1] else None
+
+    async def go():
+        task = asyncio.create_task(box.exec("sleep 100"))
+        while not _execs_into(fake, old):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return await box.exec("true")
+    assert asyncio.run(go())[0] == 0
+    assert fake.current() == old and "rm" not in fake.verbs()
+
+
+def test_a_killed_container_is_never_used_by_a_restarted_daemon(monkeypatch, tmp_path):
+    """The removal fails, the watchdog kills the container, and the daemon restarts before the next command. The new
+    process removes that container by its ID and creates a new one under a new name, with the project setup; it
+    never starts or execs in the old one."""
+    box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(10 * MB, 100 * MB), chunks=200, fail=("rm",))
+    box.setup = "pip install -e ."
+    old = fake.current()
+    old_name = fake.containers[old]["name"]
+    with pytest.raises(disk_watch.DiskLimitExceeded, match="was stopped because"):
+        asyncio.run(box.exec("make huge"))
+    assert fake.containers[old]["state"] == "exited"
+    fake.fail, fake.chunks = (), 0
+    calls = len(fake.calls)
+    _, out = asyncio.run(restarted_daemon(box).exec("true"))
+    later = fake.calls[calls:]
+    assert old not in fake.containers and ["docker", "rm", "-f", old] in later
+    assert not [c for c in later if c[1] in ("start", "exec") and old in c]
+    new = fake.current()
+    assert fake.containers[new]["name"] != old_name and "environment recreated" in out
+    assert [e["command"] for e in fake.execs if e["container"] == new] == ["pip install -e .", "true"]
+
+
+def test_a_container_with_an_exec_client_not_seen_to_end_is_never_used_by_a_restarted_daemon(monkeypatch, tmp_path):
+    """A cancelled command's client is not seen to end, and the daemon restarts: the new process removes that
+    running container by its ID before running anything, so a late call naming it reaches nothing."""
+    box, fake, _ = make(monkeypatch, tmp_path, None, stuck=True)
+    old = fake.current()
+    hang = asyncio.Event()
+
+    async def held(args):
+        await hang.wait()
+        return 0, "late", ""
+    fake.hook = lambda args: held(args) if args[1] == "exec" and "sleep" in args[-1] else None
+
+    async def go():
+        task = asyncio.create_task(box.exec("sleep 100"))
+        while not _execs_into(fake, old):
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(go())
+    late = _execs_into(fake, old)[0]
+    fake.hook = None
+    assert asyncio.run(restarted_daemon(box).exec("true"))[0] == 0
+    assert old not in fake.containers and fake.current() != old
+    assert [e["command"] for e in fake.execs if e["container"] == old] == []
+    code, _, err = asyncio.run(fake.answer(late))
+    assert code != 0 and f"No such container: {old}" in err

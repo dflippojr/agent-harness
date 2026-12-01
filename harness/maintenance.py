@@ -41,7 +41,8 @@ from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
 from .runner import ACTIVE, Runner, dir_size
-from .sandbox import egress_network, proxy_container, run_cmd
+from .sandbox import (FULL_ID, INSTALL_LABEL, SandboxUnavailable, install_identity, install_owner,
+                      remove_egress_network, run_cmd)
 
 log = logging.getLogger("harness.maintenance")
 
@@ -60,6 +61,12 @@ def _daemon_ids() -> tuple[int, int] | None:
 def _docker(args: list[str], timeout: float) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _session_workspace(db, sid: str) -> str | None:
+    """The resolved workspace of the session `sid`, or None if this install does not know it."""
+    s = db.sessions.get_session(sid)
+    return str(Path(s["workspace"]).resolve()) if s and s.get("workspace") else None
 
 
 def _remove_helper(name: str) -> None:
@@ -174,11 +181,12 @@ class Maintenance:
             # A fake-model test instance (#588) shares the Docker engine with the real harness, whose session
             # containers it doesn't know: it must never remove them as orphans.
             return
-        code, out, _ = await run_cmd(["docker", "ps", "-a", "--filter", "label=agent-harness.session",
+        code, out, _ = await run_cmd(["docker", "ps", "-a", "--no-trunc", "--filter", "label=agent-harness.session",
                                       "--format", "{{json .}}"], timeout=60)
         if code != 0:
             return
         idle = self.cfg.cleanup.container_idle_hours * 3600
+        install = install_identity(self.cfg.data_dir)
         for line in out.splitlines():
             try:
                 item = json.loads(line)
@@ -186,17 +194,31 @@ class Maintenance:
                 continue
             labels = {k: v for k, _, v in (kv.partition("=") for kv in item.get("Labels", "").split(",") if "=" in kv)}
             sid = labels.get("agent-harness.session", "")
+            if labels.get(INSTALL_LABEL, install) != install:   # another install's, on the same engine
+                continue
             s = self.db.sessions.get_session(sid) if sid else None
+            if INSTALL_LABEL not in labels and s is None:
+                # No install label and a session this install does not know: it may be another install's (one that
+                # does not label its containers), so it is left alone.
+                log.info("container sweep: %s has no install label and its session is not this install's, so it was "
+                         "left alone", item.get("Names"))
+                continue
             if item.get("State") == "running" and s is not None:
                 continue
             if s is not None and (s["status"] in ACTIVE or now - s["updated_at"] < idle):
                 continue
-            await run_cmd(["docker", "rm", "-f", item["Names"]], timeout=60)
+            cid = str(item.get("ID", ""))
+            if not FULL_ID.fullmatch(cid):
+                log.warning("container sweep: could not read the ID of %s", item.get("Names"))
+                continue
+            await run_cmd(["docker", "rm", "-f", cid], timeout=60)   # by its full ID, never by a name
             if sid:  # a network command cut short by a crash can leave the session's proxy network behind (#671)
-                net = egress_network(self.cfg.sandbox, sid)
-                await run_cmd(["docker", "network", "disconnect", "-f", net, proxy_container(self.cfg.sandbox)],
-                              timeout=30)
-                await run_cmd(["docker", "network", "rm", net], timeout=30)
+                try:   # checked: it is gone afterwards; one holding another install's containers is left alone
+                    owns = install_owner(install, lambda sid_: _session_workspace(self.db, sid_))
+                    await remove_egress_network(self.cfg.sandbox, sid, owns)
+                except SandboxUnavailable as e:
+                    log.warning("could not remove the proxy network of %s (the next sweep tries again): %s",
+                                item["Names"], e)
             self.runner._sandboxes.pop(sid, None)
             report["containers_removed"].append(item["Names"])
 
@@ -388,11 +410,13 @@ class Maintenance:
         uid, gid = ids
         sb = self.cfg.sandbox
         # A timeout kills only the docker CLI, and the container would chown on. So it has a name of its own to remove
-        # it by afterwards, the limits of a sandbox, and, should that removal fail too, a session label that names no
-        # session, which the next sweep's container pass (_containers) removes as an orphan.
+        # it by afterwards, the limits of a sandbox, and, should that removal fail too, this install's label and a
+        # session label that names no session, which the next sweep's container pass (_containers) removes as an
+        # orphan.
         name = f"harness-handback-{uuid.uuid4().hex}"
         args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
-                "--label", f"agent-harness.session={name}", "--network", "none",
+                "--label", f"agent-harness.session={name}", "--label", f"{INSTALL_LABEL}={install_identity(self.cfg.data_dir)}",
+                "--network", "none",
                 "--memory", str(sb.memory), "--cpus", str(sb.cpus), "--pids-limit", str(sb.pids),
                 "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
         try:
