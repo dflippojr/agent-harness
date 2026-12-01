@@ -32,23 +32,29 @@ _BACKUP_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(\.partial)?", re.ASCII)
 
 
 def _is_own_backup(path: Path) -> bool:
-    """A real folder (never a link) holding the database copy or the marker: one this backup wrote."""
-    return (not path.is_symlink() and path.is_dir()
+    """A real folder (never a link or junction) holding the database copy or the marker: one this backup wrote."""
+    return (not storage.is_reparse_point(path) and path.is_dir()
             and ((path / "harness.sqlite3").is_file() or (path / BACKUP_MARKER).is_file()))
 
 
-def _clear_own_folder(path: Path) -> None:
-    """Remove today's folder before writing it again, but only one the backup made (or an empty one). Anything else
-    with that exact name fails the backup rather than being deleted (#1103)."""
-    if not (path.exists() or path.is_symlink()):
-        return
-    if not path.is_symlink() and path.is_dir() and not any(path.iterdir()):
-        path.rmdir()
-        return
+def _check_own_folder(path: Path) -> bool:
+    """Whether today's folder ``path`` exists and may be replaced: absent is fine, as is one the backup made or an
+    empty real folder. Anything else with that exact name (a user's folder, a link) fails the backup (#1103)."""
+    linked = storage.is_reparse_point(path)
+    if not (linked or path.exists()):
+        return False
+    if not linked and path.is_dir() and not any(path.iterdir()):
+        return True
     if not _is_own_backup(path):
         raise RuntimeError(f"{path} is in the way and is not a backup this daemon made; move or rename it "
                            f"(a backup folder holds harness.sqlite3 or {BACKUP_MARKER})")
-    remove_tree(path)
+    return True
+
+
+def _clear_own_folder(path: Path) -> None:
+    """Remove today's folder before writing it again, but only one ``_check_own_folder`` allows."""
+    if _check_own_folder(path):
+        remove_tree(path)
 
 
 class BackupService:
@@ -153,8 +159,8 @@ class BackupService:
         root = Path(self.cfg.backup.dir)
         dest = root / time.strftime("%Y-%m-%d", time.localtime(now))
         tmp = root / (dest.name + ".partial")
-        _clear_own_folder(dest)   # before any work, so a folder in the way costs nothing
-        _clear_own_folder(tmp)
+        _check_own_folder(dest)   # before any work, so a folder in the way costs nothing; today's good backup
+        _clear_own_folder(tmp)    # stays until its replacement is complete
         tmp.mkdir(parents=True)
         (tmp / BACKUP_MARKER).write_text("agent-harness backup\n", encoding="utf-8")
         db_copy = tmp / "harness.sqlite3"
@@ -297,7 +303,7 @@ class BackupService:
         removed = []
         for old in sorted(root.iterdir()):
             match = _BACKUP_NAME.fullmatch(old.name)
-            if match is None or old == dest or old.is_symlink() or not old.is_dir():
+            if match is None or old == dest or storage.is_reparse_point(old) or not old.is_dir():
                 continue
             try:
                 stamp = time.mktime(time.strptime(match.group(1), "%Y-%m-%d"))

@@ -7,16 +7,16 @@ backup writes first. Anything else is left alone.
 
 import asyncio
 import logging
-import os
-import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from harness import storage
 from harness.config import BackupConfig
 from harness.db import Database
 from harness_modules.backup.service import BACKUP_MARKER, BackupService
+from test_backup_transcripts import junction_or_symlink
 from test_daemon import make_cfg
 
 
@@ -113,7 +113,6 @@ def test_marker_is_written_before_the_database(service, monkeypatch):
     assert seen == [True]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
 def test_prune_does_not_follow_a_dated_link(service, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -121,9 +120,9 @@ def test_prune_does_not_follow_a_dated_link(service, tmp_path):
     (elsewhere / BACKUP_MARKER).write_bytes(b"x")
     root = tmp_path / "backups"
     root.mkdir()
-    os.symlink(elsewhere, root / "2020-01-01", target_is_directory=True)
+    junction_or_symlink(root / "2020-01-01", elsewhere)
     result = asyncio.run(service.backup())
-    assert (root / "2020-01-01").is_symlink() and (elsewhere / "harness.sqlite3").is_file()
+    assert storage.is_reparse_point(root / "2020-01-01") and (elsewhere / "harness.sqlite3").is_file()
     assert "2020-01-01" not in result["removed"]
 
 
@@ -141,14 +140,13 @@ def test_backup_refuses_a_foreign_folder_named_today(service, suffix):
     assert not (Path(service.cfg.backup.dir) / (_today() + ".partial" if not suffix else _today())).exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
 def test_backup_refuses_a_link_named_today(service, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "harness.sqlite3").write_bytes(b"keep")
     root = tmp_path / "backups"
     root.mkdir()
-    os.symlink(elsewhere, root / _today(), target_is_directory=True)
+    junction_or_symlink(root / _today(), elsewhere)
     with pytest.raises(RuntimeError, match="not a backup this daemon made"):
         asyncio.run(service.backup())
     assert (elsewhere / "harness.sqlite3").read_bytes() == b"keep"
@@ -169,3 +167,25 @@ def test_a_second_backup_the_same_day_replaces_the_first(service):
     first = asyncio.run(service.backup())
     second = asyncio.run(service.backup())
     assert first["path"] == second["path"] and (Path(second["path"]) / "harness.sqlite3").is_file()
+
+
+def test_a_failed_second_backup_keeps_the_first(service, monkeypatch):
+    """Today's good backup survives until its replacement is complete (automated review on #1119)."""
+    first = Path(asyncio.run(service.backup())["path"])
+    before = (first / "harness.sqlite3").read_bytes()
+
+    def failing_copy(db_copy):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(service, "_backup_db", failing_copy)
+    with pytest.raises(RuntimeError, match="disk full"):
+        asyncio.run(service.backup())
+    assert (first / "harness.sqlite3").read_bytes() == before
+
+
+def test_a_foreign_partial_keeps_todays_backup(service):
+    first = Path(asyncio.run(service.backup())["path"])
+    foreign = _folder(service, _today() + ".partial", "holiday.jpg")
+    with pytest.raises(RuntimeError, match="not a backup this daemon made"):
+        asyncio.run(service.backup())
+    assert (first / "harness.sqlite3").is_file() and (foreign / "holiday.jpg").is_file()
