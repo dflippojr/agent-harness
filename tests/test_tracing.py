@@ -587,6 +587,9 @@ def test_fork_gets_its_own_trace(tmp_path):
     assert len(fork_roots) == 1
     assert fork_roots[0].start_time == int(fcreated * 1e9)
     assert not [sp for sp in by_trace[ftrace["trace_id"]] if sp.name == "idle"]  # no idle span from the parent's stop
+    parent_root = next(sp for sp in by_trace[ptrace["trace_id"]] if sp.name == "session")
+    assert fork_roots[0].attributes["harness.parent_session_id"] == parent_root.attributes["harness.session_id"]
+    assert "harness.parent_session_id" not in parent_root.attributes
 
 
 def test_fork_without_tracing_has_no_trace(tmp_path):

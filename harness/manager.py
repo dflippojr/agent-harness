@@ -1280,9 +1280,13 @@ class Manager:
             raise HarnessError(getattr(e, "status", 500), str(e)) from e
         now = time.time()
         moved = choice is not None and not choice["same"]
-        dropped = {"backend_session_id", "backend_auth"} if moved else {"backend_session_id"}
+        # A fork is a new session: it gets its own trace, as `create` makes one, never its parent's (#1107).
+        dropped = {"backend_session_id", "trace"} | ({"backend_auth"} if moved else set())
         run = new_run(carry={k: v for k, v in parent["run"].items()
                              if k not in dropped and k not in checkpoints.TURN_RUN_KEYS})
+        trace = telemetry.tracer().new_trace()
+        if trace:
+            run["trace"] = {**trace, "started_at": now}
         run.update(carried)                                 # the agent's state and notes as of the checkpoint
         for key in ("max_turns", "max_completion_tokens"):
             if key in parent["run"]:
