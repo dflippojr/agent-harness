@@ -56,6 +56,7 @@ def test_all_transcripts_and_retention_and_persisted_result(maintenance):
     old = Path(m.cfg.backup.dir) / "2020-01-01" / "transcripts" / "users"
     old.mkdir(parents=True)
     (old / "u-first.zip").write_bytes(b"old")
+    (old.parents[1] / "harness.sqlite3").write_bytes(b"")  # an old backup of its own (#1103)
     result = asyncio.run(m.backup())
     assert result["transcript_archives"] == 5
     assert result["warnings"] == []

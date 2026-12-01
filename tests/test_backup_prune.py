@@ -125,3 +125,47 @@ def test_prune_does_not_follow_a_dated_link(service, tmp_path):
     result = asyncio.run(service.backup())
     assert (root / "2020-01-01").is_symlink() and (elsewhere / "harness.sqlite3").is_file()
     assert "2020-01-01" not in result["removed"]
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+@pytest.mark.parametrize("suffix", ["", ".partial"])
+def test_backup_refuses_a_foreign_folder_named_today(service, suffix):
+    """Today's exact name is in the way: the backup fails and deletes nothing, rather than wiping it."""
+    folder = _folder(service, _today() + suffix, "holiday.jpg")
+    with pytest.raises(RuntimeError, match="not a backup this daemon made"):
+        asyncio.run(service.backup())
+    assert (folder / "holiday.jpg").is_file()
+    assert not (Path(service.cfg.backup.dir) / (_today() + ".partial" if not suffix else _today())).exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_backup_refuses_a_link_named_today(service, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "harness.sqlite3").write_bytes(b"keep")
+    root = tmp_path / "backups"
+    root.mkdir()
+    os.symlink(elsewhere, root / _today(), target_is_directory=True)
+    with pytest.raises(RuntimeError, match="not a backup this daemon made"):
+        asyncio.run(service.backup())
+    assert (elsewhere / "harness.sqlite3").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("files", [(), ("harness.sqlite3",), (BACKUP_MARKER,)])
+@pytest.mark.parametrize("suffix", ["", ".partial"])
+def test_backup_replaces_its_own_or_an_empty_folder_named_today(service, suffix, files):
+    folder = _folder(service, _today() + suffix, *files)
+    (folder / "stale.txt").write_bytes(b"x") if files else None
+    result = asyncio.run(service.backup())
+    dest = Path(result["path"])
+    assert dest.name == _today() and (dest / BACKUP_MARKER).is_file() and not (dest / "stale.txt").exists()
+    assert not (Path(service.cfg.backup.dir) / (_today() + ".partial")).exists()
+
+
+def test_a_second_backup_the_same_day_replaces_the_first(service):
+    first = asyncio.run(service.backup())
+    second = asyncio.run(service.backup())
+    assert first["path"] == second["path"] and (Path(second["path"]) / "harness.sqlite3").is_file()

@@ -28,7 +28,27 @@ log = logging.getLogger("harness.backup")
 # A backup's own folder (#1103 decision): exactly YYYY-MM-DD or YYYY-MM-DD.partial, holding the database copy or the
 # marker the backup writes before anything else. Pruning leaves everything else under backup.dir alone.
 BACKUP_MARKER = ".harness-backup"
-_BACKUP_NAME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(\.partial)?")
+_BACKUP_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(\.partial)?", re.ASCII)
+
+
+def _is_own_backup(path: Path) -> bool:
+    """A real folder (never a link) holding the database copy or the marker: one this backup wrote."""
+    return (not path.is_symlink() and path.is_dir()
+            and ((path / "harness.sqlite3").is_file() or (path / BACKUP_MARKER).is_file()))
+
+
+def _clear_own_folder(path: Path) -> None:
+    """Remove today's folder before writing it again, but only one the backup made (or an empty one). Anything else
+    with that exact name fails the backup rather than being deleted (#1103)."""
+    if not (path.exists() or path.is_symlink()):
+        return
+    if not path.is_symlink() and path.is_dir() and not any(path.iterdir()):
+        path.rmdir()
+        return
+    if not _is_own_backup(path):
+        raise RuntimeError(f"{path} is in the way and is not a backup this daemon made; move or rename it "
+                           f"(a backup folder holds harness.sqlite3 or {BACKUP_MARKER})")
+    remove_tree(path)
 
 
 class BackupService:
@@ -133,7 +153,8 @@ class BackupService:
         root = Path(self.cfg.backup.dir)
         dest = root / time.strftime("%Y-%m-%d", time.localtime(now))
         tmp = root / (dest.name + ".partial")
-        remove_tree(tmp)
+        _clear_own_folder(dest)   # before any work, so a folder in the way costs nothing
+        _clear_own_folder(tmp)
         tmp.mkdir(parents=True)
         (tmp / BACKUP_MARKER).write_text("agent-harness backup\n", encoding="utf-8")
         db_copy = tmp / "harness.sqlite3"
@@ -163,7 +184,7 @@ class BackupService:
         for path in managed.overlay_files():
             shutil.copy2(path, tmp / path.name)
         self._backup_audit(tmp)
-        remove_tree(dest)
+        _clear_own_folder(dest)
         tmp.rename(dest)
 
         removed = self._prune_old_backups(root, dest, now - self.cfg.backup.keep_days * 86400)
@@ -284,7 +305,7 @@ class BackupService:
                 continue
             if stamp >= cutoff:
                 continue
-            if not ((old / "harness.sqlite3").is_file() or (old / BACKUP_MARKER).is_file()):
+            if not _is_own_backup(old):
                 log.warning("backup pruning left %s: it holds neither harness.sqlite3 nor %s", old, BACKUP_MARKER)
                 continue
             remove_tree(old)
