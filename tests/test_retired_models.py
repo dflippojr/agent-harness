@@ -51,6 +51,7 @@ def test_local_qwen38_override_loads_and_warns_once(tmp_path, caplog, names, sel
         cfg = config.load(cfg_dir, data_dir=tmp_path / "data")
 
     assert cfg.default_model == default
+    assert set(cfg.models) == {SHIPPED_DEFAULT, *names}
     for name in names:
         assert asdict(cfg.models[name]) == {"name": name, **models[name]}
     warnings = [record for record in caplog.records if record.name == "harness.config"

@@ -38,6 +38,7 @@ MODULE_NAMES = (
 OPT_IN_MODULES = frozenset({"image_edit", "mcp_client"})
 WINDOWS_IMAGES_MODELS_DIR = "C:/AI/comfy-models"
 SHIPPED_DEFAULT_MODEL = "qwen3.6-35b-a3b"
+LEGACY_QWEN38_MODEL = "qwen3.8-35b-a3b-distill"
 
 
 def _platform_path(windows: str, *elsewhere: str) -> str:
@@ -1204,16 +1205,17 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
     if retired_models:
         model_specs = raw.get("models") or {}
         # Previously documented local overrides selected the now-removed shipped entry with only one line.
-        # Keep those installs startable; explicitly defined local models retain their selection and settings.
-        fallback = (raw.get("default_model") in retired_models
-                    and raw["default_model"] not in model_specs and SHIPPED_DEFAULT_MODEL in model_specs)
-        if fallback:
-            raw["default_model"] = SHIPPED_DEFAULT_MODEL
+        # Restore only that selected entry's historical definition in memory. Keep its alias, so the daemon and
+        # run-qwen.ps1 still agree, and never replace explicit definitions or invent other family members.
+        if raw.get("default_model") == LEGACY_QWEN38_MODEL and LEGACY_QWEN38_MODEL not in model_specs:
+            raw["models"] = {**model_specs, LEGACY_QWEN38_MODEL: {
+                "base_url": "http://127.0.0.1:8090", "context_tokens": 65536, "max_tokens": 8192,
+                "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+            }}
         logging.getLogger(__name__).warning(
-            "Configured Qwen3.8 model(s) %s are retired; the shipped default is %s. %s",
-            ", ".join(retired_models), SHIPPED_DEFAULT_MODEL,
-            "Undefined retired default; falling back to the shipped default." if fallback else
+            "Configured Qwen3.8 model(s) %s are retired; the shipped default is %s. "
             "Local configuration remains supported; continuing unchanged.",
+            ", ".join(retired_models), SHIPPED_DEFAULT_MODEL,
         )
     _apply_windows_defaults(raw)
     if "fake_model" in raw:
