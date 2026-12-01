@@ -19,8 +19,8 @@ sends a low-priority notification (or none, per job), ATTENTION notifies normall
 ## Design
 
 - **No pile-ups.** If a job's previous session is still active when its slot comes, that slot is skipped (`last_skip`).
-- **Downtime.** At start, a slot missed by less than `catch_up_minutes` (default 6 h) runs once; older misses are
-  skipped and recorded.
+- **Downtime.** A slot missed by less than `catch_up_minutes` (default 6 h) runs once; older misses are
+  skipped and recorded, both at start and on a tick after the daemon stayed up without ticking (#1102).
 - **Bias toward reporting.** An OK is barely shown, so a wrong OK hides a real problem. The first live ATTENTION test
   came back OK: Qwen saw `harness-demo` "Exited (0)" and called it normal one-shot behaviour, the same misreading as in
   Phase 3. The status instruction now says OK only if everything the task expects is true, and ATTENTION otherwise,
