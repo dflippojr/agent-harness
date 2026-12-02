@@ -20,6 +20,7 @@ from harness.llm import Completion
 from harness.cli_backends import CliBackendError
 from harness.config import BackendConfig
 from harness.manager import Manager
+from harness.runner import END_PENDING
 from harness.sandbox import INSTALL_LABEL, SANDBOX_LABEL, SESSION_LABEL, install_identity
 
 from test_daemon import Script, make_cfg, wait_status
@@ -134,6 +135,20 @@ def _left_container(docker, cfg, sid: str) -> str:
     return docker.add_container(f"harness-{sid}-0123456789ab", cfg.sandbox.network, labels=labels)
 
 
+async def _end_after_restart(cfg, sid: str, **kw) -> None:
+    """Start a new daemon on `cfg`, whose start ends the run of `sid` that the last one left with END_PENDING, wait for
+    that end, raising anything it raised, and check it finished."""
+    m = Manager(cfg, **kw)
+    assert END_PENDING in m.db.sessions.get_session(sid)["run"]    # the earlier process left the run's end unfinished
+    await m.start(maintenance=False)
+    task = m.tasks.get(sid)
+    assert task is not None
+    await task
+    assert END_PENDING not in m.db.sessions.get_session(sid)["run"]
+    await m.stop()
+    m.db.close()
+
+
 def test_a_run_recovered_after_a_restart_removes_what_the_earlier_process_left(tmp_path, monkeypatch):
     """A run the daemon resumes after a restart removes this install's containers of the session at its end, by full
     ID, even though it never ran a shell command in this process (#1118). The session's next run in the same process
@@ -152,12 +167,13 @@ def test_a_run_recovered_after_a_restart_removes_what_the_earlier_process_left(t
         m2 = Manager(cfg, db=m.db, chat=script)
         await m2.start(maintenance=False)
         await wait_status(m2, s["id"], "done")
-        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)   # the recovered run's end is over
+        await asyncio.gather(*m2.tasks.values())   # the recovered run's end is over, and raised nothing
+        assert END_PENDING not in m2.db.sessions.get_session(s["id"])["run"]
         assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
         calls = len(docker.calls)
         await m2.send(s["id"], "say it again")
         await wait_status(m2, s["id"], "done")
-        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        await asyncio.gather(*m2.tasks.values())
         assert m2.db.sessions.get_session(s["id"])["answer"] == "again"
         await m2.stop()
         return s["id"], docker.calls[calls:]
@@ -186,14 +202,7 @@ def test_a_run_ended_after_a_restart_removes_what_the_earlier_process_left(tmp_p
         await m.stop()
         m.db.close()
         left = _left_container(docker, cfg, sid)
-        m2 = Manager(cfg, chat=script)
-        await m2.start(maintenance=False)
-        for _ in range(200):
-            if left not in docker.containers:
-                break
-            await asyncio.sleep(0.02)
-        await m2.stop()
-        m2.db.close()
+        await _end_after_restart(cfg, sid, chat=script)
         return left
     left = asyncio.run(body())
     assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
@@ -221,8 +230,9 @@ def test_a_recovered_split_mode_run_removes_what_the_earlier_process_left(tmp_pa
         m2.runner.cli_factory = cli_factory
         await m2.start(maintenance=False)
         await wait_status(m2, s["id"], "failed")
-        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        await asyncio.gather(*m2.tasks.values())   # the run failed on the CLI, and its end raised nothing
         assert s["id"] in m2.runner._sandboxes
+        assert END_PENDING not in m2.db.sessions.get_session(s["id"])["run"]
         await m2.stop()
         return left
     left = asyncio.run(body())
@@ -252,11 +262,7 @@ def test_a_split_mode_run_ended_after_a_restart_removes_what_the_earlier_process
         await m.stop()
         m.db.close()
         left = _left_container(docker, cfg, sid)
-        m2 = Manager(cfg)
-        await m2.start(maintenance=False)
-        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
-        await m2.stop()
-        m2.db.close()
+        await _end_after_restart(cfg, sid)
         return left
     left = asyncio.run(body())
     assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
@@ -283,11 +289,7 @@ def test_a_builtin_hosted_run_ended_after_a_restart_calls_no_docker(tmp_path, mo
         await m.stop()
         m.db.close()
         calls = len(docker.calls)
-        m2 = Manager(cfg)
-        await m2.start(maintenance=False)
-        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
-        await m2.stop()
-        m2.db.close()
+        await _end_after_restart(cfg, sid)
         return sid, docker.calls[calls:]
     sid, later = asyncio.run(body())
     assert not [c for c in later if sid in " ".join(c)]
