@@ -225,7 +225,7 @@ def find_passages(text: str, pattern: str, context: int = 400, limit: int = 12) 
     """(total matches, merged (start, end) spans around the first `limit` of them)."""
     try:
         rx = re.compile(pattern, re.IGNORECASE)
-    except re.error as e:
+    except (re.error, OverflowError, RecursionError) as e:  # a repeat count too large, or nesting too deep (#1124)
         raise ToolError(f"bad find pattern: {e}") from e
     spans: list[list[int]] = []
     total = 0
