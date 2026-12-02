@@ -599,7 +599,9 @@ The maintenance sweep follows the same rule: it removes a container labelled as 
 unlabelled one only when its session is this install's, and leaves every other container alone. A session's proxy
 network left by an earlier command is removed only when every member but the proxy is this install's; one holding
 another install's containers is left alone (and a network command of that session refuses). The stop at the end of
-a run that a restarted daemon recovers finds this install's containers of the session and removes them by ID. Every detach and
+a run that a restarted daemon recovers finds this install's containers of the session and removes them by ID. A run
+that never ran a sandbox command in this daemon process, and was not recovered, makes no Docker call at its end, so a
+host without a Docker engine logs no sandbox warning for it. Every detach and
 proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
 limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
 the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the
