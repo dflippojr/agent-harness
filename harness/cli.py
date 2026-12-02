@@ -299,6 +299,15 @@ def _print_assistant(d: dict, streamed: dict) -> str:
     return d["content"].strip()
 
 
+def _print_retry(d: dict, streamed: dict) -> None:
+    """A retried model call. The failed attempt's streamed text is void (`discard_partial`, #1108): a terminal can't
+    take it back, so mark it discarded and let the retry open a new `assistant:` line."""
+    if d.get("discard_partial") and any(streamed.values()):
+        print(f"{RESET}\n{DIM}(partial reply discarded){RESET}")
+        streamed.update(content=False, reasoning=False)
+    print(f"{RED}llm_retry: {d.get('error')}{RESET}")
+
+
 def _print_event(t: str, d: dict, args) -> None:
     """Events that only print: no loop state depends on them."""
     if t == "user_message":
@@ -320,7 +329,7 @@ def _print_event(t: str, d: dict, args) -> None:
             print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
         else:
             print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
-    elif t in ("error", "llm_retry"):
+    elif t == "error":
         print(f"{RED}{t}: {d.get('message') or d.get('error')}{RESET}")
     elif t == "stuck":
         what = (f"{d.get('count')} invalid tool calls in a row" if d.get("reason") == "stuck_invalid"
@@ -396,6 +405,8 @@ def _watch_event(e: dict, sid: str, args, state: dict) -> int | None:
         print(f"{YELLOW}approval {d['id']} {d['status']}{RESET}")
         if state["prompt_for"] == d["id"]:
             state["prompt_for"] = None
+    elif t == "llm_retry":
+        _print_retry(d, state["streamed"])
     elif t == "status":
         return _terminal_exit(d, sid, state["last_content"])
     else:

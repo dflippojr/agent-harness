@@ -17,6 +17,7 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
@@ -88,6 +89,7 @@ INTERRUPTED = ("Error: the daemon restarted while this tool call was running, so
 CUT_OFF_NUDGE = "Your reply was cut off by the output limit. Continue, using the tools if needed."
 CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give your final answer."
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
+DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
@@ -183,6 +185,7 @@ class _DeltaStream:
         self.sid = sid
         self.model_name = model_name
         self.buffer = {"content": "", "reasoning": ""}
+        self.sent = False  # a delta of the current model call reached clients
         self.last_flush = time.monotonic()
         self.waking_since: float | None = None
 
@@ -191,7 +194,16 @@ class _DeltaStream:
             if text:
                 self.bus.ephemeral(self.sid, "delta", {"kind": kind, "text": text})
                 self.buffer[kind] = ""
+                self.sent = True
         self.last_flush = time.monotonic()
+
+    def discard(self) -> bool:
+        """Drop a failed call's unsent text before it is retried (#1108). True if some of its text was already sent:
+        the retry's `llm_retry` then tells clients to drop it (`discard_partial`)."""
+        sent, self.sent = self.sent, False
+        self.buffer = {"content": "", "reasoning": ""}
+        self.last_flush = time.monotonic()
+        return sent
 
     async def on_delta(self, kind: str, text: str) -> None:
         if self.waking_since is not None:
@@ -199,7 +211,7 @@ class _DeltaStream:
                                                     "seconds": round(time.monotonic() - self.waking_since)})
             self.waking_since = None
         self.buffer[kind] += text
-        if time.monotonic() - self.last_flush > 0.25:
+        if time.monotonic() - self.last_flush > DELTA_FLUSH_SECONDS:
             self.flush()
 
 
@@ -815,11 +827,13 @@ class Runner(HostedRuns):
         if self.model_load_low() and await self.warmer.state(model) in (SLEEPING, UNLOADED):
             await self._memory_gate(sid, "local model", load=True)
 
-    async def _model_call(self, sid: str, *args, **kwargs) -> llm.Completion:
+    async def _model_call(self, sid: str, *args, discard: Callable[[], bool] | None = None,
+                          **kwargs) -> llm.Completion:
         """self.chat, gated on the GPU guard. A call cut off because the guard stopped the model server (a game
         started and the turn outlasted the drain timeout, or the server was parked under it) is retried instead of
         failing. The session is in `generating` (the guard's lease: it won't unload the model) from before a parked
-        model is loaded until the call ends."""
+        model is loaded until the call ends. `discard` drops the cut-off call's streamed text before the retry and
+        says whether clients saw some of it (#1108)."""
         model = args[0] if args and isinstance(args[0], ModelConfig) else None
         while True:
             await self._gpu_gate(sid)
@@ -845,7 +859,8 @@ class Runner(HostedRuns):
                     reason = "model server was unloaded"  # the next pass loads it again (it can: nothing blocks it)
                 else:
                     raise
-                await self.bus.aemit(sid, "llm_retry", {"attempt": 0, "error": f"{reason}: {e}"[:500]})
+                await self.bus.aemit(sid, "llm_retry", {"attempt": 0, "error": f"{reason}: {e}"[:500],
+                                                        "discard_partial": discard() if discard else False})
             finally:
                 self.generating.discard(sid)
                 if turn is not None:
@@ -1330,14 +1345,17 @@ class Runner(HostedRuns):
                                  reading, run: dict):
         for attempt in range(MODEL_CALL_ATTEMPTS):
             try:
-                return await self._model_call(sid, model, context, tools, stream.on_delta, on_progress=reading)
+                return await self._model_call(sid, model, context, tools, stream.on_delta, on_progress=reading,
+                                              discard=stream.discard)
             except llm.LLMError as e:
-                stream.flush()
                 if not e.retryable or attempt == MODEL_CALL_ATTEMPTS - 1:
+                    stream.flush()  # the run ends on this error: what the model said before it stays shown
                     raise
                 if "HTTP 500" in str(e):
                     run["invalid_tool_calls"] += 1
-                await self.bus.aemit(sid, "llm_retry", {"attempt": attempt + 1, "error": str(e)[:500]})
+                # The retry streams its answer from the start: the failed attempt's text is void (#1108).
+                await self.bus.aemit(sid, "llm_retry", {"attempt": attempt + 1, "error": str(e)[:500],
+                                                        "discard_partial": stream.discard()})
                 await asyncio.sleep(2 * attempt)
 
     def _turn_metrics_payload(self, s: dict, run: dict, completion, tools: list) -> dict:
