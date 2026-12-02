@@ -1,9 +1,9 @@
 """The nightly backup: the module's service (#334; docs/modules.md).
 
 Online copy of the SQLite databases plus transcripts and project config into ``backup.dir/<date>``, then pruning of
-dated folders older than ``backup.keep_days``. It was ``Maintenance``'s backup section; the cleanup sweep stays in
-the core. ``backup.enabled`` schedules the nightly run; POST /maintenance/backup runs one on demand whenever the
-module is present.
+the backup's own dated folders older than ``backup.keep_days`` (#1103, ``_prune_old_backups``). It was
+``Maintenance``'s backup section; the cleanup sweep stays in the core. ``backup.enabled`` schedules the nightly run;
+POST /maintenance/backup runs one on demand whenever the module is present.
 """
 
 from __future__ import annotations
@@ -11,7 +11,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import shutil
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -23,6 +26,54 @@ from .audit import AUDIT_FILE, AuditError, stable_prefix
 from .member_key import WARNING, snapshot_key
 
 log = logging.getLogger("harness.backup")
+
+# A backup's own folder (#1103 decision): exactly YYYY-MM-DD or YYYY-MM-DD.partial, holding the database copy or the
+# marker the backup writes before anything else. Pruning leaves everything else under backup.dir alone.
+BACKUP_MARKER = ".harness-backup"
+_BACKUP_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(\.partial)?", re.ASCII)
+
+
+def _entry_kind(path: Path) -> str:
+    """``absent``, ``dir``, ``file``, ``link`` or ``other`` for ``path`` itself, from one ``os.lstat`` (#1103).
+
+    The only way this module decides what a backup path is: nothing here follows a link. A symlink, or on Windows any
+    reparse point (a junction, a mount point), is ``link``; a path that does not exist, or whose parent does not, is
+    ``absent``.
+    """
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "link"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    return "file" if stat.S_ISREG(st.st_mode) else "other"
+
+
+def _is_own_backup(path: Path) -> bool:
+    """A real folder holding the database copy or the marker as a real file: one this backup wrote. A link or
+    junction at any of those names is no evidence."""
+    return _entry_kind(path) == "dir" and "file" in (_entry_kind(path / "harness.sqlite3"),
+                                                     _entry_kind(path / BACKUP_MARKER))
+
+
+def _check_own_folder(path: Path) -> bool:
+    """Whether today's folder ``path`` exists and may be replaced: absent is fine, as is one the backup made or an
+    empty real folder. Anything else with that exact name (a user's folder, a link) fails the backup (#1103)."""
+    kind = _entry_kind(path)
+    if kind == "absent":
+        return False
+    if kind == "dir" and (_is_own_backup(path) or not any(path.iterdir())):
+        return True
+    raise RuntimeError(f"{path} is in the way and is not a backup this daemon made; move or rename it "
+                       f"(a backup folder holds harness.sqlite3 or {BACKUP_MARKER})")
+
+
+def _clear_own_folder(path: Path) -> None:
+    """Remove today's folder before writing it again, but only one ``_check_own_folder`` allows."""
+    if _check_own_folder(path):
+        remove_tree(path)
 
 
 class BackupService:
@@ -127,8 +178,10 @@ class BackupService:
         root = Path(self.cfg.backup.dir)
         dest = root / time.strftime("%Y-%m-%d", time.localtime(now))
         tmp = root / (dest.name + ".partial")
-        remove_tree(tmp)
+        _check_own_folder(dest)   # before any work, so a folder in the way costs nothing; today's good backup
+        _clear_own_folder(tmp)    # stays until its replacement is complete
         tmp.mkdir(parents=True)
+        (tmp / BACKUP_MARKER).write_text("agent-harness backup\n", encoding="utf-8")
         db_copy = tmp / "harness.sqlite3"
         self._backup_db(db_copy)
         warnings: list[str] = []
@@ -156,7 +209,7 @@ class BackupService:
         for path in managed.overlay_files():
             shutil.copy2(path, tmp / path.name)
         self._backup_audit(tmp)
-        remove_tree(dest)
+        _clear_own_folder(dest)
         tmp.rename(dest)
 
         removed = self._prune_old_backups(root, dest, now - self.cfg.backup.keep_days * 86400)
@@ -265,14 +318,21 @@ class BackupService:
 
     @staticmethod
     def _prune_old_backups(root: Path, dest: Path, cutoff: float) -> list:
+        """Remove the backup's own dated folders (and stale ``.partial`` ones) older than ``cutoff`` (#1103)."""
         removed = []
         for old in sorted(root.iterdir()):
-            if old.is_dir() and old != dest and len(old.name) >= 10 and old.name[:4].isdigit():
-                try:
-                    stamp = time.mktime(time.strptime(old.name[:10], "%Y-%m-%d"))
-                except ValueError:
-                    continue
-                if stamp < cutoff:
-                    remove_tree(old)
-                    removed.append(old.name)
+            match = _BACKUP_NAME.fullmatch(old.name)
+            if match is None or old == dest or _entry_kind(old) != "dir":
+                continue
+            try:
+                stamp = time.mktime(time.strptime(match.group(1), "%Y-%m-%d"))
+            except ValueError:
+                continue
+            if stamp >= cutoff:
+                continue
+            if not _is_own_backup(old):
+                log.warning("backup pruning left %s: it holds neither harness.sqlite3 nor %s", old, BACKUP_MARKER)
+                continue
+            remove_tree(old)
+            removed.append(old.name)
         return removed
