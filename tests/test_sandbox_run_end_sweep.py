@@ -17,6 +17,8 @@ from sandbox_engine import install, make
 from harness import sandbox
 from harness.db import Database
 from harness.llm import Completion
+from harness.cli_backends import CliBackendError
+from harness.config import BackendConfig
 from harness.manager import Manager
 from harness.sandbox import INSTALL_LABEL, SANDBOX_LABEL, SESSION_LABEL, install_identity
 
@@ -134,10 +136,11 @@ def _left_container(docker, cfg, sid: str) -> str:
 
 def test_a_run_recovered_after_a_restart_removes_what_the_earlier_process_left(tmp_path, monkeypatch):
     """A run the daemon resumes after a restart removes this install's containers of the session at its end, by full
-    ID, even though it never ran a shell command in this process (#1118)."""
+    ID, even though it never ran a shell command in this process (#1118). The session's next run in the same process
+    is not a recovered one: it ends without a Docker call (#1122)."""
     cfg = make_cfg(tmp_path)
     docker = install(monkeypatch, cfg=cfg.sandbox)
-    script = Script([Completion(content="done")])
+    script = Script([Completion(content="done"), Completion(content="again")])
 
     async def body():
         m = Manager(cfg, db=Database(cfg.db_path), chat=script)
@@ -149,10 +152,17 @@ def test_a_run_recovered_after_a_restart_removes_what_the_earlier_process_left(t
         m2 = Manager(cfg, db=m.db, chat=script)
         await m2.start(maintenance=False)
         await wait_status(m2, s["id"], "done")
+        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)   # the recovered run's end is over
+        assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
+        calls = len(docker.calls)
+        await m2.send(s["id"], "say it again")
+        await wait_status(m2, s["id"], "done")
+        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        assert m2.db.sessions.get_session(s["id"])["answer"] == "again"
         await m2.stop()
-        return left
-    left = asyncio.run(body())
-    assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
+        return s["id"], docker.calls[calls:]
+    sid, later = asyncio.run(body())
+    assert not [c for c in later if sid in " ".join(c)]
     assert docker.by_name == []
 
 
@@ -187,3 +197,34 @@ def test_a_run_ended_after_a_restart_removes_what_the_earlier_process_left(tmp_p
         return left
     left = asyncio.run(body())
     assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
+
+
+def test_a_recovered_split_mode_run_removes_what_the_earlier_process_left(tmp_path, monkeypatch):
+    """A hosted split-mode run resumed after a restart whose tools built the session sandbox (a file tool, no shell
+    command) removes this install's containers of the session at its end, by full ID (#1118)."""
+    cfg = make_cfg(tmp_path)
+    cfg.backends["claude"] = BackendConfig(enabled=True, model="claude-opus-5", tool_mode="split")
+    docker = install(monkeypatch, cfg=cfg.sandbox)
+
+    async def body():
+        m = Manager(cfg, db=Database(cfg.db_path))
+        s = m.create("x", backend="claude")    # the task is created, but the process "dies" before the loop runs
+        m.tasks[s["id"]].cancel()
+        await asyncio.sleep(0.05)
+        m.db.sessions.update_session(s["id"], status="running")
+        left = _left_container(docker, cfg, s["id"])
+        m2 = Manager(cfg, db=m.db)
+
+        def cli_factory(**kw):  # the split tools' workspace is built, as for a file tool, then the CLI fails
+            m2.runner.split_workspace(m2.db.sessions.get_session(s["id"]))
+            raise CliBackendError("stop here")
+        m2.runner.cli_factory = cli_factory
+        await m2.start(maintenance=False)
+        await wait_status(m2, s["id"], "failed")
+        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        assert s["id"] in m2.runner._sandboxes
+        await m2.stop()
+        return left
+    left = asyncio.run(body())
+    assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
+    assert docker.by_name == []

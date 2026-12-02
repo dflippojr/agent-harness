@@ -236,6 +236,9 @@ class Runner(HostedRuns):
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
         self._sandboxes: dict[str, Sandbox] = {}
+        # Runs this process recovered (resumed or ended after a restart) until their end: their sandbox's run-end stop
+        # looks for containers an earlier process left (#1118); any other run's makes no Docker call for that (#1122).
+        self._recovered_runs: set[str] = set()
         self._cli_sessions: dict[str, ClaudeSession | CodexSession | CursorSession | PrintModeSession] = {}
         self._backend_slots = {name: asyncio.Semaphore(max(1, backend.max_sessions))
                                for name, backend in cfg.backends.items()}
@@ -293,7 +296,15 @@ class Runner(HostedRuns):
                 setup=project.setup if project else "", known=self.db.sessions.has_tool_result(sid),
                 on_event=lambda type_, data: self._sandbox_event(sid, type_, data),
                 disk_limits=lambda: self._disk_limits(sid), install=install_identity(self.cfg.data_dir))
+        if s["id"] in self._recovered_runs:
+            self._sandboxes[s["id"]].mark_recovered()
         return self._sandboxes[s["id"]]
+
+    def _note_recovered(self, sid: str) -> None:
+        """This process recovered the run of `sid`: its sandbox, built now or later, sweeps at the run end (`sandbox`)."""
+        self._recovered_runs.add(sid)
+        if sid in self._sandboxes:
+            self._sandboxes[sid].mark_recovered()
 
     def _sandbox_event(self, sid: str, type_: str, data: dict) -> None:
         if type_ == "sandbox_disk_limit":    # internal: the model sees the tool error, the UI the run's stop
@@ -955,6 +966,8 @@ class Runner(HostedRuns):
 
     async def _run(self, sid: str, recovered: bool = False) -> None:
         self._unended.add(sid)
+        if recovered:
+            self._note_recovered(sid)
         s = self.db.sessions.get_session(sid)
         # A recovered run goes on from the time it had spent running (a new run starts at 0: new_run() drops it).
         self._clocks[sid] = RunClock(spent=float(((s or {}).get("run") or {}).get(RUN_SECONDS) or 0))
@@ -1121,7 +1134,6 @@ class Runner(HostedRuns):
 
     async def _run_local(self, sid: str, s: dict, recovered: bool) -> None:
         if recovered:
-            self._sandbox_recovered(s)
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
             if (s["run"].get("executing") or {}).get("name") in ("run_shell", "git_clone"):
                 await self.sandbox(s).restart()  # kill the orphaned command
@@ -2597,19 +2609,8 @@ class Runner(HostedRuns):
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
-        s = self.db.sessions.get_session(sid)
-        if s is not None:
-            self._sandbox_recovered(s)
+        self._note_recovered(sid)
         await self._end_run(sid)
-
-    def _sandbox_recovered(self, s: dict) -> None:
-        """A local run this process recovered: its sandbox's run-end stop looks for containers an earlier process
-        left (#1118). A run that never touched the sandbox in this process makes no Docker call at its end (#1122)."""
-        if s.get("backend", "local") != "local":
-            return
-        mark = getattr(self.sandbox(s), "mark_recovered", None)
-        if mark is not None:
-            mark()
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
         """Give each tool call the run ends without a result one, so the next run's context answers every call."""
@@ -2630,8 +2631,11 @@ class Runner(HostedRuns):
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that
         reached a final status always gets its run_finished, branch save and transcript."""
         self._unended.discard(sid)
-        with telemetry.span("run_end"):
-            await finish_then_cancel(self._end_run_inner(sid))
+        try:
+            with telemetry.span("run_end"):
+                await finish_then_cancel(self._end_run_inner(sid))
+        finally:
+            self._recovered_runs.discard(sid)   # a later run in this process is not a recovered one
 
     async def _end_run_inner(self, sid: str) -> None:
         await self._join_checkpoint(sid)
