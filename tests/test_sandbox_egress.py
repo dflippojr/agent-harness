@@ -989,12 +989,15 @@ def test_a_container_of_another_install_with_the_same_session_id_is_left_alone(d
 
 
 def test_the_run_end_stop_after_a_crash_removes_what_the_earlier_process_left(docker):
-    """A daemon that restarted holds no container ID for the session, so the stop at the end of a recovered run finds
-    this install's containers of the session and removes each by its full ID."""
+    """A daemon that restarted holds no container ID for the session, so the stop at the end of a recovered run (the
+    runner marks its sandbox recovered, #1122) finds this install's containers of the session and removes each by its
+    full ID."""
     asyncio.run(make().exec("true"))
     old = docker.current()
     assert docker.containers[old]["state"] == "running"
-    asyncio.run(make().stop())    # a new object, as after a crash
+    sb = make()    # a new object, as after a crash
+    sb.mark_recovered()
+    asyncio.run(sb.stop())
     assert ["docker", "rm", "-f", old] in docker.calls and old not in docker.containers
     assert docker.by_name == []
 
