@@ -37,6 +37,8 @@ MODULE_NAMES = (
 # Opt-in even on a full profile: the Qwen-Image-Edit weights are ~20 GB and must not arrive with an ordinary install.
 OPT_IN_MODULES = frozenset({"image_edit", "mcp_client"})
 WINDOWS_IMAGES_MODELS_DIR = "C:/AI/comfy-models"
+SHIPPED_DEFAULT_MODEL = "qwen3.6-35b-a3b"
+LEGACY_QWEN38_MODEL = "qwen3.8-35b-a3b-distill"
 
 
 def _platform_path(windows: str, *elsewhere: str) -> str:
@@ -1198,6 +1200,23 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
     from .smart_approvals import load_smart_config
     config_dir = resolve_config_dir(config_dir)
     raw = _read_raw_config(config_dir)
+    retired_models = sorted({name for name in [raw.get("default_model", ""), *(raw.get("models") or {})]
+                             if isinstance(name, str) and name.startswith("qwen3.8-")})
+    if retired_models:
+        model_specs = raw.get("models") or {}
+        # Previously documented local overrides selected the now-removed shipped entry with only one line.
+        # Restore only that selected entry's historical definition in memory. Keep its alias, so the daemon and
+        # run-qwen.ps1 still agree, and never replace explicit definitions or invent other family members.
+        if raw.get("default_model") == LEGACY_QWEN38_MODEL and LEGACY_QWEN38_MODEL not in model_specs:
+            raw["models"] = {**model_specs, LEGACY_QWEN38_MODEL: {
+                "base_url": "http://127.0.0.1:8090", "context_tokens": 65536, "max_tokens": 8192,
+                "sampling": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
+            }}
+        logging.getLogger(__name__).warning(
+            "Configured Qwen3.8 model(s) %s are retired; the shipped default is %s. "
+            "Local configuration remains supported; continuing unchanged.",
+            ", ".join(retired_models), SHIPPED_DEFAULT_MODEL,
+        )
     _apply_windows_defaults(raw)
     if "fake_model" in raw:
         raise ValueError("fake_model is not a config key: fake model mode is opt-in through HARNESS_FAKE_MODEL only "

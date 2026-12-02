@@ -248,6 +248,9 @@ class Runner(HostedRuns):
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
         self._sandboxes: dict[str, Sandbox] = {}
+        # Runs this process recovered (resumed or ended after a restart) until their end: their sandbox's run-end stop
+        # looks for containers an earlier process left (#1118); any other run's makes no Docker call for that (#1122).
+        self._recovered_runs: set[str] = set()
         self._cli_sessions: dict[str, ClaudeSession | CodexSession | CursorSession | PrintModeSession] = {}
         self._backend_slots = {name: asyncio.Semaphore(max(1, backend.max_sessions))
                                for name, backend in cfg.backends.items()}
@@ -305,7 +308,15 @@ class Runner(HostedRuns):
                 setup=project.setup if project else "", known=self.db.sessions.has_tool_result(sid),
                 on_event=lambda type_, data: self._sandbox_event(sid, type_, data),
                 disk_limits=lambda: self._disk_limits(sid), install=install_identity(self.cfg.data_dir))
+        if s["id"] in self._recovered_runs:
+            self._sandboxes[s["id"]].mark_recovered()
         return self._sandboxes[s["id"]]
+
+    def _note_recovered(self, sid: str) -> None:
+        """This process recovered the run of `sid`: its sandbox, built now or later, sweeps at the run end (`sandbox`)."""
+        self._recovered_runs.add(sid)
+        if sid in self._sandboxes:
+            self._sandboxes[sid].mark_recovered()
 
     def _sandbox_event(self, sid: str, type_: str, data: dict) -> None:
         if type_ == "sandbox_disk_limit":    # internal: the model sees the tool error, the UI the run's stop
@@ -940,6 +951,8 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         attrs = {"harness.session_id": sid, "harness.backend": s.get("backend", "local"),
                  "gen_ai.request.model": s["model"], "harness.recovered": recovered}
+        if parent_id := (s or {}).get("parent_id"):  # a fork has a trace of its own; this links it to its parent (#1107)
+            attrs["harness.parent_session_id"] = parent_id
         with telemetry.tracer().session_run(trace, float(trace.get("started_at") or s["created_at"]),
                                             trace.get("last_stop"), attrs) as root:
             try:
@@ -970,6 +983,8 @@ class Runner(HostedRuns):
 
     async def _run(self, sid: str, recovered: bool = False) -> None:
         self._unended.add(sid)
+        if recovered:
+            self._note_recovered(sid)
         s = self.db.sessions.get_session(sid)
         # A recovered run goes on from the time it had spent running (a new run starts at 0: new_run() drops it).
         self._clocks[sid] = RunClock(spent=float(((s or {}).get("run") or {}).get(RUN_SECONDS) or 0))
@@ -2614,6 +2629,7 @@ class Runner(HostedRuns):
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
+        self._note_recovered(sid)
         await self._end_run(sid)
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
@@ -2635,8 +2651,11 @@ class Runner(HostedRuns):
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that
         reached a final status always gets its run_finished, branch save and transcript."""
         self._unended.discard(sid)
-        with telemetry.span("run_end"):
-            await finish_then_cancel(self._end_run_inner(sid))
+        try:
+            with telemetry.span("run_end"):
+                await finish_then_cancel(self._end_run_inner(sid))
+        finally:
+            self._recovered_runs.discard(sid)   # a later run in this process is not a recovered one
 
     async def _end_run_inner(self, sid: str) -> None:
         await self._join_checkpoint(sid)
@@ -2651,6 +2670,9 @@ class Runner(HostedRuns):
             await asyncio.shield(self._stop_cli(sid))
             if sid in self._sandboxes:  # split mode: its shell and file tools ran there, maybe still running
                 await asyncio.shield(self._sandboxes[sid].stop())
+            elif sid in self._recovered_runs and s["target"] == "tower" and self.split_mode(s):
+                # recovered split mode: an earlier process may have left a container that no object here knows of
+                await asyncio.shield(self.sandbox(s).stop())
         await asyncio.shield(self.save_branch(sid))
         if s.get("kind") == TOOLS_ONLY:
             await asyncio.to_thread(self._clear_tools_only_workspace, s)
