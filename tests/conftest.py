@@ -108,6 +108,14 @@ def isolate_local_supervision(monkeypatch, flag_dir):
 
 
 @pytest.fixture(autouse=True)
+def fresh_sandbox_checks(monkeypatch):
+    """The sandbox's once-per-process engine and network checks start over in each test."""
+    from harness import sandbox
+    monkeypatch.setattr(sandbox, "_engine_checked", False)
+    monkeypatch.setattr(sandbox, "_networks_checked", {})
+
+
+@pytest.fixture(autouse=True)
 def isolated_local_supervision(monkeypatch, tmp_path):
     isolate_local_supervision(monkeypatch, tmp_path)
 

@@ -7,6 +7,8 @@ import asyncio
 
 import pytest
 
+from sandbox_engine import install
+
 from harness import config as config_module
 from harness import sandbox as sandbox_module
 from harness.cli_backends import (CLAUDE_SPLIT_TOOLS, CODEX_SPLIT_OVERRIDES, ClaudeSession, CliBackendError,
@@ -71,19 +73,12 @@ def test_split_is_never_combined_with_tools_only(tmp_path):
 
 
 def test_hands_container_gets_no_environment(tmp_path, monkeypatch):
-    seen = []
-
-    async def fake_run_cmd(args, timeout=60, input_=None, env=None):
-        seen.append(args)
-        if args[:2] == ["docker", "inspect"]:
-            return 1, "", ""
-        return 0, "", ""
-    monkeypatch.setattr(sandbox_module, "run_cmd", fake_run_cmd)
+    docker = install(monkeypatch)
     box = sandbox_module.Sandbox("abc", tmp_path, SandboxConfig())
     asyncio.run(box.ensure_running())
-    run = next(args for args in seen if args[:3] == ["docker", "run", "-d"])
-    assert "-e" not in run and "--env" not in run and "--env-file" not in run
-    assert TOKEN_ENV not in " ".join(run)
+    create = next(args for args in docker.calls if args[:2] == ["docker", "create"])
+    assert "-e" not in create and "--env" not in create and "--env-file" not in create
+    assert TOKEN_ENV not in " ".join(create)
 
 
 def _split_manager(tmp_path, mode="split"):

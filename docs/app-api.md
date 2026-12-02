@@ -264,8 +264,8 @@ member. Device and runner tokens gain no member authority.
 
 | Capability | owner | member | guest | app token | device/runner |
 | --- | --- | --- | --- | --- | --- |
-| Own sessions (create/list/steer/cancel/review) | yes | yes (tower only; hosted Claude/Codex on their own API key) | read-only look around | own sessions, plus the owner's with `sessions:all` | inference only; no member sessions |
-| `/api/v1/me`, scoped projects/search/events | yes | own account | no | owner scope | no |
+| Own sessions (create/list/steer/cancel/review) | yes | yes (tower only; hosted Claude/Codex on their own API key) | read-only look around | own sessions, plus the owner's with `sessions:all` | device key: inference only by default; with `sessions`, its own local-model sessions (create, read, steer, cancel, delete), but `GET /api/v1/sessions` returns an empty list; no member sessions, no hosted backends |
+| `/api/v1/me`, scoped projects/search/events | yes | own account | no | owner scope | device key: no by default; with `sessions`, `/api/v1/me` (role `device`), the owner's catalog projects and search of its own sessions |
 | Create projects | yes | empty or public HTTPS allowlist | no | no | no |
 | `/api/admin/v1`, `ho-` owner tokens | yes | 403 | 403 | 403 | 403 |
 | App-tools-only sessions (`tools_only`) | no | no | no | own only, never `sessions:all` | no |

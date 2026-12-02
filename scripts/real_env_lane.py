@@ -566,7 +566,8 @@ class Lane:
         """This instance's session containers (named by its own session ids) and its networks; nothing else."""
         sessions = root / "sessions.txt"
         for sid in sessions.read_text(encoding="utf-8").split() if sessions.is_file() else ():
-            # harness-<sid> (sandbox) and harness-<sid>-<claude|codex|cursor|mcp|...> (CLI and relay containers)
+            # harness-<sid>-<suffix>: the sandbox (a random suffix) and the CLI and relay containers (claude, codex,
+            # cursor, mcp, ...); harness-<sid>: a sandbox container named by an older release
             mine = re.compile(rf"harness-{re.escape(sid)}(-[a-z0-9_.-]+)?")
             listed = _run(["docker", "ps", "-a", "--filter", f"name=harness-{sid}", "--format", "{{.Names}}"],
                           timeout=60)

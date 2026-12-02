@@ -39,7 +39,7 @@ from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ON
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
-from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable
+from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
 from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
@@ -292,7 +292,7 @@ class Runner(HostedRuns):
                 user_id=session_user_id(s),
                 setup=project.setup if project else "", known=self.db.sessions.has_tool_result(sid),
                 on_event=lambda type_, data: self._sandbox_event(sid, type_, data),
-                disk_limits=lambda: self._disk_limits(sid))
+                disk_limits=lambda: self._disk_limits(sid), install=install_identity(self.cfg.data_dir))
         return self._sandboxes[s["id"]]
 
     def _sandbox_event(self, sid: str, type_: str, data: dict) -> None:
@@ -317,7 +317,7 @@ class Runner(HostedRuns):
 
     async def _park_sandbox(self, sid: str) -> None:
         """The session is about to wait on the owner or the GPU guard: stop its idle container (#428). Best effort;
-        the next command restarts it."""
+        the next command replaces it with a new one."""
         s = self.db.sessions.get_session(sid)
         if s is None or s.get("backend", "local") != "local":
             return
