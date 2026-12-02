@@ -936,6 +936,8 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         attrs = {"harness.session_id": sid, "harness.backend": s.get("backend", "local"),
                  "gen_ai.request.model": s["model"], "harness.recovered": recovered}
+        if parent_id := (s or {}).get("parent_id"):  # a fork has a trace of its own; this links it to its parent (#1107)
+            attrs["harness.parent_session_id"] = parent_id
         with telemetry.tracer().session_run(trace, float(trace.get("started_at") or s["created_at"]),
                                             trace.get("last_stop"), attrs) as root:
             try:

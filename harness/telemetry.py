@@ -197,7 +197,7 @@ SPAN_NAMES = frozenset({"session", "idle", "turn", "chat", "execute_tool", "appr
                         "checkpoint", "completion_commit"})
 # The privacy allowlist: any other key is dropped. Never prompts, arguments, outputs, paths or error text.
 ALLOWED_ATTRIBUTES = frozenset({
-    "harness.session_id", "harness.backend", "harness.status", "harness.recovered", "harness.turn",
+    "harness.session_id", "harness.parent_session_id", "harness.backend", "harness.status", "harness.recovered", "harness.turn",
     "harness.resumed",
     "gen_ai.operation.name", "gen_ai.request.model", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
     "harness.cache_read_tokens", "harness.prompt_ms", "harness.decode_ms",
