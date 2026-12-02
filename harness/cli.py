@@ -42,6 +42,11 @@ ADMIN_PREFIX = "/api/admin/v1"
 TERMINAL = ("done", "cancelled", "failed")
 WATCH_RECONNECTS = 30  # connections in a row that bring no event before `watch` gives up (about a minute)
 DIM, BOLD, YELLOW, GREEN, RED, CYAN, RESET = "\033[2m", "\033[1m", "\033[33m", "\033[32m", "\033[31m", "\033[36m", "\033[0m"
+_APPROVAL_TEXT_ESCAPES = str.maketrans({
+    **{chr(c): f"\\x{c:02x}" for c in (*range(32), *range(127, 160))},
+    "\\": r"\\", "\r": r"\r", "\v": r"\v", "\f": r"\f", "\t": r"\t", "\b": r"\b",
+    "\u2028": r"\u2028", "\u2029": r"\u2029",
+})
 
 
 def configure(path: Path | str = DEFAULT_CONFIG) -> dict:
@@ -233,10 +238,16 @@ def server_version() -> dict:
         raise RuntimeError(f"daemon not reachable at {BASE}: {exc}") from exc
 
 
-def indent(text: str, max_lines: int | None) -> str:
-    lines = text.rstrip().splitlines() or [""]
+def indent(text: str, max_lines: int | None, *, literal_lines: bool = False) -> str:
+    """Indent output; approval details keep LF rows and visibly escape literal control characters.
+
+    File-derived details are already normalized. Do not normalize CRLF again or trim their literal CR content.
+    """
+    lines = text.removesuffix("\n").split("\n") if literal_lines else text.rstrip().splitlines() or [""]
     if max_lines is not None and len(lines) > max_lines:
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
+    if literal_lines:
+        lines = [line.translate(_APPROVAL_TEXT_ESCAPES) for line in lines]
     return "\n".join("    " + line for line in lines)
 
 
@@ -288,6 +299,15 @@ def _print_assistant(d: dict, streamed: dict) -> str:
     return d["content"].strip()
 
 
+def _print_retry(d: dict, streamed: dict) -> None:
+    """A retried model call. The failed attempt's streamed text is void (`discard_partial`, #1108): a terminal can't
+    take it back, so mark it discarded and let the retry open a new `assistant:` line."""
+    if d.get("discard_partial") and any(streamed.values()):
+        print(f"{RESET}\n{DIM}(partial reply discarded){RESET}")
+        streamed.update(content=False, reasoning=False)
+    print(f"{RED}llm_retry: {d.get('error')}{RESET}")
+
+
 def _print_event(t: str, d: dict, args) -> None:
     """Events that only print: no loop state depends on them."""
     if t == "user_message":
@@ -309,7 +329,7 @@ def _print_event(t: str, d: dict, args) -> None:
             print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
         else:
             print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
-    elif t in ("error", "llm_retry"):
+    elif t == "error":
         print(f"{RED}{t}: {d.get('message') or d.get('error')}{RESET}")
     elif t == "stuck":
         what = (f"{d.get('count')} invalid tool calls in a row" if d.get("reason") == "stuck_invalid"
@@ -327,7 +347,7 @@ def _print_approval_request(d: dict) -> None:
     print(f"\n{YELLOW}{BOLD}approval needed [{d['id']}]{RESET}{YELLOW}: {d['tool']} — {d['reason']}{RESET}")
     print(indent(json.dumps(d["args"], indent=2), 40))
     if d.get("detail"):
-        print(indent(d["detail"], 80))
+        print(indent(d["detail"], 80, literal_lines=True))
 
 
 def _terminal_exit(d: dict, sid: str, last_content: str) -> int | None:
@@ -385,6 +405,8 @@ def _watch_event(e: dict, sid: str, args, state: dict) -> int | None:
         print(f"{YELLOW}approval {d['id']} {d['status']}{RESET}")
         if state["prompt_for"] == d["id"]:
             state["prompt_for"] = None
+    elif t == "llm_retry":
+        _print_retry(d, state["streamed"])
     elif t == "status":
         return _terminal_exit(d, sid, state["last_content"])
     else:
@@ -737,6 +759,17 @@ def _build_parser() -> argparse.ArgumentParser:
     logs = runner.add_parser("logs")
     logs.add_argument("--follow", action="store_true")
     logs.add_argument("--lines", type=int, default=80)
+    sandbox_cmds = sub.add_parser("sandbox", help="this machine's sandbox (local maintenance)").add_subparsers(
+        dest="sandbox_cmd", required=True)
+    migrate = sandbox_cmds.add_parser(
+        "migrate-network", help="replace the sandbox network with one carrying the gateway options (daemon stopped)")
+    migrate.add_argument("--check", action="store_true",
+                         help="change nothing; exit 1 unless the sandbox network is already a verified one")
+    migrate.add_argument("--adopt", metavar="NETWORK_ID",
+                         help="replace the sandbox network even without the harness label: its full ID, after checking it")
+    migrate.add_argument("--config-dir", help="the install's config directory (default: as the daemon resolves it)")
+    migrate.add_argument("--data-dir", help="the install's data directory (default: from the config)")
+    migrate.set_defaults(local_handler=_cmd_sandbox_migrate)
     groups = {"projects": projects, "runner": runner}
     _add_admin_commands(sub, groups)
     private = groups["audit"].add_parser("private", help="read this App/member's private operational trail")
@@ -937,6 +970,11 @@ def _cmd_queue(args) -> int:
     for q in api("GET", "/queue"):
         print(f"{q['position']}  {q['session_id']}")
     return 0
+
+
+def _cmd_sandbox_migrate(args) -> int:
+    from .sandbox_migrate import run
+    return run(args)
 
 
 _COMMANDS = {"pair": _cmd_pair, "version": _cmd_version, "update": _cmd_update, "projects": _cmd_projects,

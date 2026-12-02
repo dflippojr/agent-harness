@@ -1,5 +1,7 @@
 # Qwen3.8-35B-A3B-Distill (empero-ai) vs Qwen3.6-35B-A3B (#174)
 
+Note: the `qwen3.8-35b-a3b-distill` entry has been retired from the shipped config; this study is a historical record.
+
 Run 2026-10-05/06 on the RTX 4070 Ti Super 16 GB / 32 GB RAM tower, GPU hold on, always-on Qwen (port 8090) stopped
 (it was already paused by the hold for the whole run), bake-off server on port 8081, llama.cpp **b10950**. Qwen was
 re-run in the same session with the same build and sampling; phase0 numbers are not used. Raw output lives in the

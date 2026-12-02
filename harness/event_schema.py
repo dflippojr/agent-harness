@@ -174,9 +174,12 @@ class ModelReadyEventData(TypedDict):
 
 @with_config(STRICT)
 class LlmRetryEventData(TypedDict):
-    """A model call failed and is retried."""
+    """A model call failed and is retried; the retry streams its answer from the start. `discard_partial` true: drop
+    the `delta` text (content and reasoning) shown since the turn's model call began, since the failed attempt's text
+    is void (#1108). Events stored before the field existed lack it; treat a missing field as false."""
     attempt: int
     error: str
+    discard_partial: NotRequired[bool]
 
 
 @with_config(STRICT)

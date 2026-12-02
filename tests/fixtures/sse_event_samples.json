@@ -490,6 +490,7 @@
     {
       "data": {
         "attempt": 1,
+        "discard_partial": false,
         "error": "HTTP 500: failed to parse tool call"
       },
       "seq": 4,

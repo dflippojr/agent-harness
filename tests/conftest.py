@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+# Imported before any harness module: the import points XDG_DATA_HOME at this run's temp dir (#1057).
+import stray_drive_guard  # noqa: F401 - the import itself sets XDG_DATA_HOME
 import response_model_capture
 
 # Every reply of a route with a documentation-only response model must match it (#1015). Installed before the
@@ -103,6 +105,14 @@ def isolate_local_supervision(monkeypatch, flag_dir):
     monkeypatch.setattr(psutil, 'net_connections', lambda *args, **kwargs: [])  # a park never signals a real server
     monkeypatch.setattr(psutil, 'virtual_memory', lambda: SimpleNamespace(available=64 * 1024**3, total=128 * 1024**3))
     monkeypatch.setattr(resources, '_run', run)
+
+
+@pytest.fixture(autouse=True)
+def fresh_sandbox_checks(monkeypatch):
+    """The sandbox's once-per-process engine and network checks start over in each test."""
+    from harness import sandbox
+    monkeypatch.setattr(sandbox, "_engine_checked", False)
+    monkeypatch.setattr(sandbox, "_networks_checked", {})
 
 
 @pytest.fixture(autouse=True)

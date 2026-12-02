@@ -264,8 +264,8 @@ member. Device and runner tokens gain no member authority.
 
 | Capability | owner | member | guest | app token | device/runner |
 | --- | --- | --- | --- | --- | --- |
-| Own sessions (create/list/steer/cancel/review) | yes | yes (tower only; hosted Claude/Codex on their own API key) | read-only look around | own sessions, plus the owner's with `sessions:all` | inference only; no member sessions |
-| `/api/v1/me`, scoped projects/search/events | yes | own account | no | owner scope | no |
+| Own sessions (create/list/steer/cancel/review) | yes | yes (tower only; hosted Claude/Codex on their own API key) | read-only look around | own sessions, plus the owner's with `sessions:all` | device key: inference only by default; with `sessions`, its own local-model sessions (create, read, steer, cancel, delete), but `GET /api/v1/sessions` returns an empty list; no member sessions, no hosted backends |
+| `/api/v1/me`, scoped projects/search/events | yes | own account | no | owner scope | device key: no by default; with `sessions`, `/api/v1/me` (role `device`), the owner's catalog projects and search of its own sessions |
 | Create projects | yes | empty or public HTTPS allowlist | no | no | no |
 | `/api/admin/v1`, `ho-` owner tokens | yes | 403 | 403 | 403 | 403 |
 | App-tools-only sessions (`tools_only`) | no | no | no | own only, never `sessions:all` | no |
@@ -795,6 +795,16 @@ deltas (`delta`) and queue moves have `seq: null` and aren't replayed. Types an 
 | `status` | `status`, and for the end `stop_reason`, `answer` |
 | `stuck` | `reason` (`stuck_repeat` or `stuck_invalid`), `tool`, `count`: a stuck cap is ending the run |
 | `run_finished` | the run ended; the session may continue if you send a message |
+| `delta` | `kind` (`content` or `reasoning`), `text`: streamed text of the model call in progress (ephemeral) |
+| `llm_retry` | `attempt`, `error`, `discard_partial`: a model call failed and is retried from the start |
+
+A model call that fails with a retryable error is called again, and the retry streams its answer from its start. When
+the failed attempt had already streamed some text, its `llm_retry` has `discard_partial: true`: drop all the `delta`
+text (content and reasoning) you have shown since the turn's model call began, that is since the last `assistant`
+event, or the partial text appears twice. A client that can't take text back (a terminal) marks it discarded instead.
+With `discard_partial: false` nothing reached clients, so there is nothing to drop. `llm_retry` is persisted and
+replays after a reconnect while deltas don't, so drop only text you actually showed; a stored event from before the
+field existed lacks it, which means false. The stored `assistant` event always holds the whole answer.
 
 Every type and its fields are in the OpenAPI document (`/openapi.json`, committed as `tools/openapi/openapi.json`):
 the stream's `text/event-stream` response points at `SessionEvent`, a union keyed on `type` with one schema per event

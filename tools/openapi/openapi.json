@@ -5506,11 +5506,15 @@
       },
       "LlmRetryEventData": {
         "additionalProperties": false,
-        "description": "A model call failed and is retried.",
+        "description": "A model call failed and is retried; the retry streams its answer from the start. `discard_partial` true: drop\nthe `delta` text (content and reasoning) shown since the turn's model call began, since the failed attempt's text\nis void (#1108). Events stored before the field existed lack it; treat a missing field as false.",
         "properties": {
           "attempt": {
             "title": "Attempt",
             "type": "integer"
+          },
+          "discard_partial": {
+            "title": "Discard Partial",
+            "type": "boolean"
           },
           "error": {
             "title": "Error",

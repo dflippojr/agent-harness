@@ -74,7 +74,7 @@ stub launches; the end-to-end installation test waits on the real release in #54
 | GPU | Service: none. Full: NVIDIA, 12 GB VRAM, driver 580+ | RTX 4070 Ti Super 16 GB, driver 616.92 |
 | RAM | 16 GB (32 GB for the Qwen model) | 32 GB DDR5 |
 | Disk | ~20 GB (gpt-oss) or ~30 GB (Qwen) free | NVMe SSD for models |
-| Software | Docker running, Git, curl, tar | Docker 29.7; Docker Desktop on Windows/macOS |
+| Software | Docker Engine 28.0+ running, Git, curl, tar | Docker 29.7; Docker Desktop on Windows/macOS |
 
 Linux local inference also needs
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
@@ -410,45 +410,29 @@ powershell -ExecutionPolicy Bypass -File install\install.ps1
 On Linux and macOS, `git pull`, then run `install/install.sh` again. The tower's production checkout is updated by
 `deploy-tower` instead ([CI-CD.md](CI-CD.md#tower-runner)).
 
-## Switch the local model (tower)
+## Local model (tower)
 
-This section describes the Windows tower (`run-qwen.ps1`, `C:/AI/...`). Since 2026-10-26 the tower runs Ubuntu. There
-the model file is fixed in the `agent-harness-main-llama.service` user unit's `ExecStart` (`install/run-server.sh`
-with `~/.local/share/agent-harness/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`), and the Qwen3.8 distill file is not
-on that disk, so the `default_model` line alone does not switch it. Changing the unit is an owner step, and the
-manual GPU hold is on.
+`config/harness.yaml` ships `qwen3.6-35b-a3b` as the default local model on llama-server (127.0.0.1:8090).
 
-`config/harness.yaml` lists two local models on the same llama-server (127.0.0.1:8090): `qwen3.6-35b-a3b` (the
-default) and `qwen3.8-35b-a3b-distill` (empero-ai's distill, adopted in #413 from the
-[#174 study](qwen38-distill-study.md); same speed, memory and tool-call reliability). The supervisor
-`ops/llama-server/run-qwen.ps1` loads whichever one is `default_model`, re-reading the config before each server start,
-so the switch is one line in the untracked `config/harness.local.yaml`:
+The `qwen3.8-35b-a3b-distill` entry was retired; configuring a Qwen3.8-family model locally remains supported and
+logs a warning naming the retired model and the shipped default when the config loads.
 
-```yaml
-default_model: qwen3.8-35b-a3b-distill
-```
+For compatibility, a previous one-line override selecting `qwen3.8-35b-a3b-distill` without a local definition
+keeps that selection using its historical definition in memory; explicit local definitions keep their settings.
+Other Qwen3.8 variants require an explicit local definition.
 
-The file must already be at `C:/AI/models/Qwen3.8-35B-A3B-Q4_K_M.gguf`: revision
-`b1f9d1dcc3de8aa867669b0ab919384aeeb9b8d5` of `empero-ai/Qwen3.8-35B-A3B-Distill-GGUF`, 21,713,462,944 bytes, SHA-256
-`196103269085bc54c9b8f49ed21e9f53e1b56b465e8b796c6d8e31e06f63cfa5`. If it is missing, the supervisor logs it and
-serves Qwen3.6 instead. Both models load with `--load-mode none` (#405).
-
-To apply it, unload the running model and restart the daemon so both sides pick up the line:
-
-```powershell
-Invoke-RestMethod -Method Post http://127.0.0.1:8100/gpu/unload
-powershell -ExecutionPolicy Bypass -File ops\harness\restart-daemon.ps1
-```
-
-The next turn (or Actions -> Load local model now) loads the new model; `C:\AI\logs\llama-server-supervisor.log`
-names it on each start. **Rollback:** delete the line (or set `default_model: qwen3.6-35b-a3b`) and run the same two
-commands. Leave Settings -> Backends -> local on the default: a different pick there changes the name the harness
-sends, not the file the server loads.
+On the Ubuntu tower, the model file is fixed in the `agent-harness-main-llama.service` user unit's `ExecStart`
+(`install/run-server.sh` with `~/.local/share/agent-harness/models/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`), so changing
+`default_model` alone does not change the file it loads; changing the unit is an owner step.
 
 ## Backups and restore
 
 With the `backup` module on (the default), the daemon writes `backup.dir/<YYYY-MM-DD>/` every night at `backup.at`
-and deletes dated folders older than `backup.keep_days`. `harness maintenance backup` takes one now.
+and deletes its own dated folders older than `backup.keep_days`. `harness maintenance backup` takes one now.
+Pruning removes only a folder named exactly `YYYY-MM-DD` or `YYYY-MM-DD.partial` that holds `harness.sqlite3` or the
+`.harness-backup` marker every backup writes first (#1103); anything else in `backup.dir` is left alone, and an
+exact-named folder with neither file is logged and kept. If such a folder is named today, the backup fails with an
+error naming it instead of replacing it.
 Unless `backup.dir` is set, it is `D:\My Backups\agent-harness` on Windows and `$XDG_DATA_HOME/agent-harness/backups`
 (`~/.local/share/agent-harness/backups` when `XDG_DATA_HOME` is unset) elsewhere. `config/harness.yaml` sets no machine
 path (#854): the others work the same way, with defaults in `harness/config.py`, and `harness.local.yaml` overrides any of
@@ -583,6 +567,84 @@ sandbox egress proxy `harness-egress-sandbox`. The command runs with `HTTP_PROXY
 `https_proxy` set to the proxy, and the network is removed when it ends. Two sessions never share one, so they cannot
 reach each other. Session containers never join `harness-egress`, the network with a route out, which also reaches
 the host, the LAN and the tailnet; only the proxies sit on it.
+
+Both kinds of sandbox network give containers no host address: they are created with
+`com.docker.network.bridge.gateway_mode_ipv4=isolated` and `com.docker.network.bridge.gateway_mode_ipv6=isolated`,
+so the bridge has no address on the Docker host, and with the label `agent-harness.network` (`sandbox` or `egress`)
+that marks them as the harness's own. Docker Engine 28.0 added that gateway mode for internal networks, and the
+daemon checks the engine version (`MAJOR.MINOR.PATCH`, optionally with a `+vendor` suffix; a prerelease or anything
+else is refused) before it creates or uses one. Every create is inspected afterwards: a network that is not internal,
+lacks either option, has a gateway address or lacks the label is never used, and the command fails with a message
+naming the options. Each session container gets a name used only once (`harness-<session>-<random>`), and from its
+creation on every start, command, stop and removal names its full ID, as does each network connect and disconnect (by
+network ID too), so a call that outlives its container can only reach that container, or fail. A container is created
+stopped (`docker create`) asking for the verified sandbox network's ID, checked for that, and started once: the start
+runs only the image's own idle command (`sleep infinity` under `--init`, and the image's entrypoint if it has one).
+Docker assigns the network at the start, so right after it Docker must show the container running on exactly the
+verified network's ID; otherwise (another network, or no network ID) it is removed by its ID before anything is run
+in it. Before every command, again before the main command after the project setup, Docker must show the container on
+exactly the verified sandbox network, by its ID, plus the command's own proxy network for a network command. A
+container that fails the check, or whose inspection (or the egress proxy's, for a network command) fails in any way, is removed by its ID (and killed
+if the removal fails, then removed before anything else uses the sandbox): one found on the next command is replaced
+first, and one that fails right before a command (a detach after the setup command that Docker does not confirm, for
+example) fails that call. A container is never started a second time: a stopped one (the idle stop, the end of a run)
+is removed and the next command creates a new one, and a daemon removes every session container an earlier daemon
+process made rather than using it. A creation cancelled or failed before the daemon read the new container's ID is
+settled before anything else: the container made under that attempt's name is removed by its ID, and while that
+`docker create` client has not ended, no new container is made. Only this install's containers are ever removed:
+each carries the label `agent-harness.install` with an identity taken from the data directory, and one made before
+containers carried it counts as this install's only if it mounts the session's workspace. Another install on the
+same engine keeps its containers even when its session IDs are the same.
+The maintenance sweep follows the same rule: it removes a container labelled as this install's, or an
+unlabelled one only when its session is this install's, and leaves every other container alone. A session's proxy
+network left by an earlier command is removed only when every member but the proxy is this install's; one holding
+another install's containers is left alone (and a network command of that session refuses). The stop at the end of
+a run that a restarted daemon recovers finds this install's containers of the session and removes them by ID. A run
+that never ran a sandbox command in this daemon process, and was not recovered, makes no Docker call at its end, so a
+host without a Docker engine logs no sandbox warning for it. Every detach and
+proxy-network removal is checked the same way, and during the project setup only the command's own failure, the disk
+limit or a stopped proxy is reported as a failed setup: anything else about the networks fails the call and removes
+the container. Nothing restarts a container in place: a recovered run whose command the daemon lost, a command the
+disk watchdog stops (when the removal fails, the container is killed and removed before the next command runs), and a
+cancelled command whose `docker exec` client is not seen to end all remove the container, and the next command
+creates a new one under a new name, with the project setup and a notice. `harness doctor`
+reports the engine and `Sandbox network`; it fails on a `harness-sandbox` without the options, and on any inspection
+error other than Docker's own "network not found" for it.
+
+An install from before this change has a `harness-sandbox` without the options, and the daemon runs no command on it:
+it says to run the migration. With the daemon stopped and no command running, run from the checkout:
+
+```
+harness sandbox migrate-network            # or: python -m harness.sandbox_migrate [--config-dir DIR]
+```
+
+`harness sandbox migrate-network --check` changes nothing and exits 1 unless the network is already a verified one.
+
+Session containers are disposable: everything a session keeps is on its mounts (the workspace and the package caches),
+and a session whose container is gone gets a new one with a notice on its next command. So the command removes the
+session containers on the network, removes the network by its ID, creates it again with the options and the label,
+and verifies it; a rerun after any failure starts over from what Docker shows. It replaces only a network that carries
+the label. A network from an older release has no label, so the command refuses it and prints its full ID; if it is
+this install's sandbox network, adopt it explicitly:
+
+```
+harness sandbox migrate-network --adopt <full network ID>
+```
+
+`--adopt` takes only the configured network's exact 64-character ID, and only a bridge that is internal, has no
+labels and has exactly the options the harness creates (ICC off, with both gateway options or neither). It never
+touches `harness-app-api`, the CLI networks or the proxy networks, refuses while a member runs a command, and checks
+every step. It removes only session containers this install owns (its install label, or a workspace mount of a
+session in its database, which it reads but never writes) and refuses, naming them, if any member is another
+install's or not provably this one's. It also removes per-command proxy networks left from before the options,
+leaving alone one that holds another install's containers. The Linux deployment
+(`ops/harness/deploy-ci.ps1`) runs the command (without `--adopt`) while the daemon is stopped, before the new daemon
+starts, with the config directory it reads from the daemon unit's arguments over systemd's D-Bus API; if the command
+fails, the deployment rolls back. Once that step has begun, the rollback starts the previous daemon again only if
+`--check` (run with the new release before its checkout is restored) finds a verified sandbox network; otherwise the
+unit is left stopped and the deployment fails with a message naming the fix: deploy again once the cause is fixed, or
+run `harness sandbox migrate-network` from the new release, then start the unit. So adopt an older release's network
+once, by hand, before deploying this change.
 
 The proxy (`harness/egress_proxy.py`, policy in `ops/egress/sandbox-proxy.conf`) allows `CONNECT` to port 443 and
 plain `http://` to port 80. It resolves the destination once and refuses it with 403, opening no connection, if any

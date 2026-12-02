@@ -17,6 +17,7 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
@@ -39,7 +40,7 @@ from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ON
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
-from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable
+from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
 from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
@@ -88,6 +89,7 @@ INTERRUPTED = ("Error: the daemon restarted while this tool call was running, so
 CUT_OFF_NUDGE = "Your reply was cut off by the output limit. Continue, using the tools if needed."
 CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give your final answer."
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
+DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
@@ -183,6 +185,7 @@ class _DeltaStream:
         self.sid = sid
         self.model_name = model_name
         self.buffer = {"content": "", "reasoning": ""}
+        self.sent = False  # a delta of the current model call reached clients
         self.last_flush = time.monotonic()
         self.waking_since: float | None = None
 
@@ -191,7 +194,16 @@ class _DeltaStream:
             if text:
                 self.bus.ephemeral(self.sid, "delta", {"kind": kind, "text": text})
                 self.buffer[kind] = ""
+                self.sent = True
         self.last_flush = time.monotonic()
+
+    def discard(self) -> bool:
+        """Drop a failed call's unsent text before it is retried (#1108). True if some of its text was already sent:
+        the retry's `llm_retry` then tells clients to drop it (`discard_partial`)."""
+        sent, self.sent = self.sent, False
+        self.buffer = {"content": "", "reasoning": ""}
+        self.last_flush = time.monotonic()
+        return sent
 
     async def on_delta(self, kind: str, text: str) -> None:
         if self.waking_since is not None:
@@ -199,7 +211,7 @@ class _DeltaStream:
                                                     "seconds": round(time.monotonic() - self.waking_since)})
             self.waking_since = None
         self.buffer[kind] += text
-        if time.monotonic() - self.last_flush > 0.25:
+        if time.monotonic() - self.last_flush > DELTA_FLUSH_SECONDS:
             self.flush()
 
 
@@ -236,6 +248,9 @@ class Runner(HostedRuns):
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
         self._sandboxes: dict[str, Sandbox] = {}
+        # Runs this process recovered (resumed or ended after a restart) until their end: their sandbox's run-end stop
+        # looks for containers an earlier process left (#1118); any other run's makes no Docker call for that (#1122).
+        self._recovered_runs: set[str] = set()
         self._cli_sessions: dict[str, ClaudeSession | CodexSession | CursorSession | PrintModeSession] = {}
         self._backend_slots = {name: asyncio.Semaphore(max(1, backend.max_sessions))
                                for name, backend in cfg.backends.items()}
@@ -292,8 +307,16 @@ class Runner(HostedRuns):
                 user_id=session_user_id(s),
                 setup=project.setup if project else "", known=self.db.sessions.has_tool_result(sid),
                 on_event=lambda type_, data: self._sandbox_event(sid, type_, data),
-                disk_limits=lambda: self._disk_limits(sid))
+                disk_limits=lambda: self._disk_limits(sid), install=install_identity(self.cfg.data_dir))
+        if s["id"] in self._recovered_runs:
+            self._sandboxes[s["id"]].mark_recovered()
         return self._sandboxes[s["id"]]
+
+    def _note_recovered(self, sid: str) -> None:
+        """This process recovered the run of `sid`: its sandbox, built now or later, sweeps at the run end (`sandbox`)."""
+        self._recovered_runs.add(sid)
+        if sid in self._sandboxes:
+            self._sandboxes[sid].mark_recovered()
 
     def _sandbox_event(self, sid: str, type_: str, data: dict) -> None:
         if type_ == "sandbox_disk_limit":    # internal: the model sees the tool error, the UI the run's stop
@@ -317,7 +340,7 @@ class Runner(HostedRuns):
 
     async def _park_sandbox(self, sid: str) -> None:
         """The session is about to wait on the owner or the GPU guard: stop its idle container (#428). Best effort;
-        the next command restarts it."""
+        the next command replaces it with a new one."""
         s = self.db.sessions.get_session(sid)
         if s is None or s.get("backend", "local") != "local":
             return
@@ -804,11 +827,13 @@ class Runner(HostedRuns):
         if self.model_load_low() and await self.warmer.state(model) in (SLEEPING, UNLOADED):
             await self._memory_gate(sid, "local model", load=True)
 
-    async def _model_call(self, sid: str, *args, **kwargs) -> llm.Completion:
+    async def _model_call(self, sid: str, *args, discard: Callable[[], bool] | None = None,
+                          **kwargs) -> llm.Completion:
         """self.chat, gated on the GPU guard. A call cut off because the guard stopped the model server (a game
         started and the turn outlasted the drain timeout, or the server was parked under it) is retried instead of
         failing. The session is in `generating` (the guard's lease: it won't unload the model) from before a parked
-        model is loaded until the call ends."""
+        model is loaded until the call ends. `discard` drops the cut-off call's streamed text before the retry and
+        says whether clients saw some of it (#1108)."""
         model = args[0] if args and isinstance(args[0], ModelConfig) else None
         while True:
             await self._gpu_gate(sid)
@@ -834,7 +859,8 @@ class Runner(HostedRuns):
                     reason = "model server was unloaded"  # the next pass loads it again (it can: nothing blocks it)
                 else:
                     raise
-                await self.bus.aemit(sid, "llm_retry", {"attempt": 0, "error": f"{reason}: {e}"[:500]})
+                await self.bus.aemit(sid, "llm_retry", {"attempt": 0, "error": f"{reason}: {e}"[:500],
+                                                        "discard_partial": discard() if discard else False})
             finally:
                 self.generating.discard(sid)
                 if turn is not None:
@@ -925,6 +951,8 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         attrs = {"harness.session_id": sid, "harness.backend": s.get("backend", "local"),
                  "gen_ai.request.model": s["model"], "harness.recovered": recovered}
+        if parent_id := (s or {}).get("parent_id"):  # a fork has a trace of its own; this links it to its parent (#1107)
+            attrs["harness.parent_session_id"] = parent_id
         with telemetry.tracer().session_run(trace, float(trace.get("started_at") or s["created_at"]),
                                             trace.get("last_stop"), attrs) as root:
             try:
@@ -955,6 +983,8 @@ class Runner(HostedRuns):
 
     async def _run(self, sid: str, recovered: bool = False) -> None:
         self._unended.add(sid)
+        if recovered:
+            self._note_recovered(sid)
         s = self.db.sessions.get_session(sid)
         # A recovered run goes on from the time it had spent running (a new run starts at 0: new_run() drops it).
         self._clocks[sid] = RunClock(spent=float(((s or {}).get("run") or {}).get(RUN_SECONDS) or 0))
@@ -1315,14 +1345,17 @@ class Runner(HostedRuns):
                                  reading, run: dict):
         for attempt in range(MODEL_CALL_ATTEMPTS):
             try:
-                return await self._model_call(sid, model, context, tools, stream.on_delta, on_progress=reading)
+                return await self._model_call(sid, model, context, tools, stream.on_delta, on_progress=reading,
+                                              discard=stream.discard)
             except llm.LLMError as e:
-                stream.flush()
                 if not e.retryable or attempt == MODEL_CALL_ATTEMPTS - 1:
+                    stream.flush()  # the run ends on this error: what the model said before it stays shown
                     raise
                 if "HTTP 500" in str(e):
                     run["invalid_tool_calls"] += 1
-                await self.bus.aemit(sid, "llm_retry", {"attempt": attempt + 1, "error": str(e)[:500]})
+                # The retry streams its answer from the start: the failed attempt's text is void (#1108).
+                await self.bus.aemit(sid, "llm_retry", {"attempt": attempt + 1, "error": str(e)[:500],
+                                                        "discard_partial": stream.discard()})
                 await asyncio.sleep(2 * attempt)
 
     def _turn_metrics_payload(self, s: dict, run: dict, completion, tools: list) -> dict:
@@ -2596,6 +2629,7 @@ class Runner(HostedRuns):
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
+        self._note_recovered(sid)
         await self._end_run(sid)
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
@@ -2617,8 +2651,11 @@ class Runner(HostedRuns):
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that
         reached a final status always gets its run_finished, branch save and transcript."""
         self._unended.discard(sid)
-        with telemetry.span("run_end"):
-            await finish_then_cancel(self._end_run_inner(sid))
+        try:
+            with telemetry.span("run_end"):
+                await finish_then_cancel(self._end_run_inner(sid))
+        finally:
+            self._recovered_runs.discard(sid)   # a later run in this process is not a recovered one
 
     async def _end_run_inner(self, sid: str) -> None:
         await self._join_checkpoint(sid)
@@ -2633,6 +2670,9 @@ class Runner(HostedRuns):
             await asyncio.shield(self._stop_cli(sid))
             if sid in self._sandboxes:  # split mode: its shell and file tools ran there, maybe still running
                 await asyncio.shield(self._sandboxes[sid].stop())
+            elif sid in self._recovered_runs and s["target"] == "tower" and self.split_mode(s):
+                # recovered split mode: an earlier process may have left a container that no object here knows of
+                await asyncio.shield(self.sandbox(s).stop())
         await asyncio.shield(self.save_branch(sid))
         if s.get("kind") == TOOLS_ONLY:
             await asyncio.to_thread(self._clear_tools_only_workspace, s)
