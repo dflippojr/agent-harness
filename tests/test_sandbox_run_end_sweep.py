@@ -228,3 +228,66 @@ def test_a_recovered_split_mode_run_removes_what_the_earlier_process_left(tmp_pa
     left = asyncio.run(body())
     assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
     assert docker.by_name == []
+
+
+def test_a_split_mode_run_ended_after_a_restart_removes_what_the_earlier_process_left(tmp_path, monkeypatch):
+    """A hosted split-mode run whose final status committed but whose end the daemon never finished is ended at the
+    next start, with no sandbox object built in that process; that end still removes this install's containers of the
+    session by full ID (#1118)."""
+    cfg = make_cfg(tmp_path)
+    cfg.backends["claude"] = BackendConfig(enabled=True, model="claude-opus-5", tool_mode="split")
+    docker = install(monkeypatch, cfg=cfg.sandbox)
+
+    async def body():
+        m = Manager(cfg)
+        m.runner.cli_factory = lambda **kw: (_ for _ in ()).throw(CliBackendError("stop here"))
+
+        async def killed(sid):  # the process went away while the run was ending
+            m.runner._unended.discard(sid)
+            raise asyncio.CancelledError
+        m.runner._end_run = killed
+        await m.start(maintenance=False)
+        sid = m.create("x", backend="claude")["id"]
+        await asyncio.gather(*m.tasks.values(), return_exceptions=True)
+        await m.stop()
+        m.db.close()
+        left = _left_container(docker, cfg, sid)
+        m2 = Manager(cfg)
+        await m2.start(maintenance=False)
+        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        await m2.stop()
+        m2.db.close()
+        return left
+    left = asyncio.run(body())
+    assert ["docker", "rm", "-f", left] in docker.calls and left not in docker.containers
+    assert docker.by_name == []
+
+
+def test_a_builtin_hosted_run_ended_after_a_restart_calls_no_docker(tmp_path, monkeypatch):
+    """A hosted run in builtin mode never uses the harness sandbox, so its recovered end makes no Docker call for it."""
+    cfg = make_cfg(tmp_path)
+    cfg.backends["claude"] = BackendConfig(enabled=True, model="claude-opus-5", tool_mode="builtin")
+    docker = install(monkeypatch, cfg=cfg.sandbox)
+
+    async def body():
+        m = Manager(cfg)
+        m.runner.cli_factory = lambda **kw: (_ for _ in ()).throw(CliBackendError("stop here"))
+
+        async def killed(sid):
+            m.runner._unended.discard(sid)
+            raise asyncio.CancelledError
+        m.runner._end_run = killed
+        await m.start(maintenance=False)
+        sid = m.create("x", backend="claude")["id"]
+        await asyncio.gather(*m.tasks.values(), return_exceptions=True)
+        await m.stop()
+        m.db.close()
+        calls = len(docker.calls)
+        m2 = Manager(cfg)
+        await m2.start(maintenance=False)
+        await asyncio.gather(*m2.tasks.values(), return_exceptions=True)
+        await m2.stop()
+        m2.db.close()
+        return sid, docker.calls[calls:]
+    sid, later = asyncio.run(body())
+    assert not [c for c in later if sid in " ".join(c)]

@@ -2650,6 +2650,9 @@ class Runner(HostedRuns):
             await asyncio.shield(self._stop_cli(sid))
             if sid in self._sandboxes:  # split mode: its shell and file tools ran there, maybe still running
                 await asyncio.shield(self._sandboxes[sid].stop())
+            elif sid in self._recovered_runs and s["target"] == "tower" and self.split_mode(s):
+                # recovered split mode: an earlier process may have left a container that no object here knows of
+                await asyncio.shield(self.sandbox(s).stop())
         await asyncio.shield(self.save_branch(sid))
         if s.get("kind") == TOOLS_ONLY:
             await asyncio.to_thread(self._clear_tools_only_workspace, s)
