@@ -1121,6 +1121,7 @@ class Runner(HostedRuns):
 
     async def _run_local(self, sid: str, s: dict, recovered: bool) -> None:
         if recovered:
+            self._sandbox_recovered(s)
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
             if (s["run"].get("executing") or {}).get("name") in ("run_shell", "git_clone"):
                 await self.sandbox(s).restart()  # kill the orphaned command
@@ -2596,7 +2597,19 @@ class Runner(HostedRuns):
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
+        s = self.db.sessions.get_session(sid)
+        if s is not None:
+            self._sandbox_recovered(s)
         await self._end_run(sid)
+
+    def _sandbox_recovered(self, s: dict) -> None:
+        """A local run this process recovered: its sandbox's run-end stop looks for containers an earlier process
+        left (#1118). A run that never touched the sandbox in this process makes no Docker call at its end (#1122)."""
+        if s.get("backend", "local") != "local":
+            return
+        mark = getattr(self.sandbox(s), "mark_recovered", None)
+        if mark is not None:
+            mark()
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
         """Give each tool call the run ends without a result one, so the next run's context answers every call."""

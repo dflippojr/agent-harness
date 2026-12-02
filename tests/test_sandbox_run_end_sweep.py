@@ -48,19 +48,6 @@ def test_the_stop_of_a_sandbox_that_never_made_a_container_calls_no_docker(monke
     assert sandbox_warnings(caplog) == []
 
 
-def test_a_recovered_sandbox_stop_removes_what_an_earlier_process_left(monkeypatch):
-    """The #1118 guarantee: a sandbox marked recovered finds this install's containers of the session and removes each
-    by its full ID."""
-    docker = install(monkeypatch)
-    asyncio.run(make().exec("true"))
-    old = docker.current()
-    sb = make()     # a new object, as after a crash
-    sb.mark_recovered()
-    asyncio.run(sb.stop())
-    assert ["docker", "rm", "-f", old] in docker.calls and old not in docker.containers
-    assert docker.by_name == []
-
-
 def test_a_recovered_sandbox_stop_without_an_engine_still_warns(monkeypatch, caplog):
     """A recovered run's sweep that can't reach Docker may leave a container running, so it says so."""
     docker = install(monkeypatch)

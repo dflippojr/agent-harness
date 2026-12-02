@@ -554,6 +554,7 @@ class Sandbox:
         self.name = ""              # the current container's name, never given to another container
         self.container_id = ""      # the current container's full ID; every Docker call after its creation uses it
         self._found = False         # this process has looked for containers an earlier one left
+        self._sweep = False         # the stop looks for leftovers: this object tried a creation, or the run is recovered
         self._retire = False        # the current container must be removed before anything else uses it
         self._attempts: list[tuple[str, asyncio.Event]] = []   # creations not settled: (name, the client has ended)
         self._clients: list[tuple[asyncio.Future, asyncio.Event]] = []   # exec clients and their 'gone' events
@@ -748,6 +749,7 @@ class Sandbox:
         name = f"{self.legacy_name}-{secrets.token_hex(6)}"
         ended = asyncio.Event()
         self._attempts.append((name, ended))
+        self._sweep = True      # whatever happens to this attempt, a container may now exist that the stop must find
         self._found = False     # until this attempt is settled, the next call also looks for what it left
         code, out, err = await run_cmd([
             "docker", "create", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
@@ -1049,20 +1051,32 @@ class Sandbox:
             return True, ""
         return False, detail + ((err or out).strip()[-300:] or f"docker kill exit {code}")
 
+    def mark_recovered(self) -> None:
+        """The run this sandbox serves was recovered after a daemon restart or crash: an earlier process may have left
+        a container of the session running, so the next stop without a current container looks for it (#1118)."""
+        self._sweep = True
+
     async def stop(self) -> None:
         """Stop the current container by its ID (the idle stop and the end of a run). It is never started again: the
-        next command removes it and creates a new one. With no current container (a new object, as after a daemon
-        restart), this install's containers of the session are found and removed by their full IDs instead, so the
-        end of a recovered run leaves nothing running; a failure there is logged."""
+        next command removes it and creates a new one. With no current container, this install's containers of the
+        session are found and removed by their full IDs instead, but only when the session could have left one: the
+        run is recovered (`mark_recovered`, a new object after a daemon restart), or this object tried to create one
+        that it no longer holds. So the end of a recovered run leaves nothing running, a failure there is logged, and
+        a run that never touched the sandbox makes no Docker call (#1122)."""
         self._cancel_idle_timer()
         if self.container_id:
             await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
+            return
+        if not self._sweep:
             return
         try:
             for cid in await self._left_behind():
                 await self._discard(cid)
         except SandboxUnavailable as e:
             log.warning("sandbox %s: could not remove what an earlier process left: %s", self.legacy_name, e)
+            return
+        if not self.container_id and not self._attempts:    # nothing new began while the sweep ran
+            self._sweep = False
 
     async def restart(self) -> None:
         """After a command the daemon lost track of (a recovered run): remove every container of this session by ID,
