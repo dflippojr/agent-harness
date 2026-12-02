@@ -47,6 +47,16 @@ def test_a_bad_find_pattern_chains_the_regex_error():
     assert isinstance(caught.value.__cause__, re.error)
 
 
+@pytest.mark.parametrize("pattern,cause", [
+    ("a{4294967296}", OverflowError),  # a repeat count re.compile cannot represent (#1124)
+    ("(" * 1000 + "a" + ")" * 1000, RecursionError),  # nested groups past the compiler's recursion limit (#1124)
+], ids=["overflow", "nested"])
+def test_a_find_pattern_that_cannot_compile_is_a_tool_error(pattern, cause):
+    with pytest.raises(ToolError, match="bad find pattern") as caught:
+        find_passages("some text", pattern)
+    assert isinstance(caught.value.__cause__, cause)
+
+
 def test_a_document_that_is_not_a_zip_chains_the_zip_error():
     with pytest.raises(ToolError, match="couldn't open the Word document") as caught:
         docx_to_text(b"not a zip archive")
