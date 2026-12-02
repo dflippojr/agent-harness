@@ -448,7 +448,11 @@ sends, not the file the server loads.
 ## Backups and restore
 
 With the `backup` module on (the default), the daemon writes `backup.dir/<YYYY-MM-DD>/` every night at `backup.at`
-and deletes dated folders older than `backup.keep_days`. `harness maintenance backup` takes one now.
+and deletes its own dated folders older than `backup.keep_days`. `harness maintenance backup` takes one now.
+Pruning removes only a folder named exactly `YYYY-MM-DD` or `YYYY-MM-DD.partial` that holds `harness.sqlite3` or the
+`.harness-backup` marker every backup writes first (#1103); anything else in `backup.dir` is left alone, and an
+exact-named folder with neither file is logged and kept. If such a folder is named today, the backup fails with an
+error naming it instead of replacing it.
 Unless `backup.dir` is set, it is `D:\My Backups\agent-harness` on Windows and `$XDG_DATA_HOME/agent-harness/backups`
 (`~/.local/share/agent-harness/backups` when `XDG_DATA_HOME` is unset) elsewhere. `config/harness.yaml` sets no machine
 path (#854): the others work the same way, with defaults in `harness/config.py`, and `harness.local.yaml` overrides any of
