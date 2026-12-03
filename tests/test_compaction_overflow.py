@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-from harness import compaction, fake_model, llm
+import pytest
+
+from harness import compaction, efficiency, fake_model, llm
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
 from test_daemon import Script, call, events, make_cfg, wait_status
@@ -220,3 +222,40 @@ def test_a_follow_up_run_keeps_the_summary_that_quotes_the_notes_heading():
                                                   known=kept.get("summary", ""), notes=kept.get("notes", ""),
                                                   known_notes=kept.get("summary_notes", "")))
         assert tail in text.partition("Conversation excerpt:")[0]
+
+
+@pytest.mark.parametrize("cpt", [1.5, 3.0, 3.7, 6.0])
+def test_overflow_and_threshold_passes_estimate_the_same_tokens_before(tmp_path, cpt):
+    """#936 lead 10, ruled out and kept as a guard: `_compact_on_overflow` and `_maybe_compact` reach the shared
+    elide/summary step with the same schema overhead (`efficiency.schema_overhead`) and the same `tokens_before`, for
+    each `chars_per_token` the runner can hold (the 3.0 default, or calibrated within 1.5-6.0)."""
+    async def body():
+        cfg = _overflow_cfg(tmp_path)
+        cfg.mask_batch_at = 0.0
+        cfg.elide_at = 0.0  # the threshold pass always reaches the elide step
+        cfg.reset_at = 10.0  # and never a round reset
+        m = Manager(cfg, chat=Script([Completion(content="done")]))
+        await m.start()
+        try:
+            sid = (await wait_status(m, m.create("task")["id"], "done"))["id"]
+            s = m.db.sessions.get_session(sid)
+            m.db.sessions.update_session(sid, context=s["context"] + _turns(3, 2000),
+                                         run={**s["run"], "chars_per_token": cpt})
+            seen = []
+
+            async def capture(s, context, before, cpt_, overhead, overflow=False, outcomes=None):
+                seen.append((overflow, before, overhead))
+                return s
+
+            m.runner._elide_and_summarize = capture
+            s = m.db.sessions.get_session(sid)
+            await m.runner._compact_on_overflow(s)
+            await m.runner._maybe_compact(s)
+            tools = m.runner.tool_schemas(s, m.runner.workspace(s))
+            expected = efficiency.schema_overhead(tools, cpt)["schema_tokens"]
+            assert [flag for flag, _, _ in seen] == [True, False]
+            assert seen[0][1:] == seen[1][1:]
+            assert seen[0][2] == expected > 0
+        finally:
+            await m.stop()
+    asyncio.run(body())
