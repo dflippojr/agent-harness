@@ -74,6 +74,7 @@ def test_sonar_job_produces_coverage_xml_before_the_scan():
         steps = jobs[job]["steps"]
         step = next(step for step in steps if step.get("name") == "Run tests with coverage")
         assert "--cov=harness" in step["run"], job
+        assert "--cov=tools" in step["run"], job  # the Python tools are measured too (#1058)
         whole_step = yaml.safe_dump(step)  # the command and its env: sysmon cannot measure branches on 3.12
         assert "-n auto" not in whole_step and "COVERAGE_CORE" not in whole_step, job
         upload = next(step for step in steps if step.get("name") == "Upload coverage data")
@@ -83,7 +84,7 @@ def test_sonar_job_produces_coverage_xml_before_the_scan():
     combine = next(step for step in jobs["coverage"]["steps"] if step.get("name") == "Combine coverage and apply the floor")
     assert "coverage combine" in combine["run"] and "xml_report(outfile='coverage.xml')" in combine["run"]
     # The XML names the measured packages as its sources, as pytest-cov's did, so SonarCloud resolves its files.
-    assert "source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner']" in combine["run"]
+    assert "source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner', 'tools']" in combine["run"]
     assert workflow.index("xml_report(outfile='coverage.xml')") < workflow.index("SonarSource/sonarqube-scan-action")
     assert "pytest-cov" in workflow
     assert "pytest-xdist" in workflow
@@ -124,3 +125,14 @@ def test_sonar_properties_feed_coverage_into_the_quality_gate():
     assert "sonar.python.coverage.reportPaths=coverage.xml" in properties
     assert "sonar.coverage.exclusions=**/*" not in properties
     assert "**/*.mjs" in properties
+
+
+def test_sonar_analyses_the_python_tools_but_not_the_playwright_suite():
+    # tools/*.py has tests and belongs in the analysis (#1058); tools/ui-tests is the Playwright suite (TypeScript and
+    # .mjs), test code that sonar.coverage.exclusions would not keep out of the coverage metric.
+    properties = dict(
+        line.split("=", 1) for line in PROPERTIES.read_text(encoding="utf-8").splitlines()
+        if "=" in line and not line.lstrip().startswith("#")
+    )
+    assert "tools" in properties["sonar.sources"].split(",")
+    assert "tools/ui-tests/**" in properties["sonar.exclusions"].split(",")
