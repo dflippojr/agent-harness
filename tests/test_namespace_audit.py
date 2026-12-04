@@ -145,7 +145,8 @@ def _eraser_in(root):
     """`cli_domains.run_cmd` for the eraser container, run in this process on `root` instead of the volume."""
     async def run(args, *_rest, **_kwargs):
         if args[1] != "run":  # the container's cleanup: `--rm` already removed it
-            return (0, "", "") if args[1] == "rm" else (1, "", "Error: No such container")
+            return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+                args[1], (1, "", f"Error: No such container: {args[-1]}"))
         try:
             return 0, str(cli_erase.erase(str(root), args[-1])), ""
         except Exception as e:  # noqa: BLE001 - the container reports any failure as a non-zero exit
@@ -213,7 +214,8 @@ def _stalled_eraser(runs, cleanup_works):
             return 124, "", "timed out"
         if not cleanup_works:
             return 1, "", "Cannot connect to the Docker daemon"
-        return (0, "", "") if command[1] == "rm" else (1, "", "Error: No such container")
+        return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
     return fake
 
 

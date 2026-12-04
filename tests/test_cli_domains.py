@@ -191,36 +191,50 @@ def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
         assert _state_mount(command) == _state_mount(cli_domains.docker_args("claude", cfg, app_id))
 
 
-def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", "Error: No such container")):
-    """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`, then `rm` and `inspect` its cleanup."""
+GONE = "Error: No such container: {name}"
+
+
+def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", GONE), version=(0, "28.0.0", "")):
+    """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`; `version`, `rm` and `inspect` its cleanup,
+    where `{name}` in an answer stands for the container's name."""
     async def fake(command, **_kwargs):
         calls.append(command)
-        return {"run": run, "rm": rm, "inspect": inspect}[command[1]]
+        code, out, err = {"run": run, "version": version, "rm": rm, "inspect": inspect}[command[1]]
+        return code, out.replace("{name}", command[-1]), err.replace("{name}", command[-1])
     return fake
 
 
 @pytest.mark.parametrize("run", [(124, "", "timed out"), (125, "", "docker: connection reset"), (1, "", "")])
-def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_gone(monkeypatch, run):
+@pytest.mark.parametrize("inspect", [(1, "", GONE), (1, "", "Error: No such object: {name}"),
+                                     (1, "", "Error response from daemon: No such container: {name}")])
+def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_gone(monkeypatch, run, inspect):
     calls = []
-    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, run))
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, run, inspect=inspect))
     with pytest.raises(cli_domains.EraseFailed) as failed:
         asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
     assert failed.value.stopped
     name = calls[0][calls[0].index("--name") + 1]
-    assert name.startswith("harness-erase-")
-    assert calls[1:] == [["docker", "rm", "-f", name], ["docker", "inspect", "--type", "container", name]]
+    assert name.startswith("harness-erase-") and failed.value.name == name
+    assert calls[1:] == [["docker", "version"], ["docker", "rm", "-f", name],
+                         ["docker", "inspect", "--type", "container", name]]
 
 
-@pytest.mark.parametrize("rm, inspect", [
-    ((0, "", ""), (0, "[{}]", "")),                                                       # still there
-    ((1, "", "Cannot connect to the Docker daemon"), (1, "", "Cannot connect to the Docker daemon")),
+@pytest.mark.parametrize("version, rm, inspect", [
+    ((0, "", ""), (0, "", ""), (0, "[{}]", "")),                                          # still there
+    ((1, "", "Cannot connect to the Docker daemon"), (1, "", ""), (1, "", "Cannot connect to the Docker daemon")),
+    ((0, "", ""), (1, "", ""), (1, "", "dial unix /var/run/docker.sock: connect: no such file or directory")),
+    ((1, "", "permission denied"), (1, "", ""), (1, "", GONE)),                           # Docker not reachable first
+    ((0, "", ""), (0, "", ""), (1, "", "Error: No such container: harness-erase-0000000000000000")),  # not ours
+    ((0, "", ""), (0, "", ""), (1, "", "Fehler: Kein solcher Container: {name}")),
+    ((0, "", ""), (0, "", ""), (124, "", GONE + " [timed out]")),
 ])
-def test_an_eraser_that_may_still_run_is_not_counted_as_stopped(monkeypatch, rm, inspect):
+def test_an_eraser_that_may_still_run_is_not_counted_as_stopped(monkeypatch, version, rm, inspect):
     calls = []
-    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, (124, "", "timed out"), rm, inspect))
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, (124, "", "timed out"), rm, inspect, version))
     with pytest.raises(cli_domains.EraseFailed) as failed:
         asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
     assert not failed.value.stopped
+
 
 
 def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):

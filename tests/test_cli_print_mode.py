@@ -577,6 +577,33 @@ MISSING = "\x1b[91m\x1b[1mError: \x1b[0mSession not found: ses_f5f0271e7ffeGone0
 NO_CLI = 'docker: Error response from daemon: ... exec: "opencode": executable file not found in $PATH\n'
 
 
+def _eraser_then_cleanup(result, cleanup_works):
+    """`cli_domains.run_cmd`: `result` for the eraser's `docker run`; its cleanup confirms the container is gone, or
+    Docker cannot be reached."""
+    async def run_cmd(command, **_kwargs):
+        if command[1] == "run":
+            return result
+        if not cleanup_works:
+            return 1, "", "Cannot connect to the Docker daemon"
+        return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
+    return run_cmd
+
+
+@pytest.mark.parametrize("cleanup_works", [True, False])
+def test_opencodes_missing_session_after_a_timeout_counts_only_once_the_eraser_is_gone(monkeypatch, cleanup_works):
+    from harness import cli_domains
+    timed_out = (124, "", MISSING + "[timed out after 120s]\n")
+    monkeypatch.setattr(cli_domains, "run_cmd", _eraser_then_cleanup(timed_out, cleanup_works))
+    erase = cli_domains.erase_history("opencode", opencode_backend(), "app-1", "ses_f5f0271e7ffeGone000000")
+    if cleanup_works:
+        asyncio.run(erase)
+    else:
+        with pytest.raises(cli_domains.EraseFailed) as failed:
+            asyncio.run(erase)
+        assert not failed.value.stopped
+
+
 @pytest.mark.parametrize("result, erased", [
     ((0, "", ""), True),
     ((1, "", MISSING), True),  # already gone
@@ -585,9 +612,7 @@ NO_CLI = 'docker: Error response from daemon: ... exec: "opencode": executable f
 ])
 def test_erase_history_treats_only_opencodes_missing_session_as_gone(monkeypatch, result, erased):
     from harness import cli_domains
-    async def run_cmd(*_args, **_kwargs):
-        return result
-    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    monkeypatch.setattr(cli_domains, "run_cmd", _eraser_then_cleanup(result, cleanup_works=True))
     erase = cli_domains.erase_history("opencode", opencode_backend(), "app-1", "ses_f5f0271e7ffeGone000000")
     if erased:
         asyncio.run(erase)
