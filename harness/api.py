@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
@@ -467,6 +469,23 @@ async def harness_error(request: Request, exc: HarnessError):
     if getattr(exc, "details", None):
         body["error"]["details"] = exc.details
     return JSONResponse(body, status_code=exc.status)
+
+
+class _EscapedJSONResponse(JSONResponse):
+    """JSON that falls back to ASCII escapes when a string cannot be encoded as UTF-8, such as an unpaired
+    surrogate decoded from a `\\ud800` escape in a request body."""
+
+    def render(self, content) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
+async def validation_error(request: Request, exc: RequestValidationError):
+    """FastAPI's 422 for a body that fails validation, also when the rejected input echoed back holds a string
+    UTF-8 cannot encode."""
+    return _EscapedJSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
 
 # Stables, the bundled browser client: installed only when its shell is present (see stables_shell)
@@ -1394,6 +1413,7 @@ def create_app(manager: Manager | None = None) -> FastAPI:
     app = _FramingFastAPI(title="agent-harness", lifespan=lifespan)
     app.middleware("http")(_access_guard)
     app.add_exception_handler(HarnessError, harness_error)
+    app.add_exception_handler(RequestValidationError, validation_error)
     shell = app.state.stables = stables_shell.locate()
     if shell is not None:
         app.add_middleware(WebGzipMiddleware, web=shell)
