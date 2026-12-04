@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -471,22 +472,18 @@ async def harness_error(request: Request, exc: HarnessError):
     return JSONResponse(body, status_code=exc.status)
 
 
-class _EscapedJSONResponse(JSONResponse):
-    """JSON that falls back to ASCII escapes when a string cannot be encoded as UTF-8, such as an unpaired
-    surrogate decoded from a `\\ud800` escape in a request body."""
-
-    def render(self, content) -> bytes:
-        try:
-            return super().render(content)
-        except UnicodeEncodeError:
-            return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
-
-
 async def validation_error(request: Request, exc: Exception):
-    """FastAPI's 422 for a request that fails validation (`RequestValidationError`), also when the rejected input
-    echoed back holds a string UTF-8 cannot encode."""
-    errors = exc.errors() if isinstance(exc, RequestValidationError) else []
-    return _EscapedJSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
+    """FastAPI's own 422 for a request that fails validation, byte for byte. Only when that rendering cannot encode
+    the rejected input it echoes back (an unpaired surrogate, decoded from a `\\ud800` escape in a JSON body) is the
+    same body sent with ASCII escapes instead of failing with a 500."""
+    if not isinstance(exc, RequestValidationError):
+        raise exc
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        body = json.dumps({"detail": jsonable_encoder(exc.errors())}, ensure_ascii=True, allow_nan=False,
+                          separators=(",", ":"))
+        return Response(body.encode("ascii"), status_code=422, media_type="application/json")
 
 
 # Stables, the bundled browser client: installed only when its shell is present (see stables_shell)
