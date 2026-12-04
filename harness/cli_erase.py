@@ -12,8 +12,9 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
   Cursor `config/chats/<hash>/<id>/`). Nothing is removed merely because its name contains the id;
 - the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
-  A line that names the id but cannot be attributed (damaged, not UTF-8, a key given twice, conflicting or missing
-  conversation fields) is kept and makes the erase incomplete;
+  A damaged line (not valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and a line that
+  names the id but cannot be attributed (conflicting or missing conversation fields) are kept and make the erase
+  incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
@@ -181,24 +182,28 @@ def _mentions(value, conv_id: str) -> bool:
 
 
 def _index_line(line: bytes, conv_id: str, fields: tuple) -> str:
-    """"erase" for the conversation's own line, "keep" for any other, "unsure" for a line that names the id but
-    cannot be attributed to one conversation."""
-    named = conv_id.encode() in line
+    """"erase" for the conversation's own line, "keep" for another conversation's, "unsure" for a damaged line (not
+    valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and for a line that names the id but
+    cannot be attributed to one conversation. A blank line is kept."""
+    if not line.strip():
+        return "keep"
     try:
         record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
     except ValueError:  # damaged, not UTF-8, or a key given twice
-        return "unsure" if named else "keep"
-    ids = [record[field] for field in fields if field in record] if isinstance(record, dict) else []
+        return "unsure"
+    if not isinstance(record, dict):
+        return "unsure"
+    ids = [record[field] for field in fields if field in record]
     if ids and all(isinstance(i, str) for i in ids) and len(set(ids)) == 1:
         return "erase" if ids[0] == conv_id else "keep"
-    return "unsure" if named or _mentions(record, conv_id) else "keep"
+    return "unsure" if conv_id.encode() in line or _mentions(record, conv_id) else "keep"
 
 
 def _filter_index(path: str, conv_id: str, fields: tuple, errors: list) -> int:
     with open(path, "rb") as f:
         lines = f.readlines()
     verdicts = [_index_line(line, conv_id, fields) for line in lines]
-    errors += [ValueError("an index line names the conversation but cannot be attributed")
+    errors += [ValueError("an index line is damaged or cannot be attributed")
                for v in verdicts if v == "unsure"]
     kept = [line for line, verdict in zip(lines, verdicts, strict=True) if verdict != "erase"]
     if len(kept) == len(lines):

@@ -250,8 +250,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   `session-env/<id>`; Codex `rollout-<timestamp>-<id>.jsonl` under `sessions/` and `archived_sessions/`; Cursor
   `config/chats/<hash>/<id>/`; nothing goes merely because its name contains the id), its lines in
   `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
-  is the id (a line that names the id but cannot be attributed, being damaged, ambiguous or without that field, is
-  kept and makes the erase incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite
+  is the id (a damaged line, being not valid JSON, not UTF-8, with a key given twice or not an object, whatever it
+  holds, and a line that names the id with conflicting or missing conversation fields are kept and make the erase
+  incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite
   stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). It then checks that none of
   those paths is left and that no file of the conversation keeps another name in the volume (a hard link); a
   conversation path or prompt index that is a symbolic link, dangling or not, is left in place and counts as left.
