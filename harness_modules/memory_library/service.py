@@ -317,7 +317,7 @@ class MemoryLibrary:
             rx = compile_pattern(pattern, ignore_case=True)
         except re.error as e:
             raise ToolError(f"bad regular expression: {e}") from e
-        budget = SearchBudget()
+        budget = SearchBudget.for_files()
         hits = []
         for f in self.allowed_files():
             text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")

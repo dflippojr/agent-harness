@@ -52,6 +52,11 @@ P = importlib.import_module("re._parser")
 _sre = importlib.import_module("_sre")
 
 SEARCH_SECONDS = 2.0
+# file search and memory_search match line by line across a whole workspace or library, and a pattern that needs the
+# per-line path costs a few microseconds a line, so 2 s runs out on a workspace of a few hundred thousand lines. The
+# event loop stays free either way (the match releases the interpreter lock); this budget only bounds how long their
+# worker thread is busy. Past it they give the same time limit error, which asks for a narrower pattern.
+FILE_SEARCH_SECONDS = 10.0
 # The longest a pattern may be once written out (line and whole-text forms together). Each \\b or \\w carries re's
 # whole word set (a few thousand characters), and regex.compile takes time and memory in proportion to the text, so
 # the cap bounds both; it is checked as each piece is written, before the text is joined.
@@ -313,11 +318,17 @@ def compile_pattern(pattern: str, ignore_case: bool = False) -> Compiled:
 
 
 class Budget:
-    """The matching time one tool call may use (SEARCH_SECONDS, read when the call starts)."""
+    """The matching time one tool call may use (SEARCH_SECONDS, or FILE_SEARCH_SECONDS through for_files, read when
+    the call starts)."""
 
     def __init__(self, seconds: float | None = None):
         self.seconds = SEARCH_SECONDS if seconds is None else seconds
         self.left = self.seconds
+
+    @classmethod
+    def for_files(cls) -> Budget:
+        """The budget of a search over many files (FILE_SEARCH_SECONDS, read when the call starts)."""
+        return cls(FILE_SEARCH_SECONDS)
 
     def _timeout(self) -> float:
         if self.left <= 0:

@@ -972,7 +972,7 @@ class FileOps:
             regex = compile_pattern(pattern)
         except re.error as e:  # re accepts it, but it can't be matched with its standard meaning here
             raise ToolError(f"bad search pattern: {e}") from e
-        budget = Budget()
+        budget = Budget.for_files()
         try:
             skip = max(0, int(offset))
         except (TypeError, ValueError):
