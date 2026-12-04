@@ -658,3 +658,45 @@ def test_an_app_stores_approval_link_from_an_older_store_is_routed_by_its_digest
     assert stores.sessions.issue_approval_link("ap1") is None  # an App decides its own approvals: no new link
     stores.close()
     assert rows(path, "SELECT token FROM approvals") == [(sha256_hex(legacy),)]
+
+
+def test_an_older_app_stores_link_that_looks_like_a_digest_is_still_hashed_and_dropped_on_delete(tmp_path):
+    """A store below the digest migration holds links as issued, whatever their shape: its schema version decides."""
+    from harness import migrations
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    old = Database(path, migrations=[step for step in migrations.discover() if step[0] < 67])
+    old.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    legacy = "0123456789abcdef" * 4  # synthetic: 64 hex characters, yet a link as issued
+    old.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, "
+                     "token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)", (legacy,))
+    old.conn.commit()
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 66
+    old.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(legacy): "k-aaaa"}
+    assert stores.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert stores.sessions.approval_by_token(sha256_hex(legacy)) is None
+    stores.sessions.delete_session("a1")  # before any restart: routing forgets the link with the session
+    assert stores._tokens == {} and stores.sessions.approval_by_token(legacy) is None
+    stores.close()
+
+
+def test_a_migrated_app_stores_digest_is_routed_as_stored(tmp_path):
+    """A store at or above the digest migration already holds digests: the index keys them as they are."""
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    current = Database(path)
+    current.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    link = "synthetic-link-of-a-migrated-app-store"
+    current.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                         "created_at, token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                         (sha256_hex(link),))
+    current.conn.commit()
+    current.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(link): "k-aaaa"}
+    assert stores.sessions.approval_by_token(link)["id"] == "ap1"
+    stores.close()
