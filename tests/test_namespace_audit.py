@@ -232,10 +232,49 @@ def test_a_stalled_eraser_blocks_every_later_erase_while_it_may_still_write(setu
     assert m.db.sessions.get_session(first) is not None
     for sid in (second, first):
         again = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
-        assert again.status_code == 503 and again.json()["error"]["code"] == "audit_record_incomplete"
+        assert again.status_code == 503 and again.json()["error"]["code"] == "erase_unconfirmed"
     assert len(runs) == 1  # no second eraser started beside the first
     receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
     assert [r["outcome"] for r in receipts] == ["unknown", "started"]
+
+
+def test_an_unconfirmed_erase_recovers_once_docker_is_back(setup, monkeypatch):
+    m, client, _, apps, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    first, second = create(client, headers[0]), create(client, headers[0])
+    _hosted(m, first)
+    _hosted(m, second)
+    docker = {"up": False}
+    calls = []
+
+    async def fake(command, **_kwargs):
+        calls.append(command)
+        if not docker["up"]:
+            return (124, "", "timed out") if command[1] == "run" else (1, "", "Cannot connect to the Docker daemon")
+        return {"run": (0, "1", ""), "version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
+    monkeypatch.setattr(cli_domains, "run_cmd", fake)
+    response = client.delete(f"/api/v1/sessions/{first}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_unconfirmed"
+    eraser = calls[0][calls[0].index("--name") + 1]
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["unknown", "started"]
+    assert receipts[0]["metadata"]["eraser"] == eraser and "eraser" not in receipts[1]["metadata"]
+    blocked = client.delete(f"/api/v1/sessions/{second}", headers=headers[0])  # Docker still down
+    assert blocked.status_code == 503 and blocked.json()["error"]["code"] == "erase_unconfirmed"
+    assert [c for c in calls if c[1] == "run"] == [calls[0]]
+    docker["up"] = True
+    calls.clear()
+    assert client.delete(f"/api/v1/sessions/{first}", headers=headers[0]).status_code == 204
+    assert calls[:3] == [["docker", "version"], ["docker", "rm", "-f", eraser],
+                         ["docker", "inspect", "--type", "container", eraser]]
+    assert calls[3][1] == "run"  # only then the erase itself runs again
+    assert client.delete(f"/api/v1/sessions/{second}", headers=headers[0]).status_code == 204
+    assert m.db.sessions.get_session(first) is None and m.db.sessions.get_session(second) is None
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["ok", "started", "ok", "started", "failure", "unknown", "started"]
+    assert receipts[4]["metadata"]["operation_id"] == receipts[5]["metadata"]["operation_id"]
+    assert all(r["target_id"] == apps[0][0]["id"] for r in receipts)
 
 
 def test_a_timed_out_eraser_confirmed_gone_allows_a_retry(setup, monkeypatch):
