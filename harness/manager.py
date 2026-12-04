@@ -319,6 +319,8 @@ class Manager:
 
     # lifecycle
     async def start(self, maintenance: bool = True) -> None:
+        # After a stop, policy decisions open on new workers once the old ones have exited (refused until then).
+        await asyncio.to_thread(self.runner.policy_checks.open)
         # Issue #263: fetch the pinned gitleaks if it's missing; push/merge wait for this, then fail closed.
         self._scanner_boot = asyncio.create_task(self._bootstrap_scanner(), name="secret-scanner")
         if maintenance:
@@ -393,7 +395,7 @@ class Manager:
         await self.snippets.stop()
         await self.maintenance.stop()
         await self.modules.stop()
-        self.runner.policy_checks.close()
+        self.runner.policy_checks.close()  # refused from now on; the next start opens new workers
 
     def _spawn(self, sid: str, recovered: bool = False) -> None:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))

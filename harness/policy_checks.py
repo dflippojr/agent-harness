@@ -3,24 +3,30 @@
 Deciding a tool call can match the owner's rule patterns against text the model chose, which may take up to the
 decision's time limit (pattern_search). That work runs here rather than on the event loop or its default executor:
 
-- at most `workers` threads (min(4, CPU count)), so the default executor's work is never queued behind it;
-- at most `total` (32) decisions outstanding at once, and `per_session` (4) for one session; past either the call is
-  denied at once, as busy;
-- one deadline per decision, from the moment it is submitted, covering its wait in the queue, preparing patterns
-  and matching them (pattern_search.Deadline); past it the call is denied with the time limit error;
-- a decision keeps its place until its thread has really finished: cancelling the wait does not stop a thread that
-  is already matching, so its place is given back only when that thread ends.
+- a fixed set of `workers` threads (min(4, CPU count)), started when the pool opens; submitting never starts one;
+- a decision takes its admission tokens before it is queued: at most `total` (32) outstanding at once and
+  `per_session` (4) for one session, past either the call is denied at once, as busy. The worker that takes it off
+  the queue gives them back when it is done with it, whether it ran, raised or was cancelled first;
+- one deadline per decision, from the moment it is submitted, covering its wait in the queue and its matching
+  (pattern_search.Deadline); past it the call is denied with the time limit error. Cancelling the wait does not
+  stop a thread that is already matching, so its tokens stay taken until that thread ends;
+- close() refuses new work at once (stopped) and lets the workers exit; open() starts new workers only once every
+  old one has exited, waiting up to its timeout, and until then decisions stay refused. Close and open run one at a
+  time, so no more than `workers` decisions ever run at once, across pools.
 
 Every refusal is an undecided DENY (Decision.undecided), never an ALLOW.
 """
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
+import queue
 import re
 import threading
+import weakref
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 
 from .pattern_search import Budget, Deadline, SearchTimeLimit
 from .policy import DENY, UNDECIDED, Decision
@@ -28,30 +34,79 @@ from .policy import DENY, UNDECIDED, Decision
 WORKERS = min(4, os.cpu_count() or 1)
 TOTAL = 32
 PER_SESSION = 4
-
+JOIN_SECONDS = 5.0  # how long open() waits for the previous workers to exit
 BUSY = UNDECIDED + "policy checks are busy; try again shortly"
+STOPPED = UNDECIDED + "policy checks are stopped while the daemon stops or restarts"
+
+_generations = itertools.count(1)
 
 
 def undecided(reason: str) -> Decision:
     return Decision(DENY, reason, undecided=True)
 
 
+class _Workers:
+    """One generation of worker threads and its queue. The threads hold only the queue, so a dropped pool's
+    finalizer can stop them."""
+
+    def __init__(self, workers: int, capacity: int):
+        self.queue: queue.Queue = queue.Queue(maxsize=capacity + workers)  # never full for an admitted decision
+        self.closed = False
+        n = next(_generations)
+        self.threads = [threading.Thread(target=_work, args=(self.queue,), name=f"policy-check-{n}-{i}", daemon=True)
+                        for i in range(workers)]
+        for thread in self.threads:
+            thread.start()
+
+    def close(self) -> None:
+        """Refuse what is still queued (each item's tokens come back) and let every worker exit."""
+        if not self.closed:
+            self.closed = True
+            for _ in self.threads:
+                self.queue.put_nowait(None)
+
+    def alive(self) -> bool:
+        return any(t.is_alive() for t in self.threads)
+
+
+def _work(q: queue.Queue) -> None:
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        future, work, deadline, workers, release = item
+        try:
+            if workers.closed:
+                future.cancel()
+            if not future.set_running_or_notify_cancel():
+                continue  # cancelled while queued: closed, or its wait ended
+            try:
+                deadline.check()  # it waited in the queue past its deadline
+                result = work(deadline)
+            except BaseException as e:  # noqa: BLE001 - handed to the waiting decision
+                future.set_exception(e)
+            else:
+                future.set_result(result)
+        finally:
+            release()
+
+
+def _close_all(holder: list[_Workers]) -> None:
+    for workers in holder:
+        workers.close()
+
+
 class PolicyChecks:
     def __init__(self, workers: int | None = None, total: int = TOTAL, per_session: int = PER_SESSION):
         self.workers = workers or WORKERS
         self.total, self.per_session = total, per_session
-        self._pool: ThreadPoolExecutor | None = None  # started on first use, again after close()
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # tokens, and the current generation
+        self._transition = threading.Lock()  # close and open, one at a time
         self._by_session: dict[str, int] = {}
         self.outstanding = 0
-
-    def _admit(self, sid: str) -> bool:
-        with self._lock:
-            if self.outstanding >= self.total or self._by_session.get(sid, 0) >= self.per_session:
-                return False
-            self.outstanding += 1
-            self._by_session[sid] = self._by_session.get(sid, 0) + 1
-            return True
+        self._current: list[_Workers] = [_Workers(self.workers, self.total)]  # the open generation, or the closed one
+        self._reopen = False  # open() was asked for while the closed generation's workers were still running
+        weakref.finalize(self, _close_all, self._current)
 
     def _release(self, sid: str) -> None:
         with self._lock:
@@ -62,37 +117,59 @@ class PolicyChecks:
             else:
                 del self._by_session[sid]
 
-    async def decide(self, sid: str, work: Callable[[Budget], Decision]) -> Decision:
-        """`work(budget)` on the pool, under one deadline from now; an undecided DENY when the queue is full, the
-        deadline passes or a rule pattern is refused."""
-        deadline = Deadline()
-        if not self._admit(sid):
-            return undecided(BUSY)
+    def _submit(self, sid: str, work: Callable[[Budget], Decision], deadline: Deadline) -> Future | Decision:
+        """Take the tokens and queue the decision, or the refusal; both under one lock, so close() cannot slip in
+        between and leave a queued item no worker will take."""
+        if self._reopen and not self._current[0].alive():
+            self.open(0)
         with self._lock:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(self.workers, thread_name_prefix="policy-check")
-            pool = self._pool
+            workers = self._current[0]
+            if workers.closed:
+                return undecided(STOPPED)
+            if self.outstanding >= self.total or self._by_session.get(sid, 0) >= self.per_session:
+                return undecided(BUSY)
+            self.outstanding += 1
+            self._by_session[sid] = self._by_session.get(sid, 0) + 1
+            future: Future[Decision] = Future()
+            workers.queue.put_nowait((future, work, deadline, workers, lambda: self._release(sid)))
+            return future
+
+    async def decide(self, sid: str, work: Callable[[Budget], Decision]) -> Decision:
+        """`work(budget)` on the pool, under one deadline from now; an undecided DENY when the pool is stopped or
+        full, the deadline passes or a rule pattern is refused."""
+        deadline = Deadline()
+        submitted = self._submit(sid, work, deadline)
+        if isinstance(submitted, Decision):
+            return submitted
         try:
-            future: Future[Decision] = pool.submit(_run, work, deadline)
-        except RuntimeError:  # closed between the two steps: the daemon is stopping
-            self._release(sid)
-            return undecided(BUSY)
-        future.add_done_callback(lambda _f: self._release(sid))  # when the thread is done, or the job never started
-        try:
-            return await asyncio.wait_for(asyncio.wrap_future(future), timeout=deadline.remaining())
-        except TimeoutError:  # a queued job is cancelled; a running one keeps its place until it ends
+            return await asyncio.wait_for(asyncio.wrap_future(submitted), timeout=deadline.remaining())
+        except TimeoutError:  # a queued decision is cancelled; a running one keeps its tokens until it ends
             return undecided(UNDECIDED + str(deadline.expired()))
         except (SearchTimeLimit, re.error) as e:
             return undecided(UNDECIDED + str(e))
 
     def close(self) -> None:
-        """Stop the workers (a running match ends at its deadline); a later decision starts new ones."""
-        with self._lock:
-            pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+        """Refuse new decisions from now on and let the workers exit (a running match ends at its deadline)."""
+        with self._transition:
+            with self._lock:
+                self._reopen = False
+                self._current[0].close()
 
-
-def _run(work: Callable[[Budget], Decision], deadline: Deadline) -> Decision:
-    deadline.check()  # it waited in the queue past its deadline
-    return work(deadline)
+    def open(self, timeout: float = JOIN_SECONDS) -> bool:
+        """Accept decisions again on new workers, once the closed pool's workers have exited (waiting up to
+        `timeout`). False if some are still running: decisions stay refused, and the pool opens as soon as a
+        decision finds them all gone. A pool that is open already stays as it is."""
+        with self._transition:
+            old = self._current[0]
+            if not old.closed:
+                return True
+            for thread in old.threads:
+                thread.join(max(0.0, timeout))
+            if old.alive():
+                self._reopen = True
+                return False
+            fresh = _Workers(self.workers, self.total)
+            with self._lock:
+                self._current[0] = fresh
+                self._reopen = False
+            return True

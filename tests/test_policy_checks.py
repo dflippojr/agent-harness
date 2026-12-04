@@ -198,16 +198,20 @@ def test_stop_then_start_while_slow_decisions_run_never_exceeds_the_worker_ceili
     checks = PolicyChecks(workers=workers)
     lock, running, peak = threading.Lock(), [0], [0]
 
-    def stuck(budget):
-        with lock:
-            running[0] += 1
-            peak[0] = max(peak[0], running[0])
-        try:
-            time.sleep(4 * LIMIT_SECONDS)  # stands in for work that outlives its deadline
-            return fast(budget)
-        finally:
+    def counted(seconds):
+        def work(budget):
             with lock:
-                running[0] -= 1
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            try:
+                time.sleep(seconds)
+                return fast(budget)
+            finally:
+                with lock:
+                    running[0] -= 1
+        return work
+
+    stuck = counted(4 * LIMIT_SECONDS)  # stands in for work that outlives its deadline
 
     async def body():
         first = [asyncio.create_task(checks.decide(f"session-{i}", stuck)) for i in range(workers + 2)]
@@ -221,7 +225,7 @@ def test_stop_then_start_while_slow_decisions_run_never_exceeds_the_worker_ceili
         deadline = time.monotonic() + 10
         later = []
         while time.monotonic() < deadline:
-            later.append(await checks.decide(f"session-y{len(later) % 3}", stuck))
+            later.append(await checks.decide(f"session-y{len(later) % 3}", counted(0.01)))
             if later[-1].action == ALLOW:
                 break
             await asyncio.sleep(0.05)
