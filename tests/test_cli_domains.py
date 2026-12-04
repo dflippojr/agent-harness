@@ -503,6 +503,23 @@ def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
         json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"})]
 
 
+@pytest.mark.parametrize("who", ["GONE", "KEEP"])
+@pytest.mark.parametrize("raw", [
+    b'{"sessionId": "WHO", "display": "\xed\xb3\xbf"}',          # an encoded surrogate: not strict UTF-8
+    b'{"sessionId": "WHO", "display": NaN}',
+    b'{"sessionId": "WHO", "display": Infinity}',
+    b'{"sessionId": "WHO", "display": -Infinity}',
+])
+def test_erase_is_incomplete_while_an_index_line_is_not_strict_json(tmp_path, who, raw):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId": keep, "display": "kept"}).encode()
+    line = raw.replace(b"WHO", (gone if who == "GONE" else keep).encode())
+    (tmp_path / "history.jsonl").write_bytes(other + b"\n" + line + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes().splitlines() == [other, line]
+
+
 @pytest.mark.parametrize("index, line", [
     ("history.jsonl", '{"sessionId": "GONE", "display": "cut off mid-write"'),
     ("history.jsonl", '{"sessionId": "GONE", "display": "x", "sessionId": "KEEP"}'),
