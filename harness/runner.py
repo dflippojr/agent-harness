@@ -1787,12 +1787,12 @@ class Runner(HostedRuns):
                 output = f"Error: blocked by policy ({decision.reason or 'not allowed'}). Don't retry this."
                 await self._record_result(sid, call, name, output, ok=False)
                 return output
-            detail, reason, error = await self._ask_details(s, name, args, ws, decision.reason)
+            detail, reason, error, binding = await self._ask_card(s, name, args, ws, decision.reason)
             if error is not None:
                 await self._record_result(sid, call, name, error, ok=False)
                 return error
             existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call["id"],
-                        "tool": name, "args": args, "reason": reason, "detail": detail}
+                        "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
             extra = await self._review_ask(s, name, args, decision)
             existing = self._persist_ask(sid, existing, extra)
 
@@ -1906,38 +1906,61 @@ class Runner(HostedRuns):
                            reason: str) -> tuple[str, str, str | None]:
         """What the user sees when asked to approve a call: (detail, reason, error). An error means the call can't
         be applied as proposed, so the agent is told instead of bothering the user."""
+        detail, reason, error, _ = await self._ask_card(s, name, args, ws, reason)
+        return detail, reason, error
+
+    async def _ask_card(self, s: dict, name: str, args: dict, ws: Workspace,
+                        reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_details and the approval's binding: the state of each file its card was made from (file_state), read
+        before and after the card so that both describe the same bytes. A file change is applied only while that
+        state still holds."""
         if name in ("write_file", "edit_file"):
-            diff = await ws.preview(name, args)
-            if not diff:  # a card that shows nothing would not show what the write does
-                return "", reason, ("Error: the harness couldn't work out this change's diff (the path or old_text "
-                                    "doesn't apply, the file can't be read, or nothing changes), so it was not "
-                                    "asked and nothing was written.")
+            path = args.get("path")
+
+            async def states() -> dict:
+                return await ws.approval_state(name, args)
+            empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
+                     "the file can't be read, or nothing changes), so it was not asked and nothing was written.")
         elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
-                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first."
-            diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
-            if not diff:  # stale, or no change: an empty card would not show what applying it writes
-                return "", reason, ("Error: this proposal no longer applies to the files as they are now (or "
-                                    "changes nothing), so it was not asked and nothing was written. Call "
-                                    "delegate_edit again.")
+                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first.", {}
+            path = "a file of this proposal"
+
+            async def states() -> dict:
+                return await asyncio.to_thread(ws.files.approval_states, list(proposal["hashes"]))
+            empty = ("Error: this proposal no longer applies to the files as they are now (or changes nothing), so "
+                     "it was not asked and nothing was written. Call delegate_edit again.")
         else:
             return await self._kit_details(s, name, args, reason)
         try:
-            return card_diff(diff, FILE_SPLIT_HINTS[name]), reason, None
+            before = await states()
+            diff = (await ws.preview(name, args) if name != delegate_edit.APPLY
+                    else await asyncio.to_thread(delegate_edit.preview, ws.files, proposal))
+            if not diff:  # a card that shows nothing would not show what the write does
+                return "", reason, empty, {}
+            card = card_diff(diff, FILE_SPLIT_HINTS[name])
+            if await states() != before:
+                raise ToolError(f"{path} changed while its approval card was made; try again")
         except ToolError as e:
-            return "", reason, f"Error: {e}"
+            return "", reason, f"Error: {e}", {}
+        return card, reason, None, before
 
-    async def _kit_details(self, s: dict, name: str, args: dict, reason: str) -> tuple[str, str, str | None]:
-        """_ask_details for a module tool whose toolkit makes its own card (the memory library)."""
+    async def _kit_details(self, s: dict, name: str, args: dict,
+                           reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_card for a module tool whose toolkit makes its own card (the memory library): its preview_bound
+        returns (detail, warning, binding), or its preview (detail, warning) with no binding."""
         kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names and hasattr(k, "preview")), None)
         if kit is None:
-            return "", reason, None
+            return "", reason, None, {}
         try:
-            detail, warning = await kit.preview(name, args)
+            if hasattr(kit, "preview_bound"):
+                detail, warning, binding = await kit.preview_bound(name, args)
+            else:
+                (detail, warning), binding = await kit.preview(name, args), {}
         except ToolError as e:
-            return "", reason, f"Error: {e}"
-        return detail, f"{reason} {warning}".strip(), None
+            return "", reason, f"Error: {e}", {}
+        return detail, f"{reason} {warning}".strip(), None, binding
 
     async def _wait_approval(self, aid: str) -> dict:
         """Wait for the decision. Past `approval_timeout_seconds` the approval is denied and ApprovalExpired raised."""
@@ -2142,19 +2165,19 @@ class Runner(HostedRuns):
         return output
 
     async def _check_card(self, sid: str, call_id: str, name: str, args: dict, ws) -> None:
-        """Just before an approved write_file or edit_file writes: its diff, worked out again against the file as it
-        is now, must still be the one its card showed, or nothing is written. A call the policy allowed showed no
-        card. A short window remains between this check and the write."""
+        """Just before an approved write_file or edit_file writes: the file must still be in the state its card was
+        made from (its binding: bytes, existence and mode), or nothing is written. A call the policy allowed showed
+        no card."""
         if name not in ("write_file", "edit_file"):
             return
         approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
         if approval is None or approval["status"] != "approved":
             return
         try:
-            card = card_diff(await ws.preview(name, args), FILE_SPLIT_HINTS[name])
+            state = await ws.approval_state(name, args)
         except ToolError:
-            card = None
-        if card != approval["detail"]:
+            state = None
+        if not approval.get("binding") or state != approval["binding"]:
             raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
                             "longer matches. Nothing was written: read the file again and propose the change again.")
 
@@ -2221,9 +2244,11 @@ class Runner(HostedRuns):
                 diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
                 try:
                     card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
+                    state = await asyncio.to_thread(ws.files.approval_states, list(proposal["hashes"]))
                 except ToolError:
-                    card = None
-                if card is None or card != approval["detail"]:
+                    card = state = None
+                if card is None or card != approval["detail"] or not approval.get("binding") \
+                        or state != approval["binding"]:
                     raise ToolError("the files changed after this proposal was approved, so the approved diff no "
                                     "longer matches. Nothing was written: call delegate_edit again.")
             written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal)

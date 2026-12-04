@@ -10,6 +10,7 @@ from bisect import bisect_left
 import difflib
 import errno
 import functools
+import hashlib
 import os
 import re
 import shutil
@@ -78,6 +79,13 @@ def card_diff(diff: str, split_hint: str) -> str:
         return diff
     lines = diff.count("\n") + 1
     return f"This change is long: all {len(diff):,} characters ({lines:,} lines) of its diff follow.\n{diff}"
+
+
+def file_state(rel: str, data: bytes | None, mode: int | None) -> dict:
+    """What an approval binds of one file, beyond the text diff its card shows: whether it exists, a digest of its
+    exact bytes and its permission bits. CRLF and LF, or a missing and an empty file, read the same on a card."""
+    return {"path": rel, "exists": data is not None,
+            "sha256": hashlib.sha256(data).hexdigest() if data is not None else "", "mode": mode}
 
 
 def split_file_lines(text: str) -> list[str]:
@@ -823,13 +831,49 @@ class FileOps:
         self.write_replacing(p, path, new.encode("utf-8"))
         return f"edited {self.rel(p)}"
 
+    def approval_state(self, name: str, args: dict) -> dict:
+        """The binding of a write_file or edit_file approval: {path: file_state} of the file it writes. ToolError when
+        its card could not show the file exactly (not UTF-8 text, or not a regular file)."""
+        if name not in ("write_file", "edit_file"):
+            return {}
+        shown = str(args.get("path"))
+        p = self.resolve(args.get("path"))
+        state = self._state(p, shown)
+        return {state["path"]: state}
+
+    def approval_states(self, paths: list[str]) -> dict:
+        """The binding of an approval that writes `paths` (a delegated edit's files): {path: file_state}."""
+        states = {}
+        for path in paths:
+            state = self._state(self.resolve(path), path)
+            states[state["path"]] = state
+        return states
+
+    def _state(self, p: Path, shown: str) -> dict:
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return file_state(self.rel(p), None, None)
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"not a file: {shown}")
+        fd = self._open_checked(p, shown)
+        try:
+            data, mode = _read_all(fd), stat.S_IMODE(os.fstat(fd).st_mode)
+        finally:
+            os.close(fd)
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError(f"{shown} is not UTF-8 text, so an approval card can't show its change exactly") from None
+        return file_state(self.rel(p), data, mode)
+
     def preview_diff(self, name: str, args: dict) -> str:
         """Approval diff of normalized views, with the same LF boundaries as numbered reads: the whole of it (the
         runner makes the card, card_diff); "" when the change can't be worked out."""
         try:
             p = self.resolve(args.get("path"))
-            old = self.read_checked(p, str(args.get("path")), errors="replace") if p.is_file() else ""
-        except ToolError:
+            old = self.read_checked(p, str(args.get("path"))) if p.is_file() else ""
+        except (ToolError, UnicodeError):  # a card can't show a file that isn't UTF-8 text exactly
             return ""
         if name == "write_file":
             new = args.get("content", "").replace("\r\n", "\n")

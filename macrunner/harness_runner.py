@@ -256,6 +256,10 @@ class Executor:
         ws = self.workspace(p["session"], create=True)
         return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).preview_diff(p["name"], p["args"])
 
+    def op_state(self, p: dict):
+        ws = self.workspace(p["session"], create=True)
+        return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_state(p["name"], p["args"])
+
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])
         return dir_size(ws) if ws.exists() else 0

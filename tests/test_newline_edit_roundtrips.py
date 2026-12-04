@@ -40,8 +40,8 @@ def editor(tmp_path, request, monkeypatch):
             args = {"path": path, "old_text": old, "new_text": new, "summary": "edit"}
 
             async def apply():
-                detail, _ = await library.preview("memory_edit", args)
-                approval.update(status="approved", detail=detail)
+                detail, _, binding = await library.preview_bound("memory_edit", args)
+                approval.update(status="approved", detail=detail, binding=binding)
                 await library.apply("memory_edit", args, "session", "call")
 
             asyncio.run(apply())

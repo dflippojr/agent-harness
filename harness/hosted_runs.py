@@ -149,8 +149,8 @@ class HostedRuns:
         def _taint_layer(self, s: dict, name: str, args: dict, decision) -> Any: ...
         def _add_taint(self, sid: str, kind: str, origin: str) -> None: ...
         def _context_banner(self, s: dict, name: str, tainted: bool = False) -> str: ...
-        async def _ask_details(self, s: dict, name: str, args: dict, ws: Any,
-                               reason: str) -> tuple[str, str, str | None]: ...
+        async def _ask_card(self, s: dict, name: str, args: dict, ws: Any,
+                            reason: str) -> tuple[str, str, str | None, dict]: ...
         async def _review_ask(self, s: dict, name: str, args: dict, decision) -> dict: ...
         def _persist_ask(self, sid: str, existing: dict, extra: dict) -> dict: ...
         async def _await_approval_status(self, sid: str) -> None: ...
@@ -662,17 +662,17 @@ class HostedRuns:
             await cli.respond_permission(request_id, "deny", args,
                                          f"Blocked by harness policy: {reason}. Don't retry this.")
             return None
-        detail, reason = str(request.get("description") or ""), decision.reason
+        detail, reason, binding = str(request.get("description") or ""), decision.reason, {}
         if bare is not None:
             # The memory library only applies a change whose approved detail carries its exact diff.
             # A split-mode file tool's card is its diff against the session's split workspace.
             ws = self.split_workspace(s) if bare in SPLIT_TOOLS and self.split_mode(s) else None
-            detail, reason, error = await self._ask_details(s, bare, args, ws, decision.reason)
+            detail, reason, error, binding = await self._ask_card(s, bare, args, ws, decision.reason)
             if error is not None:
                 await cli.respond_permission(request_id, "deny", args, error)
                 return None
         existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call_id,
-                    "tool": name, "args": args, "reason": reason, "detail": detail}
+                    "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
         extra = await self._review_ask(s, name, args, decision)
         return self._persist_ask(sid, existing, extra)
 

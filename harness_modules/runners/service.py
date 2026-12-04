@@ -324,6 +324,15 @@ class RemoteWorkspace(RemoteWorkspaceContract):
         except (ToolError, RunnerError):
             return ""
 
+    async def approval_state(self, name: str, args: dict) -> dict:
+        """The runner's file_state binding for an approval. A runner too old to report it can't have file changes
+        approved: the agent is told to have it redeployed."""
+        try:
+            return await self._call("state", {"name": name, "args": args}, timeout=60)
+        except RunnerError as e:
+            raise ToolError(f"the {self.target} runner couldn't report the file's state for an approval ({e}); "
+                            "redeploy the runner") from None
+
     async def size_bytes(self) -> int:
         return int(await self._call("size", {}, timeout=120))
 

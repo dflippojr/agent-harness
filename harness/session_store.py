@@ -508,18 +508,19 @@ class SessionStore(CoreStore):
     @_writes
     def insert_approval(self, a: dict) -> None:
         """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
-        while that run is the session's."""
+        while that run is the session's. `binding`: the state of each file its card was made from (file_state)."""
         status = a.get("status") or "pending"
         decided_at = time.time() if status != "pending" else None
         smart = a.get("smart") if isinstance(a.get("smart"), dict) else {}
         with self.lock:
             self.conn.execute(
                 "INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, detail, status, note, "
-                "created_at, token, smart, decided_at, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                f"{_CURRENT_RUN})",
+                "created_at, token, smart, decided_at, binding, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                f"?, {_CURRENT_RUN})",
                 (a["id"], a["session_id"], a["tool_call_id"], a["tool"], json.dumps(a["args"]),
                  a["reason"], a.get("detail", ""), status, a.get("note") or "", time.time(),
-                 secrets.token_urlsafe(24), json.dumps(smart), decided_at, a["session_id"]),
+                 secrets.token_urlsafe(24), json.dumps(smart), decided_at, json.dumps(a.get("binding") or {}),
+                 a["session_id"]),
             )
 
     @_reads

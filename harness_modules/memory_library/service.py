@@ -27,8 +27,8 @@ import re
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, harness_tool_names, replace_file_spans,
-                             run_cmd, split_file_lines, write_text_within)
+from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, file_state, harness_tool_names,
+                             replace_file_spans, run_cmd, split_file_lines, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -328,13 +328,20 @@ class MemoryLibrary:
     # writes
     def _proposal(self, name: str, args: dict) -> tuple[Path, str, str, str]:
         """(file, relative path, old text, new text) for a write, or ToolError."""
+        return self._bound_proposal(name, args)[:4]
+
+    def _bound_proposal(self, name: str, args: dict) -> tuple[Path, str, str, str, dict]:
+        """_proposal and its binding: the file's state (file_state: existence, exact bytes, mode) that the card's
+        normalized diff is made from, read with it."""
         f = self._resolve(args.get("path", ""), must_exist=(name == "memory_edit"))
         rel = self._rel(f)
-        data = f.read_bytes() if f.is_file() else b""
+        exists = f.is_file()
+        data = f.read_bytes() if exists else b""
         try:
-            old = data.decode("utf-8", "strict" if name == "memory_edit" else "replace")
+            old = data.decode("utf-8")
         except UnicodeDecodeError:
-            raise ToolError(f"{rel} is not UTF-8 text; memory_edit cannot preserve its bytes") from None
+            raise ToolError(f"{rel} is not UTF-8 text, so an approval card can't show its change exactly") from None
+        binding = {rel: file_state(rel, data if exists else None, (f.stat().st_mode & 0o7777) if exists else None)}
         matching = old.replace("\r\n", "\n")
         if name == "memory_edit":
             old_text = args.get("old_text", "")
@@ -364,7 +371,7 @@ class MemoryLibrary:
                              if rel == self.profile_rel else ""))
         if not args.get("summary", "").strip():
             raise ToolError("summary is empty")
-        return f, rel, old, new
+        return f, rel, old, new, binding
 
     @staticmethod
     def _diff(rel: str, old: str, new: str) -> str:
@@ -376,17 +383,23 @@ class MemoryLibrary:
         """(detail for the approval card: summary, blank line, the whole diff; extra reason text). ToolError when the
         change can't be applied, or is too long to review in one approval, so the agent hears about it without
         bothering the user. Refreshes first so the diff is against current files."""
+        detail, warning, _ = await self.preview_bound(name, args)
+        return detail, warning
+
+    async def preview_bound(self, name: str, args: dict) -> tuple[str, str, dict]:
+        """preview and the binding the approval records with its card (_bound_proposal); apply writes only while
+        both still hold."""
         async with self._lock:
             try:
                 await self._refresh()
             except ToolError:
                 pass
-            _, rel, old, new = self._proposal(name, args)
+            _, rel, old, new, binding = self._bound_proposal(name, args)
         diff = self._diff(rel, old, new)
         card = card_diff(diff, SPLIT_HINT)
         hits = sensitive_hits(diff)
         warning = f"⚠ added lines may mention {', '.join(hits)} details" if hits else ""
-        return f"{' '.join(args['summary'].split())}\n\n{card}", warning
+        return f"{' '.join(args['summary'].split())}\n\n{card}", warning, binding
 
     async def apply(self, name: str, args: dict, session_id: str, call_id: str) -> str:
         # The approval of this exact call (#1063), asked natively or over MCP: a reused call id is another call.
@@ -396,11 +409,12 @@ class MemoryLibrary:
             raise ToolError("memory library changes need the user's approval, and this one wasn't approved")
         async with self._lock:
             await self._sync_for_write()
-            f, rel, old, new = self._proposal(name, args)
+            f, rel, old, new, binding = self._bound_proposal(name, args)
             diff = self._diff(rel, old, new)
             # The card holds the whole diff (the summary has no blank line, so the card's part starts after the first).
+            # Its binding holds what the card can't show: the file's exact bytes, existence and mode.
             approved_diff = approval["detail"].split("\n\n", 1)[-1]
-            if _card_or_none(diff) != approved_diff:
+            if _card_or_none(diff) != approved_diff or binding != approval.get("binding"):
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
             write_text_within(self.root, f, new, preserve_newlines=True)

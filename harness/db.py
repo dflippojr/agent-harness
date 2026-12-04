@@ -444,7 +444,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 """
 
 JSON_COLUMNS = {"context", "run", "totals", "inbox", "args", "app_tools", "app_metadata", "app_defaults", "data",
-                "origins", "models", "smart", "risk_flags", "skills", "provenance", "taint"}
+                "origins", "models", "smart", "risk_flags", "skills", "provenance", "taint", "binding"}
 
 
 def _row(row: sqlite3.Row | None) -> dict | None:

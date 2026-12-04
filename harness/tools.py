@@ -208,6 +208,9 @@ class Workspace:
     async def preview(self, name: str, args: dict) -> str:
         return await asyncio.to_thread(self.files.preview_diff, name, args)
 
+    async def approval_state(self, name: str, args: dict) -> dict:
+        return await asyncio.to_thread(self.files.approval_state, name, args)
+
     async def size_bytes(self) -> int:
         return await asyncio.to_thread(dir_size, self.root)
 

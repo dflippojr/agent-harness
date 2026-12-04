@@ -63,13 +63,14 @@ def test_an_edit_in_the_middle_of_a_long_change_since_the_proposal_is_not_overwr
     tmp_path, bare, lib, args = long_change
 
     async def body():
-        detail, _ = await lib.preview("memory_write", args)
+        detail, _, binding = await lib.preview_bound("memory_write", args)
         # Someone changes one line in the middle of the file after the proposal; the line keeps its length.
         middle = LINES // 2
         edited = _old_text().replace(f"round {middle:04d}: par on", f"round {middle:04d}: ace on")
         assert len(edited) == len(_old_text())
         _push(tmp_path, bare, "other", edited, "an edit made meanwhile")
-        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write", "args": args}
+        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write", "args": args,
+                             "binding": binding}
         with pytest.raises(Exception, match="changed after this change was proposed"):
             await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
         text, message = remote_file(tmp_path, bare, PATH)
@@ -100,8 +101,9 @@ def test_a_long_change_applies_while_the_file_is_unchanged(long_change):
     tmp_path, bare, lib, args = long_change
 
     async def body():
-        detail, _ = await lib.preview("memory_write", args)
-        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write", "args": args}
+        detail, _, binding = await lib.preview_bound("memory_write", args)
+        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write", "args": args,
+                             "binding": binding}
         result = await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
         assert "pushed" in result
         assert remote_file(tmp_path, bare, PATH)[0] == _new_text()
