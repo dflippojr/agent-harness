@@ -16,7 +16,8 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
   A damaged line (not valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and a line that
   names the id but cannot be attributed (conflicting or missing conversation fields) are kept and make the erase
   incomplete. The index is replaced by a synced copy renamed over it, never rewritten in place, and an index with
-  another name (a hard link) is left alone and makes the erase incomplete;
+  another name (a hard link) is left alone and makes the erase incomplete. A copy an interrupted erase left beside an
+  index (`.<index>.<random>.erase`) is removed first; one that cannot be removed makes the erase incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
@@ -234,11 +235,28 @@ def _index_line(line: bytes, conv_id: str, fields: tuple) -> str:
     return "unsure" if conv_id.encode() in line or _mentions(record, conv_id) else "keep"
 
 
+COPY_SUFFIX = ".erase"
+# The copy `_replace` writes beside an index: `.<index>.<mkstemp's random part>.erase`.
+COPY_NAME = re.compile(r"\.(?:" + "|".join(re.escape(name) for name in INDEX_ID_FIELDS) + r")\.[A-Za-z0-9_]+"
+                       + re.escape(COPY_SUFFIX))
+
+
+def _remove_copies(root: str, errors: list) -> None:
+    """Remove the index copies an interrupted erase left beside the indexes (they hold its kept lines). One that
+    cannot be removed is an error."""
+    for name in _children(root, errors):
+        if COPY_NAME.fullmatch(name):
+            try:
+                os.unlink(os.path.join(root, name))  # a link is removed itself, never followed
+            except OSError as e:
+                errors.append(e)
+
+
 def _replace(path: str, lines: list, st: os.stat_result, errors: list) -> bool:
     """Write `lines` to a new file beside `path` with its mode (and owner), sync it, rename it over `path` and sync
     the directory: an interruption leaves either the whole old index or the whole new one, never a mix."""
     directory = os.path.dirname(path)
-    fd, temporary = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}.", suffix=".erase")
+    fd, temporary = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}.", suffix=COPY_SUFFIX)
     try:
         with os.fdopen(fd, "wb") as f:
             f.writelines(lines)
@@ -301,6 +319,7 @@ def erase(root: str, conv_id: str) -> int:
     if not SAFE_ID.fullmatch(conv_id):
         raise ValueError(f"refusing to erase by an unsafe conversation id {conv_id!r}")
     errors: list = []
+    _remove_copies(root, errors)
     removed, shared = 0, set()
     for path in _targets(root, conv_id, errors):
         files = _shared_files(path, errors)
@@ -318,6 +337,7 @@ def erase(root: str, conv_id: str) -> int:
         if name.endswith((".sqlite", ".db")) and os.path.isfile(path):
             removed += _delete_rows(path, conv_id)
     left = len(_targets(root, conv_id, errors)) + _left_over(root, shared, errors)
+    left += sum(bool(COPY_NAME.fullmatch(name)) for name in _children(root, errors))
     if left or errors:
         raise EraseIncomplete(f"{left} item(s) remain and {len(errors)} part(s) could not be read or removed")
     return removed
