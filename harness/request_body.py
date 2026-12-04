@@ -10,12 +10,14 @@ tuple); tests/test_request_body_parse.py audits the source for it.
 and a body sent without one is read in chunks and refused at the first byte past it."""
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:   # the runner imports this through mcp_server and stays free of the web stack (test_tracing)
     from fastapi import Request
 
 BODY_PARSE_ERRORS: tuple[type[Exception], ...] = (ValueError, RecursionError)
+HAND_READ_BODY_BYTES = 64 * 1024  # the bodies read by hand hold a few short fields: a verifier, a code, a key
 
 
 class BodyTooLarge(Exception):
@@ -40,9 +42,10 @@ async def read_limited(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
-async def json_body(request: Request) -> Any:
-    """The parsed JSON body, or None when the body is not JSON. A caller that needs an object checks the type."""
+async def json_body(request: Request, limit: int = HAND_READ_BODY_BYTES) -> Any:
+    """The parsed JSON body, or None when the body is not JSON or is longer than `limit` (read no further than that).
+    A caller that needs an object checks the type."""
     try:
-        return await request.json()
-    except BODY_PARSE_ERRORS:
+        return json.loads(await read_limited(request, limit))
+    except (*BODY_PARSE_ERRORS, BodyTooLarge):
         return None
