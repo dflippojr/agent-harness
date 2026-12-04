@@ -28,9 +28,9 @@ import stat
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, file_state, harness_tool_names,
-                             replace_file_spans, require_bound_writes, run_cmd, split_file_lines, write_bound_within,
-                             write_text_within)
+from harness.modules import (MemoryLibraryConfig, SearchBudget, ToolError, card_diff, compile_pattern, file_diff, file_state,
+                             harness_tool_names, replace_file_spans, require_bound_writes, run_cmd, split_file_lines,
+                             write_bound_within, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -314,14 +314,15 @@ class MemoryLibrary:
 
     def memory_search(self, pattern: str) -> str:
         try:
-            rx = re.compile(pattern, re.IGNORECASE)
+            rx = compile_pattern(pattern, ignore_case=True)
         except re.error as e:
             raise ToolError(f"bad regular expression: {e}") from e
+        budget = SearchBudget()
         hits = []
         for f in self.allowed_files():
             text = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
             for n, line in enumerate(split_file_lines(text), 1):
-                if rx.search(line):
+                if budget.search(rx, line):
                     hits.append(f"{self._rel(f)}:{n}: {line[:300]}")
                     if len(hits) >= 100:
                         return "\n".join(hits) + "\n... (first 100 matches; narrow the pattern)"

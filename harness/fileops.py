@@ -963,10 +963,12 @@ class FileOps:
         return found
 
     def search(self, pattern: str, path: str = ".", offset: int = 0, max_matches=None) -> str:
+        from .pattern_search import Budget, compile_pattern  # it imports ToolError from here
         try:
-            regex = re.compile(pattern)
+            regex = compile_pattern(pattern)
         except re.error:
-            regex = re.compile(re.escape(pattern))
+            regex = compile_pattern(re.escape(pattern))
+        budget = Budget()
         try:
             skip = max(0, int(offset))
         except (TypeError, ValueError):
@@ -983,7 +985,7 @@ class FileOps:
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
             for n, line in enumerate(split_file_lines(text), 1):
-                if not regex.search(line):
+                if not budget.search(regex, line):
                     continue
                 if seen < skip:
                     seen += 1
