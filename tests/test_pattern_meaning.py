@@ -28,6 +28,7 @@ CASES = [
     (r"^\w+$", "e\u0301"),
     (r"\bfoo\b", "foo\u00b2bar foo\u0301 foo"),
     (r"\B", "ab \u00b2 c"),
+    (r"\B", ""),                          # from Python 3.14 re also matches \B in an empty string
     (r"[^\W\d]+", "ab12\u00b2\u0301cd"),
     (r"\s", "a\x1cb\x1fc"),
     (r"\S+$", "a\x1c"),
