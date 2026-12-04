@@ -251,7 +251,11 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   memories, queue; recheck them when the pin moves). It then checks that nothing named with the id is left; if
   anything is, or a part could not be read or removed, it exits non-zero and the session erase fails with
   `503 erase_incomplete`, keeping the session for a retry (as it does when the session's backend is no longer
-  configured). That failure settles the erase's audit receipt, so it does not block the next erase. Erasing an App
+  configured). That failure settles the erase's audit receipt, so it does not block the next erase. The eraser
+  container has a name of the harness's choosing; after a failed run (a timeout or a Docker error included) the daemon
+  force-removes it by that name, and the failure counts as settled only once `docker inspect` says the container no
+  longer exists. Otherwise the answer is `503 erase_unconfirmed` and the receipt stays unresolved, so no other erase
+  in that namespace starts while the first may still write. Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
   shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
   removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
