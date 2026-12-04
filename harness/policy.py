@@ -6,7 +6,8 @@ errs toward asking.
 A rule's `args` patterns (the owner's and the built-in ones) are matched against arguments the model chose, with
 re's meaning but through pattern_search: with a time limit, and releasing the interpreter lock, so the runner can
 decide in a worker thread while the event loop keeps running. One decision shares one Budget. A pattern that runs
-past it raises SearchTimeLimit out of `decide`; callers treat that as a denial, never as "no match".
+past it raises SearchTimeLimit out of `decide` (and one the matcher refuses, re.error); callers treat either as a
+denial, never as "no match".
 """
 
 from __future__ import annotations

@@ -11,6 +11,7 @@ state and helpers it shares with the native loop are declared below and defined 
 from __future__ import annotations
 
 import asyncio
+import re
 import contextlib
 import json
 import time
@@ -653,7 +654,7 @@ class HostedRuns:
         policy = self.policy(s)
         try:  # rule patterns match model-chosen text: off the loop, and a rule past its time limit denies
             rules = await asyncio.to_thread(lambda: policy.decide(name, args))
-        except SearchTimeLimit as e:
+        except (SearchTimeLimit, re.error) as e:
             rules = Decision(DENY, f"a policy rule could not be decided: {e}")
         decision = self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:

@@ -8,6 +8,7 @@ approval, or a tool call that was interrupted mid-run).
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import contextlib
 import dataclasses
@@ -432,7 +433,7 @@ class Runner(HostedRuns):
             return False
         try:
             return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
-        except SearchTimeLimit:  # a rule that cannot be decided offers nothing
+        except (SearchTimeLimit, re.error):  # a rule that cannot be decided offers nothing
             return False
 
     @staticmethod
@@ -1824,11 +1825,12 @@ class Runner(HostedRuns):
 
     async def _decide_off_loop(self, s: dict, name: str, args: dict):
         """`_decide`, with the rule matching (model-chosen text against rule patterns) in a worker thread so the event
-        loop keeps running. A rule that runs past its time limit denies the call: it was not decided."""
+        loop keeps running. A rule that runs past its time limit, or whose pattern the matcher refuses, denies the
+        call: it was not decided."""
         policy = self.policy(s)
         try:
             rules = await asyncio.to_thread(self._decide_rules, s, name, args, policy)
-        except SearchTimeLimit as e:
+        except (SearchTimeLimit, re.error) as e:  # past its time limit, or a pattern the matcher refuses
             return Decision(DENY, f"a policy rule could not be decided: {e}")
         return self._taint_layer(s, name, args, rules)
 

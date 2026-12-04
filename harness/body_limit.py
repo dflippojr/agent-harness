@@ -26,6 +26,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .request_body import JSON_BODY_BYTES
 
 BODY_LIMIT_ATTR = "body_limit"
+_MAX_LENGTH_DIGITS = 18  # longer Content-Length values are larger than any limit (and than int() converts freely)
 Limit = int | Callable[[Request], int]
 
 
@@ -51,11 +52,14 @@ def limit_of(endpoint: Any, request: Request) -> int:
 
 
 def _declared_length(scope: Scope) -> int | None:
-    """The Content-Length as a plain decimal number, or None (absent or malformed: then only the count decides)."""
+    """The Content-Length as a plain decimal number, or None (absent or malformed: then only the count decides). A
+    number too long to convert is over every limit."""
     for name, value in scope.get("headers") or ():
         if name.lower() == b"content-length":
-            text = value.strip()
-            return int(text) if text.isdigit() else None
+            text = value.strip().lstrip(b"0") or b"0"
+            if not text.isdigit():
+                return None
+            return int(text) if len(text) <= _MAX_LENGTH_DIGITS else 10**_MAX_LENGTH_DIGITS
     return None
 
 
