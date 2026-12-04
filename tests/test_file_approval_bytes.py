@@ -168,9 +168,10 @@ def test_a_mac_runner_reports_the_state_an_approval_binds(tmp_path):
     (ws / PATH).write_bytes(OLD)
     os.chmod(ws / PATH, 0o640)
     args = {"path": PATH, "content": "replaced\n"}
-    state = ex.handle("r1", "state", {"session": "abc123def0", "name": "write_file", "args": args})
+    diff, state = ex.handle("r1", "card", {"session": "abc123def0", "name": "write_file", "args": args})
+    assert "-line 1" in diff and "+replaced" in diff
     assert state == {PATH: {"path": PATH, "exists": True, "mode": 0o640,
                             "sha256": hashlib.sha256(OLD).hexdigest()}}
-    missing = ex.handle("r2", "state", {"session": "abc123def0", "name": "write_file",
-                                        "args": {"path": "new.md", "content": "x\n"}})
+    _, missing = ex.handle("r2", "card", {"session": "abc123def0", "name": "write_file",
+                                          "args": {"path": "new.md", "content": "x\n"}})
     assert missing == {"new.md": {"path": "new.md", "exists": False, "sha256": "", "mode": None}}

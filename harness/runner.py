@@ -1912,40 +1912,29 @@ class Runner(HostedRuns):
 
     async def _ask_card(self, s: dict, name: str, args: dict, ws: Workspace,
                         reason: str) -> tuple[str, str, str | None, dict]:
-        """_ask_details and the approval's binding: the state of each file its card was made from (file_state), read
-        before and after the card so that both describe the same bytes. A file change is applied only while that
-        state still holds."""
+        """_ask_details and the approval's binding: the state of each file its card was made from (file_state), from
+        the same read as the card. A file change is applied only while that state still holds."""
         if name in ("write_file", "edit_file"):
-            path = args.get("path")
-
-            async def states() -> dict:
-                return await ws.approval_state(name, args)
             empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
                      "the file can't be read, or nothing changes), so it was not asked and nothing was written.")
         elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
                 return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first.", {}
-            path = "a file of this proposal"
-
-            async def states() -> dict:
-                return await asyncio.to_thread(ws.files.approval_states, list(proposal["hashes"]))
             empty = ("Error: this proposal no longer applies to the files as they are now (or changes nothing), so "
                      "it was not asked and nothing was written. Call delegate_edit again.")
         else:
             return await self._kit_details(s, name, args, reason)
         try:
-            before = await states()
-            diff = (await ws.preview(name, args) if name != delegate_edit.APPLY
-                    else await asyncio.to_thread(delegate_edit.preview, ws.files, proposal))
+            # The diff and the binding from one read of each file, on the host that writes it.
+            diff, binding = (await ws.approval_card(name, args) if name != delegate_edit.APPLY
+                             else await asyncio.to_thread(delegate_edit.preview_bound, ws.files, proposal))
             if not diff:  # a card that shows nothing would not show what the write does
                 return "", reason, empty, {}
             card = card_diff(diff, FILE_SPLIT_HINTS[name])
-            if await states() != before:
-                raise ToolError(f"{path} changed while its approval card was made; try again")
         except ToolError as e:
             return "", reason, f"Error: {e}", {}
-        return card, reason, None, before
+        return card, reason, None, binding
 
     async def _kit_details(self, s: dict, name: str, args: dict,
                            reason: str) -> tuple[str, str, str | None, dict]:

@@ -24,6 +24,7 @@ import asyncio
 import logging
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -112,6 +113,25 @@ def sensitive_hits(diff: str) -> list[str]:
 
 ALERT_AFTER = 3          # consecutive failed refreshes before one alert per episode
 CHANGED_PATHS_CAP = 50
+
+
+def _read_once(f: Path) -> tuple[bool, bytes, int | None]:
+    """(exists, bytes, permission bits) of the file `f` from one open descriptor: the card and its binding are
+    worked out from the same read."""
+    try:
+        fd = os.open(f, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return False, b"", None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, b"", None
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return True, b"".join(chunks), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
 
 
 def _card_or_none(diff: str) -> str | None:
@@ -336,13 +356,12 @@ class MemoryLibrary:
         normalized diff is made from, read with it."""
         f = self._resolve(args.get("path", ""), must_exist=(name == "memory_edit"))
         rel = self._rel(f)
-        exists = f.is_file()
-        data = f.read_bytes() if exists else b""
+        exists, data, mode = _read_once(f)
         try:
             old = data.decode("utf-8")
         except UnicodeDecodeError:
             raise ToolError(f"{rel} is not UTF-8 text, so an approval card can't show its change exactly") from None
-        binding = {rel: file_state(rel, data if exists else None, (f.stat().st_mode & 0o7777) if exists else None)}
+        binding = {rel: file_state(rel, data if exists else None, mode)}
         matching = old.replace("\r\n", "\n")
         if name == "memory_edit":
             old_text = args.get("old_text", "")

@@ -324,14 +324,15 @@ class RemoteWorkspace(RemoteWorkspaceContract):
         except (ToolError, RunnerError):
             return ""
 
-    async def approval_state(self, name: str, args: dict) -> dict:
-        """The runner's file_state binding for an approval. A runner too old to report it can't have file changes
-        approved: the agent is told to have it redeployed."""
+    async def approval_card(self, name: str, args: dict) -> tuple[str, dict]:
+        """(diff, binding) for asking about a file change, from one read on the runner (FileOps.approval_card). A
+        runner too old to report them can't have file changes approved: the agent is told to have it redeployed."""
         try:
-            return await self._call("state", {"name": name, "args": args}, timeout=60)
+            diff, binding = await self._call("card", {"name": name, "args": args}, timeout=60)
         except RunnerError as e:
-            raise ToolError(f"the {self.target} runner couldn't report the file's state for an approval ({e}); "
-                            "redeploy the runner") from None
+            raise ToolError(f"the {self.target} runner couldn't make the approval card ({e}); redeploy the runner") \
+                from None
+        return diff, binding
 
     async def write_bound(self, name: str, args: dict, binding: dict) -> str:
         """An approved write_file or edit_file, sent with the state it was approved in: the runner checks and writes

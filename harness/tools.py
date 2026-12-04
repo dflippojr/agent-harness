@@ -208,8 +208,8 @@ class Workspace:
     async def preview(self, name: str, args: dict) -> str:
         return await asyncio.to_thread(self.files.preview_diff, name, args)
 
-    async def approval_state(self, name: str, args: dict) -> dict:
-        return await asyncio.to_thread(self.files.approval_state, name, args)
+    async def approval_card(self, name: str, args: dict) -> tuple[str, dict]:
+        return await asyncio.to_thread(self.files.approval_card, name, args)
 
     async def write_bound(self, name: str, args: dict, binding: dict) -> str:
         return await asyncio.to_thread(self.files.write_bound, name, args, binding)

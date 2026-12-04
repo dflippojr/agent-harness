@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from .digests import sha256_hex
-from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans
+from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, require_bound_writes
 
 PROPOSE = "delegate_edit"
 APPLY = "apply_delegated_edit"
@@ -310,3 +310,28 @@ def _apply_bound(files: FileOps, proposal: dict, binding: dict) -> str:
         return {rels[path]: new.encode("utf-8") for path, new in new_texts.items()}
     files.replace_bound(targets, binding, make)
     return "applied " + ", ".join(p for p in proposal["hashes"] if any(e["path"] == p for e in proposal["edits"]))
+
+
+def preview_bound(files: FileOps, proposal: dict) -> tuple[str, dict]:
+    """(diff, binding) for asking about a proposal: the diff of the whole proposal and the state of each of its
+    files (file_state), both from one read of each file, so the card shows exactly the bytes its binding approves
+    writing over. ("", {}) when the proposal no longer applies; ToolError where approved changes can't be made
+    safely."""
+    require_bound_writes()
+    texts: dict[str, str] = {}
+    binding: dict[str, dict] = {}
+    try:
+        for path, digest in proposal["hashes"].items():
+            data, state = files.read_state(files.target(path), path)
+            text = "" if data is None else data.decode("utf-8")
+            if data is None or "\x00" in text or text_digest(text.replace("\r\n", "\n")) != digest:
+                return "", {}
+            texts[path] = text.replace("\r\n", "\n")
+            binding[state["path"]] = state
+        new_texts = apply_to_texts(texts, proposal["edits"])
+    except ToolError:
+        return "", {}
+    out = []
+    for path, new in new_texts.items():
+        out.extend(file_diff(texts[path], new, f"a/{path}", f"b/{path}"))
+    return "\n".join(out), binding

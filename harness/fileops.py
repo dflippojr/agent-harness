@@ -998,24 +998,22 @@ class FileOps:
         self.write_replacing(p, path, new.encode("utf-8"))
         return f"edited {self.rel(p)}"
 
-    def approval_state(self, name: str, args: dict) -> dict:
-        """The binding of a write_file or edit_file approval: {path: file_state} of the file it writes. ToolError when
-        its card could not show the file exactly (not UTF-8 text, or not a regular file)."""
+    def approval_card(self, name: str, args: dict) -> tuple[str, dict]:
+        """(diff, binding) for asking about a write_file or edit_file: both from one read of the file it writes, so
+        the card shows exactly the bytes its binding (file_state) approves writing over. The diff is "" when the
+        change can't be worked out. ToolError when the file can't be shown exactly (not UTF-8 text, a link, not a
+        regular file) or approved changes can't be made safely here."""
         if name not in ("write_file", "edit_file"):
-            return {}
+            raise ToolError(f"not a file change: {name}")
         require_bound_writes()
         shown = str(args.get("path"))
-        state = self._state(self.target(args.get("path")), shown)
-        return {state["path"]: state}
+        data, state = self.read_state(self.target(args.get("path")), shown)
+        old = "" if data is None else data.decode("utf-8").replace("\r\n", "\n")
+        return self._diff_of(name, args, old), {state["path"]: state}
 
-    def approval_states(self, paths: list[str]) -> dict:
-        """The binding of an approval that writes `paths` (a delegated edit's files): {path: file_state}."""
-        require_bound_writes()
-        states = {}
-        for path in paths:
-            state = self._state(self.target(path), path)
-            states[state["path"]] = state
-        return states
+    def approval_state(self, name: str, args: dict) -> dict:
+        """The binding approval_card returns, alone."""
+        return self.approval_card(name, args)[1]
 
     def write_bound(self, name: str, args: dict, binding: dict) -> str:
         """An approved write_file or edit_file: written only while its file is in the state its card was made from
@@ -1130,11 +1128,13 @@ class FileOps:
             raise ToolError(self._changed(shown))
         return staged
 
-    def _state(self, p: Path, shown: str) -> dict:
+    def read_state(self, p: Path, shown: str) -> tuple[bytes | None, dict]:
+        """One read of the file at `p` (from target) for an approval card: its bytes (None when missing) and its
+        file_state, taken from the same descriptor. ToolError unless it is UTF-8 text a card can show exactly."""
         try:
             st = os.lstat(p)
         except FileNotFoundError:
-            return file_state(self.rel(p), None, None)
+            return None, file_state(self.rel(p), None, None)
         if not stat.S_ISREG(st.st_mode):
             raise ToolError(f"not a file: {shown}")
         fd = self._open_checked(p, shown)
@@ -1146,7 +1146,7 @@ class FileOps:
             data.decode("utf-8")
         except UnicodeDecodeError:
             raise ToolError(f"{shown} is not UTF-8 text, so an approval card can't show its change exactly") from None
-        return file_state(self.rel(p), data, mode)
+        return data, file_state(self.rel(p), data, mode)
 
     def preview_diff(self, name: str, args: dict) -> str:
         """Approval diff of normalized views, with the same LF boundaries as numbered reads: the whole of it (the
@@ -1156,6 +1156,11 @@ class FileOps:
             old = self.read_checked(p, str(args.get("path"))) if p.is_file() else ""
         except (ToolError, UnicodeError):  # a card can't show a file that isn't UTF-8 text exactly
             return ""
+        return self._diff_of(name, args, old)
+
+    def _diff_of(self, name: str, args: dict, old: str) -> str:
+        """The approval diff of a write_file or edit_file against the normalized text `old`; "" when it can't be
+        worked out."""
         if name == "write_file":
             new = args.get("content", "").replace("\r\n", "\n")
         elif name == "edit_file" and old.count(args.get("old_text", "")) == 1:

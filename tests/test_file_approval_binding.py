@@ -111,8 +111,8 @@ def test_a_file_change_whose_diff_cannot_be_shown_is_not_asked(tmp_path, monkeyp
     assert isinstance(ws, Workspace)
 
     async def no_diff(_name, _args):
-        return ""
-    monkeypatch.setattr(ws, "preview", no_diff)
+        return "", {}
+    monkeypatch.setattr(ws, "approval_card", no_diff)
     try:
         for name, args in (("write_file", {"path": PATH, "content": "x\n"}),
                            ("edit_file", {"path": PATH, "old_text": "a", "new_text": "b"})):

@@ -263,9 +263,11 @@ class Executor:
         ws = self.workspace(p["session"], create=True)
         return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).preview_diff(p["name"], p["args"])
 
-    def op_state(self, p: dict):
+    def op_card(self, p: dict):
+        """An approval card's diff and the binding it approves, from one read of the file."""
         ws = self.workspace(p["session"], create=True)
-        return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_state(p["name"], p["args"])
+        diff, binding = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_card(p["name"], p["args"])
+        return [diff, binding]
 
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])
