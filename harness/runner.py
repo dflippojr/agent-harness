@@ -35,8 +35,9 @@ from .hosted_runs import (CliLimitError, HostedRuns, ToolsOnlyUnsupported, _Held
 from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
+from .pattern_search import Budget, SearchTimeLimit
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
-                     ChatPolicy, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
+                     ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
@@ -429,7 +430,10 @@ class Runner(HostedRuns):
         storing artifacts and masking results: a receipt may only point at a tool the model can actually use."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return False
-        return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
+        try:
+            return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
+        except SearchTimeLimit:  # a rule that cannot be decided offers nothing
+            return False
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -1778,7 +1782,7 @@ class Runner(HostedRuns):
         sid = s["id"]
         existing = self.db.sessions.approval_for_exact_call(sid, call["id"], name, args)
         if existing is None:
-            decision = self._decide(s, name, args)
+            decision = await self._decide_off_loop(s, name, args)
             telemetry.annotate({"harness.policy_decision": decision.action})
             await self.bus.aemit(sid, "tool_call", {"id": call["id"], "name": name, "args": args,
                                              "decision": decision.action, "reason": decision.reason})
@@ -1815,8 +1819,18 @@ class Runner(HostedRuns):
     def _decide(self, s: dict, name: str, args: dict):
         """The policy decision for a call. Applying a delegated proposal is decided as an edit_file of each of its
         edits, with the same args a direct edit_file would carry, taking the strictest, so project rules about edits
-        (including content-based ones) cover it too."""
+        (including content-based ones) cover it too. SearchTimeLimit when a rule's pattern runs past its time."""
         return self._taint_layer(s, name, args, self._decide_rules(s, name, args))
+
+    async def _decide_off_loop(self, s: dict, name: str, args: dict):
+        """`_decide`, with the rule matching (model-chosen text against rule patterns) in a worker thread so the event
+        loop keeps running. A rule that runs past its time limit denies the call: it was not decided."""
+        policy = self.policy(s)
+        try:
+            rules = await asyncio.to_thread(self._decide_rules, s, name, args, policy)
+        except SearchTimeLimit as e:
+            return Decision(DENY, f"a policy rule could not be decided: {e}")
+        return self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):
         sources = self._taint_of(s)
@@ -1845,17 +1859,18 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "taint_added", {"kind": kind, "origin": origin, "sources": len(updated)})
         self.db.for_session(sid).write(add_taint)
 
-    def _decide_rules(self, s: dict, name: str, args: dict):
-        policy = self.policy(s)
+    def _decide_rules(self, s: dict, name: str, args: dict, policy=None):
+        policy = policy or self.policy(s)
+        budget = Budget()  # one decision, one time limit, however many edits it covers
         if name != delegate_edit.APPLY:
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
         if proposal is None:  # nothing to write; execution reports the unknown patch_id
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         rank = {ALLOW: 0, ASK: 1, DENY: 2}
         decisions = [policy.decide("edit_file", {"path": e["path"], "old_text": e["old_text"],
-                                                 "new_text": e["new_text"]}) for e in proposal["edits"]]
-        decisions += [policy.decide("edit_file", {"path": path}) for path in proposal["hashes"]
+                                                 "new_text": e["new_text"]}, budget) for e in proposal["edits"]]
+        decisions += [policy.decide("edit_file", {"path": path}, budget) for path in proposal["hashes"]
                       if not any(e["path"] == path for e in proposal["edits"])]
         return max(decisions, key=lambda d: rank.get(d.action, 1))
 

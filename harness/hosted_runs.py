@@ -30,6 +30,7 @@ from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
+from .pattern_search import SearchTimeLimit
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool
 from .tools import truncate_middle
 
@@ -649,7 +650,12 @@ class HostedRuns:
         """Apply the policy to a new CLI tool request: answer it now (None) or persist an approval to wait on."""
         sid = s["id"]
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
-        decision = self._taint_layer(s, bare or name, args, self.policy(s).decide(name, args))
+        policy = self.policy(s)
+        try:  # rule patterns match model-chosen text: off the loop, and a rule past its time limit denies
+            rules = await asyncio.to_thread(policy.decide, name, args)
+        except SearchTimeLimit as e:
+            rules = Decision(DENY, f"a policy rule could not be decided: {e}")
+        decision = self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,

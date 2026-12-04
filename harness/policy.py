@@ -2,6 +2,11 @@
 
 This is a usability gate, not the security boundary; the sandbox is. Shell classification is heuristic and
 errs toward asking.
+
+A rule's `args` patterns (the owner's and the built-in ones) are matched against arguments the model chose, with
+re's meaning but through pattern_search: with a time limit, and releasing the interpreter lock, so the runner can
+decide in a worker thread while the event loop keeps running. One decision shares one Budget. A pattern that runs
+past it raises SearchTimeLimit out of `decide`; callers treat that as a denial, never as "no match".
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from .pattern_search import Budget, compile_pattern
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -203,7 +209,7 @@ def _tool_matches(rule: dict, name: str) -> bool:
 
 
 def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
-             shell: _ShellAnalysis | None = None) -> bool:
+             shell: _ShellAnalysis | None = None, budget: Budget | None = None) -> bool:
     if not _tool_matches(rule, name):
         return False
     if "network" in rule and bool(args.get("network", False)) != bool(rule["network"]):
@@ -211,7 +217,8 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
     if "shell" in rule and (shell is None or not getattr(shell, rule["shell"])):
         return False
     for key, pattern in (rule.get("args") or {}).items():
-        if not re.search(pattern, str(args.get(key, ""))):
+        budget = budget or Budget()
+        if budget.search(compile_pattern(pattern).line, str(args.get(key, ""))) is None:
             return False
     if "path" in rule and not _path_rule_matches(rule, args):
         return False
@@ -876,7 +883,9 @@ class Policy:
         payload = json.dumps(rules, sort_keys=True, default=str).encode()
         return hashlib.sha256(payload).hexdigest()[:16]
 
-    def decide(self, name: str, args: dict) -> Decision:
+    def decide(self, name: str, args: dict, budget: Budget | None = None) -> Decision:
+        """The decision for one call. SearchTimeLimit when a rule's pattern runs past `budget` (a new one if None)."""
+        budget = budget or Budget()
         # Configured client names may themselves contain __, including harness__docs. Their complete prefix takes
         # precedence over the hosted harness relay alias; the literal server name harness remains reserved.
         bare = None if self.is_mcp_client_tool(name) else mcp_harness_tool(name)
@@ -891,7 +900,7 @@ class Policy:
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
             _analyze_shell(str(args.get("command", "")), shell)
-        decision = self._rule_decision(name, args, alias, shell)
+        decision = self._rule_decision(name, args, alias, shell, budget=budget)
         if shell is not None and (decision is None or decision.action != DENY):
             # Decision 1: syntax outside the closed grammar cannot inherit a
             # project allow or the smart-eligible Bash catchall. Known push
@@ -902,7 +911,7 @@ class Policy:
                 # Opacity requires a human, but must not erase a known hazard's
                 # explanation. Reuse default rule priority, including network,
                 # publication and deletion, even if a project rule allowed it.
-                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES)
+                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES, budget=budget)
                 return Decision(ASK, hazard.reason if hazard else "cannot determine what the shell command does")
         if (decision is None or decision.action != DENY) and self._writes_claude_dir(name, args):
             return Decision(ASK, CLAUDE_DIR_REASON)
@@ -912,11 +921,13 @@ class Policy:
             return Decision(ASK, ALWAYS_ASK[name])
         return Decision(ASK, "owner-configured MCP tool requires approval") if client else Decision(ALLOW)
 
-    def _rule_decision(self, name: str, args: dict, alias: str,
-                       shell: _ShellAnalysis | None = None, *, rules: list[dict] | None = None) -> Decision | None:
+    def _rule_decision(self, name: str, args: dict, alias: str, shell: _ShellAnalysis | None = None, *,
+                       rules: list[dict] | None = None, budget: Budget | None = None) -> Decision | None:
+        budget = budget or Budget()
         for rule in self.rules if rules is None else rules:
             root = self.workspace_root
-            if _matches(rule, name, args, root, shell) or (alias and _matches(rule, alias, args, root, shell)):
+            if _matches(rule, name, args, root, shell, budget) or (alias and _matches(rule, alias, args, root, shell,
+                                                                                       budget)):
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
                 return Decision(rule["action"], rule.get("reason", ""),
@@ -950,7 +961,7 @@ class ChatPolicy:
     def fingerprint(self) -> str:
         return "chat-allowlist"
 
-    def decide(self, name: str, _args: dict | None = None) -> Decision:
+    def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if name in CHAT_ALLOWED_TOOLS:
             return Decision(ALLOW)
         return Decision(DENY, "not available in Chat; use Agents for that")
@@ -977,7 +988,7 @@ class AppToolsPolicy:
     def fingerprint(self) -> str:
         return "app-tools-only:" + hashlib.sha256(",".join(sorted(self.names)).encode()).hexdigest()[:16]
 
-    def decide(self, name: str, _args: dict | None = None) -> Decision:
+    def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if (mcp_harness_tool(name) or name) in self.names:
             return Decision(ALLOW)
         return Decision(DENY, APP_TOOLS_ONLY_DENY)
