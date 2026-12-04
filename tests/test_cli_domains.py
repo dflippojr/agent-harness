@@ -380,9 +380,10 @@ def test_erase_replaces_an_index_with_a_synced_copy_never_in_place(tmp_path, mon
     assert erase(str(tmp_path), gone) == 1
     after = os.stat(tmp_path / "history.jsonl")
     assert after.st_ino != before.st_ino  # a new file renamed over the old one
-    assert stat.S_IMODE(after.st_mode) == 0o640 and after.st_uid == before.st_uid
+    if os.name != "nt":  # Windows keeps only a read-only bit, and cannot sync a directory
+        assert stat.S_IMODE(after.st_mode) == 0o640 and after.st_uid == before.st_uid
     assert (tmp_path / "history.jsonl").read_bytes() == body.split(b"\n", 1)[1]
-    assert len(synced) >= 2  # the copy, then its directory
+    assert len(synced) >= (2 if os.name != "nt" else 1)  # the copy, then its directory
     assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
 
 

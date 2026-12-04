@@ -15,7 +15,8 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
   A damaged line (not valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and a line that
   names the id but cannot be attributed (conflicting or missing conversation fields) are kept and make the erase
-  incomplete;
+  incomplete. The index is replaced by a synced copy renamed over it, never rewritten in place, and an index with
+  another name (a hard link) is left alone and makes the erase incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
@@ -28,6 +29,7 @@ It prints counts only, never a path or the id.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -35,6 +37,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 
 STATE_DIR = "/state"  # where erase_history mounts the state volume; never taken from the command line
 INDEX_ID_FIELDS = {"history.jsonl": ("sessionId", "session_id"),  # Claude's, Codex's
@@ -231,7 +234,44 @@ def _index_line(line: bytes, conv_id: str, fields: tuple) -> str:
     return "unsure" if conv_id.encode() in line or _mentions(record, conv_id) else "keep"
 
 
+def _replace(path: str, lines: list, st: os.stat_result, errors: list) -> bool:
+    """Write `lines` to a new file beside `path` with its mode (and owner), sync it, rename it over `path` and sync
+    the directory: an interruption leaves either the whole old index or the whole new one, never a mix."""
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}.", suffix=".erase")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.writelines(lines)
+            f.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            mine = os.fstat(f.fileno())
+            if hasattr(os, "fchown") and (mine.st_uid, mine.st_gid) != (st.st_uid, st.st_gid):
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    except OSError as e:
+        errors.append(e)
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        return False
+    if os.name != "nt":  # a directory cannot be opened for syncing on Windows
+        try:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError as e:
+            errors.append(e)
+    return True
+
+
 def _filter_index(path: str, conv_id: str, fields: tuple, errors: list) -> int:
+    st = os.lstat(path)
+    if st.st_nlink > 1:  # the other name would keep the old index
+        errors.append(ValueError("a prompt index has another name"))
+        return 0
     with open(path, "rb") as f:
         lines = f.readlines()
     verdicts = [_index_line(line, conv_id, fields) for line in lines]
@@ -240,10 +280,7 @@ def _filter_index(path: str, conv_id: str, fields: tuple, errors: list) -> int:
     kept = [line for line, verdict in zip(lines, verdicts, strict=True) if verdict != "erase"]
     if len(kept) == len(lines):
         return 0
-    with open(path, "r+b") as f:  # in place, so the file keeps its owner and mode
-        f.writelines(kept)
-        f.truncate()
-    return len(lines) - len(kept)
+    return len(lines) - len(kept) if _replace(path, kept, st, errors) else 0
 
 
 def _delete_rows(path: str, conv_id: str) -> int:
