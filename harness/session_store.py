@@ -27,6 +27,10 @@ from .digests import sha256_hex
 from .policy import canonical_args
 
 
+# The run a session is on now, as SQL taking the session id: its `run.run_id`, '' for a run started before runs had ids.
+_CURRENT_RUN = "COALESCE((SELECT json_extract(run, '$.run_id') FROM sessions WHERE id = ?), '')"
+
+
 def _like_prefix(prefix: str) -> str:
     """`LIKE ? ESCAPE '\\'` pattern for ids that start with `prefix`, its own `%`, `_` and `\\` taken literally."""
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -503,16 +507,19 @@ class SessionStore(CoreStore):
     # approvals
     @_writes
     def insert_approval(self, a: dict) -> None:
+        """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
+        while that run is the session's."""
         status = a.get("status") or "pending"
         decided_at = time.time() if status != "pending" else None
         smart = a.get("smart") if isinstance(a.get("smart"), dict) else {}
         with self.lock:
             self.conn.execute(
                 "INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, detail, status, note, "
-                "created_at, token, smart, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, token, smart, decided_at, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                f"{_CURRENT_RUN})",
                 (a["id"], a["session_id"], a["tool_call_id"], a["tool"], json.dumps(a["args"]),
                  a["reason"], a.get("detail", ""), status, a.get("note") or "", time.time(),
-                 secrets.token_urlsafe(24), json.dumps(smart), decided_at),
+                 secrets.token_urlsafe(24), json.dumps(smart), decided_at, a["session_id"]),
             )
 
     @_reads
@@ -529,17 +536,19 @@ class SessionStore(CoreStore):
 
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
-        """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063). A
-        backend whose call ids come from model output can reuse an id; a reused id with another tool or other
-        arguments is a different call, so it finds nothing here and is asked anew. `tool` may name each form the
-        same tool is recorded under (a harness tool asked natively or over MCP)."""
+        """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063), asked
+        in the session's current run. A backend whose call ids come from model output can reuse an id; a reused id
+        with another tool or other arguments is a different call, and the same call in a later run is another
+        call too, so it finds nothing here and is asked anew. `tool` may name each form the same tool is recorded
+        under (a harness tool asked natively or over MCP)."""
         tools = (tool,) if isinstance(tool, str) else tuple(tool)
         wanted = canonical_args(args)
         with self.lock:
             rows = _rows(self.conn.execute(
                 f"SELECT * FROM approvals WHERE session_id = ? AND tool_call_id = ? "
-                f"AND tool IN ({', '.join('?' * len(tools))}) ORDER BY created_at DESC, rowid DESC",
-                (sid, call_id, *tools),
+                f"AND tool IN ({', '.join('?' * len(tools))}) AND run_id = {_CURRENT_RUN} "
+                "ORDER BY created_at DESC, rowid DESC",
+                (sid, call_id, *tools, sid),
             ).fetchall())
         return next((row for row in rows if canonical_args(row["args"]) == wanted), None)
 

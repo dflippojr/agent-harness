@@ -624,10 +624,13 @@ class HostedRuns:
         the interrupted tool request with a new tool_use_id after --resume; it binds to the one durable approval with
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
-        request comes back) and binds once. The same command asked and decided before the restart is history (#925)."""
+        request comes back) and binds once, within the run that asked it. The same command asked and decided before
+        the restart is history (#925)."""
         unanswered = self._recovery_unanswered.get(sid, set())
+        run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
         matches = [approval for approval in self.db.sessions.approvals(sid)
                    if approval["id"] in unanswered and approval["id"] not in self.approval_events
+                   and (approval.get("run_id") or "") == run_id
                    and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)]
         if len(matches) != 1:
             return None
