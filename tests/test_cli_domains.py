@@ -164,6 +164,48 @@ def test_erase_removes_one_conversation_and_nothing_else(tmp_path):
         cli_domains.erase_command("claude", _standard("claude"), "k-1", "short")
 
 
+def _state_mount(command: list[str]) -> str:
+    """The volume a command mounts with `-v` at the CLI's state directory (the first `-v`)."""
+    return command[command.index("-v") + 1].split(":", 1)[0]
+
+
+@pytest.mark.parametrize("backend", cli_domains.END_USER_BACKENDS)
+@pytest.mark.parametrize("end_user", ["alice", "member:u-42"])
+def test_erase_reaches_the_volume_the_end_users_session_ran_on(backend, end_user):
+    cfg = _standard(backend)
+    conversation = str(uuid.uuid4())
+    ran_on = _state_mount(cli_domains.docker_args(backend, cfg, "app-a", end_user=end_user))
+    assert ran_on == cli_domains.end_user_volume(backend, "app-a", end_user)
+    erased = _state_mount(cli_domains.erase_command(backend, cfg, "app-a", conversation, end_user=end_user))
+    assert erased == ran_on
+    assert erased != cli_domains.state_volume(backend, cfg, "app-a")
+
+
+@pytest.mark.parametrize("app_id", ["", "app-a"])
+def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    for command in (cli_domains.erase_command("claude", cfg, app_id, conversation),
+                    cli_domains.erase_command("claude", cfg, app_id, conversation, end_user="")):
+        assert _state_mount(command) == cli_domains.state_volume("claude", cfg, app_id)
+        assert _state_mount(command) == _state_mount(cli_domains.docker_args("claude", cfg, app_id))
+
+
+def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
+    commands = []
+
+    async def run_cmd(command, **_kwargs):
+        commands.append(command)
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation, end_user="member:u-42"))
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation))
+    assert [_state_mount(c) for c in commands] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
+                                                   cli_domains.state_volume("claude", cfg, "app-a")]
+
+
 def test_app_volumes_never_include_web_state_or_the_shared_login():
     backends = {name: _standard(name) for name in ("claude", "codex", "cursor")}
     assert sorted(cli_domains.app_volumes(backends, "k-1")) == [
@@ -230,8 +272,8 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     from test_daemon import make_cfg
     erased, dropped = [], []
 
-    async def erase_history(backend, _cfg, app_id, conversation):
-        erased.append((backend, app_id, conversation))
+    async def erase_history(backend, _cfg, app_id, conversation, end_user=""):
+        erased.append((backend, app_id, conversation, end_user))
 
     async def drop_app_volumes(backends, app_id):
         dropped.append((sorted(backends), app_id))
@@ -244,11 +286,17 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     async def body():
         await m._erase_cli_history({"backend": "claude", "app_id": "k-1",
                                     "run": {"backend_session_id": "conv-1234567890abcdef"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "k-1", "end_user": "alice",
+                                    "run": {"backend_session_id": "conv-alice-1234567890ab"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "", "end_user": "member:u-42",
+                                    "run": {"backend_session_id": "conv-member-1234567890a"}})
         await m._erase_cli_history({"backend": "local", "app_id": "k-1", "run": {}})
         await m._erase_cli_history({"backend": "claude", "app_id": "", "run": {}})
         await m.erase_app("k-1")
     asyncio.run(body())
-    assert erased == [("claude", "k-1", "conv-1234567890abcdef")]
+    assert erased == [("claude", "k-1", "conv-1234567890abcdef", ""),
+                      ("claude", "k-1", "conv-alice-1234567890ab", "alice"),
+                      ("claude", "", "conv-member-1234567890a", "member:u-42")]
     assert dropped == [(["claude"], "k-1")]
 
 

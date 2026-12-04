@@ -564,6 +564,14 @@ def test_erasing_an_opencode_session_deletes_it_offline_from_its_domain_volume()
         cli_domains.erase_command("opencode", backend, "", "x; rm -rf /")
 
 
+def test_erasing_an_end_users_print_mode_session_uses_that_end_users_volume():
+    from harness import cli_domains
+    command = cli_domains.erase_command("opencode", opencode_backend(), "app-1", "ses_f5f0271e7ffeGkAS0Wj99tPl6U",
+                                        end_user="alice")
+    volume = cli_domains.end_user_volume("opencode", "app-1", "alice")
+    assert ["-v", f"{volume}:/home/agent/.cli-state"] == command[command.index("-v"):command.index("-v") + 2]
+
+
 # OpenCode 1.18.30's own stderr for `opencode session delete` of an id it does not have.
 MISSING = "\x1b[91m\x1b[1mError: \x1b[0mSession not found: ses_f5f0271e7ffeGone000000\n"
 NO_CLI = 'docker: Error response from daemon: ... exec: "opencode": executable file not found in $PATH\n'
