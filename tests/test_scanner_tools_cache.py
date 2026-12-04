@@ -157,3 +157,74 @@ def test_the_cache_key_changes_with_the_pin():
     assert len(keys) == 1
     (key,) = keys
     assert key == "agent-harness-test-tools-${{ runner.os }}-${{ runner.arch }}-" + "${{ " + PIN_HASH + " }}"
+
+
+# ---------------------------------------------------------------- one bootstrap per run, shared with the workers
+FAILING_DOWNLOAD = '''
+import os
+from harness import secret_scan
+
+
+def failing_download(url):
+    with open(os.environ["DOWNLOAD_LOG"], "a", encoding="utf-8") as log:
+        log.write(f"{os.getpid()} {url}\\n")
+    raise OSError("618 jwt:expired")
+
+
+secret_scan._download = failing_download
+'''
+
+
+def run_probe(tmp_path, workers: int, **env):
+    """The probe test in a pytest subprocess with `workers` xdist workers that each run it, every release download
+    failing and recorded in a log."""
+    import subprocess
+    import sys
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "failing_download.py").write_text(FAILING_DOWNLOAD, encoding="utf-8")
+    log = tmp_path / "downloads.log"
+    log.touch()
+    environ = {**os.environ, "PYTHONPATH": os.pathsep.join([str(plugin), os.environ.get("PYTHONPATH", "")]),
+               "DOWNLOAD_LOG": str(log), conftest.TOOLS_DIR_ENV: str(tmp_path / "tools"),
+               "PYTEST_ADDOPTS": f"--basetemp={tmp_path / 'basetemp'}", **env}
+    if conftest.TOOLS_CACHED_ENV not in env:
+        environ.pop(conftest.TOOLS_CACHED_ENV, None)
+    run = subprocess.run([sys.executable, "-m", "pytest", str(ROOT / "tests" / "scanner_bootstrap_probe.py"), "-q",
+                          "-p", "failing_download", "-p", "no:cacheprovider", "-n", str(workers), "--dist", "each",
+                          "-W", "ignore"], cwd=ROOT, env=environ, capture_output=True, text=True, timeout=300)
+    return run, log.read_text(encoding="utf-8").splitlines()
+
+
+def test_a_failed_bootstrap_is_fetched_three_times_per_run_and_every_worker_reports_it(tmp_path):
+    run, downloads = run_probe(tmp_path, workers=3)
+    assert run.returncode == 1, run.stdout + run.stderr
+    assert len(downloads) == conftest.FETCH_ATTEMPTS, downloads  # the controller's attempts, none from a worker
+    assert len({line.split()[0] for line in downloads}) == 1, downloads
+    error = f"tests need the pinned gitleaks: could not download {ASSET['name']}: OSError: 618 jwt:expired"
+    assert run.stdout.count(f"E       AssertionError: {error}") == 3, run.stdout
+
+
+def test_a_worker_reads_the_controllers_result_and_never_fetches(tmp_path, monkeypatch):
+    def no_download(url):
+        raise AssertionError(f"a worker fetched {url}")
+    monkeypatch.setattr(conftest, "_real_download", no_download)
+    monkeypatch.setattr(conftest, "SCANNER_TOOLS", tmp_path / "tools")
+    result = tmp_path / "result.txt"
+    result.write_text("could not download x: OSError: 618 jwt:expired\n", encoding="utf-8")
+    assert conftest.bootstrap_problem(result) == "could not download x: OSError: 618 jwt:expired"
+    result.write_text(conftest.BOOTSTRAP_OK, encoding="utf-8")
+    assert conftest.bootstrap_problem(result) == f"gitleaks {secret_scan.VERSION} is not installed at " \
+        f"{secret_scan.Scanner(tmp_path / 'tools').binary}"
+
+
+@pytest.mark.parametrize("marker", ["true", ""])
+def test_a_missing_or_unreadable_result_fails_without_a_fetch(tmp_path, monkeypatch, marker):
+    def no_download(url):
+        raise AssertionError(f"a worker fetched {url}")
+    monkeypatch.setattr(conftest, "_real_download", no_download)
+    monkeypatch.setenv(conftest.TOOLS_CACHED_ENV, marker)
+    missing = conftest.bootstrap_problem(tmp_path / "absent.txt")
+    assert missing.startswith("the run's gitleaks bootstrap left no readable result at "), missing
+    (tmp_path / "a-folder.txt").mkdir()
+    assert conftest.bootstrap_problem(tmp_path / "a-folder.txt").startswith("the run's gitleaks bootstrap left no ")
