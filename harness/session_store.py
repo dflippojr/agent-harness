@@ -103,7 +103,7 @@ class SessionStore(CoreStore):
         current = self.get_session(sid)
         if current is None or (current.get("run") or {}).get("run_id"):
             return False
-        self.update_session(sid, run={**(current.get("run") or {}), "run_id": uuid.uuid4().hex})
+        self.patch_run(sid, run_id=uuid.uuid4().hex)
         with self.lock:
             self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
                               "WHERE session_id = ? AND status = 'pending' AND run_id = ''", (time.time(), sid))
