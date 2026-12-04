@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import uuid
 from pathlib import Path
@@ -359,6 +360,51 @@ def test_erase_is_incomplete_while_a_layout_directory_is_a_link(tmp_path, link, 
     assert linked.is_symlink()
     if where != "dangling":
         assert kept.read_text() == "transcript"
+
+
+def _two_conversation_index(root: Path) -> tuple[str, str, bytes]:
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    body = (json.dumps({"sessionId": gone, "display": "erased"}) + "\n"
+            + "".join(json.dumps({"sessionId": keep, "display": "x" * 4096}) + "\n" for _ in range(8))).encode()
+    (root / "history.jsonl").write_bytes(body)
+    return keep, gone, body
+
+
+def test_erase_replaces_an_index_with_a_synced_copy_never_in_place(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.chmod(tmp_path / "history.jsonl", 0o640)
+    before = os.stat(tmp_path / "history.jsonl")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(cli_erase.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    assert erase(str(tmp_path), gone) == 1
+    after = os.stat(tmp_path / "history.jsonl")
+    assert after.st_ino != before.st_ino  # a new file renamed over the old one
+    assert stat.S_IMODE(after.st_mode) == 0o640 and after.st_uid == before.st_uid
+    assert (tmp_path / "history.jsonl").read_bytes() == body.split(b"\n", 1)[1]
+    assert len(synced) >= 2  # the copy, then its directory
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+def test_an_interrupted_index_rewrite_leaves_the_index_whole(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+
+    def interrupted(*_args):
+        raise OSError("interrupted before the rename")
+    monkeypatch.setattr(cli_erase.os, "replace", interrupted)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+@posix_links
+def test_erase_is_incomplete_while_an_index_has_another_name(tmp_path):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.link(tmp_path / "history.jsonl", tmp_path / "history-copy.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
 
 
 posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
