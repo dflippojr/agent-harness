@@ -274,19 +274,34 @@ def erase_command(backend: str, cfg, app_id: str, conversation_id: str, end_user
 
 
 class EraseFailed(RuntimeError):
-    """The eraser did not confirm the erase. `stopped`: its container is known to be gone, so nothing of this attempt
-    can still change the volume; otherwise it may still be running (a timeout, or Docker could not be reached)."""
+    """The eraser did not confirm the erase. `stopped`: its container `name` is known to be gone, so nothing of this
+    attempt can still change the volume; otherwise it may still be running (a timeout, or Docker could not be
+    reached)."""
 
-    def __init__(self, message: str, stopped: bool):
+    def __init__(self, message: str, stopped: bool, name: str = ""):
         super().__init__(message)
-        self.stopped = stopped
+        self.stopped, self.name = stopped, name
 
 
-async def _container_gone(name: str) -> bool:
-    """Force-remove container `name`, then True only if Docker itself says that no such container exists."""
+ERASER_NAME = re.compile(r"harness-erase-[0-9a-f]{16}")
+
+
+async def container_gone(name: str) -> bool:
+    """Force-remove eraser container `name`; True only when Docker answers (`docker version` succeeds) and then
+    itself reports that no container of exactly that name exists. A transport, daemon or unexpected answer is not
+    confirmation."""
+    if not ERASER_NAME.fullmatch(name):
+        return False
+    code, _out, _err = await run_cmd(["docker", "version"], timeout=60)
+    if code != 0:
+        return False
     await run_cmd(["docker", "rm", "-f", name], timeout=60)
     code, out, err = await run_cmd(["docker", "inspect", "--type", "container", name], timeout=60)
-    return code != 0 and "no such" in f"{err}\n{out}".lower()
+    if code in (0, 124) or out.strip() not in ("", "[]"):
+        return False
+    gone = re.compile(r"Error(?: response from daemon)?: No such (?:object|container): " + re.escape(name))
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    return bool(lines) and all(gone.fullmatch(line) for line in lines)
 
 
 async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
@@ -297,14 +312,16 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
     name = f"harness-erase-{uuid.uuid4().hex[:16]}"
     code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id, end_user, name),
                                    timeout=120, input_=source)
-    if code != 0 and getattr(cfg, "is_cli", False):
+    if code == 0:
+        log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+        return
+    stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
+    if stopped and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):
             return  # nothing left of it
-    if code != 0:
-        raise EraseFailed(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}",
-                          stopped=await _container_gone(name))
-    log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+    raise EraseFailed(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}",
+                      stopped=stopped, name=name)
 
 
 def app_volumes(backends: dict, app_id: str) -> list[str]:
