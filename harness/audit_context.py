@@ -54,6 +54,7 @@ GRANT_FIELDS = frozenset({"backend", "policy", "models", "secret_ref"})
 _CRED_ID_KEYS = ("key_id", "pairing_id", "request_id", "app_id", "grant_id", "previous_grant_id")
 _CRED_BOOL_KEYS = ("configured", "replaced", "armed", "browser", "acknowledged", "confirmed")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_ERASER = re.compile(r"harness-erase-[0-9a-f]{16}")  # an eraser container name (cli_domains.ERASER_NAME)
 _NAME = re.compile(r"[a-z][a-z0-9_:.-]{0,39}")
 _BACKEND = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _CRED_COMMON = frozenset({*_CRED_ID_KEYS, "reason"})
@@ -190,6 +191,8 @@ def clean_metadata(action: str, metadata: dict | None) -> dict:
             out["category"] = data["category"]
         if isinstance(data.get("operation_id"), str) and _ID.fullmatch(data["operation_id"]):
             out["operation_id"] = data["operation_id"]
+        if isinstance(data.get("eraser"), str) and _ERASER.fullmatch(data["eraser"]):
+            out["eraser"] = data["eraser"]  # the eraser container's daemon-chosen name, for a retry to confirm
         return out
     from .operation_audit import ACTIONS, clean_metadata as clean_operation
     if action in ACTIONS:

@@ -8,13 +8,14 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import uuid
 from pathlib import Path
 
 import pytest
 
-from harness import backend_state, cli_domains
+from harness import backend_state, cli_domains, cli_erase
 from harness.cli_backends import ClaudeSession, CliBackendError, CodexSession, CursorSession, ready_domain
 from harness.cli_erase import erase
 from harness.config import BackendConfig, SandboxConfig
@@ -164,6 +165,393 @@ def test_erase_removes_one_conversation_and_nothing_else(tmp_path):
         cli_domains.erase_command("claude", _standard("claude"), "k-1", "short")
 
 
+def _state_mount(command: list[str]) -> str:
+    """The volume a command mounts with `-v` at the CLI's state directory (the first `-v`)."""
+    return command[command.index("-v") + 1].split(":", 1)[0]
+
+
+@pytest.mark.parametrize("backend", cli_domains.END_USER_BACKENDS)
+@pytest.mark.parametrize("end_user", ["alice", "member:u-42"])
+def test_erase_reaches_the_volume_the_end_users_session_ran_on(backend, end_user):
+    cfg = _standard(backend)
+    conversation = str(uuid.uuid4())
+    ran_on = _state_mount(cli_domains.docker_args(backend, cfg, "app-a", end_user=end_user))
+    assert ran_on == cli_domains.end_user_volume(backend, "app-a", end_user)
+    erased = _state_mount(cli_domains.erase_command(backend, cfg, "app-a", conversation, end_user=end_user))
+    assert erased == ran_on
+    assert erased != cli_domains.state_volume(backend, cfg, "app-a")
+
+
+@pytest.mark.parametrize("app_id", ["", "app-a"])
+def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    for command in (cli_domains.erase_command("claude", cfg, app_id, conversation),
+                    cli_domains.erase_command("claude", cfg, app_id, conversation, end_user="")):
+        assert _state_mount(command) == cli_domains.state_volume("claude", cfg, app_id)
+        assert _state_mount(command) == _state_mount(cli_domains.docker_args("claude", cfg, app_id))
+
+
+GONE = "Error: No such container: {name}"
+
+
+def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", GONE), version=(0, "28.0.0", "")):
+    """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`; `version`, `rm` and `inspect` its cleanup,
+    where `{name}` in an answer stands for the container's name."""
+    async def fake(command, **_kwargs):
+        calls.append(command)
+        code, out, err = {"run": run, "version": version, "rm": rm, "inspect": inspect}[command[1]]
+        return code, out.replace("{name}", command[-1]), err.replace("{name}", command[-1])
+    return fake
+
+
+@pytest.mark.parametrize("run", [(124, "", "timed out"), (125, "", "docker: connection reset"), (1, "", "")])
+@pytest.mark.parametrize("inspect", [(1, "", GONE), (1, "", "Error: No such object: {name}"),
+                                     (1, "", "Error response from daemon: No such container: {name}")])
+def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_gone(monkeypatch, run, inspect):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, run, inspect=inspect))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert failed.value.stopped
+    name = calls[0][calls[0].index("--name") + 1]
+    assert name.startswith("harness-erase-") and failed.value.name == name
+    assert calls[1:] == [["docker", "version"], ["docker", "rm", "-f", name],
+                         ["docker", "inspect", "--type", "container", name]]
+
+
+@pytest.mark.parametrize("version, rm, inspect", [
+    ((0, "", ""), (0, "", ""), (0, "[{}]", "")),                                          # still there
+    ((1, "", "Cannot connect to the Docker daemon"), (1, "", ""), (1, "", "Cannot connect to the Docker daemon")),
+    ((0, "", ""), (1, "", ""), (1, "", "dial unix /var/run/docker.sock: connect: no such file or directory")),
+    ((1, "", "permission denied"), (1, "", ""), (1, "", GONE)),                           # Docker not reachable first
+    ((0, "", ""), (0, "", ""), (1, "", "Error: No such container: harness-erase-0000000000000000")),  # not ours
+    ((0, "", ""), (0, "", ""), (1, "", "Fehler: Kein solcher Container: {name}")),
+    ((0, "", ""), (0, "", ""), (124, "", GONE + " [timed out]")),
+])
+def test_an_eraser_that_may_still_run_is_not_counted_as_stopped(monkeypatch, version, rm, inspect):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, (124, "", "timed out"), rm, inspect, version))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert not failed.value.stopped
+
+
+
+def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
+    commands = []
+
+    async def run_cmd(command, **_kwargs):
+        commands.append(command)
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation, end_user="member:u-42"))
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation))
+    assert [_state_mount(c) for c in commands] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
+                                                   cli_domains.state_volume("claude", cfg, "app-a")]
+
+
+def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    own = [f"projects/-workspace/{gone}.jsonl", f"projects/-workspace/{gone}/subagents/agent-1.jsonl",
+           f"file-history/{gone}/v1", f"session-env/{gone}/env", f"todos/{gone}-agent-{keep}.json",
+           f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-{gone}.jsonl",
+           f"archived_sessions/rollout-2026-10-03T00-00-00-{gone}.jsonl", f"config/chats/abc/{gone}/store.db"]
+    others = [f"exports/comparison-with-{gone}/notes.md", f"notes-about-{gone}.txt",
+              f"projects/-workspace/{keep}-follow-up-{gone}.jsonl", f"projects/-workspace/copy-{gone}/a.jsonl",
+              f"file-history/{gone}-backup/v1", f"todos/{keep}-agent-{gone}.json",
+              f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-x{gone}.jsonl", f"sessions/2026/10/04/{gone}.txt",
+              f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json"]
+    for relative in own + others:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x")
+    assert erase(str(tmp_path), gone) > 0
+    assert [r for r in own if (tmp_path / r).exists()] == []
+    assert [r for r in others if not (tmp_path / r).exists()] == []
+    assert not (tmp_path / "projects" / "-workspace" / gone).exists()
+
+
+posix_links = pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard and symbolic links")
+
+
+@posix_links
+@pytest.mark.parametrize("own", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_erase_is_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_path, own):
+    gone = str(uuid.uuid4())
+    path = tmp_path / own.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.write_text("transcript")
+    (tmp_path / "cache").mkdir()
+    os.link(path, tmp_path / "cache" / "saved.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+
+
+@posix_links
+def test_erase_succeeds_when_every_hard_link_is_the_conversations_own(tmp_path):
+    gone = str(uuid.uuid4())
+    own = tmp_path / "projects" / "-workspace" / gone
+    own.mkdir(parents=True)
+    (own / "a.jsonl").write_text("transcript")
+    os.link(own / "a.jsonl", own / "b.jsonl")
+    assert erase(str(tmp_path), gone) == 1
+    assert not own.exists()
+
+
+@posix_links
+@pytest.mark.parametrize("target", ["/nonexistent-cli-home/.claude/prompt-cache.jsonl", "prompt-cache.jsonl"])
+def test_erase_is_incomplete_while_an_index_is_a_link(tmp_path, target):
+    gone = str(uuid.uuid4())
+    (tmp_path / "prompt-cache.jsonl").write_text(json.dumps({"sessionId": gone}) + "\n")
+    (tmp_path / "history.jsonl").symlink_to(target)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").is_symlink()
+
+
+@posix_links
+@pytest.mark.parametrize("link", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link):
+    gone = str(uuid.uuid4())
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "real.jsonl").write_text("transcript")
+    path = tmp_path / link.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / "cache" / "real.jsonl")
+    for _ in range(2):  # a retry does not pass either: the link is still there to show the alias
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), gone)
+    assert path.is_symlink() and (tmp_path / "cache" / "real.jsonl").exists()
+
+
+@posix_links
+@pytest.mark.parametrize("link, own", [
+    ("projects", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE/subagents/a.jsonl"),
+    ("file-history", "file-history/GONE/v1"),
+    ("session-env", "session-env/GONE/env"),
+    ("todos", "todos/GONE-agent-1.json"),
+    ("sessions", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026/10/04", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("archived_sessions", "archived_sessions/rollout-2026-10-03T00-00-00-GONE.jsonl"),
+    ("config", "config/chats/abc/GONE/store.db"),
+    ("config/chats", "config/chats/abc/GONE/store.db"),
+    ("config/chats/abc", "config/chats/abc/GONE/store.db"),
+])
+@pytest.mark.parametrize("where", ["inside", "outside", "dangling"])
+def test_erase_is_incomplete_while_a_layout_directory_is_a_link(tmp_path, link, own, where):
+    gone = str(uuid.uuid4())
+    root = tmp_path / "state"
+    real = (root / "saved") if where == "inside" else (tmp_path / "outside")
+    linked = root / link
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    if where != "dangling":
+        kept = real / own.replace("GONE", gone).removeprefix(link)[1:]
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text("transcript")
+    linked.symlink_to(real)
+    for _ in range(2):  # never followed, never skipped: a retry fails the same way
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(root), gone)
+    assert linked.is_symlink()
+    if where != "dangling":
+        assert kept.read_text() == "transcript"
+
+
+def _two_conversation_index(root: Path) -> tuple[str, str, bytes]:
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    body = (json.dumps({"sessionId": gone, "display": "erased"}) + "\n"
+            + "".join(json.dumps({"sessionId": keep, "display": "x" * 4096}) + "\n" for _ in range(8))).encode()
+    (root / "history.jsonl").write_bytes(body)
+    return keep, gone, body
+
+
+def test_erase_replaces_an_index_with_a_synced_copy_never_in_place(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.chmod(tmp_path / "history.jsonl", 0o640)
+    before = os.stat(tmp_path / "history.jsonl")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(cli_erase.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    assert erase(str(tmp_path), gone) == 1
+    after = os.stat(tmp_path / "history.jsonl")
+    assert after.st_ino != before.st_ino  # a new file renamed over the old one
+    if os.name != "nt":  # Windows keeps only a read-only bit, and cannot sync a directory
+        assert stat.S_IMODE(after.st_mode) == 0o640 and after.st_uid == before.st_uid
+    assert (tmp_path / "history.jsonl").read_bytes() == body.split(b"\n", 1)[1]
+    assert len(synced) >= (2 if os.name != "nt" else 1)  # the copy, then its directory
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+def test_an_interrupted_index_rewrite_leaves_the_index_whole(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+
+    def interrupted(*_args):
+        raise OSError("interrupted before the rename")
+    monkeypatch.setattr(cli_erase.os, "replace", interrupted)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+@posix_links
+def test_erase_is_incomplete_while_an_index_has_another_name(tmp_path):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.link(tmp_path / "history.jsonl", tmp_path / "history-copy.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
+
+
+def test_a_later_erase_removes_an_index_copy_left_by_an_interrupted_one(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    (tmp_path / "history.jsonl").write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    leftover = tmp_path / ".history.jsonl.k3x9_q2a.erase"  # an eraser killed between writing its copy and the rename
+    leftover.write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    (tmp_path / ".session_index.jsonl.a1b2c3d4.erase").write_text(json.dumps({"id": keep}) + "\n")
+    (tmp_path / "projects" / "-workspace").mkdir(parents=True)
+    (tmp_path / "projects" / "-workspace" / f"{gone}.jsonl").write_text("{}\n")
+    other = tmp_path / ".history.jsonl.backup"  # not the eraser's name
+    other.write_text("x")
+    assert erase(str(tmp_path), gone) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".history.jsonl.backup", "history.jsonl", "projects"]
+
+
+def test_erase_is_incomplete_while_an_index_copy_cannot_be_removed(tmp_path):
+    gone = str(uuid.uuid4())
+    stuck = tmp_path / ".history.jsonl.k3x9_q2a.erase"
+    stuck.mkdir()  # not a file: unlink fails
+    (stuck / "x").write_text("x")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert stuck.exists()
+
+
+posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                                       reason="needs POSIX directory permissions as a non-root user")
+
+
+@posix_permissions
+def test_erase_fails_while_part_of_a_conversation_cannot_be_removed_and_a_retry_succeeds(tmp_path):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    (stuck / "subagents").mkdir(parents=True)
+    (stuck / "subagents" / "agent-1.jsonl").write_text("{}\n")
+    (tmp_path / "projects" / "-workspace" / f"{conv}.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        stuck.chmod(0o700)
+    assert any(conv in p.name for p in tmp_path.rglob("*"))
+    assert erase(str(tmp_path), conv) > 0
+    assert not any(conv in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_permissions
+def test_erase_fails_when_it_cannot_look_inside_a_directory(tmp_path):
+    conv = str(uuid.uuid4())
+    hidden = tmp_path / "projects" / "-other"
+    hidden.mkdir(parents=True)
+    (hidden / f"{conv}.jsonl").write_text("{}\n")
+    hidden.chmod(0o000)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        hidden.chmod(0o700)
+
+
+@posix_permissions
+def test_eraser_exits_non_zero_without_naming_the_conversation_or_its_files(tmp_path, capsys):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    stuck.mkdir(parents=True)
+    (stuck / "part.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        assert cli_erase.main([conv], root=str(tmp_path)) == 1
+    finally:
+        stuck.chmod(0o700)
+    out = capsys.readouterr()
+    assert conv not in out.out + out.err and str(tmp_path) not in out.out + out.err
+    assert cli_erase.main([conv], root=str(tmp_path)) == 0
+    assert capsys.readouterr().out.strip().isdigit()
+
+
+def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
+    history = [json.dumps({"sessionId": keep, "display": f"compare with {gone}"}),
+               json.dumps({"sessionId": gone, "display": "erased"}),
+               json.dumps({"session_id": gone}),
+               '{"sessionId": "' + escaped + '"}',
+               json.dumps({"sessionId": keep, "id": gone, "display": "id is not this index's field"}),
+               ""]
+    (tmp_path / "history.jsonl").write_text("\n".join(history) + "\n")
+    (tmp_path / "session_index.jsonl").write_text(
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"}) + "\n" + json.dumps({"id": gone}) + "\n")
+    assert erase(str(tmp_path), gone) == 4
+    assert (tmp_path / "history.jsonl").read_text().splitlines() == [history[0], *history[4:]]
+    assert (tmp_path / "session_index.jsonl").read_text().splitlines() == [
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"})]
+
+
+@pytest.mark.parametrize("who", ["GONE", "KEEP"])
+@pytest.mark.parametrize("raw", [
+    b'{"sessionId": "WHO", "display": "\xed\xb3\xbf"}',          # an encoded surrogate: not strict UTF-8
+    b'{"sessionId": "WHO", "display": NaN}',
+    b'{"sessionId": "WHO", "display": Infinity}',
+    b'{"sessionId": "WHO", "display": -Infinity}',
+])
+def test_erase_is_incomplete_while_an_index_line_is_not_strict_json(tmp_path, who, raw):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId": keep, "display": "kept"}).encode()
+    line = raw.replace(b"WHO", (gone if who == "GONE" else keep).encode())
+    (tmp_path / "history.jsonl").write_bytes(other + b"\n" + line + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes().splitlines() == [other, line]
+
+
+@pytest.mark.parametrize("index, line", [
+    ("history.jsonl", '{"sessionId": "GONE", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "GONE", "display": "x", "sessionId": "KEEP"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "sessionId": "GONE"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "session_id": "GONE"}'),
+    ("history.jsonl", '{"meta": {"sessionId": "GONE"}, "display": "x"}'),
+    ("history.jsonl", '{"sessionId": {"id": "GONE"}}'),
+    ("history.jsonl", '["GONE"]'),
+    ("session_index.jsonl", '{"id": "GONE", "id": "KEEP"}'),
+    ("session_index.jsonl", '{"thread_name": "GONE"}'),
+    ("session_index.jsonl", "GONE \xff"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "damaged, and not the erased one"'),
+    ("history.jsonl", "not json at all"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "display": "y"}'),
+    ("history.jsonl", "[1, 2]"),
+    ("history.jsonl", '"just a string"'),
+    ("session_index.jsonl", "KEEP \xff"),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "x", "sessionId": "KEEP"}'),
+])
+def test_erase_is_incomplete_while_an_index_line_is_damaged_or_ambiguous(tmp_path, index, line):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId" if index == "history.jsonl" else "id": keep})
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
+    raw = line.replace("ESCAPED", escaped).replace("GONE", gone).replace("KEEP", keep)
+    raw = raw.encode("utf-8").replace(b"\xc3\xbf", b"\xff")
+    (tmp_path / index).write_bytes(other.encode() + b"\n" + raw + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / index).read_bytes().splitlines()[0] == other.encode()
+
+
 def test_app_volumes_never_include_web_state_or_the_shared_login():
     backends = {name: _standard(name) for name in ("claude", "codex", "cursor")}
     assert sorted(cli_domains.app_volumes(backends, "k-1")) == [
@@ -230,8 +618,8 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     from test_daemon import make_cfg
     erased, dropped = [], []
 
-    async def erase_history(backend, _cfg, app_id, conversation):
-        erased.append((backend, app_id, conversation))
+    async def erase_history(backend, _cfg, app_id, conversation, end_user=""):
+        erased.append((backend, app_id, conversation, end_user))
 
     async def drop_app_volumes(backends, app_id):
         dropped.append((sorted(backends), app_id))
@@ -244,11 +632,17 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     async def body():
         await m._erase_cli_history({"backend": "claude", "app_id": "k-1",
                                     "run": {"backend_session_id": "conv-1234567890abcdef"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "k-1", "end_user": "alice",
+                                    "run": {"backend_session_id": "conv-alice-1234567890ab"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "", "end_user": "member:u-42",
+                                    "run": {"backend_session_id": "conv-member-1234567890a"}})
         await m._erase_cli_history({"backend": "local", "app_id": "k-1", "run": {}})
         await m._erase_cli_history({"backend": "claude", "app_id": "", "run": {}})
         await m.erase_app("k-1")
     asyncio.run(body())
-    assert erased == [("claude", "k-1", "conv-1234567890abcdef")]
+    assert erased == [("claude", "k-1", "conv-1234567890abcdef", ""),
+                      ("claude", "k-1", "conv-alice-1234567890ab", "alice"),
+                      ("claude", "", "conv-member-1234567890a", "member:u-42")]
     assert dropped == [(["claude"], "k-1")]
 
 
