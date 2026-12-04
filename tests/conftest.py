@@ -1,7 +1,9 @@
+import hashlib
 import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -135,9 +137,75 @@ def writable_basetemp(tmp_path_factory):
     grant_tree_owner_access(tmp_path_factory.getbasetemp())
 
 
-# One pinned gitleaks per machine, fetched once and checked against harness/gitleaks/pin.json (issue #263).
-SCANNER_TOOLS = Path(tempfile.gettempdir()) / "agent-harness-test-tools"
+# One pinned gitleaks per machine, fetched once and checked against harness/gitleaks/pin.json (issue #263). CI keeps
+# the folder in an actions/cache keyed on the pin (#1116): TOOLS_DIR_ENV names the cached folder, and TOOLS_CACHED_ENV
+# is the cache step's cache-hit output, so a restored cache makes no request at all.
+TOOLS_DIR_ENV = "HARNESS_TEST_TOOLS_DIR"
+TOOLS_CACHED_ENV = "HARNESS_TEST_TOOLS_CACHED"
+FETCH_ATTEMPTS = 3
 _real_download = secret_scan._download
+
+
+def scanner_tools_dir(environ) -> Path:
+    return Path(environ.get(TOOLS_DIR_ENV) or Path(tempfile.gettempdir()) / "agent-harness-test-tools")
+
+
+SCANNER_TOOLS = scanner_tools_dir(os.environ)
+
+
+def retrying(fetch, attempts: int = FETCH_ATTEMPTS, sleep=time.sleep):
+    """`fetch`, tried up to `attempts` times with a doubling pause; the last failure propagates."""
+    def call(url):
+        for attempt in range(1, attempts + 1):
+            try:
+                return fetch(url)
+            except Exception:
+                if attempt == attempts:
+                    raise
+                sleep(2 ** attempt)
+    return call
+
+
+def scanner_fetch(environ, download=None, sleep=time.sleep):
+    """How the tests may fetch the pinned release: never once CI restored the tools cache, else with a bounded retry."""
+    if environ.get(TOOLS_CACHED_ENV) == "true":
+        def refuse(url):
+            raise RuntimeError(f"the CI cache of the test tools was restored ({TOOLS_CACHED_ENV}), so tests "
+                               f"download nothing, yet {url} was requested")
+        return refuse
+    return retrying(download or _real_download, sleep=sleep)
+
+
+def archive_fetch(tools: Path, fetch):
+    """A fetch that serves the release archive kept in `tools`, and keeps a downloaded one there once it matches the
+    pin, so the archive is fetched at most once and the CI cache holds it beside the binary."""
+    asset = secret_scan.PIN["assets"][secret_scan.asset_key()]
+    kept = Path(tools) / asset["name"]
+
+    def call(url):
+        if kept.exists():
+            return kept.read_bytes()
+        data = fetch(url)
+        if hashlib.sha256(data).hexdigest() == asset["sha256"]:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            part = kept.with_name(f"{kept.name}.{os.getpid()}.part")
+            part.write_bytes(data)
+            os.replace(part, kept)
+        return data
+    return call
+
+
+def pinned_scanner_problem() -> str:
+    """Install the pinned gitleaks into SCANNER_TOOLS unless it is there; '' or the scanner's error. A fresh install
+    keeps the archive too, so a cache saved from any job serves the daemon-start tests without a request."""
+    return secret_scan.Scanner(SCANNER_TOOLS).ensure(fetch=archive_fetch(SCANNER_TOOLS, scanner_fetch(os.environ)))
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session):
+    """Fetch once per run: on the xdist controller before any worker starts, so the workers find the binary."""
+    if not hasattr(session.config, "workerinput"):
+        pinned_scanner_problem()  # a failure surfaces through the gitleaks_tools fixture
 
 
 def fresh_metric_values(monkeypatch):
@@ -239,8 +307,7 @@ def model_awake(monkeypatch):
 @pytest.fixture(scope="session")
 def gitleaks_tools() -> Path:
     """A tools dir holding the pinned gitleaks. Review push/merge fail closed without it."""
-    scanner = secret_scan.Scanner(SCANNER_TOOLS)
-    problem = scanner.ensure(fetch=_real_download)
+    problem = pinned_scanner_problem()
     assert not problem, f"tests need the pinned gitleaks: {problem}"
     return SCANNER_TOOLS
 

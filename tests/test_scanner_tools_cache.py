@@ -5,6 +5,7 @@ times before the fixture fails with the scanner's own clear error (never a skip,
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -23,8 +24,9 @@ URL = secret_scan.PIN["url"].format(name=ASSET["name"])
 
 
 def real_archive(tools: Path) -> bytes:
-    """The verified release archive the shared fixture keeps beside the binary."""
-    return (tools / ASSET["name"]).read_bytes()
+    """The verified release archive the shared fixture keeps beside the binary (fetched once into a tools folder from
+    before #1116)."""
+    return conftest.archive_fetch(tools, conftest.scanner_fetch(os.environ))(URL)
 
 
 class Flaky:
@@ -50,10 +52,21 @@ def test_tools_dir_follows_the_environment(tmp_path):
     assert conftest.scanner_tools_dir({conftest.TOOLS_DIR_ENV: str(tmp_path)}) == tmp_path
 
 
-def test_the_fixture_keeps_the_verified_archive_beside_the_binary(gitleaks_tools):
+def test_a_fresh_install_keeps_the_verified_archive_beside_the_binary(tmp_path, gitleaks_tools, monkeypatch):
     """Every job's cache then holds both, so the daemon-start tests never fetch the archive on a warm run."""
+    download = Flaky(0, real_archive(gitleaks_tools))
+    monkeypatch.setattr(conftest, "SCANNER_TOOLS", tmp_path / "tools")
+    monkeypatch.setattr(conftest, "_real_download", download)
+    monkeypatch.delenv(conftest.TOOLS_CACHED_ENV, raising=False)
+    assert conftest.pinned_scanner_problem() == ""
+    assert download.urls == [URL]
+    assert hashlib.sha256((tmp_path / "tools" / ASSET["name"]).read_bytes()).hexdigest() == ASSET["sha256"]
+    assert secret_scan.Scanner(tmp_path / "tools").problem() == ""
+    assert conftest.pinned_scanner_problem() == "" and download.urls == [URL]  # installed: no second request
+
+
+def test_the_fixture_uses_the_tools_folder(gitleaks_tools):
     assert gitleaks_tools == conftest.SCANNER_TOOLS
-    assert hashlib.sha256(real_archive(gitleaks_tools)).hexdigest() == ASSET["sha256"]
     assert secret_scan.Scanner(gitleaks_tools).problem() == ""
 
 
