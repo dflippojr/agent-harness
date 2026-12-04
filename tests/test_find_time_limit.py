@@ -157,3 +157,18 @@ def test_a_slow_pattern_that_looks_past_line_edges_also_ends_in_a_time_limit_err
     outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"(?:(?=a))?(a|aa)+$")))
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+
+
+FAST_PATH_CASES = [
+    (r"^\s*+$", [" ", "x"], [0]),                        # a possessive repeat would not give back the line break
+    (r"(?-m:^foo$)", ["before", "foo", "after"], [1]),   # a scoped flag would undo the whole-text multiline mode
+    (r"^(?>\s*)$", [" ", "x"], [0]),                     # an atomic group would not give back the line break
+    (r"(?-m:foo$)", ["foo", "bar"], [0]),
+]
+
+
+@pytest.mark.parametrize(("pattern", "lines", "expected"), FAST_PATH_CASES)
+def test_matching_lines_gives_a_per_line_answer_for_patterns_that_change_across_lines(pattern, lines, expected):
+    from harness.pattern_search import Budget, compile_pattern, matching_lines
+    assert [i for i, line in enumerate(lines) if re.search(pattern, line)] == expected
+    assert list(matching_lines(compile_pattern(pattern), lines, Budget())) == expected
