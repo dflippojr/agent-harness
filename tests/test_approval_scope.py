@@ -56,3 +56,48 @@ def test_an_approval_is_found_only_in_the_run_and_session_that_asked_it(tmp_path
         assert m.db.sessions.approval_for_exact_call(sid, "c1", "list_files", args) is None
     finally:
         m.db.close()
+
+
+def test_a_run_saved_before_runs_had_ids_gets_one_and_no_old_decision_authorizes_it(tmp_path):
+    """After an upgrade, a run recovered from before runs had ids gets an id of its own; decisions recorded before
+    then (they have no run) authorize no call in it, so the same call is asked again."""
+    first = Manager(make_cfg(tmp_path, rules=RULES))
+    first._spawn = lambda *_args, **_kwargs: None
+    sid = first.create("look around", project="guarded")["id"]
+    s = first.db.sessions.get_session(sid)
+    legacy = {k: v for k, v in s["run"].items() if k != "run_id"}
+    first.db.sessions.update_session(sid, status="running", run=legacy)
+    # A decision from an earlier run of the same session, recorded before approvals had a run.
+    first.db.sessions.insert_approval({"id": "a-old", "session_id": sid, "tool_call_id": "c0-list_files",
+                                       "tool": "list_files", "args": {"path": "."}, "reason": "asks",
+                                       "status": "approved"})
+    assert first.db.sessions.get_approval("a-old")["run_id"] == ""
+    first.db.close()
+
+    m = Manager(make_cfg(tmp_path, rules=RULES), chat=Script([Completion(tool_calls=[call("list_files", 0, path=".")]),
+                                                              Completion(content="done")]))
+
+    async def body():
+        await m.start()
+        try:
+            s = await wait_status(m, sid, "waiting_approval", timeout=10)
+            assert s["run"].get("run_id"), "the recovered run has no id of its own"
+            [pending] = m.db.sessions.pending_approvals(sid)
+            assert pending["id"] != "a-old" and pending["tool_call_id"] == "c0-list_files"
+        finally:
+            await m.stop()
+    asyncio.run(body())
+
+
+def test_an_approval_without_a_run_matches_no_run(tmp_path):
+    m = Manager(make_cfg(tmp_path))
+    m._spawn = lambda *_args, **_kwargs: None
+    try:
+        sid = m.create("x", project="scratch")["id"]
+        s = m.db.sessions.get_session(sid)
+        m.db.sessions.update_session(sid, run={k: v for k, v in s["run"].items() if k != "run_id"})
+        m.db.sessions.insert_approval({"id": "a-1", "session_id": sid, "tool_call_id": "c1", "tool": "list_files",
+                                       "args": {"path": "."}, "reason": "asks", "status": "approved"})
+        assert m.db.sessions.approval_for_exact_call(sid, "c1", "list_files", {"path": "."}) is None
+    finally:
+        m.db.close()
