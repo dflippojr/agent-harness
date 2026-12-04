@@ -144,6 +144,8 @@ def _hosted(m, sid, backend="claude", end_user="alice"):
 def _eraser_in(root):
     """`cli_domains.run_cmd` for the eraser container, run in this process on `root` instead of the volume."""
     async def run(args, *_rest, **_kwargs):
+        if args[1] != "run":  # the container's cleanup: `--rm` already removed it
+            return (0, "", "") if args[1] == "rm" else (1, "", "Error: No such container")
         try:
             return 0, str(cli_erase.erase(str(root), args[-1])), ""
         except Exception as e:  # noqa: BLE001 - the container reports any failure as a non-zero exit
@@ -201,6 +203,52 @@ def test_erase_keeps_a_session_whose_cli_backend_is_no_longer_configured(setup, 
     effect.assert_awaited_once()
     assert effect.await_args.args[3] == conversation and effect.await_args.kwargs["end_user"] == "alice"
     assert m.db.sessions.get_session(sid) is None
+
+
+def _stalled_eraser(runs, cleanup_works):
+    """`cli_domains.run_cmd` whose eraser outlives its timeout; its cleanup works, or Docker cannot be reached."""
+    async def fake(command, **_kwargs):
+        if command[1] == "run":
+            runs.append(command)
+            return 124, "", "timed out"
+        if not cleanup_works:
+            return 1, "", "Cannot connect to the Docker daemon"
+        return (0, "", "") if command[1] == "rm" else (1, "", "Error: No such container")
+    return fake
+
+
+def test_a_stalled_eraser_blocks_every_later_erase_while_it_may_still_write(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    first, second = create(client, headers[0]), create(client, headers[0])
+    _hosted(m, first)
+    _hosted(m, second)
+    runs = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _stalled_eraser(runs, cleanup_works=False))
+    response = client.delete(f"/api/v1/sessions/{first}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_unconfirmed"
+    assert m.db.sessions.get_session(first) is not None
+    for sid in (second, first):
+        again = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+        assert again.status_code == 503 and again.json()["error"]["code"] == "audit_record_incomplete"
+    assert len(runs) == 1  # no second eraser started beside the first
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["unknown", "started"]
+
+
+def test_a_timed_out_eraser_confirmed_gone_allows_a_retry(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    sid = create(client, headers[0])
+    _hosted(m, sid)
+    runs = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _stalled_eraser(runs, cleanup_works=True))
+    response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_incomplete"
+    assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).json()["error"]["code"] == "erase_incomplete"
+    assert len(runs) == 2
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["failure", "started", "failure", "started"]
 
 
 def test_an_unexpected_erase_failure_still_blocks_the_next_erase(setup, monkeypatch):

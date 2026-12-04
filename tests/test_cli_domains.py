@@ -191,6 +191,38 @@ def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
         assert _state_mount(command) == _state_mount(cli_domains.docker_args("claude", cfg, app_id))
 
 
+def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", "Error: No such container")):
+    """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`, then `rm` and `inspect` its cleanup."""
+    async def fake(command, **_kwargs):
+        calls.append(command)
+        return {"run": run, "rm": rm, "inspect": inspect}[command[1]]
+    return fake
+
+
+@pytest.mark.parametrize("run", [(124, "", "timed out"), (125, "", "docker: connection reset"), (1, "", "")])
+def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_gone(monkeypatch, run):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, run))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert failed.value.stopped
+    name = calls[0][calls[0].index("--name") + 1]
+    assert name.startswith("harness-erase-")
+    assert calls[1:] == [["docker", "rm", "-f", name], ["docker", "inspect", "--type", "container", name]]
+
+
+@pytest.mark.parametrize("rm, inspect", [
+    ((0, "", ""), (0, "[{}]", "")),                                                       # still there
+    ((1, "", "Cannot connect to the Docker daemon"), (1, "", "Cannot connect to the Docker daemon")),
+])
+def test_an_eraser_that_may_still_run_is_not_counted_as_stopped(monkeypatch, rm, inspect):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, (124, "", "timed out"), rm, inspect))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert not failed.value.stopped
+
+
 def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
     commands = []
 
