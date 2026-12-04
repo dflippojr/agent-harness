@@ -246,8 +246,12 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   `backend_session_id`, from the volume the session ran on (an App end user's or household member's own
   `harness-eu-*` volume when the session had one, else its domain's state volume): `harness/cli_erase.py` runs as
   uid 1000 in a throwaway container and removes every file or directory named with the id, its lines in
-  `history.jsonl` / `session_index.jsonl`, and its rows in the thread-keyed tables of Codex 0.154.0's top-level
-  SQLite stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). Erasing an App
+  `history.jsonl` / `session_index.jsonl` whose conversation field (`sessionId`, `session_id` or `id`) is the id, and
+  its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite stores (`threads`, `logs`, goals,
+  memories, queue; recheck them when the pin moves). It then checks that nothing named with the id is left; if
+  anything is, or a part could not be read or removed, it exits non-zero and the session erase fails with
+  `503 erase_incomplete`, keeping the session for a retry (as it does when the session's backend is no longer
+  configured). That failure settles the erase's audit receipt, so it does not block the next erase. Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
   shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
   removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when

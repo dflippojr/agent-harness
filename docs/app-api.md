@@ -223,7 +223,7 @@ bearer token, the owner, an App or a guest) and carry no user id, so nobody mana
 | `GET /api/v1/me/api-keys` | `{keys: [{backend, provider, env, configured, last4, updated_at}], billing_warning, usage}`: `last4` is all that is ever shown; `usage` is the member's session and token counts per backend |
 | `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it) |
 | `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key |
-| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume |
+| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume |
 
 Each set, replace, delete and test writes one owner-reviewable audit row (`member_key.*`: member id, backend, configured/replaced and the outcome only; never the key, ciphertext, last four or provider response) in the same transaction as the stored change. See [admin-api.md](admin-api.md#credential-pairing-and-provider-grant-history-468).
 
@@ -904,7 +904,11 @@ and the response waits for its run to end, including a run that just reached `do
 and transcript, so nothing of it is written after the erase. Then its sandbox container, working directory, checkpoint
 snapshots, transcript and its `agent/<session id>` branch in a local project's repository are removed, and last its rows:
 the session, its events, tool calls and results, approvals, artifacts, checkpoints, review drafts and search entries.
-It is idempotent: deleting a session that is already gone returns `204` again. A create retried with the
+A hosted-CLI session's own copy of the conversation, in the CLI's state, is erased too. When that cannot be confirmed
+(part of it could not be removed, or the session's backend is no longer configured) the answer is `503
+erase_incomplete` (retryable) and the session is kept, so nothing is reported erased that may remain; retry, after
+configuring the backend again in the second case. It is idempotent: deleting a session that is already gone returns
+`204` again. A create retried with the
 `Idempotency-Key` that made the session gets `410 idempotency_session_erased` until the key expires. Usage counters (tokens, cost) stay
 with the owner as metadata. Older nightly backups keep the session until they rotate out (see Backups above). A
 session that ran on a runner (the Mac) has its branch and working directory there removed too when the runner is

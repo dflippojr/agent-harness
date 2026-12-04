@@ -29,8 +29,12 @@ def _boom(*_args, **_kwargs):
 
 
 @pytest.fixture
-def hh(tmp_path):
+def hh(tmp_path, monkeypatch):
     client, m = household(tmp_path)
+
+    async def no_volumes(*_args, **_kwargs):  # removing a member's CLI state never reaches Docker here
+        return None
+    monkeypatch.setattr(cli_domains, "drop_end_user_volumes", no_volumes)
     secret = tmp_path / "grant.key"
     secret.write_text(SECRET_FILE_SENTINEL, encoding="utf-8")
     m.cfg.provider_secret_files = {REF: str(secret)}

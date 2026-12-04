@@ -171,7 +171,7 @@ def refuse_unresolved_erase(db, scope):
         page = db.main.accounts.audit_page(target_id=scope, action="namespace.erase", before_id=before, limit=500)
         for row in page["items"]:
             op = row["metadata"].get("operation_id")
-            if row["outcome"] == "ok":
+            if row["outcome"] in ("ok", "failure"):  # failure: a known failure that kept the record
                 settled.add(op)
             elif row["outcome"] == "started" and op not in settled:
                 raise operation_audit._incomplete(op)
