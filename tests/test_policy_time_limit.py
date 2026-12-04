@@ -97,3 +97,31 @@ def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
     assert status == "done"
     assert "a policy rule could not be decided" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
+
+
+# read_artifact's availability is a policy decision too: offering the tool, storing artifacts and masking results ask
+# it while a turn's schemas are built and its results are formatted.
+SLOW_ARTIFACT_PATTERN = r"^(0|00)+(?<!0)$"  # always fails on the 64 zeros the availability check supplies
+
+
+def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_results_are_built(tmp_path, short_limit):
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_artifact", "args": {"artifact_id": SLOW_ARTIFACT_PATTERN},
+                                     "action": "deny"}])
+    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="hello")]),
+                     Completion(content="ok")])
+
+    async def body():
+        m = Manager(cfg, chat=script)
+        await m.start()
+        try:
+            sid = m.create("write it", project="guarded")["id"]
+            s, gap = await _beside_heartbeat(lambda: wait_status(m, sid, "done", "failed"))
+            assert isinstance(s, dict), s
+            return s["status"], m.runner.artifact_tool_available(s), gap
+        finally:
+            await m.stop()
+
+    status, available, gap = asyncio.run(body())
+    assert status == "done"
+    assert not available, "a rule that cannot be decided offers read_artifact"
+    assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while read_artifact's availability was decided"
