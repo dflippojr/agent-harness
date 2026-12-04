@@ -10,7 +10,8 @@ import subprocess
 
 import pytest
 
-from harness_modules.memory_library.service import MemoryLibrary
+from harness.fileops import ToolError
+from harness_modules.memory_library.service import MAX_CARD_DIFF_CHARS, MemoryLibrary
 from test_phase7 import git, library_remote, remote_file
 
 PATH = "categories/sport/rounds.md"
@@ -104,4 +105,30 @@ def test_a_long_change_applies_while_the_file_is_unchanged(long_change):
         result = await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
         assert "pushed" in result
         assert remote_file(tmp_path, bare, PATH)[0] == _new_text()
+    asyncio.run(body())
+
+
+def test_a_change_too_long_to_review_in_one_approval_is_refused_before_asking(long_change):
+    tmp_path, bare, lib, _ = long_change
+    lines = 2 * LINES * 2  # a rewrite whose diff is past the card's ceiling
+    content = "# Rounds\n" + "".join(f"- rewritten entry {n:05d}: kept the short version\n" for n in range(lines))
+    args = {"path": PATH, "content": content, "summary": "Rewrite everything"}
+    _push(tmp_path, bare, "other", "# Rounds\n" + "".join(f"- 2026 round {n:05d}: par on the back nine\n"
+                                                         for n in range(lines)), "a longer rounds file")
+
+    async def body():
+        assert len(lib._diff(PATH, remote_file(tmp_path, bare, PATH)[0], content)) > MAX_CARD_DIFF_CHARS
+        with pytest.raises(ToolError, match="smaller steps"):
+            await lib.preview("memory_write", args)
+    asyncio.run(body())
+    assert "rewritten" not in remote_file(tmp_path, bare, PATH)[0]
+
+
+def test_a_short_change_card_is_the_diff_alone(long_change):
+    _, _, lib, _ = long_change
+    args = {"path": PATH, "content": _old_text() + "- one more round\n", "summary": "Add  a\nround"}
+
+    async def body():
+        detail, _ = await lib.preview("memory_write", args)
+        assert detail == "Add a round\n\n" + lib._diff(PATH, _old_text(), args["content"])
     asyncio.run(body())
