@@ -61,6 +61,19 @@ CASES = [
     (r"a++b", "aaab"),
     (r"(a)?(?(1)b|c)", "ab c"),
     (r"[\u00e0-\u00ff]+", "\u00c0\u00e0\u00ff\u0178"),
+    # a scoped type flag replaces the ASCII/Unicode mode it is nested in
+    (r"(?a)(?u:\w+)", "\u00e9t\u00e9 x"),
+    (r"(?a:\w(?u:\w)\w)", "a\u00e9b a\u00e9\u00e9"),
+    (r"(?a)(?u:\b)\u00e9", "x\u00e9 \u00e9"),
+    (r"(?a)(?u:[\w]+)", "\u00e9\u00e8"),
+    (r"(?a:(?u:(?a:\w)\w))", "a\u00e9 \u00e9a"),
+    (r"(?a)(?u:\s)", "a\x85b"),
+    (r"(?a)(?u:\d)", "\u0663"),
+    (r"(?a)(?iu:\u00e9)", "\u00c9"),
+    (r"(?ai)(?u:k)", "\u212a"),
+    (r"(?u)(?a:\w+)", "\u00e9x"),
+    (r"(?a)\w(?u:\W)", "a\u00e9 a!"),
+    (r"(?a)(?u:\B\w)", "\u00e9\u00e9 ab"),
 ]
 
 
