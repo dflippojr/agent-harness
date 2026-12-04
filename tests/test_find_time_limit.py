@@ -42,6 +42,7 @@ def short_limit(monkeypatch):
     except ImportError:
         return
     monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", LIMIT_SECONDS)
+    monkeypatch.setattr(pattern_search, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
 
 
 async def _beside_heartbeat(work):
@@ -184,3 +185,28 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
     outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"\bMarker\w*\b")))
     assert isinstance(outcome, str), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+
+
+def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_two(tmp_path, monkeypatch):
+    """file search and memory_search may scan a whole workspace or library line by line; the loop stays free either
+    way, and the larger budget only bounds how long their worker thread is busy. Every other caller keeps 2 s."""
+    from harness import pattern_search
+    assert pattern_search.SEARCH_SECONDS == 2.0
+    assert pattern_search.FILE_SEARCH_SECONDS == 10.0
+    seen: list[float] = []
+    real_init = pattern_search.Budget.__init__
+
+    def record(self, seconds=None):
+        real_init(self, seconds)
+        seen.append(self.seconds)
+
+    monkeypatch.setattr(pattern_search.Budget, "__init__", record)
+    budgets = {}
+    for tool, make in TOOLS.items():
+        seen.clear()
+        folder = tmp_path / tool.replace(" ", "_")
+        folder.mkdir()
+        asyncio.run(make("some text", folder)("text"))
+        budgets[tool] = set(seen)
+    assert budgets == {"web_fetch find": {2.0}, "session_read find": {2.0}, "memory_search": {10.0},
+                       "file search": {10.0}}
