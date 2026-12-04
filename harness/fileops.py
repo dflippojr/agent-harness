@@ -693,61 +693,90 @@ def _read_at(dfd: int, name: str, shown: str, link: str) -> tuple[bytes | None, 
 
 
 class _Staged:
-    """One file of FileOps.replace_bound: what was read, and the new file waiting beside it."""
+    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`), and the new
+    contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
 
-    def __init__(self, rel: str, shown: str, dfd: int | None, path: Path, data: bytes | None,
-                 st: os.stat_result | None):
+    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None):
         self.rel, self.shown, self.dfd, self.path, self.data, self.st = rel, shown, dfd, path, data, st
         self.tmp: str | None = None
-        self.committed = False
+        self.tmp_fd: int | None = None
+        self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
 
-    def _at(self) -> dict:
-        return {} if self.dfd is None else {"dir_fd": self.dfd}
-
-    def _name(self, name: str) -> str:
-        return name if self.dfd is not None else str(self.path.parent / name)
+    def stage(self, data: bytes) -> None:
+        """Write `data` to a new file beside the target, with the target's permission bits."""
+        self.tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        self.tmp_fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666,
+                              dir_fd=self.dfd)
+        mode = stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
+        if mode is not None:
+            os.fchmod(self.tmp_fd, mode)
+        _write_all(self.tmp_fd, data)
+        self.staged = (len(data), hashlib.sha256(data).hexdigest(), mode)
 
     def unchanged(self) -> bool:
         """Whether the target is still the file that was read, as it was read (or is still missing)."""
         try:
-            now = os.stat(self._name(self.path.name), follow_symlinks=False, **self._at())
+            now = os.stat(self.path.name, dir_fd=self.dfd, follow_symlinks=False)
         except FileNotFoundError:
             return self.st is None
         st = self.st
         return st is not None and os.path.samestat(now, st) and (now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (
             st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
+    def intact(self) -> bool:
+        """Whether the temporary name still holds the very file this step created, with exactly the bytes and mode
+        it staged: checked through the descriptor kept open on it (fstat, then its bytes read back and hashed)."""
+        if self.tmp is None or self.tmp_fd is None or self.staged is None:
+            return False
+        size, digest, mode = self.staged
+        try:
+            mine = os.fstat(self.tmp_fd)
+            named = os.stat(self.tmp, dir_fd=self.dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
+                and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
+            return False
+        sha, offset = hashlib.sha256(), 0
+        while chunk := os.pread(self.tmp_fd, 1 << 20, offset):
+            sha.update(chunk)
+            offset += len(chunk)
+        return offset == size and sha.hexdigest() == digest
+
     def commit(self) -> None:
+        """Rename the staged file over the target, once it is shown intact."""
+        if not self.intact():
+            raise ToolError(FileOps._changed(self.shown))
         assert self.tmp is not None
-        dirs = {} if self.dfd is None else {"src_dir_fd": self.dfd, "dst_dir_fd": self.dfd}
-        os.replace(self._name(self.tmp), self._name(self.path.name), **dirs)
-        self.tmp, self.committed = None, True
+        os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        self.tmp = None
 
     def restore(self) -> None:
         """Put back what was read, after a later file of the same change failed to go in."""
-        at = self._at()
         if self.data is None:
-            os.unlink(self._name(self.path.name), **at)
+            os.unlink(self.path.name, dir_fd=self.dfd)
             return
         tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        fd = os.open(self._name(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, **at)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=self.dfd)
         try:
             if self.st is not None and _KEEP_MODE:
                 os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
             _write_all(fd, self.data)
         finally:
             os.close(fd)
-        dirs = {} if self.dfd is None else {"src_dir_fd": self.dfd, "dst_dir_fd": self.dfd}
-        os.replace(self._name(tmp), self._name(self.path.name), **dirs)
+        os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
 
     def close(self) -> None:
+        if self.tmp_fd is not None:
+            os.close(self.tmp_fd)
+            self.tmp_fd = None
         if self.tmp is not None:
             with contextlib.suppress(OSError):
-                os.unlink(self._name(self.tmp), **self._at())
+                os.unlink(self.tmp, dir_fd=self.dfd)
             self.tmp = None
         if self.dfd is not None:
             os.close(self.dfd)
-            self.dfd = None
+            self.dfd = None  # type: ignore[assignment]
 
 
 class FileOps:
@@ -1028,10 +1057,13 @@ class FileOps:
         """Replace the files `targets` ({rel: (target path, shown name)}) with make(their current bytes), all or
         none, only while each is in its `binding` state (file_state). One step: under every target's lock (which
         all harness writes take), each file is read through descriptors pinned from the root without following a
-        link, compared with its binding, and its new bytes go to a new file beside it; just before the renames,
-        every file is looked at again and must be the very file that was read, unchanged (or still missing). Any
-        difference writes nothing. A writer outside the harness that changes a file in the moment between that last
-        look and the rename is not excluded: no portable lock can make it wait."""
+        link, compared with its binding, and its new bytes go to a new file beside it, created O_EXCL and kept open.
+        Before the first rename, every target must still be the very file that was read, unchanged (or still
+        missing), and every staged file intact: the file this step created under its temporary name, holding exactly
+        the staged bytes and mode, read back through that descriptor. Each staged file is shown intact again just
+        before its own rename. Any difference writes nothing. Another process that writes to a target or a staged
+        file in the moment between those last looks and the rename is not excluded: these locks bind only this
+        process's writers."""
         require_bound_writes()
         if set(binding) != set(targets):
             raise ToolError(self._changed(", ".join(sorted(targets))))
@@ -1042,9 +1074,9 @@ class FileOps:
                     staged.append(self._read_pinned(rel, p, shown, binding[rel]))
                 news = make({s.rel: s.data for s in staged})
                 for s in staged:
-                    s.tmp = self._write_beside(s, news[s.rel])
-                for s in staged:
-                    if not s.unchanged():
+                    s.stage(news[s.rel])
+                for s in staged:  # all of them before the first rename; each staged file again just before its own
+                    if not s.unchanged() or not s.intact():
                         raise ToolError(self._changed(s.shown))
                 done: list[_Staged] = []
                 try:
@@ -1097,24 +1129,6 @@ class FileOps:
             staged.close()
             raise ToolError(self._changed(shown))
         return staged
-
-    def _write_beside(self, s: _Staged, data: bytes) -> str:
-        """A new file holding `data` beside the target, with the target's permission bits; its name."""
-        tmp = f".{s.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        at = {} if s.dfd is None else {"dir_fd": s.dfd}
-        new = tmp if s.dfd is not None else str(s.path.parent / tmp)
-        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, **at)
-        try:
-            if s.st is not None and _KEEP_MODE:
-                os.fchmod(fd, stat.S_IMODE(s.st.st_mode))
-            _write_all(fd, data)
-        except BaseException:
-            os.close(fd)
-            with contextlib.suppress(OSError):
-                os.unlink(new, **at)
-            raise
-        os.close(fd)
-        return tmp
 
     def _state(self, p: Path, shown: str) -> dict:
         try:
