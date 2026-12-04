@@ -109,3 +109,49 @@ def test_loading_counts_every_pattern_against_one_load_limit(slow_preparation, t
     assert list(policy.load().failed) == patterns[3:]
     decision = policy.decide("write_file", {"path": "a.txt", "content": "!"}, pattern_search.Deadline())
     assert decision.action == DENY and decision.undecided and "could not be decided" in decision.reason, decision
+
+
+def test_the_runner_loads_a_policy_before_deciding_so_its_decisions_only_match(tmp_path, monkeypatch, token):
+    """The runner's decisions (a tool call, read_artifact's availability) load a new rule set as a job of its own;
+    the decision that follows only matches."""
+    import asyncio
+    import threading
+
+    from harness.manager import Manager
+    from test_daemon import make_cfg
+
+    rules = [{"tool": "write_file", "args": {"content": f"^{token}-write$"}, "action": "deny", "reason": "rule"},
+             {"tool": "read_artifact", "args": {"artifact_id": f"^{token}-artifact$"}, "action": "deny"}]
+    inside, prepared_inside, loads = threading.local(), [], []
+    real_decide, real_prepare_all = Policy.decide, policy_module._prepare_all
+
+    def decide(self, *args, **kwargs):
+        inside.on = True
+        try:
+            return real_decide(self, *args, **kwargs)
+        finally:
+            inside.on = False
+
+    def prepare_all(patterns):
+        loads.append(patterns)
+        if getattr(inside, "on", False):
+            prepared_inside.append(patterns)
+        return real_prepare_all(patterns)
+
+    monkeypatch.setattr(Policy, "decide", decide)
+    monkeypatch.setattr(policy_module, "_prepare_all", prepare_all)
+    m = Manager(make_cfg(tmp_path, rules=rules))
+    sid = "s-load"
+    m.db.sessions.insert_session({"id": sid, "title": "t", "project": "guarded", "target": "tower", "model": "m",
+                                  "backend": "local", "status": "running", "workspace": str(tmp_path),
+                                  "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {"run_id": "r"}})
+    s = m.db.sessions.get_session(sid)
+    try:
+        write = asyncio.run(m.runner._decide_off_loop(s, "write_file", {"path": "a.txt", "content": f"{token}-write"}))
+        asyncio.run(m.runner.refresh_artifact_availability(s))
+    finally:
+        m.runner.policy_checks.close()
+        m.db.close()
+    assert (write.action, write.reason) == (DENY, "rule"), write
+    assert loads, "the rule set was never loaded"
+    assert prepared_inside == [], "a decision prepared the rule set's patterns"

@@ -129,10 +129,10 @@ def _until(condition, seconds: float = 5.0) -> bool:
 
 
 def test_the_workers_start_with_the_pool_and_no_thread_starts_on_submit(monkeypatch):
-    before = len(_policy_threads())
     checks = PolicyChecks(workers=2)
     try:
-        assert len(_policy_threads()) == before + 2, "the pool's workers were not started when it was created"
+        threads = checks._current[0].threads
+        assert len(threads) == 2 and all(t.is_alive() for t in threads), "the workers did not start with the pool"
 
         def no_start(self):
             raise RuntimeError("can't start new thread")
@@ -272,3 +272,51 @@ def test_the_daemon_stopping_refuses_policy_decisions_and_starting_again_accepts
     running, stopped, started = asyncio.run(body())
     assert running.action == ALLOW and started.action == ALLOW, (running, started)
     assert stopped.action == DENY and "stopped" in stopped.reason, stopped
+
+
+def test_a_pool_waiting_for_its_old_workers_reopens_off_the_event_loop(short_limit, monkeypatch):
+    """When open() cannot wait for the old workers, the new ones start once those have exited, but never from a
+    decision being submitted (on the event loop)."""
+    from harness import policy_checks
+    checks = PolicyChecks(workers=1)
+    submitting, started_on_submit = threading.local(), []
+    real_workers, real_submit = policy_checks._Workers, PolicyChecks._submit
+
+    def workers(*args, **kwargs):
+        if getattr(submitting, "on", False):
+            started_on_submit.append(threading.current_thread().name)
+        return real_workers(*args, **kwargs)
+
+    def submit(self, *args, **kwargs):
+        submitting.on = True
+        try:
+            return real_submit(self, *args, **kwargs)
+        finally:
+            submitting.on = False
+
+    monkeypatch.setattr(policy_checks, "_Workers", workers)
+    monkeypatch.setattr(PolicyChecks, "_submit", submit)
+
+    def stuck(budget):
+        time.sleep(3 * LIMIT_SECONDS)
+        return fast(budget)
+
+    async def body():
+        await checks.decide("session-a", stuck)
+        checks.close()
+        reopened = checks.open(0.01)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            decision = await checks.decide("session-b", fast)
+            if decision.action == ALLOW:
+                return reopened, decision
+            await asyncio.sleep(0.02)
+        return reopened, None
+
+    try:
+        reopened, decision = asyncio.run(body())
+    finally:
+        checks.close()
+    assert reopened is False
+    assert decision is not None, "the pool never opened again once the old worker had exited"
+    assert started_on_submit == [], f"workers were started while a decision was submitted: {started_on_submit}"
