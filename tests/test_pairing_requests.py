@@ -622,7 +622,8 @@ def test_sdk_requests_and_redeems_against_the_daemon(hh, monkeypatch):
 
 @pytest.mark.parametrize("escape", ["\\ud800", "\\udc00", "12\\ud83d", "\\udfff34"])
 def test_approve_and_confirm_refuse_an_unpaired_surrogate_like_any_wrong_code(hh, escape):
-    """A JSON body whose match holds an unpaired surrogate escape gets the same 4xx as any wrong code."""
+    """A JSON body whose match holds an unpaired surrogate escape gets a validation 422, as any malformed body does,
+    and decides nothing."""
     client, m = hh
     asked, _ = _ask(client)
     rid = asked.json()["id"]

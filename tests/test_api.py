@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from harness.api import create_app
 from harness import config as config_mod
 from harness.config import NotifyConfig
+from harness.digests import sha256_hex
 from harness.llm import Completion
 from harness.manager import Manager
 
@@ -248,6 +249,7 @@ def test_approval_notification_and_token_buttons(tmp_path):
         assert note["click"] == f"{PUBLIC}/#/s/{sid}/approval/{approval['id']}"
         approve_url = note["actions"][0]["url"]
         assert approve_url.startswith(f"{PUBLIC}/a/") and approve_url.endswith("/approve")
+        assert sha256_hex(approve_url.split("/")[-2]) == approval["token"]  # the store keeps the link's digest
         # tokens never leak through the API
         assert "token" not in client.get(f"/sessions/{sid}").json()["pending_approvals"][0]
         assert all("token" not in a for a in client.get(f"/sessions/{sid}/approvals?all=1").json())
@@ -466,7 +468,6 @@ def test_guest_demo_access(tmp_path):
 
 def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
     """The notification's approve link decides the approval; the store keeps only the link's SHA-256, issued once."""
-    from harness.digests import sha256_hex
     rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
     steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
@@ -481,9 +482,10 @@ def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
         assert row["token"] == sha256_hex(link)
         assert link not in {str(value) for value in row.values()}
         assert m.db.sessions.issue_approval_link(row["id"]) is None  # one link per approval, never a second
-        for path in tmp_path.rglob("*"):
-            if path.is_file() and path.suffix in (".sqlite3", ".db", ".sqlite3-wal", ".db-wal", ".sqlite3-shm"):
-                assert link.encode() not in path.read_bytes(), path
+        stores = [p for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes()[:16] == b"SQLite format 3\x00"]
+        assert stores
+        for path in stores + [p.with_name(p.name + "-wal") for p in stores if p.with_name(p.name + "-wal").is_file()]:
+            assert link.encode() not in path.read_bytes(), path
         assert client.post(f"/a/{link[:-1]}x/approve").status_code == 404
         assert client.post(f"/a/{row['token']}/approve").status_code == 404  # the stored digest is no link
         assert client.post("/a/%ED%A0%80/approve").status_code == 404
