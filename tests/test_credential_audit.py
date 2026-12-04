@@ -7,7 +7,7 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import credential_audit
+from harness import cli_domains, credential_audit
 from harness.admin import PREFIX
 from harness.api import create_app
 from harness.config import BackendConfig, RunnerConfig
@@ -256,6 +256,31 @@ def test_member_key_set_replace_delete_test_and_isolation(hh):
     dump = _dump(client)
     for sentinel in (SENTINEL_KEY, "provider body sentinel", "ciphertext", "last4"):
         assert sentinel not in dump
+
+
+def test_member_key_delete_reports_cli_state_it_could_not_remove(hh, monkeypatch):
+    client, m = hh
+    a = create_member(client, ALICE, "Alice")["user_id"]
+    m.member_keys._probe = lambda _b, _k: (True, "")
+    url = "/api/v1/me/api-keys/claude"
+    assert client.put(url, json={"key": SENTINEL_KEY}, headers=H(ALICE)).status_code == 200
+    removed = []
+
+    async def unavailable(app_id, end_users, backends=()):
+        removed.append((app_id, list(end_users), tuple(backends)))
+        raise RuntimeError("could not remove end-user volumes")
+    monkeypatch.setattr(cli_domains, "drop_end_user_volumes", unavailable)
+    response = client.delete(url, headers=H(ALICE))
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "member_state_unavailable"
+    assert m.db.accounts.member_api_key(a, "claude") is None  # the key is gone either way
+    assert removed == [("", [f"member:{a}"], ("claude",))]
+    assert client.post(url + "/test", headers=H(ALICE)).status_code == 409
+
+    async def removes(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(cli_domains, "drop_end_user_volumes", removes)
+    assert client.delete(url, headers=H(ALICE)).status_code == 200  # a retry removes the state
 
 
 def test_member_key_audit_failure_keeps_old_ciphertext(hh, monkeypatch):

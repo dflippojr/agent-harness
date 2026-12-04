@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import backend_state, cli_domains
+from harness import backend_state, cli_domains, cli_erase
 from harness.cli_backends import ClaudeSession, CliBackendError, CodexSession, CursorSession, ready_domain
 from harness.cli_erase import erase
 from harness.config import BackendConfig, SandboxConfig
@@ -204,6 +204,77 @@ def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
     asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation))
     assert [_state_mount(c) for c in commands] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
                                                    cli_domains.state_volume("claude", cfg, "app-a")]
+
+
+posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                                       reason="needs POSIX directory permissions as a non-root user")
+
+
+@posix_permissions
+def test_erase_fails_while_part_of_a_conversation_cannot_be_removed_and_a_retry_succeeds(tmp_path):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    (stuck / "subagents").mkdir(parents=True)
+    (stuck / "subagents" / "agent-1.jsonl").write_text("{}\n")
+    (tmp_path / "projects" / "-workspace" / f"{conv}.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        stuck.chmod(0o700)
+    assert any(conv in p.name for p in tmp_path.rglob("*"))
+    assert erase(str(tmp_path), conv) > 0
+    assert not any(conv in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_permissions
+def test_erase_fails_when_it_cannot_look_inside_a_directory(tmp_path):
+    conv = str(uuid.uuid4())
+    hidden = tmp_path / "projects" / "-other"
+    hidden.mkdir(parents=True)
+    (hidden / f"{conv}.jsonl").write_text("{}\n")
+    hidden.chmod(0o000)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        hidden.chmod(0o700)
+
+
+@posix_permissions
+def test_eraser_exits_non_zero_without_naming_the_conversation_or_its_files(tmp_path, capsys):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    stuck.mkdir(parents=True)
+    (stuck / "part.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        assert cli_erase.main([conv], root=str(tmp_path)) == 1
+    finally:
+        stuck.chmod(0o700)
+    out = capsys.readouterr()
+    assert conv not in out.out + out.err and str(tmp_path) not in out.out + out.err
+    assert cli_erase.main([conv], root=str(tmp_path)) == 0
+    assert capsys.readouterr().out.strip().isdigit()
+
+
+def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    history = [json.dumps({"sessionId": keep, "display": f"compare with {gone}"}),
+               json.dumps({"sessionId": gone, "display": "erased"}),
+               json.dumps({"session_id": gone}),
+               json.dumps({"id": gone}),
+               json.dumps([gone]),
+               f"not json {gone}",
+               ""]
+    (tmp_path / "history.jsonl").write_text("\n".join(history) + "\n")
+    (tmp_path / "session_index.jsonl").write_text(
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"}) + "\n" + json.dumps({"id": gone}) + "\n")
+    assert erase(str(tmp_path), gone) == 4
+    assert (tmp_path / "history.jsonl").read_text().splitlines() == [history[0], history[4], history[5], ""]
+    assert (tmp_path / "session_index.jsonl").read_text().splitlines() == [
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"})]
 
 
 def test_app_volumes_never_include_web_state_or_the_shared_login():
