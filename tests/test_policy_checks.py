@@ -10,6 +10,7 @@ Synthetic data only.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -113,3 +114,157 @@ def test_a_decision_past_its_deadline_keeps_its_place_until_its_thread_has_finis
     assert decision.action == DENY and decision.undecided and "time limit" in decision.reason, decision
     assert held_after_deadline == 1, "a decision gave up its place while its thread was still running"
     assert finally_held == 0
+
+
+# Fixed workers, admission tokens and the pool's lifecycle -------------------------------------------------------------
+def _policy_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("policy-check") and t.is_alive()]
+
+
+def _until(condition, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_the_workers_start_with_the_pool_and_no_thread_starts_on_submit(monkeypatch):
+    before = len(_policy_threads())
+    checks = PolicyChecks(workers=2)
+    try:
+        assert len(_policy_threads()) == before + 2, "the pool's workers were not started when it was created"
+
+        def no_start(self):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", no_start)
+        decisions = asyncio.run(_gather(*(checks.decide(f"session-{i}", fast) for i in range(6))))
+        assert all(d.action == ALLOW for d in decisions), decisions
+        assert checks.outstanding == 0
+    finally:
+        monkeypatch.undo()
+        checks.close()
+
+
+async def _gather(*aws):
+    return await asyncio.gather(*aws)
+
+
+def test_the_caps_hold_under_load_and_every_token_comes_back(short_limit):
+    checks = PolicyChecks(workers=1)
+    gate = threading.Event()
+
+    def held(budget):
+        gate.wait(5)
+        return fast(budget)
+
+    async def body():
+        mine = [asyncio.create_task(checks.decide("session-a", held)) for _ in range(4)]
+        others = [asyncio.create_task(checks.decide(f"session-{i}", held)) for i in range(28)]
+        await asyncio.sleep(0.02)
+        fifth = await checks.decide("session-a", fast)
+        thirty_third = await checks.decide("session-z", fast)
+        at_peak = checks.outstanding
+        gate.set()
+        await asyncio.gather(*mine, *others)
+        return fifth, thirty_third, at_peak
+
+    try:
+        fifth, thirty_third, at_peak = asyncio.run(body())
+        assert "busy" in fifth.reason and "busy" in thirty_third.reason, (fifth, thirty_third)
+        assert at_peak == 32
+        assert _until(lambda: checks.outstanding == 0), "a token was not given back after its decision"
+    finally:
+        checks.close()
+
+
+def test_a_token_comes_back_when_the_work_raises():
+    checks = PolicyChecks(workers=1)
+
+    def broken(_budget):
+        raise ValueError("synthetic failure")
+
+    try:
+        with pytest.raises(ValueError):
+            asyncio.run(checks.decide("session-a", broken))
+        assert _until(lambda: checks.outstanding == 0)
+        assert asyncio.run(checks.decide("session-a", fast)).action == ALLOW
+    finally:
+        checks.close()
+
+
+def test_stop_then_start_while_slow_decisions_run_never_exceeds_the_worker_ceiling(short_limit):
+    workers = 2
+    checks = PolicyChecks(workers=workers)
+    lock, running, peak = threading.Lock(), [0], [0]
+
+    def stuck(budget):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        try:
+            time.sleep(4 * LIMIT_SECONDS)  # stands in for work that outlives its deadline
+            return fast(budget)
+        finally:
+            with lock:
+                running[0] -= 1
+
+    async def body():
+        first = [asyncio.create_task(checks.decide(f"session-{i}", stuck)) for i in range(workers + 2)]
+        await asyncio.sleep(0.05)
+        for task in first:  # the daemon stopping cancels the runs that wait on them
+            task.cancel()
+        checks.close()
+        after_close = await checks.decide("session-x", fast)
+        reopened = await asyncio.to_thread(checks.open, 0.05)
+        while_draining = await checks.decide("session-x", stuck)
+        deadline = time.monotonic() + 10
+        later = []
+        while time.monotonic() < deadline:
+            later.append(await checks.decide(f"session-y{len(later) % 3}", stuck))
+            if later[-1].action == ALLOW:
+                break
+            await asyncio.sleep(0.05)
+        return after_close, reopened, while_draining, later
+
+    try:
+        after_close, reopened, while_draining, later = asyncio.run(body())
+    finally:
+        checks.close()
+    assert after_close.action == DENY and after_close.undecided and "stopped" in after_close.reason, after_close
+    assert reopened is False, "a new pool opened while the old one's workers were still running"
+    assert "stopped" in while_draining.reason, while_draining
+    assert later and later[-1].action == ALLOW, "the pool never opened again once the old workers had exited"
+    assert peak[0] <= workers, f"{peak[0]} policy decisions ran at once across the stop and start"
+
+
+def test_pools_that_are_dropped_do_not_leave_threads_behind():
+    import gc
+    before = len(_policy_threads())
+    for _ in range(10):
+        PolicyChecks(workers=2)
+    gc.collect()
+    assert _until(lambda: len(_policy_threads()) <= before), f"{len(_policy_threads()) - before} threads left behind"
+
+
+def test_the_daemon_stopping_refuses_policy_decisions_and_starting_again_accepts_them(tmp_path):
+    from harness.manager import Manager
+    from test_daemon import make_cfg
+
+    async def body():
+        m = Manager(make_cfg(tmp_path))
+        await m.start()
+        try:
+            running = await m.runner.policy_checks.decide("session-a", fast)
+            await m.stop()
+            stopped = await m.runner.policy_checks.decide("session-a", fast)
+            await m.start()
+            started = await m.runner.policy_checks.decide("session-a", fast)
+        finally:
+            await m.stop()
+            m.db.close()
+        return running, stopped, started
+
+    running, stopped, started = asyncio.run(body())
+    assert running.action == ALLOW and started.action == ALLOW, (running, started)
+    assert stopped.action == DENY and "stopped" in stopped.reason, stopped
