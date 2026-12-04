@@ -293,20 +293,44 @@ def test_eraser_exits_non_zero_without_naming_the_conversation_or_its_files(tmp_
 
 def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
     keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
     history = [json.dumps({"sessionId": keep, "display": f"compare with {gone}"}),
                json.dumps({"sessionId": gone, "display": "erased"}),
                json.dumps({"session_id": gone}),
-               json.dumps({"id": gone}),
-               json.dumps([gone]),
-               f"not json {gone}",
+               '{"sessionId": "' + escaped + '"}',
+               json.dumps({"sessionId": keep, "id": gone, "display": "id is not this index's field"}),
+               '{"sessionId": "' + keep + '", "display": "damaged, and not the erased one"',
+               "not json at all",
                ""]
     (tmp_path / "history.jsonl").write_text("\n".join(history) + "\n")
     (tmp_path / "session_index.jsonl").write_text(
         json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"}) + "\n" + json.dumps({"id": gone}) + "\n")
     assert erase(str(tmp_path), gone) == 4
-    assert (tmp_path / "history.jsonl").read_text().splitlines() == [history[0], history[4], history[5], ""]
+    assert (tmp_path / "history.jsonl").read_text().splitlines() == [history[0], *history[4:]]
     assert (tmp_path / "session_index.jsonl").read_text().splitlines() == [
         json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"})]
+
+
+@pytest.mark.parametrize("index, line", [
+    ("history.jsonl", '{"sessionId": "GONE", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "GONE", "display": "x", "sessionId": "KEEP"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "sessionId": "GONE"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "session_id": "GONE"}'),
+    ("history.jsonl", '{"meta": {"sessionId": "GONE"}, "display": "x"}'),
+    ("history.jsonl", '{"sessionId": {"id": "GONE"}}'),
+    ("history.jsonl", '["GONE"]'),
+    ("session_index.jsonl", '{"id": "GONE", "id": "KEEP"}'),
+    ("session_index.jsonl", '{"thread_name": "GONE"}'),
+    ("session_index.jsonl", "GONE \xff"),
+])
+def test_erase_is_incomplete_while_a_damaged_or_ambiguous_index_line_names_the_conversation(tmp_path, index, line):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId" if index == "history.jsonl" else "id": keep})
+    raw = line.replace("GONE", gone).replace("KEEP", keep).encode("utf-8").replace(b"\xc3\xbf", b"\xff")
+    (tmp_path / index).write_bytes(other.encode() + b"\n" + raw + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / index).read_bytes().splitlines()[0] == other.encode()
 
 
 def test_app_volumes_never_include_web_state_or_the_shared_login():
