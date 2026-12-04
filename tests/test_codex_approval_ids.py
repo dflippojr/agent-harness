@@ -69,7 +69,8 @@ def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tm
             await asyncio.sleep(0.01)
         assert cli2.answers == [], "the second run was answered on the first run's decision"
         assert len(m.db.sessions.pending_approvals(sid)) == 1
-        assert second.call_id != first.call_id
+        ids = [a["tool_call_id"] for a in m.db.sessions.approvals(sid)]
+        assert len(set(ids)) == 2 and not set(ids) & {"", "7"}, ids
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
@@ -79,10 +80,12 @@ def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tm
         m.db.close()
 
 
-def test_each_request_without_an_item_gets_its_own_call_id():
+def test_a_request_without_an_item_names_no_call():
+    """The JSON-RPC id is the request's, not a call's: the event carries no call id (the runner gives it one)."""
     translator = CodexTranslator()
-    ids = {_permission(translator, _request(COMMAND_APPROVAL, n, command="ls")).call_id for n in (1, 1, 2)}
-    assert len(ids) == 3 and "" not in ids and not ids & {"1", "2"}
+    for n in (1, 1, 2):
+        event = _permission(translator, _request(COMMAND_APPROVAL, n, command="ls"))
+        assert (event.request_id, event.call_id) == (n, "")
 
 
 def test_a_request_naming_its_item_keeps_the_item_id():

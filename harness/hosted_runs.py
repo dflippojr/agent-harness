@@ -588,7 +588,9 @@ class HostedRuns:
                               recovered: bool = False) -> None:
         name = str(request.get("tool_name") or "")
         args = obj(request, "input")
-        call_id = str(request.get("tool_use_id") or request_id)
+        # A request that names no tool call gets an id of its own: a CLI's request ids can start again with each
+        # process, and an approval found by one would decide another run's call.
+        call_id = str(request.get("tool_use_id") or "") or f"unnamed-{uuid.uuid4().hex}"
         s = self._live(sid)
         existing = self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
         if existing is None and recovered and s["status"] == "waiting_approval":
