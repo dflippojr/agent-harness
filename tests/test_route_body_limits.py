@@ -67,3 +67,21 @@ def test_the_image_upload_routes_follow_the_upload_setting(tmp_path):
         assert limits == {"/images/uploads": upload_form_limit, "/images/{iid}/edit": upload_form_limit}
     finally:
         m.db.close()
+
+
+def test_the_routes_that_parse_a_body_document_the_413(tmp_path):
+    """A route whose body model or form the limit guards lists the 413 and its error shape; a route that reads its
+    body by hand (and answers as it always did) does not."""
+    app, m, _ = _routes(tmp_path)
+    try:
+        paths = app.openapi()["paths"]
+    finally:
+        m.db.close()
+    for path in ("/api/v1/pair/requests", "/api/v1/pair/requests/{rid}/claim", "/api/v1/pair", "/sessions",
+                 "/api/admin/v1/pairing-requests"):
+        too_large = paths[path]["post"]["responses"].get("413")
+        assert too_large is not None, f"POST {path} does not document its 413"
+        schema = too_large["content"]["application/json"]["schema"]
+        assert schema == {"$ref": "#/components/schemas/BodyTooLargeResponse"}, schema
+    assert "413" not in paths["/api/v1/pair/requests/{rid}/token"]["post"]["responses"]
+    assert "413" not in paths["/keys"]["post"]["responses"]
