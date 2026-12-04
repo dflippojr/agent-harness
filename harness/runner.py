@@ -1917,6 +1917,10 @@ class Runner(HostedRuns):
             if proposal is None:
                 return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first."
             diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
+            if not diff:  # stale, or no change: an empty card would not show what applying it writes
+                return "", reason, ("Error: this proposal no longer applies to the files as they are now (or "
+                                    "changes nothing), so it was not asked and nothing was written. Call "
+                                    "delegate_edit again.")
         else:
             return await self._kit_details(s, name, args, reason)
         try:
@@ -2115,7 +2119,7 @@ class Runner(HostedRuns):
             if not self.delegate_edit_available(s) or not isinstance(ws, Workspace):
                 raise ToolError(f"unknown tool '{name}'")
             output = await (self._delegate_propose(sid, args, ws) if name == delegate_edit.PROPOSE
-                            else self._delegate_apply(sid, args, ws))
+                            else self._delegate_apply(sid, args, ws, call["id"]))
         elif self.app_tools is not None and name in self.app_tools.names(s):
             def waiting() -> None:  # the app works on it: give the GPU to other sessions meanwhile
                 self.scheduler.release(sid)
@@ -2204,13 +2208,24 @@ class Runner(HostedRuns):
         self.db.sessions.update_session(sid, run=run)
         return self._delegate_result(patch_id, summary)
 
-    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace) -> str:
-        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry."""
+    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
+        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry. An
+        approved apply writes only while the change worked out again is the one its card showed."""
         patch_id = str(args.get("patch_id", ""))
         proposal = (self.db.sessions.get_session(sid)["run"].get("delegate_proposals") or {}).get(patch_id)
         try:
             if proposal is None:
                 raise ToolError(f"unknown patch_id {patch_id!r}; call delegate_edit first")
+            approval = self.db.sessions.approval_for_exact_call(sid, call_id, delegate_edit.APPLY, args)
+            if approval is not None and approval["status"] == "approved":
+                diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
+                try:
+                    card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
+                except ToolError:
+                    card = None
+                if card is None or card != approval["detail"]:
+                    raise ToolError("the files changed after this proposal was approved, so the approved diff no "
+                                    "longer matches. Nothing was written: call delegate_edit again.")
             written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
