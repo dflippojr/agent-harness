@@ -254,3 +254,26 @@ MULTI_LINE_PATTERNS = [r"ab$", r"cd$", r"cd\Z", r"^cd", r"(?m)^cd$", r"(?m)$", r
 @pytest.mark.parametrize("pattern", MULTI_LINE_PATTERNS)
 def test_a_find_over_text_of_several_lines_matches_as_re_does(pattern, text):
     assert find_passages(text, pattern) == _reference_spans(pattern, text)
+
+
+def test_every_written_fragment_counts_against_the_cap_before_regex_compiles(monkeypatch):
+    """Group parentheses and other wrappers count too: a pattern of empty groups has no characters to match but
+    writes out longer than the cap, and is refused before regex.compile runs (the source length limit is lifted
+    here so the written-out cap is what decides)."""
+    from harness import pattern_search
+    monkeypatch.setattr(pattern_search, "MAX_PATTERN_CHARS", 10**6, raising=False)
+    compiled: list[int] = []
+    real = pattern_search._compile_regex
+    monkeypatch.setattr(pattern_search, "_compile_regex", lambda text: compiled.append(len(text)) or real(text))
+    for pattern in ("()" * 40000, "(?:)" * 30000, "(|)" * 30000, "(?=)" * 30000, "(?>)" * 30000, "(?:){0,1}" * 15000):
+        with pytest.raises(re.error, match="too long"):
+            pattern_search.compile_pattern(pattern)
+    assert compiled == []
+
+
+def test_writing_out_checks_the_deadline_at_every_node(monkeypatch):
+    """A pattern with nothing to look up still stops at the deadline: the check runs at every node, empty ones too."""
+    from harness import pattern_search
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.0)
+    with pytest.raises(pattern_search.SearchTimeLimit):
+        pattern_search.compile_pattern("()" * 100)
