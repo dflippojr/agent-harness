@@ -652,7 +652,7 @@ class HostedRuns:
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
         policy = self.policy(s)
         try:  # rule patterns match model-chosen text: off the loop, and a rule past its time limit denies
-            rules = await asyncio.to_thread(policy.decide, name, args)
+            rules = await asyncio.to_thread(lambda: policy.decide(name, args))
         except SearchTimeLimit as e:
             rules = Decision(DENY, f"a policy rule could not be decided: {e}")
         decision = self._taint_layer(s, bare or name, args, rules)

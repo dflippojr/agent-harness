@@ -46,7 +46,7 @@ def body_limit(limit: Limit) -> Callable[[Any], Any]:
 
 
 def limit_of(endpoint: Any, request: Request) -> int:
-    limit = getattr(endpoint, BODY_LIMIT_ATTR, JSON_BODY_BYTES)
+    limit: Limit = getattr(endpoint, BODY_LIMIT_ATTR, JSON_BODY_BYTES)
     return limit(request) if callable(limit) else limit
 
 
