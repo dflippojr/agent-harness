@@ -336,7 +336,11 @@ class RemoteWorkspace(RemoteWorkspaceContract):
     async def write_bound(self, name: str, args: dict, binding: dict) -> str:
         """An approved write_file or edit_file, sent with the state it was approved in: the runner checks and writes
         it as one step (FileOps.write_bound). A runner too old to know the op refuses it, so nothing is written."""
-        return await self._call("file_bound", {**self._file_params(name, args), "binding": binding})
+        try:
+            return await self._call("file_bound", {**self._file_params(name, args), "binding": binding})
+        except RunnerError as e:
+            raise ToolError(f"the {self.target} runner couldn't make the approved change ({e}). Nothing was written: "
+                            "redeploy the runner") from None
 
     async def size_bytes(self) -> int:
         return int(await self._call("size", {}, timeout=120))

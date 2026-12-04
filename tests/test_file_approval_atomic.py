@@ -137,3 +137,21 @@ def test_a_runner_checks_and_writes_an_approved_change_as_one_step(harness, monk
         asyncio.run(m.runner._dispatch(sid, s, call, name, args, ws, None))  # type: ignore[arg-type]
     assert (root / "notes.md").read_bytes() == OUTSIDE
     assert "file" not in hub.ops, "the write went to the runner without the state it was approved in"
+
+
+def test_a_runner_too_old_for_approved_changes_writes_nothing(harness, monkeypatch, tmp_path):
+    m, sid, _ = harness
+    ex = executor(tmp_path / "mac", [tmp_path / "mac"])
+    root = ex.workspace("abc123def0", create=True)
+    (root / "notes.md").write_bytes(OLD)
+    ws = RemoteWorkspace(InProcessRunner(ex), "macbook", "abc123def0", 4096)  # type: ignore[arg-type]
+    args = CALLS["write_file"]
+    s = m.db.sessions.get_session(sid)
+    detail, _, error, binding = asyncio.run(m.runner._ask_card(s, "write_file", args, ws, "asks"))  # type: ignore[arg-type]
+    assert error is None, error
+    _approve(m, sid, "c1", "write_file", args, detail, binding)
+    monkeypatch.delattr(type(ex), "op_file_bound")  # a runner deployed before approved changes were checked on it
+    call = {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}
+    with pytest.raises(Exception, match="Nothing was written: redeploy the runner"):
+        asyncio.run(m.runner._dispatch(sid, s, call, "write_file", args, ws, None))  # type: ignore[arg-type]
+    assert (root / "notes.md").read_bytes() == OLD
