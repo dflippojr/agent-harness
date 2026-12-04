@@ -26,6 +26,19 @@ class Open(TypedDict):
     """Base of every documented reply: the Server may add fields the model does not name."""
 
 
+# Errors --------------------------------------------------------------------------------------------------------------
+class ErrorInfo(Open):
+    code: str
+    message: str
+    retryable: bool
+
+
+class BodyTooLargeResponse(Open):
+    """A request body over its route's limit (harness/body_limit.py): refused while it streams in."""
+    detail: str
+    error: ErrorInfo
+
+
 # Health and identity -------------------------------------------------------------------------------------------------
 class ProtocolRange(Open):
     min: int

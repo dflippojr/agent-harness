@@ -2311,6 +2311,25 @@
         "title": "BillingWarningEventData",
         "type": "object"
       },
+      "BodyTooLargeResponse": {
+        "additionalProperties": true,
+        "description": "A request body over its route's limit (harness/body_limit.py): refused while it streams in.",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/ErrorInfo"
+          }
+        },
+        "required": [
+          "detail",
+          "error"
+        ],
+        "title": "BodyTooLargeResponse",
+        "type": "object"
+      },
       "Body_edit_image_images__iid__edit_post": {
         "properties": {
           "feather": {
@@ -4053,6 +4072,30 @@
           "message"
         ],
         "title": "ErrorEventData",
+        "type": "object"
+      },
+      "ErrorInfo": {
+        "additionalProperties": true,
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "retryable": {
+            "title": "Retryable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "title": "ErrorInfo",
         "type": "object"
       },
       "EventTicketResponse": {
@@ -11287,6 +11330,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -11420,6 +11473,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -11470,6 +11533,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -11519,6 +11592,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -11792,6 +11875,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -11879,6 +11972,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12122,6 +12225,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -12165,6 +12278,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12239,6 +12362,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12394,6 +12527,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -12439,6 +12582,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12586,6 +12739,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -12633,6 +12796,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12745,6 +12918,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -12783,6 +12966,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12830,6 +13023,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12888,6 +13091,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -12985,6 +13198,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -13128,6 +13351,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -13240,6 +13473,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -13464,6 +13707,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -13517,6 +13770,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -13695,6 +13958,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -13742,6 +14015,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -13802,6 +14085,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -13979,6 +14272,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -14187,6 +14490,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14282,6 +14595,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -14405,6 +14728,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14501,6 +14834,16 @@
           "409": {
             "description": "disclosures_changed: preview again before arming"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14553,6 +14896,16 @@
               }
             }
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14603,6 +14956,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14652,6 +15015,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -14745,6 +15118,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14805,6 +15188,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -14864,6 +15257,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -15087,6 +15490,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -15329,6 +15742,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -15380,6 +15803,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -15638,6 +16071,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -15726,6 +16169,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -15773,6 +16226,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -15886,6 +16349,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -16060,6 +16533,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -16217,6 +16700,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -16312,6 +16805,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -16395,6 +16898,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -16617,6 +17130,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -16859,6 +17382,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -16908,6 +17441,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -17159,6 +17702,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -17295,6 +17848,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -17346,6 +17909,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -17425,6 +17998,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -17649,6 +18232,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -17759,6 +18352,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -18021,6 +18624,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -18106,6 +18719,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -18358,6 +18981,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -18463,6 +19096,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -18501,6 +19144,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -18551,6 +19204,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -18682,6 +19345,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -18831,6 +19504,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -19017,6 +19700,16 @@
           "410": {
             "description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is not created again until the key expires."
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -19136,6 +19829,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -19183,6 +19886,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -19286,6 +19999,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -19414,6 +20137,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -19565,6 +20298,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -19688,6 +20431,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -19911,6 +20664,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -20024,6 +20787,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -20135,6 +20908,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -20178,6 +20961,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -20252,6 +21045,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -20407,6 +21210,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -20452,6 +21265,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -20599,6 +21422,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -20646,6 +21479,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -20730,6 +21573,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -20854,6 +21707,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21016,6 +21879,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -21087,6 +21960,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21181,6 +22064,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -21234,6 +22127,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21412,6 +22315,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -21459,6 +22372,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21519,6 +22442,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21696,6 +22629,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -21904,6 +22847,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -21999,6 +22952,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -22122,6 +23085,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -22207,6 +23180,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -22266,6 +23249,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -22512,6 +23505,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -22563,6 +23566,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -22668,6 +23681,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -22715,6 +23738,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -22917,6 +23950,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -23005,6 +24048,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -23052,6 +24105,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -23165,6 +24228,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -23339,6 +24412,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -23496,6 +24579,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -23591,6 +24684,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -23674,6 +24777,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -23896,6 +25009,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -24138,6 +25261,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -24187,6 +25320,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -24438,6 +25581,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -24574,6 +25727,16 @@
             },
             "description": "Successful Response"
           },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -24625,6 +25788,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {
@@ -24704,6 +25877,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BodyTooLargeResponse"
+                }
+              }
+            },
+            "description": "The request body is larger than this route's limit"
           },
           "422": {
             "content": {

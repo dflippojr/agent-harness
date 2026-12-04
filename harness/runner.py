@@ -8,6 +8,7 @@ approval, or a tool call that was interrupted mid-run).
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import contextlib
 import dataclasses
@@ -17,6 +18,7 @@ import logging
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,8 +37,10 @@ from .hosted_runs import (CliLimitError, HostedRuns, ToolsOnlyUnsupported, _Held
 from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
+from .pattern_search import Budget, SearchTimeLimit
+from .policy_checks import PolicyChecks
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
-                     ChatPolicy, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
+                     ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
@@ -97,6 +101,9 @@ CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give you
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
+ARTIFACT_PROBE = {"artifact_id": "0" * 64}  # the read_artifact call whose policy decision offers the tool
+ARTIFACT_ANSWERS = 64
+ARTIFACT_SESSION_ANSWERS = 256  # policy fingerprints whose read_artifact answer is kept
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
     "description": "Recover up to 20,000 characters from a previously masked tool result.",
@@ -281,6 +288,10 @@ class Runner(HostedRuns):
         self._cli_turns: dict = {}                   # a local-model CLI turn's agent lease on the inference gate
         self._quota_checked: dict[str, float] = {}
         self.checkpointer = Checkpointer(cfg, db, bus)
+        self.policy_checks = PolicyChecks()  # rule matching off the event loop, bounded (harness/policy_checks.py)
+        self._artifact_answers: OrderedDict[str, bool] = OrderedDict()  # policy fingerprint -> read_artifact offered
+        # session id -> (policy fingerprint, offered) from its last refresh, for answers that read its workspace
+        self._artifact_session_answers: OrderedDict[str, tuple[str, bool]] = OrderedDict()
         self._checkpoints: dict[str, tuple[asyncio.Task, dict]] = {}   # a session's background checkpoint and its stats, until joined
         self.guard = None                       # gpu_guard.GpuGuard, set by the manager when enabled
         self.ram = None                         # gpu_guard.MemoryWatch (the guard's RAM check), set with the guard
@@ -426,10 +437,62 @@ class Runner(HostedRuns):
 
     def artifact_tool_available(self, s: dict) -> bool:
         """Whether this session can call read_artifact. The one source of truth for offering the tool, running it,
-        storing artifacts and masking results: a receipt may only point at a tool the model can actually use."""
+        storing artifacts and masking results: a receipt may only point at a tool the model can actually use.
+
+        Synchronous helpers (schemas, result formatting) ask it, so it never matches a rule pattern or reads the
+        workspace here. refresh_artifact_availability decides off the event loop before each turn: an answer that
+        depends only on the rules is kept by policy fingerprint; one that reads the workspace is this session's, from
+        its last refresh. Until then a policy that needs neither is decided here, and any other offers nothing."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return False
-        return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            held = self._artifact_session_answers.get(s["id"])
+            return held is not None and held == (key, True)
+        known = self._artifact_answers.get(key)
+        if known is not None:
+            return known
+        try:
+            answer = policy.decide("read_artifact", ARTIFACT_PROBE, Budget(0)).action != DENY
+        except (SearchTimeLimit, re.error):  # a rule pattern decides it; refresh_artifact_availability will
+            return False
+        self._remember_artifact_answer(key, answer)
+        return answer
+
+    async def refresh_artifact_availability(self, s: dict) -> None:
+        """Decide read_artifact's availability for the session's effective policy off the event loop. An answer that
+        depends only on the rules is decided once per policy fingerprint (a changed policy has a new one); one that
+        reads the workspace is decided at every refresh and kept for this session only. An undecided answer is not
+        kept: it offers nothing now and is decided again next time."""
+        if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
+            return
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+            answers = self._artifact_session_answers
+            answers.pop(s["id"], None)
+            if not decision.undecided:
+                answers[s["id"]] = (key, decision.action != DENY)
+                while len(answers) > ARTIFACT_SESSION_ANSWERS:
+                    answers.popitem(last=False)
+            return
+        if key in self._artifact_answers:
+            return
+        decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+        if not decision.undecided:
+            self._remember_artifact_answer(key, decision.action != DENY)
+
+    def _remember_artifact_answer(self, key: str, answer: bool) -> None:
+        self._artifact_answers[key] = answer
+        self._artifact_answers.move_to_end(key)
+        while len(self._artifact_answers) > ARTIFACT_ANSWERS:
+            self._artifact_answers.popitem(last=False)
+
+    async def _policy_decide(self, sid: str, policy, name: str, args: dict) -> Decision:
+        """policy.decide on the policy pool; a rule that cannot be decided is an undecided DENY."""
+        return await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -1309,6 +1372,7 @@ class Runner(HostedRuns):
             await reading(processed, total, cache)
 
         run = s["run"]
+        await self.refresh_artifact_availability(s)  # the turn's schemas and result formatting read its answer
         tools = self.tool_schemas(s, ws)
         try:
             sent = self._outgoing(s)
@@ -1471,6 +1535,7 @@ class Runner(HostedRuns):
     async def _resolve_calls(self, s: dict, pending: list[dict]) -> bool:
         """Run the unresolved tool calls of the last assistant message. Returns True if `finish` was called."""
         sid = s["id"]
+        await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
         executing = s["run"].get("executing") or {}
         model = self.cfg.models[s["model"]]
         # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
@@ -1778,7 +1843,7 @@ class Runner(HostedRuns):
         sid = s["id"]
         existing = self.db.sessions.approval_for_exact_call(sid, call["id"], name, args)
         if existing is None:
-            decision = self._decide(s, name, args)
+            decision = await self._decide_off_loop(s, name, args)
             telemetry.annotate({"harness.policy_decision": decision.action})
             await self.bus.aemit(sid, "tool_call", {"id": call["id"], "name": name, "args": args,
                                              "decision": decision.action, "reason": decision.reason})
@@ -1815,8 +1880,17 @@ class Runner(HostedRuns):
     def _decide(self, s: dict, name: str, args: dict):
         """The policy decision for a call. Applying a delegated proposal is decided as an edit_file of each of its
         edits, with the same args a direct edit_file would carry, taking the strictest, so project rules about edits
-        (including content-based ones) cover it too."""
+        (including content-based ones) cover it too. SearchTimeLimit when a rule's pattern runs past its time."""
         return self._taint_layer(s, name, args, self._decide_rules(s, name, args))
+
+    async def _decide_off_loop(self, s: dict, name: str, args: dict):
+        """`_decide`, with the rule matching (model-chosen text against rule patterns) on the policy pool
+        (harness/policy_checks.py) so the event loop keeps running. A rule that runs past the decision's deadline, or
+        whose pattern the matcher refuses, or a full pool, denies the call: it was not decided."""
+        policy = self.policy(s)
+        rules = await self.policy_checks.decide(
+            s["id"], lambda budget: self._decide_rules(s, name, args, policy, budget), policy)
+        return rules if rules.undecided else self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):
         sources = self._taint_of(s)
@@ -1845,17 +1919,18 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "taint_added", {"kind": kind, "origin": origin, "sources": len(updated)})
         self.db.for_session(sid).write(add_taint)
 
-    def _decide_rules(self, s: dict, name: str, args: dict):
-        policy = self.policy(s)
+    def _decide_rules(self, s: dict, name: str, args: dict, policy=None, budget: Budget | None = None):
+        policy = policy or self.policy(s)
+        budget = budget or Budget()  # one decision, one time limit, however many edits it covers
         if name != delegate_edit.APPLY:
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
         if proposal is None:  # nothing to write; execution reports the unknown patch_id
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         rank = {ALLOW: 0, ASK: 1, DENY: 2}
         decisions = [policy.decide("edit_file", {"path": e["path"], "old_text": e["old_text"],
-                                                 "new_text": e["new_text"]}) for e in proposal["edits"]]
-        decisions += [policy.decide("edit_file", {"path": path}) for path in proposal["hashes"]
+                                                 "new_text": e["new_text"]}, budget) for e in proposal["edits"]]
+        decisions += [policy.decide("edit_file", {"path": path}, budget) for path in proposal["hashes"]
                       if not any(e["path"] == path for e in proposal["edits"])]
         return max(decisions, key=lambda d: rank.get(d.action, 1))
 

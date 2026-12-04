@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from .db import Database
     from .mcp_server import McpServer, McpTokens
     from .policy import AppToolsPolicy, ChatPolicy, Policy
+    from .policy_checks import PolicyChecks
     from .scheduler import GpuScheduler, InferenceGate
 
 Transport = ClaudeSession | CodexSession | CursorSession | PrintModeSession
@@ -131,6 +132,7 @@ class HostedRuns:
         _mcp_grants: dict[str, list[dict]]
         _locks: credential_sources.KeyedLocks
         _app_waits: dict[str, int]
+        policy_checks: PolicyChecks
 
         async def aset_status(self, sid: str, status: str, **fields) -> None: ...
         def _status_writer(self, sid: str, status: str, fields: dict) -> Callable[[], None]: ...
@@ -649,7 +651,10 @@ class HostedRuns:
         """Apply the policy to a new CLI tool request: answer it now (None) or persist an approval to wait on."""
         sid = s["id"]
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
-        decision = self._taint_layer(s, bare or name, args, self.policy(s).decide(name, args))
+        policy = self.policy(s)
+        # Rule patterns match model-chosen text: on the policy pool, and a rule that cannot be decided denies.
+        rules = await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
+        decision = rules if rules.undecided else self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,

@@ -1392,8 +1392,11 @@ def create_app(manager: Manager | None = None) -> FastAPI:
         await probe.stop()
 
     app = _FramingFastAPI(title="agent-harness", lifespan=lifespan)
+    from .body_limit import LimitedRoute, too_large_response
+    app.router.route_class = LimitedRoute  # before any route: every request body is limited while it streams in
     app.middleware("http")(_access_guard)
     app.add_exception_handler(HarnessError, harness_error)
+    app.add_exception_handler(413, too_large_response)
     shell = app.state.stables = stables_shell.locate()
     if shell is not None:
         app.add_middleware(WebGzipMiddleware, web=shell)

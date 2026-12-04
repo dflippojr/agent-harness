@@ -2,6 +2,18 @@
 
 This is a usability gate, not the security boundary; the sandbox is. Shell classification is heuristic and
 errs toward asking.
+
+A rule's `args` patterns (the owner's and the built-in ones) are matched against arguments the model chose, with
+re's meaning but through pattern_search: with a time limit, and releasing the interpreter lock, so the runner can
+decide in a worker thread while the event loop keeps running.
+
+Patterns are prepared (written out and compiled, and validated) once per rule set, when its policy is loaded
+(Policy.load), under one load time limit (LOAD_SECONDS) for all of them; built-in rules' patterns go first. The
+prepared rules are kept by rule set, apart from pattern_search's shared search cache, and every Policy built from the
+same rules reuses them. A decision only matches: its Budget covers matching, never preparing. A rule whose pattern
+was refused, or not prepared within the load limit, is a DENY when a call reaches it (Decision.undecided, with the
+reason); the rules before it decide as usual. A match that runs past the decision's Budget raises SearchTimeLimit
+out of `decide`, which callers treat as a denial, never as "no match".
 """
 
 from __future__ import annotations
@@ -11,15 +23,23 @@ import json
 import fnmatch
 import os
 import posixpath
+import logging
 import re
 import shlex
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
+from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
 from .storage import is_reparse_point
 from .tools import normalize_path
 
 ALLOW, ASK, DENY = "allow", "ask", "deny"
+UNDECIDED = "a policy rule could not be decided: "
+LOAD_SECONDS = 2.0  # preparing every pattern of one rule set, once, when its policy is loaded
+LOADED_RULE_SETS = 64  # rule sets whose prepared patterns are kept
+log = logging.getLogger(__name__)
 
 # Paths an agent may delete without asking (matched against normalized paths; /tmp is container-local).
 SCRATCH_GLOBS = ["/tmp", "/tmp/*", "scratch", "scratch/*", "*__pycache__*", "*.pyc", ".pytest_cache*",
@@ -109,6 +129,7 @@ class Decision:
     action: str
     reason: str = ""
     smart_eligible: bool = False
+    undecided: bool = False  # a DENY because a rule could not be decided (time limit, refused pattern, busy)
 
 
 def _in_workspace(value) -> bool:
@@ -202,8 +223,17 @@ def _tool_matches(rule: dict, name: str) -> bool:
     return "*" in tools or bool(aliases.intersection(tools))
 
 
+# Rule conditions that read the host workspace (links along a path), not only the call's arguments.
+WORKSPACE_CONDITIONS = ("workspace_read",)
+
+
+class _Unusable(Exception):
+    """A rule's pattern was not prepared when its policy was loaded: the rule denies (with this reason)."""
+
+
 def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
-             shell: _ShellAnalysis | None = None) -> bool:
+             shell: _ShellAnalysis | None = None, budget: Budget | None = None,
+             prepared: Prepared | None = None) -> bool:
     if not _tool_matches(rule, name):
         return False
     if "network" in rule and bool(args.get("network", False)) != bool(rule["network"]):
@@ -211,7 +241,13 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
     if "shell" in rule and (shell is None or not getattr(shell, rule["shell"])):
         return False
     for key, pattern in (rule.get("args") or {}).items():
-        if not re.search(pattern, str(args.get(key, ""))):
+        budget = budget or Budget()
+        budget.check()  # no matching once the decision's time is spent
+        compiled = prepared.patterns.get(pattern) if prepared is not None else None
+        if compiled is None:  # refused, or not prepared within the load limit: this rule fails closed
+            raise _Unusable(prepared.failed.get(pattern, "the pattern was not prepared") if prepared else
+                            "the pattern was not prepared")
+        if budget.search(compiled.line, str(args.get(key, ""))) is None:
             return False
     if "path" in rule and not _path_rule_matches(rule, args):
         return False
@@ -854,6 +890,50 @@ def _under_claude_dir(value: str, root: Path | None) -> bool:
     return target == claude_dir or target.startswith(claude_dir + os.sep)
 
 
+class Prepared:
+    """The argument patterns of one rule set, prepared at load: `patterns` maps each prepared one to its Compiled
+    form, `failed` each one that was refused or not prepared within LOAD_SECONDS to the reason."""
+
+    __slots__ = ("patterns", "failed")
+
+    def __init__(self, patterns: dict[str, Compiled], failed: dict[str, str]):
+        self.patterns, self.failed = patterns, failed
+
+
+_LOADED: OrderedDict[str, Prepared] = OrderedDict()  # rule-set key -> its prepared patterns
+_LOADED_LOCK = threading.Lock()
+_LOADING: dict[str, threading.Lock] = {}  # one load at a time per rule set; later callers wait for it
+
+
+def _patterns_in_load_order(rules: list[dict]) -> list[str]:
+    """Each distinct argument pattern once: the built-in rules' first, then the rest in rule order."""
+    builtin = [r for r in rules if any(r is b for b in DEFAULT_RULES + REPO_RULES)]
+    ordered: dict[str, None] = {}
+    for rule in builtin + [r for r in rules if not any(r is b for b in builtin)]:
+        for pattern in (rule.get("args") or {}).values():
+            ordered.setdefault(pattern, None)
+    return list(ordered)
+
+
+def _rule_set_key(patterns: list[str]) -> str:
+    return hashlib.sha256(json.dumps(patterns).encode()).hexdigest()
+
+
+def _prepare_all(patterns: list[str]) -> Prepared:
+    budget = Budget(LOAD_SECONDS)
+    ready: dict[str, Compiled] = {}
+    failed: dict[str, str] = {}
+    for pattern in patterns:
+        try:
+            budget.check()
+            ready[pattern] = compile_pattern(pattern, budget=budget)
+        except SearchTimeLimit:
+            failed[pattern] = f"the pattern was not prepared within the policy's {LOAD_SECONDS:g}-second load limit"
+        except re.error as e:
+            failed[pattern] = str(e)
+    return Prepared(ready, failed)
+
+
 class Policy:
     def __init__(self, project_rules: list[dict] | None = None, repo: bool = False,
                  workspace_root: Path | None = None, mcp_servers=()):
@@ -869,6 +949,55 @@ class Policy:
             # Project rules cannot opt into smart review or widen eligibility.
             cleaned.append({k: v for k, v in rule.items() if k != "smart_eligible"})
         self.rules = cleaned + (REPO_RULES if repo else []) + DEFAULT_RULES
+        self._prepared: Prepared | None = None
+
+    def loaded(self) -> Prepared | None:
+        """The prepared patterns if a load of these rules has finished (kept by rule set), else None. Prepares
+        nothing: cheap enough for the event loop."""
+        if self._prepared is None:
+            key = _rule_set_key(_patterns_in_load_order(self.rules))
+            with _LOADED_LOCK:
+                self._prepared = _LOADED.get(key)
+        return self._prepared
+
+    def load(self, wait: float | None = None) -> Prepared:
+        """The prepared patterns of this policy's rules: kept from an earlier load of the same rules, or prepared
+        now under LOAD_SECONDS (one load at a time per rule set; a pattern refused or past the limit is recorded in
+        `failed`). With `wait`, SearchTimeLimit if another thread's load of these rules does not finish within it,
+        or at once if `wait` is not positive and the rules have a pattern no load has prepared yet."""
+        if self._prepared is not None:
+            return self._prepared
+        patterns = _patterns_in_load_order(self.rules)
+        key = _rule_set_key(patterns)
+        with _LOADED_LOCK:
+            found = _LOADED.get(key)
+            if found is not None:
+                _LOADED.move_to_end(key)
+            loading = _LOADING.setdefault(key, threading.Lock())
+        if found is None:
+            if patterns and wait is not None and wait <= 0:
+                raise SearchTimeLimit("the policy's patterns are not prepared yet")
+            if not loading.acquire(timeout=-1 if wait is None else wait):
+                raise SearchTimeLimit("the policy's patterns are still being prepared")
+            try:
+                with _LOADED_LOCK:
+                    found = _LOADED.get(key)
+                if found is None:
+                    found = _prepare_all(patterns)
+                    if found.failed:
+                        log.warning("policy load: %d rule pattern(s) not prepared; their rules deny: %s",
+                                    len(found.failed), "; ".join(found.failed.values()))
+                    with _LOADED_LOCK:
+                        _LOADED[key] = found
+                        while len(_LOADED) > LOADED_RULE_SETS:
+                            _LOADED.popitem(last=False)
+            finally:
+                loading.release()
+                with _LOADED_LOCK:
+                    if _LOADING.get(key) is loading and key in _LOADED:
+                        del _LOADING[key]
+        self._prepared = found
+        return found
 
     def fingerprint(self) -> str:
         """Stable id of the ordered rule set the deterministic gate used."""
@@ -876,7 +1005,12 @@ class Policy:
         payload = json.dumps(rules, sort_keys=True, default=str).encode()
         return hashlib.sha256(payload).hexdigest()[:16]
 
-    def decide(self, name: str, args: dict) -> Decision:
+    def decide(self, name: str, args: dict, budget: Budget | None = None) -> Decision:
+        """The decision for one call, from the prepared rules. The daemon loads them before deciding, as a pool job
+        of its own (PolicyChecks.decide with the policy), so its decisions only match; a direct caller that has not
+        loaded them gets them loaded first. Matching is charged to `budget` (a new one if None): SearchTimeLimit when
+        a match runs past it, or when the rules still need a load that does not finish within what it has left."""
+        budget = budget or Budget()
         # Configured client names may themselves contain __, including harness__docs. Their complete prefix takes
         # precedence over the hosted harness relay alias; the literal server name harness remains reserved.
         bare = None if self.is_mcp_client_tool(name) else mcp_harness_tool(name)
@@ -887,11 +1021,12 @@ class Policy:
             return Decision(DENY, reason)
         alias = name if bare else ""
         name = bare or name
+        prepared = self.loaded() or self.load(wait=budget.remaining())
         shell = None
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
             _analyze_shell(str(args.get("command", "")), shell)
-        decision = self._rule_decision(name, args, alias, shell)
+        decision = self._rule_decision(name, args, alias, shell, budget=budget, prepared=prepared)
         if shell is not None and (decision is None or decision.action != DENY):
             # Decision 1: syntax outside the closed grammar cannot inherit a
             # project allow or the smart-eligible Bash catchall. Known push
@@ -902,7 +1037,8 @@ class Policy:
                 # Opacity requires a human, but must not erase a known hazard's
                 # explanation. Reuse default rule priority, including network,
                 # publication and deletion, even if a project rule allowed it.
-                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES)
+                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES, budget=budget,
+                                             prepared=prepared)
                 return Decision(ASK, hazard.reason if hazard else "cannot determine what the shell command does")
         if (decision is None or decision.action != DENY) and self._writes_claude_dir(name, args):
             return Decision(ASK, CLAUDE_DIR_REASON)
@@ -912,11 +1048,19 @@ class Policy:
             return Decision(ASK, ALWAYS_ASK[name])
         return Decision(ASK, "owner-configured MCP tool requires approval") if client else Decision(ALLOW)
 
-    def _rule_decision(self, name: str, args: dict, alias: str,
-                       shell: _ShellAnalysis | None = None, *, rules: list[dict] | None = None) -> Decision | None:
+    def _rule_decision(self, name: str, args: dict, alias: str, shell: _ShellAnalysis | None = None, *,
+                       rules: list[dict] | None = None, budget: Budget | None = None,
+                       prepared: Prepared | None = None) -> Decision | None:
+        budget = budget or Budget()
+        prepared = prepared if prepared is not None else self.load()
         for rule in self.rules if rules is None else rules:
             root = self.workspace_root
-            if _matches(rule, name, args, root, shell) or (alias and _matches(rule, alias, args, root, shell)):
+            try:
+                matched = (_matches(rule, name, args, root, shell, budget, prepared)
+                           or bool(alias and _matches(rule, alias, args, root, shell, budget, prepared)))
+            except _Unusable as e:
+                return Decision(DENY, UNDECIDED + str(e), undecided=True)
+            if matched:
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
                 return Decision(rule["action"], rule.get("reason", ""),
@@ -934,6 +1078,15 @@ class Policy:
             return False
         return any(isinstance(v, str) and _under_claude_dir(v, self.workspace_root) for v in values)
 
+    def depends_on_workspace(self, name: str) -> bool:
+        """Whether deciding `name` may look at the host workspace (WORKSPACE_CONDITIONS, or the .claude/ write
+        check): such an answer holds for this workspace at this moment only, never for the rules alone."""
+        if name in _WRITE_PATH_KEYS or name == "apply_patch":
+            return True
+        names = [name] + ([bare] if (bare := mcp_harness_tool(name)) else [])
+        return any(_tool_matches(rule, n) and any(k in rule for k in WORKSPACE_CONDITIONS)
+                   for rule in self.rules for n in names)
+
     def is_mcp_client_tool(self, name: str) -> bool:
         return any(name.startswith(f"mcp__{server}__") and len(name) > len(f"mcp__{server}__")
                    for server in self.mcp_servers)
@@ -950,7 +1103,10 @@ class ChatPolicy:
     def fingerprint(self) -> str:
         return "chat-allowlist"
 
-    def decide(self, name: str, _args: dict | None = None) -> Decision:
+    def depends_on_workspace(self, _name: str) -> bool:
+        return False  # decided from the tool name alone
+
+    def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if name in CHAT_ALLOWED_TOOLS:
             return Decision(ALLOW)
         return Decision(DENY, "not available in Chat; use Agents for that")
@@ -977,7 +1133,10 @@ class AppToolsPolicy:
     def fingerprint(self) -> str:
         return "app-tools-only:" + hashlib.sha256(",".join(sorted(self.names)).encode()).hexdigest()[:16]
 
-    def decide(self, name: str, _args: dict | None = None) -> Decision:
+    def depends_on_workspace(self, _name: str) -> bool:
+        return False  # decided from the tool name alone
+
+    def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if (mcp_harness_tool(name) or name) in self.names:
             return Decision(ALLOW)
         return Decision(DENY, APP_TOOLS_ONLY_DENY)

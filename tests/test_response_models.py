@@ -72,8 +72,10 @@ class _Seen:
 
 
 def _documented_routes(app: FastAPI) -> set[tuple[str, str, int]]:
+    """Every documented success reply. Documented errors (a body over the route's limit, 413) are still checked
+    whenever a test gets one, but no scenario has to drive them."""
     return {(method, route.path, status) for route in app.routes if isinstance(route, APIRoute)
-            for status in capture.documented_models(route) for method in route.methods or ()}
+            for status in capture.documented_models(route) if status < 400 for method in route.methods or ()}
 
 
 # The check itself ------------------------------------------------------------------------------------------------------
