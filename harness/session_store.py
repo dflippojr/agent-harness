@@ -64,11 +64,17 @@ class SessionStore(CoreStore):
 
     @_writes
     def update_session(self, sid: str, **fields) -> None:
+        """Every write of a session's status goes through here. A status that ends its run (any outside
+        runner.ACTIVE) cancels the session's pending approvals in the same transaction: once the run is over nothing
+        is left to decide, and the next run must not find an approval the last one asked."""
+        from .runner import ACTIVE
         fields["updated_at"] = time.time()
         sets = ", ".join(f"{k} = ?" for k in fields)
         values = [json.dumps(v) if k in JSON_COLUMNS else v for k, v in fields.items()]
         with self.lock:
             self.conn.execute(f"UPDATE sessions SET {sets} WHERE id = ?", [*values, sid])
+        if "status" in fields and fields["status"] not in ACTIVE:
+            self._cancel_pending_approvals(sid)
 
     @_writes
     def patch_run(self, sid: str, /, **fields: object) -> dict | None:
@@ -582,6 +588,14 @@ class SessionStore(CoreStore):
         return [dict(r) for r in rows]
 
     # approval decisions and smart approval reviews
+    @_writes
+    def _cancel_pending_approvals(self, sid: str) -> int:
+        """Cancel every approval of `sid` still pending (its run ended); how many were."""
+        with self.lock:
+            cur = self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
+                                    "WHERE session_id = ? AND status = 'pending'", (time.time(), sid))
+        return cur.rowcount
+
     @_writes
     def decide_approval(self, aid: str, status: str, note: str = "") -> bool:
         with self.lock:

@@ -7,21 +7,29 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import re
 import textwrap
+from pathlib import Path
 
 import pytest
 
 from harness import projects, tools
+from harness.app_stores import _ENDED as ENDED
+from harness.backends.events import Result
+from harness.cli import TERMINAL
 from harness.cli_backends import CliBackendError
+from harness.config import BackendConfig
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
-from harness.runner import Runner, unresolved_calls
+from harness.runner import ACTIVE, Runner, unresolved_calls
 from harness.runner_contract import RunnerError
 from harness.sandbox import SandboxUnavailable
+from harness.session_store import SessionStore
 from test_daemon import Script, call, make_cfg, wait_status
 
 STOPPED = "Stopped: the run failed while this ran; its effects are unknown."
 NOT_RUN = "Not run: the run failed."
+REPO = Path(__file__).resolve().parents[1]
 
 
 def test_a_failed_run_answers_its_executing_call_before_the_next_run(tmp_path, monkeypatch):
@@ -144,3 +152,72 @@ def test_every_end_path_of_a_run_is_covered_by_the_unanswered_call_check():
                           "answer every tool call it leaves (#924)")
     stale = (set(BRANCHES) | set(NOT_FAILURES)) - handled
     assert not stale, f"no longer handled by Runner._run: {sorted(stale)}"
+
+
+# Every way a run ends leaves no approval pending, failures or not: a run that finishes (its final message, the
+# hosted CLI's result, a budget), is cancelled or fails ends with a status outside ACTIVE, and every status write is
+# SessionStore.update_session, which cancels the session's pending approvals in the same transaction. The checks
+# below hold that class: the status grid, the one SQL statement that writes a session's status, and the hosted
+# CLI's result, which writes its final status itself rather than through Runner.set_status.
+RUN_ENDING = ("done", "failed", "cancelled")
+
+
+def _session_with_pending_approval(db, sid: str, backend: str = "local") -> str:
+    db.sessions.insert_session({"id": sid, "title": "t", "project": "p", "target": "tower", "model": "m",
+                                "backend": backend, "status": "running", "workspace": "", "created_at": 1.0,
+                                "updated_at": 1.0, "context": [], "run": {}})
+    aid = f"a-{sid}"
+    db.sessions.insert_approval({"id": aid, "session_id": sid, "tool_call_id": "c0", "tool": "write_file",
+                                 "args": {"path": "a.txt"}, "reason": "asks"})
+    return aid
+
+
+@pytest.mark.parametrize("status", sorted({*ACTIVE, *RUN_ENDING, *TERMINAL, *ENDED}))
+def test_a_status_that_ends_the_run_cancels_its_pending_approvals(tmp_path, status):
+    m = Manager(make_cfg(tmp_path))
+    try:
+        aid = _session_with_pending_approval(m.db, "s-grid")
+        other = _session_with_pending_approval(m.db, "s-other")
+        m.db.sessions.update_session("s-grid", status=status)
+        assert m.db.sessions.get_approval(aid)["status"] == ("pending" if status in ACTIVE else "cancelled")
+        assert m.db.sessions.get_approval(other)["status"] == "pending"  # only that session's
+    finally:
+        m.db.close()
+
+
+def test_every_run_ending_status_is_outside_active():
+    """The statuses the clients and the App stores read as ended are exactly the ones that cancel approvals."""
+    assert set(RUN_ENDING) == set(TERMINAL) == set(ENDED)
+    assert not set(RUN_ENDING) & set(ACTIVE)
+
+
+def test_session_status_is_written_only_by_update_session():
+    """A new SQL statement that writes the sessions table's status would skip the cancel: there is just the one."""
+    statement = re.compile(r"UPDATE\s+sessions\s+SET(?P<sets>[^\"']*)", re.IGNORECASE)
+    writers = []
+    for root in ("harness", "harness_modules"):
+        for path in sorted((REPO / root).rglob("*.py")):
+            for match in statement.finditer(path.read_text(encoding="utf-8")):
+                sets = match.group("sets")
+                if "{sets}" in sets or re.search(r"\bstatus\b", sets):
+                    writers.append(path.relative_to(REPO).as_posix())
+    assert writers == ["harness/session_store.py"], writers
+    source = inspect.getsource(SessionStore.update_session)
+    assert "_cancel_pending_approvals" in source
+
+
+@pytest.mark.parametrize("is_error", [False, True], ids=["done", "provider_error"])
+def test_the_hosted_cli_result_ends_the_run_with_no_pending_approval(tmp_path, is_error):
+    cfg = make_cfg(tmp_path)
+    cfg.backends["claude"] = BackendConfig(enabled=True, model="claude-opus-5")
+    m = Manager(cfg)
+    try:
+        aid = _session_with_pending_approval(m.db, "s-hosted", backend="claude")
+        m.runner._finish_cli_result("s-hosted", Result(answer="over", turns=1, is_error=is_error))
+        s = m.db.sessions.get_session("s-hosted")
+        assert s["status"] == ("failed" if is_error else "done")
+        assert m.db.sessions.pending_approvals("s-hosted") == []
+        assert m.db.sessions.get_approval(aid)["status"] == "cancelled"
+    finally:
+        m.db.close()
+

@@ -1143,9 +1143,7 @@ class Runner(HostedRuns):
                                              "Stopped: the task reached its time budget while this ran.")
             else:
                 await self._close_unresolved(sid, "Not run: nobody decided its approval in time.")
-            for approval in self.db.sessions.pending_approvals(sid):  # nothing is left to decide, as on a cancel
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
-            await self.aset_status(sid, "done", stop_reason=reason)
+            await self.aset_status(sid, "done", stop_reason=reason)  # and cancels its pending approvals
         if sid in self._unended:
             await self._end_run(sid)
 
@@ -1176,16 +1174,14 @@ class Runner(HostedRuns):
 
     async def _fail_run(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         """End a run that failed, as a cancel ends one (#924): each tool call it leaves gets a result, so the next run's
-        context answers every call, and its pending approvals are cancelled. One unit, so a daemon stop meanwhile can't
-        leave the run active."""
+        context answers every call, and its pending approvals are cancelled (by its final status). One unit, so a
+        daemon stop meanwhile can't leave the run active."""
         await finish_then_cancel(self._fail_run_inner(sid, code, message, retryable, stop_reason))
 
     async def _fail_run_inner(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         try:
             await self._close_unresolved(sid, "Not run: the run failed.",
                                          "Stopped: the run failed while this ran; its effects are unknown.")
-            for approval in self.db.sessions.pending_approvals(sid):
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
         except Exception:  # noqa: BLE001 - whatever broke the run may break this too: it must still end failed
             log.exception("session %s: could not answer the failed run's open tool calls", sid)
         self._record_failure(sid, code, message, retryable, stop_reason)
@@ -2643,9 +2639,7 @@ class Runner(HostedRuns):
     async def _record_cancel(self, sid: str) -> None:
         await self._close_unresolved(sid, "Not run: the user cancelled the task.",
                                      "Cancelled by the user while running.")
-        for approval in self.db.sessions.pending_approvals(sid):
-            self.db.sessions.decide_approval(approval["id"], "cancelled")
-        await self.aset_status(sid, "cancelled", stop_reason="cancelled")
+        await self.aset_status(sid, "cancelled", stop_reason="cancelled")  # and cancels its pending approvals
 
     async def _end_run(self, sid: str) -> None:
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that
