@@ -43,7 +43,8 @@ from .manager import HarnessError
 from . import response_docs as docs
 from .response_docs import documented
 from .origins import normalize_origin, request_origin as _request_origin
-from .request_body import json_body
+from .body_limit import body_limit
+from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
 
 PENDING, ARMED, CLAIMED, APPROVED = "pending", "armed", "claimed", "approved"
 DENIED, REDEEMED, EXPIRED = "denied", "redeemed", "expired"
@@ -258,6 +259,7 @@ def register_app(app: FastAPI) -> None:
     from .apps import API_VERSION, PairResponse
 
     @app.post("/api/v1/pair/requests", status_code=201, response_model=PairingRequestResponse)
+    @body_limit(UNAUTHENTICATED_BODY_BYTES)
     async def create_pairing_request(body: CreatePairingRequest, request: Request):
         """Ask the owner to pair this App (#519). Returns the request id and a match code to show the user."""
         m = mgr(request)
@@ -309,6 +311,7 @@ def register_app(app: FastAPI) -> None:
         return JSONResponse(app_view(out["row"]), status_code=201, headers=NO_STORE)
 
     @app.post("/api/v1/pair/requests/{rid}/claim", response_model=PairingRequestResponse)
+    @body_limit(UNAUTHENTICATED_BODY_BYTES)
     async def claim_pairing_request(rid: str, body: ClaimPairingRequest, request: Request):
         """Attach this App's code_challenge to a slot the owner armed from the Hub (#519)."""
         m = mgr(request)
@@ -349,6 +352,7 @@ def register_app(app: FastAPI) -> None:
         "requestBody": {"required": True, "content": {"application/json": {"schema": {
             "type": "object", "required": ["code_verifier"],
             "properties": {"code_verifier": {"type": "string", "minLength": 43, "maxLength": 128}}}}}}})
+    @body_limit(UNAUTHENTICATED_BODY_BYTES)
     async def redeem_pairing_request(rid: str, request: Request):
         """Fetch the App's token once the owner approved (#519): minted now, returned once, to the verifier's holder.
         Until then it answers 409 `pairing_pending`. The body is read by hand, so a validation error can never echo

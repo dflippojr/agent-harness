@@ -1,7 +1,7 @@
 """Unchanged inference URLs, authenticated with inference keys."""
 from fastapi import Request
-from harness.modules import RouteTable, manager
-from .service import ROUTES, error, flavor_of, authenticate, _models_payload, _capabilities_payload, proxy, BAD_KEY
+from harness.modules import RouteTable, body_limit, manager
+from .service import MAX_BODY, ROUTES, error, flavor_of, authenticate, _models_payload, _capabilities_payload, proxy, BAD_KEY
 
 public_routes = RouteTable()
 
@@ -24,6 +24,7 @@ async def v1_capabilities(request: Request):
     return _capabilities_payload(m)
 
 def route_handler(path: str):
+    @body_limit(MAX_BODY)  # the proxy reads the body itself, up to the same size (_parse_body)
     async def handler(request: Request):
         return await proxy(manager(request), request, path)
     return handler
