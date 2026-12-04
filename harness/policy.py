@@ -1089,6 +1089,9 @@ class ChatPolicy:
     def fingerprint(self) -> str:
         return "chat-allowlist"
 
+    def depends_on_workspace(self, _name: str) -> bool:
+        return False  # decided from the tool name alone
+
     def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if name in CHAT_ALLOWED_TOOLS:
             return Decision(ALLOW)
@@ -1115,6 +1118,9 @@ class AppToolsPolicy:
 
     def fingerprint(self) -> str:
         return "app-tools-only:" + hashlib.sha256(",".join(sorted(self.names)).encode()).hexdigest()[:16]
+
+    def depends_on_workspace(self, _name: str) -> bool:
+        return False  # decided from the tool name alone
 
     def decide(self, name: str, _args: dict | None = None, _budget: Budget | None = None) -> Decision:
         if (mcp_harness_tool(name) or name) in self.names:
