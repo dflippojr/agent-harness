@@ -251,9 +251,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   `config/chats/<hash>/<id>/`; nothing goes merely because its name contains the id; every directory on the way is
   checked without following links, and a link there, dangling or not, makes the erase incomplete), its lines in
   `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
-  is the id (a damaged line, being not valid JSON, not UTF-8, with a key given twice or not an object, whatever it
-  holds, and a line that names the id with conflicting or missing conversation fields are kept and make the erase
-  incomplete; an index is rewritten as a synced copy beside it, with its mode and owner, that is renamed over it, so
+  is the id (a damaged line, being not valid JSON, not strict UTF-8, holding NaN or Infinity, with a key given twice
+  or not an object, whatever it holds, and a line that names the id with conflicting or missing conversation fields
+  are kept and make the erase incomplete; an index is rewritten as a synced copy beside it, with its mode and owner, that is renamed over it, so
   an interruption leaves the whole old or the whole new index (a copy an interrupted erase left behind is removed
   by the next erase, which is incomplete if it cannot remove it), and an index with another name is not rewritten
   and makes the erase incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite

@@ -13,9 +13,9 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
   the way must be a real directory: a link there, dangling or not, is never followed and makes the erase incomplete;
 - the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
-  A damaged line (not valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and a line that
-  names the id but cannot be attributed (conflicting or missing conversation fields) are kept and make the erase
-  incomplete. The index is replaced by a synced copy renamed over it, never rewritten in place, and an index with
+  A damaged line (not valid JSON, not strict UTF-8, NaN or Infinity, a key given twice, not an object), whatever it
+  holds, and a line that names the id but cannot be attributed (conflicting or missing conversation fields) are
+  kept and make the erase incomplete. The index is replaced by a synced copy renamed over it, never rewritten in place, and an index with
   another name (a hard link) is left alone and makes the erase incomplete. A copy an interrupted erase left beside an
   index (`.<index>.<random>.erase`) is removed first; one that cannot be removed makes the erase incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
@@ -207,6 +207,10 @@ def _no_duplicate_keys(pairs: list) -> dict:
     return record
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _mentions(value, conv_id: str) -> bool:
     if isinstance(value, str):
         return conv_id in value
@@ -224,8 +228,9 @@ def _index_line(line: bytes, conv_id: str, fields: tuple) -> str:
     if not line.strip():
         return "keep"
     try:
-        record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
-    except ValueError:  # damaged, not UTF-8, or a key given twice
+        record = json.loads(line.decode("utf-8", errors="strict"), object_pairs_hook=_no_duplicate_keys,
+                            parse_constant=_no_constant)
+    except ValueError:  # damaged, not strict UTF-8, NaN or Infinity, or a key given twice
         return "unsure"
     if not isinstance(record, dict):
         return "unsure"
