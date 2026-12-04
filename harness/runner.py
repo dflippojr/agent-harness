@@ -102,7 +102,8 @@ MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_m
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
 ARTIFACT_PROBE = {"artifact_id": "0" * 64}  # the read_artifact call whose policy decision offers the tool
-ARTIFACT_ANSWERS = 64  # policy fingerprints whose read_artifact answer is kept
+ARTIFACT_ANSWERS = 64
+ARTIFACT_SESSION_ANSWERS = 256  # policy fingerprints whose read_artifact answer is kept
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
     "description": "Recover up to 20,000 characters from a previously masked tool result.",
@@ -289,6 +290,8 @@ class Runner(HostedRuns):
         self.checkpointer = Checkpointer(cfg, db, bus)
         self.policy_checks = PolicyChecks()  # rule matching off the event loop, bounded (harness/policy_checks.py)
         self._artifact_answers: OrderedDict[str, bool] = OrderedDict()  # policy fingerprint -> read_artifact offered
+        # session id -> (policy fingerprint, offered) from its last refresh, for answers that read its workspace
+        self._artifact_session_answers: OrderedDict[str, tuple[str, bool]] = OrderedDict()
         self._checkpoints: dict[str, tuple[asyncio.Task, dict]] = {}   # a session's background checkpoint and its stats, until joined
         self.guard = None                       # gpu_guard.GpuGuard, set by the manager when enabled
         self.ram = None                         # gpu_guard.MemoryWatch (the guard's RAM check), set with the guard
@@ -436,14 +439,17 @@ class Runner(HostedRuns):
         """Whether this session can call read_artifact. The one source of truth for offering the tool, running it,
         storing artifacts and masking results: a receipt may only point at a tool the model can actually use.
 
-        Synchronous helpers (schemas, result formatting) ask it, so it never matches a rule pattern here: the answer
-        for the session's effective policy (its fingerprint) comes from refresh_artifact_availability, which decides
-        off the event loop before each turn. Until then a policy that needs no pattern for it is decided here, and
-        one that does offers nothing."""
+        Synchronous helpers (schemas, result formatting) ask it, so it never matches a rule pattern or reads the
+        workspace here. refresh_artifact_availability decides off the event loop before each turn: an answer that
+        depends only on the rules is kept by policy fingerprint; one that reads the workspace is this session's, from
+        its last refresh. Until then a policy that needs neither is decided here, and any other offers nothing."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return False
         policy = self.policy(s)
         key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            held = self._artifact_session_answers.get(s["id"])
+            return held is not None and held == (key, True)
         known = self._artifact_answers.get(key)
         if known is not None:
             return known
@@ -455,13 +461,23 @@ class Runner(HostedRuns):
         return answer
 
     async def refresh_artifact_availability(self, s: dict) -> None:
-        """Decide read_artifact's availability for the session's effective policy off the event loop, once per
-        policy fingerprint (a changed policy has a new one). An undecided answer is not kept: it offers nothing now
-        and is decided again next turn."""
+        """Decide read_artifact's availability for the session's effective policy off the event loop. An answer that
+        depends only on the rules is decided once per policy fingerprint (a changed policy has a new one); one that
+        reads the workspace is decided at every refresh and kept for this session only. An undecided answer is not
+        kept: it offers nothing now and is decided again next time."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return
         policy = self.policy(s)
         key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+            answers = self._artifact_session_answers
+            answers.pop(s["id"], None)
+            if not decision.undecided:
+                answers[s["id"]] = (key, decision.action != DENY)
+                while len(answers) > ARTIFACT_SESSION_ANSWERS:
+                    answers.popitem(last=False)
+            return
         if key in self._artifact_answers:
             return
         decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)

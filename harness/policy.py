@@ -223,6 +223,10 @@ def _tool_matches(rule: dict, name: str) -> bool:
     return "*" in tools or bool(aliases.intersection(tools))
 
 
+# Rule conditions that read the host workspace (links along a path), not only the call's arguments.
+WORKSPACE_CONDITIONS = ("workspace_read",)
+
+
 class _Unusable(Exception):
     """A rule's pattern was not prepared when its policy was loaded: the rule denies (with this reason)."""
 
@@ -1059,6 +1063,15 @@ class Policy:
         else:
             return False
         return any(isinstance(v, str) and _under_claude_dir(v, self.workspace_root) for v in values)
+
+    def depends_on_workspace(self, name: str) -> bool:
+        """Whether deciding `name` may look at the host workspace (WORKSPACE_CONDITIONS, or the .claude/ write
+        check): such an answer holds for this workspace at this moment only, never for the rules alone."""
+        if name in _WRITE_PATH_KEYS or name == "apply_patch":
+            return True
+        names = [name] + ([bare] if (bare := mcp_harness_tool(name)) else [])
+        return any(_tool_matches(rule, n) and any(k in rule for k in WORKSPACE_CONDITIONS)
+                   for rule in self.rules for n in names)
 
     def is_mcp_client_tool(self, name: str) -> bool:
         return any(name.startswith(f"mcp__{server}__") and len(name) > len(f"mcp__{server}__")
