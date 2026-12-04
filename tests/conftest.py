@@ -201,11 +201,49 @@ def pinned_scanner_problem() -> str:
     return secret_scan.Scanner(SCANNER_TOOLS).ensure(fetch=archive_fetch(SCANNER_TOOLS, scanner_fetch(os.environ)))
 
 
+BOOTSTRAP_OK = "ok"
+BOOTSTRAP_RESULT = "agent_harness_gitleaks_bootstrap"  # config attribute and xdist workerinput key: the result file
+
+
+def bootstrap_problem(result: Path) -> str:
+    """'' or the error of this run's one bootstrap, read from its result file. Never fetches: a worker with no
+    readable result reports that instead of downloading on its own."""
+    try:
+        text = Path(result).read_text(encoding="utf-8").strip()
+    except OSError as e:
+        return f"the run's gitleaks bootstrap left no readable result at {result}: {type(e).__name__}: {e}"
+    return secret_scan.Scanner(SCANNER_TOOLS).problem() if text == BOOTSTRAP_OK else text
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionstart(session):
-    """Fetch once per run: on the xdist controller before any worker starts, so the workers find the binary."""
-    if not hasattr(session.config, "workerinput"):
-        pinned_scanner_problem()  # a failure surfaces through the gitleaks_tools fixture
+    """Fetch once per run: on the xdist controller before any worker starts. The result (ok, or the error) goes to a
+    file of this run in the tools dir, which the workers read instead of fetching again."""
+    config = session.config
+    if hasattr(config, "workerinput"):
+        return
+    problem = pinned_scanner_problem()
+    result = SCANNER_TOOLS / f"gitleaks-bootstrap-{os.getpid()}-{time.time_ns()}.txt"
+    setattr(config, BOOTSTRAP_RESULT, result)
+    try:
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(problem or BOOTSTRAP_OK, encoding="utf-8")
+    except OSError:
+        pass  # the workers report the missing result, and fetch nothing
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """xdist: each worker learns which result file is this run's, so a file left by another run never counts."""
+    result = getattr(node.config, BOOTSTRAP_RESULT, None)
+    if result is not None:
+        node.workerinput[BOOTSTRAP_RESULT] = str(result)
+
+
+def pytest_unconfigure(config):
+    result = getattr(config, BOOTSTRAP_RESULT, None)
+    if result is not None:
+        Path(result).unlink(missing_ok=True)
 
 
 def fresh_metric_values(monkeypatch):
@@ -305,9 +343,12 @@ def model_awake(monkeypatch):
 
 
 @pytest.fixture(scope="session")
-def gitleaks_tools() -> Path:
-    """A tools dir holding the pinned gitleaks. Review push/merge fail closed without it."""
-    problem = pinned_scanner_problem()
+def gitleaks_tools(pytestconfig) -> Path:
+    """A tools dir holding the pinned gitleaks. Review push/merge fail closed without it. The run's bootstrap
+    (pytest_sessionstart) already tried; only a process it didn't run for (no conftest at session start) fetches."""
+    result = getattr(pytestconfig, "workerinput", {}).get(BOOTSTRAP_RESULT) or getattr(pytestconfig,
+                                                                                         BOOTSTRAP_RESULT, None)
+    problem = bootstrap_problem(result) if result is not None else pinned_scanner_problem()
     assert not problem, f"tests need the pinned gitleaks: {problem}"
     return SCANNER_TOOLS
 
