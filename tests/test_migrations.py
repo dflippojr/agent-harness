@@ -415,3 +415,27 @@ def test_stables_registry_name_reaches_old_databases(tmp_path):
     fresh.credentials.ensure_web_app("app-web")
     assert fresh.conn.execute("SELECT name FROM api_keys WHERE id = 'app-web'").fetchone()[0] == "Stables"
     fresh.close()
+
+
+def test_approval_links_in_old_databases_are_kept_as_digests_and_still_resolve(tmp_path):
+    from harness.digests import sha256_hex
+    shipped = _REAL_DISCOVER()
+    old = tmp_path / "old" / "harness.db"
+    old.parent.mkdir()
+    db = Database(old, migrations=[step for step in shipped if step[0] < 67])
+    db.sessions.insert_session({"id": "s1", "project": "scratch", "target": "tower", "model": "fake", "title": "s1",
+                                "status": "done", "workspace": "", "created_at": 0.0, "updated_at": 0.0,
+                                "context": []})
+    insert = ("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, token) "
+              "VALUES (?, 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)")
+    legacy = "Lk3v9QxYp2Rz8TwN5mB7cD1fG4hJ6kLs"  # synthetic, the length token_urlsafe(24) gives
+    db.conn.execute(insert, ("ap1", legacy))
+    db.conn.execute(insert, ("ap2", ""))
+    db.conn.commit()
+    db.close()
+    db = Database(old, migrations=shipped)
+    tokens = dict(db.conn.execute("SELECT id, token FROM approvals").fetchall())
+    assert tokens == {"ap1": sha256_hex(legacy), "ap2": ""}
+    assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert db.sessions.approval_by_token(sha256_hex(legacy)) is None and db.sessions.approval_by_token("") is None
+    db.close()

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from harness.api import create_app
 from harness import config as config_mod
 from harness.config import NotifyConfig
+from harness.digests import sha256_hex
 from harness.llm import Completion
 from harness.manager import Manager
 
@@ -247,7 +248,8 @@ def test_approval_notification_and_token_buttons(tmp_path):
         assert note["sequence_id"] == approval["id"]
         assert note["click"] == f"{PUBLIC}/#/s/{sid}/approval/{approval['id']}"
         approve_url = note["actions"][0]["url"]
-        assert approve_url == f"{PUBLIC}/a/{approval['token']}/approve"
+        assert approve_url.startswith(f"{PUBLIC}/a/") and approve_url.endswith("/approve")
+        assert sha256_hex(approve_url.split("/")[-2]) == approval["token"]  # the store keeps the link's digest
         # tokens never leak through the API
         assert "token" not in client.get(f"/sessions/{sid}").json()["pending_approvals"][0]
         assert all("token" not in a for a in client.get(f"/sessions/{sid}/approvals?all=1").json())
@@ -462,3 +464,31 @@ def test_guest_demo_access(tmp_path):
         assert loaded[0].until == ""
         assert loaded[1].login == "other@example.com"
         assert loaded[1].until == future
+
+
+def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
+    """The notification's approve link decides the approval; the store keeps only the link's SHA-256, issued once."""
+    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
+    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="all done")]
+    client, m, sent = make_client(tmp_path, steps, rules=rules)
+    with client:
+        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
+        approve_path = note["actions"][0]["url"][len(PUBLIC):]
+        deny_path = note["actions"][1]["url"][len(PUBLIC):]
+        link = approve_path.split("/")[2]
+        assert approve_path == f"/a/{link}/approve" and deny_path == f"/a/{link}/deny" and len(link) >= 32
+        row = m.db.sessions.pending_approvals(sid)[0]
+        assert row["token"] == sha256_hex(link)
+        assert link not in {str(value) for value in row.values()}
+        assert m.db.sessions.issue_approval_link(row["id"]) is None  # one link per approval, never a second
+        stores = [p for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes()[:16] == b"SQLite format 3\x00"]
+        assert stores
+        for path in stores + [p.with_name(p.name + "-wal") for p in stores if p.with_name(p.name + "-wal").is_file()]:
+            assert link.encode() not in path.read_bytes(), path
+        assert client.post(f"/a/{link}x/approve").status_code == 404  # never equal to the real link
+        assert client.post(f"/a/{row['token']}/approve").status_code == 404  # the stored digest is no link
+        assert client.post("/a/%ED%A0%80/approve").status_code == 404
+        assert m.db.sessions.get_approval(row["id"])["status"] == "pending"
+        assert client.post(approve_path).json()["status"] == "approved"
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")

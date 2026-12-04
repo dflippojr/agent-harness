@@ -419,8 +419,8 @@ def test_the_proxy_counts_keep_the_stores_holding_filter(tmp_path):
 
 
 def test_an_approval_inserted_on_an_apps_route_is_indexed(tmp_path):
-    """`for_app(app_id).sessions.insert_approval` runs SessionStores' own insert, which indexes the approval and its
-    token, so the unscoped proxy finds and decides it (review r1)."""
+    """`for_app(app_id).sessions.insert_approval` runs SessionStores' own insert, which indexes the approval, so the
+    unscoped proxy finds and decides it (review r1). An App's approval gets no one-tap link."""
     main = Database(tmp_path / "state.sqlite")
     stores = SessionStores(main, tmp_path / "apps")
     try:
@@ -430,7 +430,7 @@ def test_an_approval_inserted_on_an_apps_route_is_indexed(tmp_path):
              "reason": "ask"})
         approval = stores.sessions.get_approval("ap-1")
         assert approval is not None and approval["session_id"] == "a1"
-        assert stores.sessions.approval_by_token(approval["token"])["id"] == "ap-1"
+        assert approval["token"] == "" and stores.sessions.issue_approval_link("ap-1") is None
         assert stores.sessions.decide_approval("ap-1", "approved")
         assert stores.for_app("k-aaaa").sessions.get_approval("ap-1")["status"] == "approved"
         assert stores.web.sessions.get_approval("ap-1") is None

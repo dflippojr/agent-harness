@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
@@ -467,6 +470,20 @@ async def harness_error(request: Request, exc: HarnessError):
     if getattr(exc, "details", None):
         body["error"]["details"] = exc.details
     return JSONResponse(body, status_code=exc.status)
+
+
+async def validation_error(request: Request, exc: Exception):
+    """FastAPI's own 422 for a request that fails validation, byte for byte. Only when that rendering cannot encode
+    the rejected input it echoes back (an unpaired surrogate, decoded from a `\\ud800` escape in a JSON body) is the
+    same body sent with ASCII escapes instead of failing with a 500."""
+    if not isinstance(exc, RequestValidationError):
+        raise exc
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        body = json.dumps({"detail": jsonable_encoder(exc.errors())}, ensure_ascii=True, allow_nan=False,
+                          separators=(",", ":"))
+        return Response(body.encode("ascii"), status_code=422, media_type="application/json")
 
 
 # Stables, the bundled browser client: installed only when its shell is present (see stables_shell)
@@ -1394,6 +1411,7 @@ def create_app(manager: Manager | None = None) -> FastAPI:
     app = _FramingFastAPI(title="agent-harness", lifespan=lifespan)
     app.middleware("http")(_access_guard)
     app.add_exception_handler(HarnessError, harness_error)
+    app.add_exception_handler(RequestValidationError, validation_error)
     shell = app.state.stables = stables_shell.locate()
     if shell is not None:
         app.add_middleware(WebGzipMiddleware, web=shell)
