@@ -6,9 +6,10 @@ volume at `STATE_DIR`. It has no imports from the harness for that reason. Tests
 directory.
 
 What goes, for the conversation id (Claude's session id, Codex's thread id, Cursor's chat id):
-- every file or directory whose name contains the id, at any depth (Claude `projects/*/<id>.jsonl` and `<id>/`,
-  `file-history/<id>`, `todos/<id>-*`, `session-env/<id>`; Codex `sessions/**/rollout-*-<id>.jsonl` and
-  `archived_sessions`; Cursor `config/chats/<hash>/<id>/`);
+- the conversation's own files and directories in the supported layouts, by exact name only (Claude
+  `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
+  `session-env/<id>`; Codex `sessions/**/rollout-<timestamp>-<id>.jsonl` and the same under `archived_sessions`;
+  Cursor `config/chats/<hash>/<id>/`). Nothing is removed merely because its name contains the id;
 - the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
   A line that names the id but cannot be attributed (damaged, not UTF-8, a key given twice, conflicting or missing
@@ -16,7 +17,7 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
-The erase fails (`EraseIncomplete`, a non-zero exit) when anything named with the id is left afterwards, or when
+The erase fails (`EraseIncomplete`, a non-zero exit) when any of those paths is left afterwards, or when
 some part of the state could not be read or removed, so that the caller never reports a removal it cannot confirm.
 It prints counts only, never a path or the id.
 """
@@ -50,7 +51,8 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,127}")
 
 
 class EraseIncomplete(Exception):
-    """Something of the conversation may be left: a part could not be read or removed, or a name remains."""
+    """Something of the conversation may be left: a part could not be read, removed or attributed, or one of its paths
+    remains."""
 
 
 def _rmtree(path: str, errors: list) -> None:
@@ -62,33 +64,64 @@ def _rmtree(path: str, errors: list) -> None:
         shutil.rmtree(path, onerror=failed)
 
 
-def _remove_named(root: str, conv_id: str, errors: list) -> int:
-    removed = 0
-    for dirpath, dirnames, filenames in os.walk(root, onerror=errors.append):
-        for name in [d for d in dirnames if conv_id in d]:
-            path = os.path.join(dirpath, name)
-            dirnames.remove(name)
-            if os.path.islink(path):  # a link is removed itself, never followed
-                filenames.append(name)
-                continue
-            _rmtree(path, errors)
-            removed += 1
-        for name in filenames:
-            if conv_id in name:
-                try:
-                    os.remove(os.path.join(dirpath, name))
-                    removed += 1
-                except OSError as e:
-                    errors.append(e)
-    return removed
+def _children(path: str, errors: list) -> list[str]:
+    try:
+        return sorted(os.listdir(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as e:
+        errors.append(e)
+        return []
 
 
-def _remaining(root: str, conv_id: str, errors: list) -> int:
-    """How many names containing the id are still under `root` (a part that cannot be read counts as an error)."""
-    left = 0
-    for _dirpath, dirnames, filenames in os.walk(root, onerror=errors.append):
-        left += sum(conv_id in name for name in (*dirnames, *filenames))
-    return left
+def _exists(path: str, errors: list) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:  # cannot tell
+        errors.append(e)
+        return False
+
+
+def _targets(root: str, conv_id: str, errors: list) -> list[str]:
+    """The conversation's own paths in the supported CLI layouts that exist: exact names only, never a path merely
+    because its name contains the id."""
+    join = os.path.join
+    rollout = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-" + re.escape(conv_id) + r"\.jsonl")
+    candidates = []
+    for project in _children(join(root, "projects"), errors):  # Claude
+        candidates += [join(root, "projects", project, f"{conv_id}.jsonl"), join(root, "projects", project, conv_id)]
+    candidates += [join(root, "file-history", conv_id), join(root, "session-env", conv_id)]
+    candidates += [join(root, "todos", name) for name in _children(join(root, "todos"), errors)
+                   if name.startswith(f"{conv_id}-agent-") and name.endswith(".json")]
+    for top in ("sessions", "archived_sessions"):  # Codex
+        top = join(root, top)
+        if os.path.isdir(top) and not os.path.islink(top):
+            for dirpath, dirnames, filenames in os.walk(top, onerror=errors.append):
+                candidates += [join(dirpath, name) for name in (*dirnames, *filenames) if rollout.fullmatch(name)]
+    for chat in _children(join(root, "config", "chats"), errors):  # Cursor
+        candidates.append(join(root, "config", "chats", chat, conv_id))
+    return [path for path in candidates if _exists(path, errors)]
+
+
+def _remove(path: str, errors: list) -> int:
+    if os.path.isdir(path) and not os.path.islink(path):
+        _rmtree(path, errors)
+        return 1
+    try:  # a file, or a link, which is removed itself and never followed
+        os.remove(path)
+        return 1
+    except OSError as e:
+        errors.append(e)
+        return 0
+
+
+def _unreadable(root: str, errors: list) -> None:
+    """Record every part of the state that cannot be read: what is in it cannot be confirmed gone."""
+    for _walk in os.walk(root, onerror=errors.append):
+        pass
 
 
 def _no_duplicate_keys(pairs: list) -> dict:
@@ -157,7 +190,7 @@ def erase(root: str, conv_id: str) -> int:
     if not SAFE_ID.fullmatch(conv_id):
         raise ValueError(f"refusing to erase by an unsafe conversation id {conv_id!r}")
     errors: list = []
-    removed = _remove_named(root, conv_id, errors)
+    removed = sum(_remove(path, errors) for path in _targets(root, conv_id, errors))
     for name in sorted(os.listdir(root)):
         path = os.path.join(root, name)
         if not os.path.isfile(path):
@@ -166,7 +199,8 @@ def erase(root: str, conv_id: str) -> int:
             removed += _filter_index(path, conv_id, INDEX_ID_FIELDS[name], errors)
         elif name.endswith((".sqlite", ".db")):
             removed += _delete_rows(path, conv_id)
-    left = _remaining(root, conv_id, errors)
+    left = len(_targets(root, conv_id, errors))
+    _unreadable(root, errors)
     if left or errors:
         raise EraseIncomplete(f"{left} item(s) remain and {len(errors)} part(s) could not be read or removed")
     return removed

@@ -245,12 +245,15 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
 - **Erase:** erasing a session (App API delete, App retention) deletes the CLI's copy of its conversation, found by
   `backend_session_id`, from the volume the session ran on (an App end user's or household member's own
   `harness-eu-*` volume when the session had one, else its domain's state volume): `harness/cli_erase.py` runs as
-  uid 1000 in a throwaway container and removes every file or directory named with the id, its lines in
+  uid 1000 in a throwaway container and removes the conversation's own paths in the supported CLI layouts, by exact
+  name (Claude `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
+  `session-env/<id>`; Codex `rollout-<timestamp>-<id>.jsonl` under `sessions/` and `archived_sessions/`; Cursor
+  `config/chats/<hash>/<id>/`; nothing goes merely because its name contains the id), its lines in
   `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
   is the id (a line that names the id but cannot be attributed, being damaged, ambiguous or without that field, is
-  kept and makes the erase incomplete), and
-  its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite stores (`threads`, `logs`, goals,
-  memories, queue; recheck them when the pin moves). It then checks that nothing named with the id is left; if
+  kept and makes the erase incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite
+  stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). It then checks that none of
+  those paths is left; if
   anything is, or a part could not be read or removed, it exits non-zero and the session erase fails with
   `503 erase_incomplete`, keeping the session for a retry (as it does when the session's backend is no longer
   configured). That failure settles the erase's audit receipt, so it does not block the next erase. The eraser
