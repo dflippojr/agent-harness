@@ -29,7 +29,7 @@ from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest,
 from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
-from .mcp_server import MCP_BACKENDS
+from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool
 from .tools import truncate_middle
 
@@ -142,6 +142,7 @@ class HostedRuns:
         @staticmethod
         async def _model_reachable(model: ModelConfig) -> bool: ...
         def split_mode(self, s: dict) -> bool: ...
+        def split_workspace(self, s: dict) -> Any: ...
         def mcp_tool_schemas(self, sid: str) -> list[dict]: ...
         def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "") -> None: ...
         def policy(self, s: dict) -> Policy | ChatPolicy | AppToolsPolicy: ...
@@ -661,7 +662,9 @@ class HostedRuns:
         detail, reason = str(request.get("description") or ""), decision.reason
         if bare is not None:
             # The memory library only applies a change whose approved detail carries its exact diff.
-            detail, reason, error = await self._ask_details(s, bare, args, None, decision.reason)
+            # A split-mode file tool's card is its diff against the session's split workspace.
+            ws = self.split_workspace(s) if bare in SPLIT_TOOLS and self.split_mode(s) else None
+            detail, reason, error = await self._ask_details(s, bare, args, ws, decision.reason)
             if error is not None:
                 await cli.respond_permission(request_id, "deny", args, error)
                 return None

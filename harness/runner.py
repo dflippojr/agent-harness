@@ -36,7 +36,7 @@ from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
-                     ChatPolicy, Policy, canonical_args, mcp_harness_tool)
+                     ChatPolicy, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
@@ -544,13 +544,14 @@ class Runner(HostedRuns):
             asked = 120
         return {**args, "timeout": max(1, min(asked, math.ceil(left)))}
 
-    async def _split_call(self, s: dict, name: str, args: dict) -> str:
+    async def _split_call(self, s: dict, name: str, args: dict, call_id: str = "") -> str:
         """A split-mode shell or file call: the same Workspace tools and Sandbox.exec the native loop runs, with the
-        same argument checks and output bound."""
+        same argument checks and output bound. `call_id`: the call its approval was recorded under."""
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
         ws = self.split_workspace(s)
         schema = next(t for t in ws.schemas() if t["function"]["name"] == name)
+        await self._check_card(s["id"], call_id, name, args, ws)
         try:
             output = await ws.call(name, validate_args(schema, args))
         except TypeError as e:
@@ -589,7 +590,7 @@ class Runner(HostedRuns):
 
     async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict):
         if name in SPLIT_TOOLS and self.split_mode(s):
-            return await self._split_call(s, name, args)
+            return await self._split_call(s, name, args, call_id)
         if self.app_tools is not None and name in self.app_tools.names(s):
             sid = s["id"]
             parked = {"waiting": False}
@@ -1905,6 +1906,10 @@ class Runner(HostedRuns):
         be applied as proposed, so the agent is told instead of bothering the user."""
         if name in ("write_file", "edit_file"):
             diff = await ws.preview(name, args)
+            if not diff:  # a card that shows nothing would not show what the write does
+                return "", reason, ("Error: the harness couldn't work out this change's diff (the path or old_text "
+                                    "doesn't apply, the file can't be read, or nothing changes), so it was not "
+                                    "asked and nothing was written.")
         elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
@@ -2123,10 +2128,29 @@ class Runner(HostedRuns):
             output = await kit.call(name, args)  # daemon-side for every target
         elif isinstance(ws, RemoteWorkspace):
             await self._wait_for_target(sid)
+            await self._check_card(sid, call["id"], name, args, ws)
             output = await self._remote_call(sid, ws, name, args)
         else:
+            await self._check_card(sid, call["id"], name, args, ws)
             output = await ws.call(name, args)
         return output
+
+    async def _check_card(self, sid: str, call_id: str, name: str, args: dict, ws) -> None:
+        """Just before an approved write_file or edit_file writes: its diff, worked out again against the file as it
+        is now, must still be the one its card showed, or nothing is written. A call the policy allowed showed no
+        card. A short window remains between this check and the write."""
+        if name not in ("write_file", "edit_file"):
+            return
+        approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
+        if approval is None or approval["status"] != "approved":
+            return
+        try:
+            card = card_diff(await ws.preview(name, args), FILE_SPLIT_HINTS[name])
+        except ToolError:
+            card = None
+        if card != approval["detail"]:
+            raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
+                            "longer matches. Nothing was written: read the file again and propose the change again.")
 
     # delegated edits (#157)
     @staticmethod
