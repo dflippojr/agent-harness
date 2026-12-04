@@ -253,8 +253,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   is the id (a line that names the id but cannot be attributed, being damaged, ambiguous or without that field, is
   kept and makes the erase incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite
   stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). It then checks that none of
-  those paths is left; if
-  anything is, or a part could not be read or removed, it exits non-zero and the session erase fails with
+  those paths is left and that no file of the conversation keeps another name in the volume (a hard link); a
+  conversation path or prompt index that is a symbolic link, dangling or not, is left in place and counts as left.
+  If anything is left, or a part could not be read or removed, it exits non-zero and the session erase fails with
   `503 erase_incomplete`, keeping the session for a retry (as it does when the session's backend is no longer
   configured). That failure settles the erase's audit receipt, so it does not block the next erase. The eraser
   container has a name of the harness's choosing; after a failed run (a timeout or a Docker error included) the daemon

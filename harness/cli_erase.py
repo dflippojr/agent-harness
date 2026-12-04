@@ -17,7 +17,9 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
-The erase fails (`EraseIncomplete`, a non-zero exit) when any of those paths is left afterwards, or when
+The erase fails (`EraseIncomplete`, a non-zero exit) when any of those paths is left afterwards, when a file of
+the conversation keeps another name in the state (a hard link), when one of those paths or a prompt index is a
+symbolic link (a link, dangling or not, is left in place: removing it would not remove what it points to), or when
 some part of the state could not be read or removed, so that the caller never reports a removal it cannot confirm.
 It prints counts only, never a path or the id.
 """
@@ -29,6 +31,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 
 STATE_DIR = "/state"  # where erase_history mounts the state volume; never taken from the command line
@@ -118,10 +121,44 @@ def _remove(path: str, errors: list) -> int:
         return 0
 
 
-def _unreadable(root: str, errors: list) -> None:
-    """Record every part of the state that cannot be read: what is in it cannot be confirmed gone."""
-    for _walk in os.walk(root, onerror=errors.append):
-        pass
+def _shared_files(path: str, errors: list) -> set | None:
+    """The (device, inode) of each file under conversation path `path` that has another name too. None when `path`
+    is or holds a link: removing a link would not remove what it points to, so the path is left and the erase is
+    incomplete."""
+    shared: set = set()
+    entries = [path]
+    if os.path.isdir(path) and not os.path.islink(path):
+        for dirpath, dirnames, filenames in os.walk(path, onerror=errors.append):
+            entries += [os.path.join(dirpath, name) for name in (*dirnames, *filenames)]
+    for entry in entries:
+        try:
+            st = os.lstat(entry)
+        except OSError as e:
+            errors.append(e)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            errors.append(ValueError("a conversation path is or holds a link"))
+            return None
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            shared.add((st.st_dev, st.st_ino))
+    return shared
+
+
+def _left_over(root: str, shared: set, errors: list) -> int:
+    """Walk the whole state: every part that cannot be read is an error, and every remaining name of a file the
+    conversation shared (a hard link) is left over."""
+    left = 0
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=errors.append):
+        if not shared:
+            continue
+        for name in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError as e:
+                errors.append(e)
+                continue
+            left += (st.st_dev, st.st_ino) in shared
+    return left
 
 
 def _no_duplicate_keys(pairs: list) -> dict:
@@ -190,17 +227,23 @@ def erase(root: str, conv_id: str) -> int:
     if not SAFE_ID.fullmatch(conv_id):
         raise ValueError(f"refusing to erase by an unsafe conversation id {conv_id!r}")
     errors: list = []
-    removed = sum(_remove(path, errors) for path in _targets(root, conv_id, errors))
+    removed, shared = 0, set()
+    for path in _targets(root, conv_id, errors):
+        files = _shared_files(path, errors)
+        if files is not None:
+            shared |= files
+            removed += _remove(path, errors)
+    for name in INDEXES:
+        path = os.path.join(root, name)
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+            errors.append(ValueError("a prompt index is not a regular file"))  # a link may lead to the index
+        elif os.path.isfile(path):
+            removed += _filter_index(path, conv_id, INDEX_ID_FIELDS[name], errors)
     for name in sorted(os.listdir(root)):
         path = os.path.join(root, name)
-        if not os.path.isfile(path):
-            continue
-        if name in INDEXES:
-            removed += _filter_index(path, conv_id, INDEX_ID_FIELDS[name], errors)
-        elif name.endswith((".sqlite", ".db")):
+        if name.endswith((".sqlite", ".db")) and os.path.isfile(path):
             removed += _delete_rows(path, conv_id)
-    left = len(_targets(root, conv_id, errors))
-    _unreadable(root, errors)
+    left = len(_targets(root, conv_id, errors)) + _left_over(root, shared, errors)
     if left or errors:
         raise EraseIncomplete(f"{left} item(s) remain and {len(errors)} part(s) could not be read or removed")
     return removed
