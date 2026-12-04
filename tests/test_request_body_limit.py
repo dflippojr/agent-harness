@@ -93,3 +93,18 @@ def test_a_body_past_the_limit_is_refused_without_buffering_past_it(case):
 def test_a_body_in_several_events_up_to_the_limit_is_read_whole():
     chunks = [b"a" * CHUNK_BYTES, b"b" * CHUNK_BYTES, b"c" * (LIMIT - 2 * CHUNK_BYTES)]
     assert asyncio.run(request_body.read_limited(_events_request([], chunks), LIMIT)) == b"".join(chunks)
+
+
+def test_many_small_events_up_to_the_limit_are_kept_in_one_buffer():
+    """A body sent as one-byte events is kept in one growing buffer, not as a list of fragments: the peak traced
+    while reading stays within a small multiple of the body itself."""
+    limit = 64 * 1024
+    request = _events_request([], [b"x"] * limit)
+    tracemalloc.start()
+    try:
+        body = asyncio.run(request_body.read_limited(request, limit))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert body == b"x" * limit
+    assert peak < 3 * limit, f"reading {limit} one-byte events allocated {peak} bytes at its peak"
