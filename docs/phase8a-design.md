@@ -243,12 +243,16 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   container creates the volumes and hands their roots to uid 1000. The login scripts do the same for the login
   volume.
 - **Erase:** erasing a session (App API delete, App retention) deletes the CLI's copy of its conversation, found by
-  `backend_session_id`, from its domain's state volume: `harness/cli_erase.py` runs as uid 1000 in a throwaway
-  container and removes every file or directory named with the id, its lines in `history.jsonl` /
-  `session_index.jsonl`, and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite stores
-  (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). Erasing an App
+  `backend_session_id`, from the volume the session ran on (an App end user's or household member's own
+  `harness-eu-*` volume when the session had one, else its domain's state volume): `harness/cli_erase.py` runs as
+  uid 1000 in a throwaway container and removes every file or directory named with the id, its lines in
+  `history.jsonl` / `session_index.jsonl`, and its rows in the thread-keyed tables of Codex 0.154.0's top-level
+  SQLite stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
-  shared login.
+  shared login. Session erase used to look only in the domain's state volume, so the CLI history of an end-user
+  session erased before it used the end user's own volume can remain in that volume; it is removed with the whole
+  volume when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
+  the App is erased, or, for a household member, when their key for that backend is removed.
 - **Migration (owner, once):** `ops/backends/migrate-cli-state.ps1` (or `.sh`) moves the Claude and Cursor
   credentials out of `harness-auth-claude` / `harness-auth-cursor` into the login volumes. Everything else stays: the
   old volumes are Web's state. App sessions start with fresh CLI state; the history of App sessions that ran before

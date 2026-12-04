@@ -2043,14 +2043,16 @@ class Manager:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _erase_cli_history(self, s: dict) -> None:
-        """Delete the hosted CLI's history of session `s` from its domain's state volume, in a throwaway container."""
+        """Delete the hosted CLI's history of session `s` from the volume it ran on (its end user's own volume, if it
+        had one, else its domain's state volume), in a throwaway container."""
         from . import cli_domains
         backend = s.get("backend") or "local"
         conversation = str((s.get("run") or {}).get("backend_session_id") or "")
         if backend not in self.cfg.backends or not cli_domains.has_state(backend, self.cfg.backends[backend]) \
                 or not conversation:
             return
-        await cli_domains.erase_history(backend, self.cfg.backends[backend], s.get("app_id") or "", conversation)
+        await cli_domains.erase_history(backend, self.cfg.backends[backend], s.get("app_id") or "", conversation,
+                                        end_user=s.get("end_user") or "")
 
     def _erase_files(self, s: dict) -> None:
         from . import storage

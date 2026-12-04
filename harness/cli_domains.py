@@ -249,28 +249,32 @@ async def prepare(backend: str, cfg, app_id: str = "", end_user: str = "") -> No
     _prepared.add(key)
 
 
-def erase_command(backend: str, cfg, app_id: str, conversation_id: str) -> list[str]:
+def erase_command(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> list[str]:
+    """A throwaway container that deletes one conversation from the volume its session ran on: the end user's own
+    volume when the session had one (as `docker_args` mounts it), else the domain's state volume."""
     from . import cli_erase
     if not cli_erase.SAFE_ID.fullmatch(conversation_id):
         raise ValueError(f"unsafe {backend} conversation id {conversation_id!r}")
+    state = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
     if getattr(cfg, "is_cli", False):  # a kind: cli backend deletes its own session (#168), offline
         from .backends.print_mode import PRINT_MODE_PARSERS
         layout = CLI_LAYOUT
         parser = PRINT_MODE_PARSERS[cfg.parser]
         return ["docker", "run", "--rm", "--network", "none", "--user", AGENT_UID,
                 *[a for item in (*layout.env, *getattr(parser, "env", ())) for a in ("-e", item)],
-                "-v", f"{state_volume(backend, cfg, app_id)}:{layout.state_dir}", cfg.image,
+                "-v", f"{state}:{layout.state_dir}", cfg.image,
                 *parser.erase_args(conversation_id)]
     return ["docker", "run", "--rm", "-i", "--network", "none", "--user", AGENT_UID,
-            "-v", f"{state_volume(backend, cfg, app_id)}:{cli_erase.STATE_DIR}", cfg.image,
+            "-v", f"{state}:{cli_erase.STATE_DIR}", cfg.image,
             "python3", "-", conversation_id]
 
 
-async def erase_history(backend: str, cfg, app_id: str, conversation_id: str) -> None:
-    """Delete one conversation's CLI history from its domain's state volume (session erase)."""
+async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
+    """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
+    volume when `end_user` is set, else the domain's state volume."""
     from . import cli_erase
     source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
-    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id), timeout=120,
+    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id, end_user), timeout=120,
                                    input_=source)
     if code != 0 and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
