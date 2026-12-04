@@ -1054,6 +1054,9 @@ class FileOps:
         parts = p.relative_to(self.root).parts
         if not _DIR_FD:  # Windows: by path, refusing links again under the lock
             self.target(shown)
+            if not expected.get("exists"):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                self.target(shown)
             st = None
             data = None
             if p.exists():
