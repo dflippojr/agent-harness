@@ -17,7 +17,7 @@ from harness.config import TelemetryConfig
 from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.local_model.warmup import READY
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 from waits import scaled, timeout_scale
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -277,6 +277,7 @@ def test_spans_outside_a_session_are_not_recorded():
     assert exporter.get_finished_spans() == ()
 
 
+@needs_pinned_dirs
 def test_scripted_session_produces_one_covering_trace(tmp_path, work_clock):
     cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "x"}])
     cfg.elide_at = 0       # compact before every model call
@@ -359,6 +360,7 @@ def test_scripted_session_produces_one_covering_trace(tmp_path, work_clock):
 
 
 @pytest.mark.parametrize("delay_resume", [False, True], ids=["normal", "delayed-resume"])
+@needs_pinned_dirs
 def test_recovered_pending_calls_run_under_a_resumed_turn(tmp_path, monkeypatch, delay_resume, work_clock):
     """A daemon restart mid-approval resolves the pending call under a `turn`, not straight under `session`."""
     cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "x"}])

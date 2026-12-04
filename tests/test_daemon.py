@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import compaction
+from harness import compaction, fileops
 from harness.config import Config, ModelConfig, Project, SandboxConfig
 from harness.sandbox import proxy_container
 from harness.db import Database
@@ -34,6 +34,11 @@ SANDBOX_PROXY = os.environ.get("HARNESS_TEST_SANDBOX_PROXY") or SandboxConfig.pr
 # Sessions with a project mount pip and npm cache volumes. The tests' own are never the live instance's
 # (`harness-cache-*`), and the lane gives the run's, which it removes afterwards.
 SANDBOX_CACHE_PREFIX = os.environ.get("HARNESS_TEST_SANDBOX_CACHE_PREFIX") or "harness-test-cache"
+
+# Approved file changes are refused where directories can't be pinned (no dir_fd: Windows); tests that ask or apply
+# one run only where they can be made.
+needs_pinned_dirs = pytest.mark.skipif(not fileops.bound_writes_supported(),
+                                       reason="approved file changes need dir_fd support (refused on Windows)")
 
 
 def make_cfg(tmp: Path, context_tokens: int = 65536, rules: list | None = None) -> Config:
@@ -221,6 +226,7 @@ def test_basic_run_writes_file_and_finishes(tmp_path):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_approval_survives_restart(tmp_path):
     rules = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
     cfg = make_cfg(tmp_path, rules=rules)
@@ -257,6 +263,7 @@ def test_approval_survives_restart(tmp_path):
     asyncio.run(second(sid))
 
 
+@needs_pinned_dirs
 def test_denied_call_is_reported_to_model(tmp_path):
     cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
     script = Script([
@@ -387,6 +394,7 @@ def test_a_saved_stuck_stop_runs_no_pending_call_after_restart(tmp_path):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_cancel_and_follow_up_message(tmp_path):
     cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask"}])
     script = Script([Completion(tool_calls=[call("write_file", 0, path="a", content="x")]),
@@ -498,6 +506,7 @@ def test_daemon_stop_during_the_final_status_write_ends_the_run(tmp_path):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_shutdown_during_a_user_cancel_still_ends_the_run(tmp_path):
     """The daemon's cancel lands while a user cancel commits the cancelled status: the run still ends, once."""
     import threading

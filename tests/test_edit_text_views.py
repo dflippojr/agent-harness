@@ -9,6 +9,7 @@ from harness import delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
 from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary, sensitive_hits
+from test_daemon import needs_pinned_dirs
 
 
 SEPARATORS = ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
@@ -117,8 +118,10 @@ def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind, original, snipp
     assert target.read_bytes() == original
 
 
-@pytest.mark.parametrize("original, accepted", [(b"one\rline\r\ntwo\r\n", True), (b"one\rtwo\n", False)])
-def test_memory_approval_staleness_uses_logical_text(tmp_path, monkeypatch, original, accepted):
+@pytest.mark.parametrize("original", [b"one\rline\r\ntwo\r\n", b"one\rtwo\n"])
+@needs_pinned_dirs
+def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, original):
+    """A newline change made after the card stops the write, whether or not the card's text view would show it."""
     path = "categories/work/a.txt"
     target = tmp_path / path
     target.parent.mkdir(parents=True)
@@ -143,17 +146,14 @@ def test_memory_approval_staleness_uses_logical_text(tmp_path, monkeypatch, orig
     args = {"path": path, "old_text": "two", "new_text": "TWO", "summary": "edit"}
 
     async def check():
-        detail, _ = await library.preview("memory_edit", args)
-        approval.update(status="approved", detail=detail)
-        changed = original.replace(b"\r\n", b"\n") if accepted else original.replace(b"\r", b"\n")
+        detail, _, binding = await library.preview_bound("memory_edit", args)
+        approval.update(status="approved", detail=detail, binding=binding)
+        # CRLF to LF leaves the card's text view as it was; a bare CR to LF does not. Both stop the write.
+        changed = original.replace(b"\r\n", b"\n") if b"\r\n" in original else original.replace(b"\r", b"\n")
         target.write_bytes(changed)
-        if accepted:
+        with pytest.raises(ToolError, match="approved diff no longer matches"):
             await library.apply("memory_edit", args, "session", "call")
-            assert target.read_bytes() == changed.replace(b"two", b"TWO")
-        else:
-            with pytest.raises(ToolError, match="approved diff no longer matches"):
-                await library.apply("memory_edit", args, "session", "call")
-            assert target.read_bytes() == changed
+        assert target.read_bytes() == changed
 
     asyncio.run(check())
 
@@ -222,6 +222,7 @@ def test_write_file_preview_uses_the_written_normalized_view(tmp_path):
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("owner", [False, True])
+@needs_pinned_dirs
 def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline, owner):
     monkeypatch.setattr("harness.fileops.os.linesep", newline)
     target = tmp_path / "categories/work/a.txt"
@@ -251,13 +252,13 @@ def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, 
     assert planned_raw.encode() == expected_raw
 
     async def check():
-        detail, _ = await library.preview("memory_write", args)
+        detail, _, binding = await library.preview_bound("memory_write", args)
         expected_line = "+one\r\n" if newline == "\r\n" else "+one\n"
         assert expected_line in detail
         if owner:
             await library.owner_write(args["path"], content, args["summary"])
         else:
-            approval.update(status="approved", detail=detail)
+            approval.update(status="approved", detail=detail, binding=binding)
             await library.apply("memory_write", args, "session", "call")
         assert target.read_bytes() == expected_raw
 

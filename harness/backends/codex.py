@@ -204,8 +204,12 @@ class CodexTranslator:
         return []
 
     def _approval(self, record: dict, method: str, params: dict) -> PermissionRequest:
-        item_id = str(params.get("itemId") or record.get("id") or "")
-        item = self.items.get(item_id, {})
+        """An approval request names its thread item by `itemId`. Without one there is no call id: the request's own
+        JSON-RPC id starts again with each app-server process, so it is never used as one (the runner gives such a
+        request an id of its own), and a file change that then names no file is declined rather than asked as an
+        empty change."""
+        item_id = str(params.get("itemId") or "")
+        item = self.items.get(item_id, {}) if item_id else {}
         if method == COMMAND_APPROVAL:
             name = "exec_command"
             command = params.get("command") if params.get("command") is not None else item.get("command")
@@ -216,6 +220,8 @@ class CodexTranslator:
             name, args = "apply_patch", file_args(item)
             if params.get("grantRoot") and not args["file_paths"]:
                 args["file_paths"] = [str(params["grantRoot"])]
+            if not args["file_paths"]:
+                return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
         return PermissionRequest(record.get("id"), name, args, item_id,
                                  str(params.get("reason") or params.get("command") or ""))
 

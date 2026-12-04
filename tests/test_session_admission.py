@@ -18,11 +18,11 @@ from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 from harness.principal import OWNER_USER_ID
-from harness.runner import HOLDS_PLACE, RUN_SECONDS, WAITING, CliLimitError, RunClock, admission_key, unresolved_calls
+from harness.runner import HOLDS_PLACE, RUN_SECONDS, WAITING, CliLimitError, RunClock, admission_key, new_run, unresolved_calls
 from harness.storage import workspaces_dir
 
 from test_app_stores import _key
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 from test_household import ALICE, OWNER, H, create_member, household
 from test_phase6 import wait_for
 from test_phase8 import FAKE_CLAUDE, _claude_manager
@@ -175,6 +175,7 @@ def test_concurrent_restarts_of_an_apps_finished_sessions_respect_max_queued(tmp
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_local_parked_sessions_over_a_lowered_cap_get_the_gpu_back_once_approved(tmp_path):
     """Two of an App's local sessions wait on approvals and the owner lowers its cap to one: approving either lets
     it take the idle GPU back (it held its place all along), though the other is still parked."""
@@ -395,7 +396,8 @@ def test_runs_saved_before_places_were_recorded_get_them_before_any_run_resumes(
         assert m.db.apps.set_app_limits(app_id, {"max_running": 1})
         _insert(m, "oldpark002", "waiting_approval", app_id=app_id, holds=False)
         pending = call("write_file", 0, path="a.txt", content="x")
-        m.db.sessions.update_session("oldpark002", context=[
+        # A run saved before places were recorded (an approval belongs to its run, so the run has an id).
+        m.db.sessions.update_session("oldpark002", run=new_run(), context=[
             {"role": "user", "content": "write it"}, {"role": "assistant", "content": "", "tool_calls": [pending]}])
         m.db.sessions.insert_approval({"id": "a-oldpark2", "session_id": "oldpark002", "tool_call_id": pending["id"],
                               "tool": "write_file", "args": {"path": "a.txt", "content": "x"}, "reason": "test"})
@@ -404,6 +406,7 @@ def test_runs_saved_before_places_were_recorded_get_them_before_any_run_resumes(
         assert m.db.sessions.get_session("oldpark002")["run"].get(HOLDS_PLACE)  # recorded before the runs were spawned
         await asyncio.sleep(0.5)
         assert m.get("queued0006")["status"] == "queued"
+        assert m.get("oldpark002")["status"] == "waiting_approval"
         await m.stop()
     asyncio.run(body())
 
@@ -803,6 +806,7 @@ def test_a_hosted_approval_past_its_deadline_is_denied_and_the_run_ends(tmp_path
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_a_local_approval_past_its_deadline_is_denied_and_the_run_ends(tmp_path):
     cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
     cfg.approval_timeout_seconds = 0.5
@@ -834,7 +838,9 @@ def test_an_approval_expires_while_its_recovered_run_waits_for_an_offline_mac(tm
         m.runner.hub = OfflineMac()
         _insert(m, "macpark001", "waiting_approval")
         pending = call("write_file", 0, path="a.txt", content="x")
-        m.db.sessions.update_session("macpark001", target="macbook", context=[
+        # The approval belongs to the parked run, so the run has an id.
+        run = {**m.db.sessions.get_session("macpark001")["run"], "run_id": "r-macpark001"}
+        m.db.sessions.update_session("macpark001", target="macbook", run=run, context=[
             {"role": "user", "content": "write it"}, {"role": "assistant", "content": "", "tool_calls": [pending]}])
         m.db.sessions.insert_approval({"id": "a-mac00001", "session_id": "macpark001", "tool_call_id": pending["id"],
                               "tool": "write_file", "args": {"path": "a.txt", "content": "x"}, "reason": "test"})
@@ -846,6 +852,7 @@ def test_an_approval_expires_while_its_recovered_run_waits_for_an_offline_mac(tm
         await m.stop()
     asyncio.run(body())
 
+@needs_pinned_dirs
 def test_an_expired_approvals_run_ends_even_if_cancelled_while_it_ends(tmp_path):
     """A daemon stop arriving while an expired approval's run closes its tool calls still leaves it ended with
     approval_expired, not active to resume after the restart."""
@@ -1186,6 +1193,7 @@ async def _slow_compaction(s):
     return s
 
 
+@needs_pinned_dirs
 def test_a_run_ended_on_its_budget_while_parked_leaves_no_approval_pending(tmp_path):
     """The owner lowers the time budget below what a run parked on an approval has spent: it ends `budget_time`, and
     its approval is closed with it rather than left to decide."""

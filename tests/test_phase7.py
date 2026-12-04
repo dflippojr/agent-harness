@@ -14,7 +14,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.search.service import compact_transcript, fts_query, search
 
-from test_daemon import Script, call, events, make_cfg, wait_status
+from test_daemon import Script, call, events, make_cfg, wait_status, needs_pinned_dirs
 
 
 def wait_until(fn, timeout=30.0):
@@ -206,6 +206,7 @@ def test_sensitive_hits_flags_health_and_pay_lines_only():
     assert sensitive_hits("+- Bought a disc golf bag\n") == []
 
 
+@needs_pinned_dirs
 def test_memory_edit_needs_approval_then_commits_and_pushes(tmp_path):
     bare, lib_cfg = library_remote(tmp_path)
     cfg = make_cfg(tmp_path)
@@ -251,6 +252,7 @@ def test_memory_edit_needs_approval_then_commits_and_pushes(tmp_path):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_memory_write_denied_or_stale_is_not_saved(tmp_path):
     bare, lib_cfg = library_remote(tmp_path)
     lib = MemoryLibrary(lib_cfg, db=None)
@@ -301,6 +303,7 @@ def test_memory_write_denied_or_stale_is_not_saved(tmp_path):
 
 
 # 7c: frozen agent profile
+@needs_pinned_dirs
 def test_profile_frozen_per_session_and_not_given_to_apps(tmp_path):
     bare, lib_cfg = library_remote(tmp_path)
     cfg = make_cfg(tmp_path)

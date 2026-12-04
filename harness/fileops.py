@@ -10,11 +10,15 @@ from bisect import bisect_left
 import difflib
 import errno
 import functools
+import hashlib
 import os
+import posixpath
 import re
 import shutil
 import stat
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -58,6 +62,33 @@ def truncate_middle(text: str, limit: int) -> str:
     half = limit // 2
     tail = text[len(text) - half:]  # not text[-half:]: at limit 1, text[-0:] keeps it all
     return f"{text[:half]}\n... [{len(text) - limit} characters truncated] ...\n{tail}"
+
+
+# An approval card holds a change's whole diff, so what is applied is what the user saw. Past CARD_NOTE_CHARS it opens
+# with a line saying how long it is; past MAX_CARD_DIFF_CHARS (about 2,500 lines, more than one person reviews in one
+# sitting) the change goes back to the agent to make in smaller steps, before anyone is asked.
+CARD_NOTE_CHARS = 12_000
+MAX_CARD_DIFF_CHARS = 100_000
+
+
+def card_diff(diff: str, split_hint: str) -> str:
+    """The diff as an approval card shows it: every line of it. A long one opens with a line, written here and before
+    any of the change's own text, that says how long it is, so the user knows to read to the end. ToolError when it is
+    too long for one approval; `split_hint` tells the agent how to make the change in smaller steps."""
+    if len(diff) > MAX_CARD_DIFF_CHARS:
+        raise ToolError(f"the diff of this change is {len(diff):,} characters; one approval shows at most "
+                        f"{MAX_CARD_DIFF_CHARS:,}. Make it in smaller steps: {split_hint}.")
+    if len(diff) <= CARD_NOTE_CHARS:
+        return diff
+    lines = diff.count("\n") + 1
+    return f"This change is long: all {len(diff):,} characters ({lines:,} lines) of its diff follow.\n{diff}"
+
+
+def file_state(rel: str, data: bytes | None, mode: int | None) -> dict:
+    """What an approval binds of one file, beyond the text diff its card shows: whether it exists, a digest of its
+    exact bytes and its permission bits. CRLF and LF, or a missing and an empty file, read the same on a card."""
+    return {"path": rel, "exists": data is not None,
+            "sha256": hashlib.sha256(data).hexdigest() if data is not None else "", "mode": mode}
 
 
 def split_file_lines(text: str) -> list[str]:
@@ -302,7 +333,26 @@ def _mode_to_keep(name, at: dict) -> int | None:
     return stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else None
 
 
+# Every harness write to a file holds that file's lock, so an approved change's check and write (FileOps.replace_bound)
+# can't interleave with another harness write to it. Paths share a fixed set of locks, taken in index order.
+_PATH_LOCKS = tuple(threading.RLock() for _ in range(64))
+
+
+@contextlib.contextmanager
+def _locked(*paths: Path):
+    indexes = sorted({hash(os.path.normcase(str(p))) % len(_PATH_LOCKS) for p in paths})
+    with contextlib.ExitStack() as stack:
+        for i in indexes:
+            stack.enter_context(_PATH_LOCKS[i])
+        yield
+
+
 def _replace_within(root: Path, dest: Path, data: bytes, refusal: str) -> None:
+    with _locked(dest):
+        _replace_within_unlocked(root, dest, data, refusal)
+
+
+def _replace_within_unlocked(root: Path, dest: Path, data: bytes, refusal: str) -> None:
     """Replace the file at the resolved path `dest` (inside the resolved `root`) with `data`.
 
     The bytes go to a new O_EXCL file beside `dest` that is then renamed over it, so a link at `dest` is replaced
@@ -354,6 +404,29 @@ def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines:
     dest.parent.mkdir(parents=True, exist_ok=True)
     _replace_within(root_r, dest, data, refusal)
     return dest
+
+
+UNPINNED_REFUSAL = ("Approved file changes can't be made safely on this platform: it can't open directories "
+                    "without following links (no dir_fd support, as on Windows). This change was not asked and "
+                    "nothing was written; ask the owner to make it, or run the session on Linux or macOS.")
+
+
+def bound_writes_supported() -> bool:
+    """Whether approved changes can be checked and written through pinned directories (replace_bound) here."""
+    return _DIR_FD
+
+
+def require_bound_writes() -> None:
+    """ToolError unless approved changes can be checked and written through pinned directories (replace_bound)."""
+    if not bound_writes_supported():
+        raise ToolError(UNPINNED_REFUSAL)
+
+
+def write_bound_within(root: Path, rel: str, binding: dict, data: bytes) -> None:
+    """Replace the file `rel` inside `root` with `data`, only while it is in its approved `binding` state
+    (file_state), checked and written as one step (FileOps.replace_bound). For a module's approved writes."""
+    files = FileOps(root, 8000, prefixes=())
+    files.replace_bound({rel: (files.target(rel), rel)}, binding, lambda _datas: {rel: data})
 
 
 def normalize_path(path: str | None, prefixes: tuple[str, ...] = ("/workspace",)) -> str:
@@ -597,6 +670,141 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def _read_at(dfd: int, name: str, shown: str, link: str) -> tuple[bytes | None, os.stat_result | None]:
+    """The bytes and stat of the regular file `name` in the directory open on `dfd`, (None, None) when it is
+    missing. A link there, another kind of file, or a file with other hard links raises ToolError."""
+    try:
+        fd = os.open(name, os.O_RDONLY | _O_BINARY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        if e.errno in _LINK_ERRNOS:
+            raise ToolError(link) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"not a file: {shown}")
+        if st.st_nlink > 1:
+            raise ToolError(f"not written: {shown} has other hard links")
+        return _read_all(fd), st
+    finally:
+        os.close(fd)
+
+
+def _names(name: str, dfd: int | None, fd: int) -> bool:
+    """Whether `name` in the directory open on `dfd` is, as of this look, a regular file (not a link) that is the
+    file open on `fd`: the same st_dev and st_ino."""
+    try:
+        named = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    mine = os.fstat(fd)
+    return stat.S_ISREG(named.st_mode) and (named.st_dev, named.st_ino) == (mine.st_dev, mine.st_ino)
+
+
+class _Staged:
+    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`), and the new
+    contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
+
+    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None):
+        self.rel, self.shown, self.path, self.data, self.st = rel, shown, path, data, st
+        self.dfd: int | None = dfd
+        self.tmp: str | None = None
+        self.tmp_fd: int | None = None
+        self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
+
+    def stage(self, data: bytes) -> None:
+        """Write `data` to a new file beside the target, with the target's permission bits."""
+        self.tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        self.tmp_fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666,
+                              dir_fd=self.dfd)
+        mode = stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
+        if mode is not None:
+            os.fchmod(self.tmp_fd, mode)
+        _write_all(self.tmp_fd, data)
+        self.staged = (len(data), hashlib.sha256(data).hexdigest(), mode)
+
+    def unchanged(self) -> bool:
+        """Whether the target is still the file that was read, as it was read (or is still missing)."""
+        try:
+            now = os.stat(self.path.name, dir_fd=self.dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return self.st is None
+        st = self.st
+        return st is not None and os.path.samestat(now, st) and (now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def intact(self) -> bool:
+        """Whether the temporary name still holds the very file this step created, with exactly the bytes and mode
+        it staged: checked through the descriptor kept open on it (fstat, then its bytes read back and hashed)."""
+        if self.tmp is None or self.tmp_fd is None or self.staged is None:
+            return False
+        size, digest, mode = self.staged
+        try:
+            mine = os.fstat(self.tmp_fd)
+            named = os.stat(self.tmp, dir_fd=self.dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
+                and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
+            return False
+        sha, offset = hashlib.sha256(), 0
+        while chunk := os.pread(self.tmp_fd, 1 << 20, offset):
+            sha.update(chunk)
+            offset += len(chunk)
+        return offset == size and sha.hexdigest() == digest
+
+    def commit(self) -> None:
+        """Rename the staged file over the target, once it is shown intact and, immediately before the rename, its
+        temporary name still holds the very file the descriptor verified (_names). That last look narrows the window
+        in which another writer could put a different file under the name; it does not close it: the name is
+        looked at, then renamed, as two steps."""
+        if not self.intact():
+            raise ToolError(FileOps._changed(self.shown))
+        assert self.tmp is not None and self.tmp_fd is not None
+        if not _names(self.tmp, self.dfd, self.tmp_fd):
+            raise ToolError(FileOps._changed(self.shown))
+        os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        self.tmp = None
+
+    def restore(self) -> None:
+        """Put back what was read, after a later file of the same change failed to go in: staged and looked at as
+        commit does (the same narrowing, not a closing, of the window before the rename)."""
+        if self.data is None:
+            os.unlink(self.path.name, dir_fd=self.dfd)
+            return
+        tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=self.dfd)
+        try:
+            if self.st is not None and _KEEP_MODE:
+                os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
+            _write_all(fd, self.data)
+            if not _names(tmp, self.dfd, fd):
+                raise ToolError(f"{self.shown} could not be put back: its copy was replaced by another writer")
+            os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        except BaseException:
+            if _names(tmp, self.dfd, fd):  # clean up only a file this step created
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=self.dfd)
+            raise
+        finally:
+            os.close(fd)
+
+    def close(self) -> None:
+        if self.tmp is not None:
+            if self.tmp_fd is not None and _names(self.tmp, self.dfd, self.tmp_fd):  # only a file this step made
+                with contextlib.suppress(OSError):
+                    os.unlink(self.tmp, dir_fd=self.dfd)
+            self.tmp = None
+        if self.tmp_fd is not None:
+            os.close(self.tmp_fd)
+            self.tmp_fd = None
+        if self.dfd is not None:
+            os.close(self.dfd)
+            self.dfd = None
+
+
 class FileOps:
     def __init__(self, root: Path, context_tokens: int, prefixes: tuple[str, ...] = ("/workspace",),
                  read_lines: int = 400, read_lines_max: int = 2000,
@@ -634,6 +842,25 @@ class FileOps:
         if not self.contains(candidate):
             raise ToolError(f"path escapes the workspace: {path}")
         return candidate
+
+    def target(self, path: str | None) -> Path:
+        """The file an approved change writes, resolved once: the workspace root joined with the path's own
+        components. ToolError when that file, or any directory between it and the root, is a link (or a junction):
+        a link could point the name on the card at another file with the same contents."""
+        shown = str(path)
+        rel = posixpath.normpath(normalize_path(path, self.prefixes))
+        if rel == ".." or rel.startswith("../"):
+            raise ToolError(f"path escapes the workspace: {shown}")
+        parts = [part for part in rel.split("/") if part not in ("", ".")]
+        if not parts:
+            raise ToolError(f"not a file: {shown}")
+        p = self.root
+        for part in parts:
+            p = p / part
+            if _is_reparse_point(str(p)):
+                raise ToolError(f"{shown} is a link or is inside a linked directory. Nothing was written: an "
+                                "approved change is made only to the file it names, so use the real path.")
+        return p
 
     def contains(self, p: Path) -> bool:
         return p == self.root or p.is_relative_to(self.root)
@@ -793,23 +1020,178 @@ class FileOps:
     def edit_file(self, path: str, old_text: str, new_text: str) -> str:
         """Match the CRLF-normalized read view; retain original text outside the replacement span."""
         p = self.resolve(path)
-        original = self.read_checked(p, path, normalize_newlines=False)
-        text = original.replace("\r\n", "\n")
-        count = text.count(old_text)
-        if count != 1:
-            raise ToolError(f"old_text must appear exactly once, found {count} occurrences")
-        start = text.index(old_text)
-        new = replace_file_spans(original, [(start, start + len(old_text), new_text)])
+        new = self._edited(self.read_checked(p, path, normalize_newlines=False), old_text, new_text)
         self.write_replacing(p, path, new.encode("utf-8"))
         return f"edited {self.rel(p)}"
 
+    def approval_card(self, name: str, args: dict) -> tuple[str, dict]:
+        """(diff, binding) for asking about a write_file or edit_file: both from one read of the file it writes, so
+        the card shows exactly the bytes its binding (file_state) approves writing over. The diff is "" when the
+        change can't be worked out. ToolError when the file can't be shown exactly (not UTF-8 text, a link, not a
+        regular file) or approved changes can't be made safely here."""
+        if name not in ("write_file", "edit_file"):
+            raise ToolError(f"not a file change: {name}")
+        require_bound_writes()
+        shown = str(args.get("path"))
+        data, state = self.read_state(self.target(args.get("path")), shown)
+        old = "" if data is None else data.decode("utf-8").replace("\r\n", "\n")
+        return self._diff_of(name, args, old), {state["path"]: state}
+
+    def approval_state(self, name: str, args: dict) -> dict:
+        """The binding approval_card returns, alone."""
+        return self.approval_card(name, args)[1]
+
+    def write_bound(self, name: str, args: dict, binding: dict) -> str:
+        """An approved write_file or edit_file: written only while its file is in the state its card was made from
+        (`binding`, from approval_state), checked and written as one step (replace_bound). The edit is worked out
+        again from the bytes that check read."""
+        shown = str(args.get("path"))
+        p = self.target(args.get("path"))
+        rel = self.rel(p)
+        if name == "write_file":
+            content = args.get("content", "")
+
+            def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+                return {rel: content.encode("utf-8")}
+        elif name == "edit_file":
+            def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+                data = datas[rel]
+                if data is None:
+                    raise ToolError(f"no such file: {shown}")
+                return {rel: self._edited(data.decode("utf-8"), args.get("old_text", ""), args.get("new_text", ""))
+                        .encode("utf-8")}
+        else:
+            raise ToolError(f"not a file change: {name}")
+        self.replace_bound({rel: (p, shown)}, binding, make)
+        if name == "write_file":
+            return f"wrote {len(content.replace(chr(13) + chr(10), chr(10)))} characters to {rel}"
+        return f"edited {rel}"
+
+    @staticmethod
+    def _edited(original: str, old_text: str, new_text: str) -> str:
+        """edit_file's replacement on `original`: matched on the CRLF-normalized view, the rest kept as it was."""
+        count = original.replace("\r\n", "\n").count(old_text)
+        if count != 1:
+            raise ToolError(f"old_text must appear exactly once, found {count} occurrences")
+        start = original.replace("\r\n", "\n").index(old_text)
+        return replace_file_spans(original, [(start, start + len(old_text), new_text)])
+
+    def replace_bound(self, targets: dict[str, tuple[Path, str]], binding: dict,
+                      make: Callable[[dict[str, bytes | None]], dict[str, bytes]]) -> None:
+        """Replace the files `targets` ({rel: (target path, shown name)}) with make(their current bytes), all or
+        none, only while each is in its `binding` state (file_state). One step: under every target's lock (which
+        all harness writes take), each file is read through descriptors pinned from the root without following a
+        link, compared with its binding, and its new bytes go to a new file beside it, created O_EXCL and kept open.
+        Before the first rename, every target must still be the very file that was read, unchanged (or still
+        missing), and every staged file intact: the file this step created under its temporary name, holding exactly
+        the staged bytes and mode, read back through that descriptor. Each staged file is shown intact again just
+        before its own rename. Any difference writes nothing. Another process that writes to a target or a staged
+        file in the moment between those last looks and the rename is not excluded: these locks bind only this
+        process's writers."""
+        require_bound_writes()
+        if set(binding) != set(targets):
+            raise ToolError(self._changed(", ".join(sorted(targets))))
+        with _locked(*(p for p, _ in targets.values())):
+            staged: list[_Staged] = []
+            try:
+                for rel, (p, shown) in sorted(targets.items()):
+                    staged.append(self._read_pinned(rel, p, shown, binding[rel]))
+                news = make({s.rel: s.data for s in staged})
+                for s in staged:
+                    s.stage(news[s.rel])
+                for s in staged:  # all of them before the first rename; each staged file again just before its own
+                    if not s.unchanged() or not s.intact():
+                        raise ToolError(self._changed(s.shown))
+                done: list[_Staged] = []
+                try:
+                    for s in staged:
+                        s.commit()
+                        done.append(s)
+                except BaseException as e:
+                    failed = []
+                    for s in done:
+                        try:
+                            s.restore()
+                        except (OSError, ToolError):
+                            failed.append(s.shown)
+                    if failed:
+                        raise ToolError(f"write failed: {e}. Could not put back: {', '.join(failed)}.") from None
+                    raise
+            finally:
+                for s in staged:
+                    s.close()
+
+    @staticmethod
+    def _changed(shown: str) -> str:
+        return (f"{shown} changed after this change was approved, so the approved diff no longer matches. Nothing was "
+                "written: read the file again and propose the change again.")
+
+    def _read_pinned(self, rel: str, p: Path, shown: str, expected: dict) -> _Staged:
+        """The file at `p` (from target), read through its directory pinned from the root, and checked against
+        `expected`. Missing directories are made only for a file the approval expects to be new."""
+        link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
+                "made only to the file it names, so use the real path.")
+        parts = p.relative_to(self.root).parts
+        dfd = _open_dir(self.root, link)
+        try:
+            for part in parts[:-1]:
+                if not expected.get("exists"):
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, dir_fd=dfd)
+                try:
+                    nfd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd)
+                except FileNotFoundError:
+                    raise ToolError(self._changed(shown)) from None
+                except OSError as e:
+                    if e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR:
+                        raise ToolError(link) from None
+                    raise
+                os.close(dfd)
+                dfd = nfd
+            data, st = _read_at(dfd, parts[-1], shown, link)
+        except BaseException:
+            os.close(dfd)
+            raise
+        staged = _Staged(rel, shown, dfd, p, data, st)
+        state = file_state(rel, data, stat.S_IMODE(st.st_mode) if st is not None else None)
+        if state != expected:
+            staged.close()
+            raise ToolError(self._changed(shown))
+        return staged
+
+    def read_state(self, p: Path, shown: str) -> tuple[bytes | None, dict]:
+        """One read of the file at `p` (from target) for an approval card: its bytes (None when missing) and its
+        file_state, taken from the same descriptor. ToolError unless it is UTF-8 text a card can show exactly."""
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return None, file_state(self.rel(p), None, None)
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"not a file: {shown}")
+        fd = self._open_checked(p, shown)
+        try:
+            data, mode = _read_all(fd), stat.S_IMODE(os.fstat(fd).st_mode)
+        finally:
+            os.close(fd)
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ToolError(f"{shown} is not UTF-8 text, so an approval card can't show its change exactly") from None
+        return data, file_state(self.rel(p), data, mode)
+
     def preview_diff(self, name: str, args: dict) -> str:
-        """Approval diff of normalized views, with the same LF boundaries as numbered reads."""
+        """Approval diff of normalized views, with the same LF boundaries as numbered reads: the whole of it (the
+        runner makes the card, card_diff); "" when the change can't be worked out."""
         try:
             p = self.resolve(args.get("path"))
-            old = self.read_checked(p, str(args.get("path")), errors="replace") if p.is_file() else ""
-        except ToolError:
+            old = self.read_checked(p, str(args.get("path"))) if p.is_file() else ""
+        except (ToolError, UnicodeError):  # a card can't show a file that isn't UTF-8 text exactly
             return ""
+        return self._diff_of(name, args, old)
+
+    def _diff_of(self, name: str, args: dict, old: str) -> str:
+        """The approval diff of a write_file or edit_file against the normalized text `old`; "" when it can't be
+        worked out."""
         if name == "write_file":
             new = args.get("content", "").replace("\r\n", "\n")
         elif name == "edit_file" and old.count(args.get("old_text", "")) == 1:
@@ -817,8 +1199,7 @@ class FileOps:
         else:
             return ""
         rel = normalize_path(args.get("path"), self.prefixes)
-        diff = file_diff(old, new, f"a/{rel}", f"b/{rel}")
-        return truncate_middle("\n".join(diff), 12000)
+        return "\n".join(file_diff(old, new, f"a/{rel}", f"b/{rel}"))
 
 
 FILE_TOOLS = ("list_files", "read_file", "search", "write_file", "edit_file")
