@@ -389,7 +389,8 @@ class MemoryLibrary:
         diff = self._diff(rel, old, new)
         if len(diff) > MAX_CARD_DIFF_CHARS:
             raise ToolError(f"the diff of this change to {rel} is {len(diff):,} characters; one approval shows at most "
-                            f"{MAX_CARD_DIFF_CHARS:,}. Make it in smaller steps (memory_edit, one section at a time).")
+                            f"{MAX_CARD_DIFF_CHARS:,}. Make it in smaller steps: change or write part of the file, then "
+                            "the rest with memory_edit, one section at a time.")
         hits = sensitive_hits(diff)
         warning = f"⚠ added lines may mention {', '.join(hits)} details" if hits else ""
         return f"{' '.join(args['summary'].split())}\n\n{self._card_diff(diff)}", warning
