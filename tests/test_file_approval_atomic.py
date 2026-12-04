@@ -155,3 +155,38 @@ def test_a_runner_too_old_for_approved_changes_writes_nothing(harness, monkeypat
     with pytest.raises(Exception, match="Nothing was written: redeploy the runner"):
         asyncio.run(m.runner._dispatch(sid, s, call, "write_file", args, ws, None))  # type: ignore[arg-type]
     assert (root / "notes.md").read_bytes() == OLD
+
+
+@pytest.mark.parametrize("how", ["rewritten", "swapped"])
+def test_staged_contents_changed_before_the_rename_are_not_installed(harness, monkeypatch, how):
+    """Another writer in the workspace changes the new contents waiting beside the target (in place, or by putting
+    another file under the temporary name): the target is not replaced with them."""
+    m, sid, ws = harness
+    target = ws.root / "notes.md"
+    target.write_bytes(OLD)
+    args = CALLS["write_file"]
+    s = m.db.sessions.get_session(sid)
+    detail, _, error, binding = asyncio.run(m.runner._ask_card(s, "write_file", args, ws, "asks"))
+    assert error is None
+    _approve(m, sid, "c1", "write_file", args, detail, binding)
+    real = fileops._Staged.unchanged
+    hit = []
+
+    def substitute_then_look(self):
+        if self.tmp and not hit:
+            hit.append(True)
+            staged = self.path.parent / self.tmp
+            if how == "rewritten":
+                staged.write_bytes(b"substituted\n")
+            else:
+                other = self.path.parent / "other.tmp"
+                other.write_bytes(b"substituted\n")
+                os.replace(other, staged)
+        return real(self)
+    monkeypatch.setattr(fileops._Staged, "unchanged", substitute_then_look)
+    call = {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}
+    with pytest.raises(Exception, match="Nothing was written"):
+        asyncio.run(m.runner._dispatch(sid, s, call, "write_file", args, ws, None))
+    assert hit
+    assert target.read_bytes() == OLD
+    assert not list(ws.root.glob(".notes.md.*.tmp")), "the staged file was left behind"
