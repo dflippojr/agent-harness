@@ -36,8 +36,10 @@ from __future__ import annotations
 import importlib
 import re
 import sys
+import threading
 import time
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Iterator
 from functools import lru_cache
 from itertools import accumulate
@@ -61,6 +63,8 @@ FILE_SEARCH_SECONDS = 10.0
 # whole word set (a few thousand characters), and regex.compile takes time and memory in proportion to the text, so
 # the cap bounds both; it is checked as each piece is written, before the text is joined.
 MAX_WRITTEN_CHARS = 128 * 1024
+# The longest pattern a tool takes, checked before re.compile sees it: the parse and the writing out are linear in it.
+MAX_PATTERN_CHARS = 8192
 _CACHED_SET_TEXT = 512  # longer set texts are written out each time rather than kept in the cache
 _INLINE_CLASS = 64  # a longer class is defined once per pattern, (?(DEFINE)...) at the end, and called by name
 _CATEGORY_TEXT = {C.CATEGORY_DIGIT: r"\d", C.CATEGORY_NOT_DIGIT: r"\D", C.CATEGORY_SPACE: r"\s",
@@ -370,10 +374,25 @@ def _compile_regex(text: str) -> regex.Pattern:
         raise re.error(f"the pattern can't be matched here: {e}") from e
 
 
-@lru_cache(maxsize=64)  # each entry is at most MAX_WRITTEN_CHARS of pattern text, compiled
-def _compile(pattern: str, flags: int, seconds: float) -> Compiled:
+_COMPILED: OrderedDict[tuple[str, int], Compiled] = OrderedDict()  # at most 64 entries of MAX_WRITTEN_CHARS
+_COMPILED_ENTRIES = 64
+_COMPILED_LOCK = threading.Lock()
+
+
+def check_length(pattern: str, limit: int | None = None) -> None:
+    """re.error for a pattern longer than MAX_PATTERN_CHARS (or `limit`), before anything compiles it."""
+    limit = MAX_PATTERN_CHARS if limit is None else limit
+    if len(pattern) > limit:
+        raise re.error(f"the pattern is longer than {MAX_PATTERN_CHARS} characters; use a shorter pattern")
+
+
+def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
+    deadline = time.monotonic() + seconds  # re.compile, parsing and writing out all count
+    re.compile(pattern, flags)
+    writer = _Writer(seconds, deadline)
+    writer.tick()
     tree = P.parse(pattern, flags)
-    writer = _Writer(seconds, time.monotonic() + seconds)
+    writer.tick()
     base = tree.state.flags
     line_text = writer.write(tree, base, whole=False)
     inline_flags = (base ^ flags) & ~re.UNICODE
@@ -382,12 +401,25 @@ def _compile(pattern: str, flags: int, seconds: float) -> Compiled:
     return Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
 
 
-def compile_pattern(pattern: str, ignore_case: bool = False) -> Compiled:
-    """`pattern` with re's meaning, ready for Budget and matching_lines. Raises what re.compile raises for a pattern
-    re refuses, re.error for one this module refuses, and SearchTimeLimit if writing it out runs past the limit."""
+def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = False) -> Compiled:
+    """`pattern` with re's meaning, ready for Budget and matching_lines. Raises re.error for a pattern longer than
+    MAX_PATTERN_CHARS (checked first; twice that for a pattern re.escape made from one within it), what re.compile
+    raises for a pattern re refuses, re.error for one this module refuses, and SearchTimeLimit if preparing it
+    (re.compile, parsing and writing out) runs past SEARCH_SECONDS."""
+    check_length(pattern, 2 * MAX_PATTERN_CHARS if escaped else None)
     flags = re.IGNORECASE if ignore_case else 0
-    re.compile(pattern, flags)
-    return _compile(pattern, flags, SEARCH_SECONDS)
+    key = (pattern, flags)
+    with _COMPILED_LOCK:
+        hit = _COMPILED.get(key)
+        if hit is not None:
+            _COMPILED.move_to_end(key)
+            return hit
+    compiled = _prepare(pattern, flags, SEARCH_SECONDS)
+    with _COMPILED_LOCK:
+        _COMPILED[key] = compiled
+        while len(_COMPILED) > _COMPILED_ENTRIES:
+            _COMPILED.popitem(last=False)
+    return compiled
 
 
 class Budget:
