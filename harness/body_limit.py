@@ -20,12 +20,15 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from fastapi.utils import create_model_field
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .request_body import JSON_BODY_BYTES
+from .response_docs import BodyTooLargeResponse
 
 BODY_LIMIT_ATTR = "body_limit"
+TOO_LARGE_DOC = "The request body is larger than this route's limit"
 _MAX_LENGTH_DIGITS = 18  # longer Content-Length values are larger than any limit (and than int() converts freely)
 Limit = int | Callable[[Request], int]
 
@@ -90,11 +93,16 @@ class _LimitedBody:
 
 
 class LimitedRoute(APIRoute):
-    """An APIRoute whose request body is limited while it streams in (see the module docstring)."""
+    """An APIRoute whose request body is limited while it streams in (see the module docstring). A route with a body
+    model or form documents the 413; one that reads its body by hand answers in its own way and does not."""
 
     def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any):
         super().__init__(path, endpoint, **kwargs)
         self.app = _LimitedBody(self.app, endpoint)
+        if self.body_field is not None and 413 not in self.responses:
+            self.responses = {**self.responses, 413: {"model": BodyTooLargeResponse, "description": TOO_LARGE_DOC}}
+            self.response_fields = {**self.response_fields, 413: create_model_field(
+                name=f"Response_413_{self.unique_id}", type_=BodyTooLargeResponse, mode="serialization")}
 
 
 def too_large_response(_request: Request, exc: Exception) -> JSONResponse:
