@@ -627,3 +627,25 @@ def test_metrics_session_counts_are_fresh_on_every_scrape(tmp_path, monkeypatch)
     assert 'harness_sessions{status="running"} 1' in text and 'harness_app_sessions{status="queued"} 1' in text
     assert 'harness_sessions_active 1' in text
     m.db.close()
+
+
+def test_an_app_stores_approval_link_from_an_older_store_is_routed_by_its_digest(tmp_path):
+    """An App store written before links were kept as digests: its index and its rows hold only the digest."""
+    from harness import migrations
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    old = Database(path, migrations=[step for step in migrations.discover() if step[0] < 67])
+    old.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    legacy = "Lk3v9QxYp2Rz8TwN5mB7cD1fG4hJ6kLs"  # synthetic, the length token_urlsafe(24) gives
+    old.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, "
+                     "token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)", (legacy,))
+    old.conn.commit()
+    old.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(legacy): "k-aaaa"}
+    assert stores.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert stores.sessions.approval_by_token(sha256_hex(legacy)) is None
+    assert stores.sessions.issue_approval_link("ap1") is None  # an App decides its own approvals: no new link
+    stores.close()
+    assert rows(path, "SELECT token FROM approvals") == [(sha256_hex(legacy),)]
