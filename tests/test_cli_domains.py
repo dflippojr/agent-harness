@@ -386,8 +386,6 @@ def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
                json.dumps({"session_id": gone}),
                '{"sessionId": "' + escaped + '"}',
                json.dumps({"sessionId": keep, "id": gone, "display": "id is not this index's field"}),
-               '{"sessionId": "' + keep + '", "display": "damaged, and not the erased one"',
-               "not json at all",
                ""]
     (tmp_path / "history.jsonl").write_text("\n".join(history) + "\n")
     (tmp_path / "session_index.jsonl").write_text(
@@ -409,11 +407,21 @@ def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
     ("session_index.jsonl", '{"id": "GONE", "id": "KEEP"}'),
     ("session_index.jsonl", '{"thread_name": "GONE"}'),
     ("session_index.jsonl", "GONE \xff"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "damaged, and not the erased one"'),
+    ("history.jsonl", "not json at all"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "display": "y"}'),
+    ("history.jsonl", "[1, 2]"),
+    ("history.jsonl", '"just a string"'),
+    ("session_index.jsonl", "KEEP \xff"),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "x", "sessionId": "KEEP"}'),
 ])
-def test_erase_is_incomplete_while_a_damaged_or_ambiguous_index_line_names_the_conversation(tmp_path, index, line):
+def test_erase_is_incomplete_while_an_index_line_is_damaged_or_ambiguous(tmp_path, index, line):
     keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
     other = json.dumps({"sessionId" if index == "history.jsonl" else "id": keep})
-    raw = line.replace("GONE", gone).replace("KEEP", keep).encode("utf-8").replace(b"\xc3\xbf", b"\xff")
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
+    raw = line.replace("ESCAPED", escaped).replace("GONE", gone).replace("KEEP", keep)
+    raw = raw.encode("utf-8").replace(b"\xc3\xbf", b"\xff")
     (tmp_path / index).write_bytes(other.encode() + b"\n" + raw + b"\n")
     with pytest.raises(cli_erase.EraseIncomplete):
         erase(str(tmp_path), gone)
