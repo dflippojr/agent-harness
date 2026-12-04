@@ -23,12 +23,12 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from .pattern_search import Budget, Deadline, SearchTimeLimit
-from .policy import DENY, Decision
+from .policy import DENY, UNDECIDED, Decision
 
 WORKERS = min(4, os.cpu_count() or 1)
 TOTAL = 32
 PER_SESSION = 4
-UNDECIDED = "a policy rule could not be decided: "
+
 BUSY = UNDECIDED + "policy checks are busy; try again shortly"
 
 

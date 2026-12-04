@@ -5,10 +5,15 @@ errs toward asking.
 
 A rule's `args` patterns (the owner's and the built-in ones) are matched against arguments the model chose, with
 re's meaning but through pattern_search: with a time limit, and releasing the interpreter lock, so the runner can
-decide in a worker thread while the event loop keeps running. One decision shares one Budget, which preparing the
-patterns of the rules for its tool (once, before any is matched) is charged to as well as matching them. A pattern that runs
-past it raises SearchTimeLimit out of `decide` (and one the matcher refuses, re.error); callers treat either as a
-denial, never as "no match".
+decide in a worker thread while the event loop keeps running.
+
+Patterns are prepared (written out and compiled, and validated) once per rule set, when its policy is loaded
+(Policy.load), under one load time limit (LOAD_SECONDS) for all of them; built-in rules' patterns go first. The
+prepared rules are kept by rule set, apart from pattern_search's shared search cache, and every Policy built from the
+same rules reuses them. A decision only matches: its Budget covers matching, never preparing. A rule whose pattern
+was refused, or not prepared within the load limit, is a DENY when a call reaches it (Decision.undecided, with the
+reason); the rules before it decide as usual. A match that runs past the decision's Budget raises SearchTimeLimit
+out of `decide`, which callers treat as a denial, never as "no match".
 """
 
 from __future__ import annotations
@@ -18,16 +23,23 @@ import json
 import fnmatch
 import os
 import posixpath
+import logging
 import re
 import shlex
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .pattern_search import Budget, Compiled, compile_pattern
+from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
 from .storage import is_reparse_point
 from .tools import normalize_path
 
 ALLOW, ASK, DENY = "allow", "ask", "deny"
+UNDECIDED = "a policy rule could not be decided: "
+LOAD_SECONDS = 2.0  # preparing every pattern of one rule set, once, when its policy is loaded
+LOADED_RULE_SETS = 64  # rule sets whose prepared patterns are kept
+log = logging.getLogger(__name__)
 
 # Paths an agent may delete without asking (matched against normalized paths; /tmp is container-local).
 SCRATCH_GLOBS = ["/tmp", "/tmp/*", "scratch", "scratch/*", "*__pycache__*", "*.pyc", ".pytest_cache*",
@@ -211,9 +223,13 @@ def _tool_matches(rule: dict, name: str) -> bool:
     return "*" in tools or bool(aliases.intersection(tools))
 
 
+class _Unusable(Exception):
+    """A rule's pattern was not prepared when its policy was loaded: the rule denies (with this reason)."""
+
+
 def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
              shell: _ShellAnalysis | None = None, budget: Budget | None = None,
-             prepared: dict[str, Compiled | re.error] | None = None) -> bool:
+             prepared: Prepared | None = None) -> bool:
     if not _tool_matches(rule, name):
         return False
     if "network" in rule and bool(args.get("network", False)) != bool(rule["network"]):
@@ -222,12 +238,11 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
         return False
     for key, pattern in (rule.get("args") or {}).items():
         budget = budget or Budget()
-        budget.check()  # no pattern work, not even preparing one, once the decision's time is spent
-        compiled = (prepared or {}).get(pattern)
-        if isinstance(compiled, re.error):  # refused when the decision prepared its patterns: this rule fails closed
-            raise compiled
-        if compiled is None:
-            compiled = compile_pattern(pattern, budget=budget)
+        budget.check()  # no matching once the decision's time is spent
+        compiled = prepared.patterns.get(pattern) if prepared is not None else None
+        if compiled is None:  # refused, or not prepared within the load limit: this rule fails closed
+            raise _Unusable(prepared.failed.get(pattern, "the pattern was not prepared") if prepared else
+                            "the pattern was not prepared")
         if budget.search(compiled.line, str(args.get(key, ""))) is None:
             return False
     if "path" in rule and not _path_rule_matches(rule, args):
@@ -871,6 +886,46 @@ def _under_claude_dir(value: str, root: Path | None) -> bool:
     return target == claude_dir or target.startswith(claude_dir + os.sep)
 
 
+class Prepared:
+    """The argument patterns of one rule set, prepared at load: `patterns` maps each prepared one to its Compiled
+    form, `failed` each one that was refused or not prepared within LOAD_SECONDS to the reason."""
+
+    __slots__ = ("patterns", "failed")
+
+    def __init__(self, patterns: dict[str, Compiled], failed: dict[str, str]):
+        self.patterns, self.failed = patterns, failed
+
+
+_LOADED: OrderedDict[str, Prepared] = OrderedDict()  # rule-set key -> its prepared patterns
+_LOADED_LOCK = threading.Lock()
+_LOADING: dict[str, threading.Lock] = {}  # one load at a time per rule set; later callers wait for it
+
+
+def _patterns_in_load_order(rules: list[dict]) -> list[str]:
+    """Each distinct argument pattern once: the built-in rules' first, then the rest in rule order."""
+    builtin = [r for r in rules if any(r is b for b in DEFAULT_RULES + REPO_RULES)]
+    ordered: dict[str, None] = {}
+    for rule in builtin + [r for r in rules if not any(r is b for b in builtin)]:
+        for pattern in (rule.get("args") or {}).values():
+            ordered.setdefault(pattern, None)
+    return list(ordered)
+
+
+def _prepare_all(patterns: list[str]) -> Prepared:
+    budget = Budget(LOAD_SECONDS)
+    ready: dict[str, Compiled] = {}
+    failed: dict[str, str] = {}
+    for pattern in patterns:
+        try:
+            budget.check()
+            ready[pattern] = compile_pattern(pattern, budget=budget)
+        except SearchTimeLimit:
+            failed[pattern] = f"the pattern was not prepared within the policy's {LOAD_SECONDS:g}-second load limit"
+        except re.error as e:
+            failed[pattern] = str(e)
+    return Prepared(ready, failed)
+
+
 class Policy:
     def __init__(self, project_rules: list[dict] | None = None, repo: bool = False,
                  workspace_root: Path | None = None, mcp_servers=()):
@@ -886,6 +941,46 @@ class Policy:
             # Project rules cannot opt into smart review or widen eligibility.
             cleaned.append({k: v for k, v in rule.items() if k != "smart_eligible"})
         self.rules = cleaned + (REPO_RULES if repo else []) + DEFAULT_RULES
+        self._prepared: Prepared | None = None
+
+    def load(self, wait: float | None = None) -> Prepared:
+        """The prepared patterns of this policy's rules: kept from an earlier load of the same rules, or prepared
+        now under LOAD_SECONDS (one load at a time per rule set; a pattern refused or past the limit is recorded in
+        `failed`). With `wait`, SearchTimeLimit if another thread's load of these rules does not finish within it,
+        or at once if `wait` is not positive and the rules have a pattern no load has prepared yet."""
+        if self._prepared is not None:
+            return self._prepared
+        patterns = _patterns_in_load_order(self.rules)
+        key = hashlib.sha256(json.dumps(patterns).encode()).hexdigest()
+        with _LOADED_LOCK:
+            found = _LOADED.get(key)
+            if found is not None:
+                _LOADED.move_to_end(key)
+            loading = _LOADING.setdefault(key, threading.Lock())
+        if found is None:
+            if patterns and wait is not None and wait <= 0:
+                raise SearchTimeLimit("the policy's patterns are not prepared yet")
+            if not loading.acquire(timeout=-1 if wait is None else wait):
+                raise SearchTimeLimit("the policy's patterns are still being prepared")
+            try:
+                with _LOADED_LOCK:
+                    found = _LOADED.get(key)
+                if found is None:
+                    found = _prepare_all(patterns)
+                    if found.failed:
+                        log.warning("policy load: %d rule pattern(s) not prepared; their rules deny: %s",
+                                    len(found.failed), "; ".join(found.failed.values()))
+                    with _LOADED_LOCK:
+                        _LOADED[key] = found
+                        while len(_LOADED) > LOADED_RULE_SETS:
+                            _LOADED.popitem(last=False)
+            finally:
+                loading.release()
+                with _LOADED_LOCK:
+                    if _LOADING.get(key) is loading and key in _LOADED:
+                        del _LOADING[key]
+        self._prepared = found
+        return found
 
     def fingerprint(self) -> str:
         """Stable id of the ordered rule set the deterministic gate used."""
@@ -894,7 +989,9 @@ class Policy:
         return hashlib.sha256(payload).hexdigest()[:16]
 
     def decide(self, name: str, args: dict, budget: Budget | None = None) -> Decision:
-        """The decision for one call. SearchTimeLimit when a rule's pattern runs past `budget` (a new one if None)."""
+        """The decision for one call, from the prepared rules (loaded first if nothing has loaded them). Matching
+        is charged to `budget` (a new one if None): SearchTimeLimit when a match runs past it, or when the rules
+        still need a load that does not finish within what it has left."""
         budget = budget or Budget()
         # Configured client names may themselves contain __, including harness__docs. Their complete prefix takes
         # precedence over the hosted harness relay alias; the literal server name harness remains reserved.
@@ -906,7 +1003,7 @@ class Policy:
             return Decision(DENY, reason)
         alias = name if bare else ""
         name = bare or name
-        prepared = self._prepare_patterns(name, alias, budget)
+        prepared = self.load(wait=budget.remaining())
         shell = None
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
@@ -933,32 +1030,19 @@ class Policy:
             return Decision(ASK, ALWAYS_ASK[name])
         return Decision(ASK, "owner-configured MCP tool requires approval") if client else Decision(ALLOW)
 
-    def _prepare_patterns(self, name: str, alias: str, budget: Budget) -> dict[str, Compiled | re.error]:
-        """Prepare (and validate) the argument patterns of every rule for this tool before any is matched, charged to
-        the decision's budget. A pattern the matcher refuses is kept as its error, so only its own rule fails closed
-        when it is reached; running out of time here ends the decision (SearchTimeLimit)."""
-        prepared: dict[str, Compiled | re.error] = {}
-        for rule in self.rules:
-            if not (_tool_matches(rule, name) or (alias and _tool_matches(rule, alias))):
-                continue
-            for pattern in (rule.get("args") or {}).values():
-                if pattern in prepared:
-                    continue
-                budget.check()
-                try:
-                    prepared[pattern] = compile_pattern(pattern, budget=budget)
-                except re.error as e:
-                    prepared[pattern] = e
-        return prepared
-
     def _rule_decision(self, name: str, args: dict, alias: str, shell: _ShellAnalysis | None = None, *,
                        rules: list[dict] | None = None, budget: Budget | None = None,
-                       prepared: dict[str, Compiled | re.error] | None = None) -> Decision | None:
+                       prepared: Prepared | None = None) -> Decision | None:
         budget = budget or Budget()
+        prepared = prepared if prepared is not None else self.load()
         for rule in self.rules if rules is None else rules:
             root = self.workspace_root
-            if (_matches(rule, name, args, root, shell, budget, prepared)
-                    or (alias and _matches(rule, alias, args, root, shell, budget, prepared))):
+            try:
+                matched = (_matches(rule, name, args, root, shell, budget, prepared)
+                           or bool(alias and _matches(rule, alias, args, root, shell, budget, prepared)))
+            except _Unusable as e:
+                return Decision(DENY, UNDECIDED + str(e), undecided=True)
+            if matched:
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
                 return Decision(rule["action"], rule.get("reason", ""),

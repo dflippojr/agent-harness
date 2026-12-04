@@ -450,6 +450,9 @@ class Budget:
             raise _expired(self.seconds)
         return self.left
 
+    def remaining(self) -> float:
+        return max(0.0, self.left)
+
     def check(self) -> None:
         """SearchTimeLimit if no time is left (before work such as preparing a pattern)."""
         self._timeout()
@@ -483,8 +486,8 @@ class Budget:
 
 
 class Deadline(Budget):
-    """A Budget that counts wall-clock time from its creation (SEARCH_SECONDS, read then): waiting, preparing
-    patterns and matching them all count. A policy decision has one (harness/policy_checks.py)."""
+    """A Budget that counts wall-clock time from its creation (SEARCH_SECONDS, read then): waiting and matching
+    both count. A policy decision has one (harness/policy_checks.py)."""
 
     def __init__(self, seconds: float | None = None):
         super().__init__(seconds)
