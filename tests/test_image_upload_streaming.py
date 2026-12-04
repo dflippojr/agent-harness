@@ -2,7 +2,7 @@
 
 The limit follows `images.max_upload_bytes` (plus a fixed allowance for the form's boundaries and other fields), read
 when the request arrives, so a file at the setting still goes through and a larger body is refused before more of it
-is received or spooled. Counting and pacing as in tests/test_request_body_streaming.py. Synthetic data only.
+is handed to the form parser and spooled. Counting as in tests/test_request_body_streaming.py. Synthetic data only.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def images(tmp_path):
 def _send(images, route: str, file_bytes: int, declared: bool):
     client, app = images
     path, field, prompt = ROUTES[route]
-    return send_body(client, app, path, _form(field, b"\x89" * file_bytes, prompt), declared=declared, limit=LIMIT,
+    return send_body(client, app, path, _form(field, b"\x89" * file_bytes, prompt), declared=declared,
                      chunk=256 * KIB, headers=_owner(app),
                      content_type=f"multipart/form-data; boundary={BOUNDARY}".encode())
 
@@ -60,7 +60,7 @@ def _send(images, route: str, file_bytes: int, declared: bool):
 def test_an_image_form_over_the_upload_limit_is_refused_while_it_streams(images, route, declared):
     status, body, pulled = _send(images, route, 4 * UPLOAD_BYTES, declared)
     assert_too_large(status, body, LIMIT)
-    assert pulled <= (0 if declared else LIMIT + 1), f"the Server read {pulled} bytes, past the limit"
+    assert pulled <= (0 if declared else LIMIT + 256 * KIB), f"the Server read {pulled} bytes, past the limit"
 
 
 @pytest.mark.parametrize("route", list(ROUTES))

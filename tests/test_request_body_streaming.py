@@ -2,15 +2,17 @@
 
 Requests go straight to the ASGI app with a `receive` that counts the body bytes it hands over, so each test sees how
 many bytes the Server pulled, not only the status it answered. A body declared too large by Content-Length is
-refused before any of it is read. A body sent without one is handed over in chunks up to the limit and then one byte
-event, so a Server that stops at the first byte past the limit has pulled exactly limit + 1 (the rest follows in
-chunks again, so a Server that reads it all still finishes quickly).
+refused before any of it is read. A body sent without one arrives in fixed-size events that know nothing of the
+limit: the handler and the body parser never see more than the limit, and at most one event past it is pulled (the
+event that crosses it, which is never handed on). How large one event can be is the server's read bound, which
+tests/test_body_transport_bound.py pins.
 
 Limits: 64 KiB for the pairing routes that take no token, the runner result's 16 MiB, and 1 MiB for every other JSON
 body. Synthetic data only.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -18,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from harness import local_owner
 from harness.api import create_app
+from harness.body_limit import BodyLimitExceeded, _LimitedBody, body_limit
 from test_module_endpoint import endpoint_manager
 from test_module_runners import runner_manager
 
@@ -46,11 +49,12 @@ def padded(prefix: bytes, total: int) -> bytes:
     return prefix + b" " * (total - len(prefix))
 
 
-def send_body(client: TestClient, app, path: str, body: bytes, *, declared: bool, limit: int,
+def send_body(client: TestClient, app, path: str, body: bytes, *, declared: bool,
               headers: tuple[tuple[bytes, bytes], ...] = (), content_type: bytes = b"application/json",
-              chunk: int = 4 * KIB) -> tuple[int, bytes, int]:
-    """(status, response body, body bytes the app pulled). The body arrives in `chunk`-sized events up to `limit`
-    bytes, then one event of a single byte, then `chunk`-sized events again."""
+              chunk: int = 4 * KIB, first: tuple[int, ...] = ()) -> tuple[int, bytes, int]:
+    """(status, response body, body bytes the app pulled). The body arrives in events of the sizes in `first`, then
+    in `chunk`-sized events."""
+    sizes = list(first)
     pulled = 0
     sent: list[dict] = []
 
@@ -58,7 +62,7 @@ def send_body(client: TestClient, app, path: str, body: bytes, *, declared: bool
         nonlocal pulled
         if pulled >= len(body):
             return {"type": "http.disconnect"}
-        size = min(chunk, limit - pulled) if pulled < limit else 1 if pulled == limit else chunk
+        size = sizes.pop(0) if sizes else chunk
         piece = body[pulled:pulled + size]
         pulled += len(piece)
         return {"type": "http.request", "body": piece, "more_body": pulled < len(body)}
@@ -115,7 +119,7 @@ def _pairing_request(total: int) -> bytes:
 def test_a_pairing_request_declared_over_its_limit_is_refused_before_it_is_read(server):
     client, app = server
     status, body, pulled = send_body(client, app, "/api/v1/pair/requests", _pairing_request(8 * PAIRING_LIMIT),
-                                     declared=True, limit=PAIRING_LIMIT)
+                                     declared=True)
     assert_too_large(status, body, PAIRING_LIMIT)
     assert pulled == 0, f"the Server read {pulled} bytes of a body it was told is too large"
 
@@ -124,17 +128,17 @@ def test_a_pairing_claim_without_a_length_is_read_only_to_its_limit(server):
     client, app = server
     claim = padded(json.dumps({"code_challenge": CHALLENGE}).encode(), 8 * PAIRING_LIMIT)
     status, body, pulled = send_body(client, app, "/api/v1/pair/requests/pr-unknown/claim", claim,
-                                     declared=False, limit=PAIRING_LIMIT)
+                                     declared=False)
     assert_too_large(status, body, PAIRING_LIMIT)
-    assert pulled <= PAIRING_LIMIT + 1, f"the Server read {pulled} bytes, past the limit"
+    assert pulled <= PAIRING_LIMIT + 4 * KIB, f"the Server read {pulled} bytes, past the limit"
 
 
 def test_a_json_body_without_a_length_is_read_only_to_the_default_limit(server):
     client, app = server
     status, body, pulled = send_body(client, app, MESSAGE_PATH, padded(b'{"content": "hello"}', 4 * JSON_LIMIT),
-                                     declared=False, limit=JSON_LIMIT, chunk=64 * KIB, headers=_owner(app))
+                                     declared=False, chunk=64 * KIB, headers=_owner(app))
     assert_too_large(status, body, JSON_LIMIT)
-    assert pulled <= JSON_LIMIT + 1, f"the Server read {pulled} bytes, past the limit"
+    assert pulled <= JSON_LIMIT + 64 * KIB, f"the Server read {pulled} bytes, past the limit"
 
 
 def _runner_result(total: int) -> bytes:
@@ -145,10 +149,10 @@ def test_a_runner_result_without_a_length_is_read_only_to_its_limit(runners):
     """The result's limit applies to the stream itself, whatever the request carries."""
     client, app = runners
     status, body, pulled = send_body(client, app, "/runners/mac/results", _runner_result(RUNNER_LIMIT + 4 * MIB),
-                                     declared=False, limit=RUNNER_LIMIT, chunk=MIB,
+                                     declared=False, chunk=MIB,
                                      headers=((b"authorization", b"Bearer not-the-runner-token"),))
     assert_too_large(status, body, RUNNER_LIMIT)
-    assert pulled <= RUNNER_LIMIT + 1, f"the Server read {pulled} bytes, past the limit"
+    assert pulled <= RUNNER_LIMIT + MIB, f"the Server read {pulled} bytes, past the limit"
 
 
 # At the limit every body is still read whole and reaches its handler.
@@ -157,7 +161,7 @@ def test_a_runner_result_without_a_length_is_read_only_to_its_limit(runners):
 def test_a_pairing_request_at_its_limit_reaches_the_handler(server, declared):
     client, app = server
     status, body, pulled = send_body(client, app, "/api/v1/pair/requests", _pairing_request(PAIRING_LIMIT),
-                                     declared=declared, limit=PAIRING_LIMIT)
+                                     declared=declared)
     assert status == 201, body[:300]
     assert pulled == PAIRING_LIMIT
 
@@ -166,7 +170,7 @@ def test_a_pairing_request_at_its_limit_reaches_the_handler(server, declared):
 def test_a_json_body_at_the_default_limit_reaches_the_handler(server, declared):
     client, app = server
     status, body, pulled = send_body(client, app, MESSAGE_PATH, padded(b'{"content": "hello"}', JSON_LIMIT),
-                                     declared=declared, limit=JSON_LIMIT, chunk=64 * KIB, headers=_owner(app))
+                                     declared=declared, chunk=64 * KIB, headers=_owner(app))
     assert status == 404, body[:300]  # the handler ran: there is no such session
     assert pulled == JSON_LIMIT
 
@@ -175,7 +179,7 @@ def test_a_json_body_at_the_default_limit_reaches_the_handler(server, declared):
 def test_a_runner_result_at_its_limit_reaches_the_handler(runners, declared):
     client, app = runners
     status, body, pulled = send_body(client, app, "/runners/mac/results", _runner_result(RUNNER_LIMIT),
-                                     declared=declared, limit=RUNNER_LIMIT, chunk=MIB,
+                                     declared=declared, chunk=MIB,
                                      headers=((b"authorization", b"Bearer not-the-runner-token"),))
     assert status == 401, body[:300]  # the handler ran: the token is not the runner's
     assert pulled == RUNNER_LIMIT
@@ -188,9 +192,62 @@ def test_a_content_length_of_many_digits_is_judged_by_its_value(server, too_long
     request = _pairing_request(128)
     length = b"9" * 5000 if too_long else b"0" * 30 + str(len(request)).encode()
     status, body, pulled = send_body(client, app, "/api/v1/pair/requests", request, declared=False,
-                                     limit=PAIRING_LIMIT, headers=((b"content-length", length),))
+                                     headers=((b"content-length", length),))
     if too_long:
         assert_too_large(status, body, PAIRING_LIMIT)
         assert pulled == 0
     else:
         assert status == 201, body[:300]
+
+
+# The event that crosses the limit, wherever it falls, is the last one pulled.
+
+def test_a_body_whose_second_event_crosses_the_limit_stops_after_that_event(server):
+    client, app = server
+    status, body, pulled = send_body(client, app, "/api/v1/pair/requests", _pairing_request(8 * PAIRING_LIMIT),
+                                     declared=False, first=(PAIRING_LIMIT - 1,), chunk=4 * KIB)
+    assert_too_large(status, body, PAIRING_LIMIT)
+    assert pulled == PAIRING_LIMIT - 1 + 4 * KIB
+
+
+def test_a_body_sent_as_one_large_event_stops_after_that_event(server):
+    client, app = server
+    request = _pairing_request(4 * PAIRING_LIMIT)
+    status, body, pulled = send_body(client, app, "/api/v1/pair/requests", request + b" " * 4096, declared=False,
+                                     first=(len(request),))
+    assert_too_large(status, body, PAIRING_LIMIT)
+    assert pulled == len(request)
+
+
+@pytest.mark.parametrize("events", [(PAIRING_LIMIT - 1, 4 * KIB), (4 * PAIRING_LIMIT,), (PAIRING_LIMIT, 1)],
+                         ids=["crossing second event", "one large event", "one byte past"])
+def test_the_handler_never_receives_more_than_the_limit(events):
+    """The limited receive hands on whole events up to the limit and refuses the event that crosses it."""
+    handed: list[int] = []
+    pending = [b"x" * size for size in events]
+
+    async def inner(scope, receive, send):
+        while True:
+            message = await receive()
+            handed.append(len(message.get("body", b"")))
+            if not message.get("more_body"):
+                return
+
+    async def receive():
+        piece = pending.pop(0)
+        return {"type": "http.request", "body": piece, "more_body": bool(pending)}
+
+    async def send(message):
+        raise AssertionError("nothing is sent")
+
+    @body_limit(PAIRING_LIMIT)
+    def endpoint():
+        return None
+
+    async def run():
+        with pytest.raises(BodyLimitExceeded):
+            await _LimitedBody(inner, endpoint)({"type": "http", "headers": []}, receive, send)
+
+    asyncio.run(run())
+    assert sum(handed) <= PAIRING_LIMIT, handed
+    assert not pending, "the limited receive pulled events after the one that crossed the limit"
