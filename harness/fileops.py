@@ -692,12 +692,24 @@ def _read_at(dfd: int, name: str, shown: str, link: str) -> tuple[bytes | None, 
         os.close(fd)
 
 
+def _names(name: str, dfd: int | None, fd: int) -> bool:
+    """Whether `name` in the directory open on `dfd` is, as of this look, a regular file (not a link) that is the
+    file open on `fd`: the same st_dev and st_ino."""
+    try:
+        named = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    mine = os.fstat(fd)
+    return stat.S_ISREG(named.st_mode) and (named.st_dev, named.st_ino) == (mine.st_dev, mine.st_ino)
+
+
 class _Staged:
     """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`), and the new
     contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
 
     def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None):
-        self.rel, self.shown, self.dfd, self.path, self.data, self.st = rel, shown, dfd, path, data, st
+        self.rel, self.shown, self.path, self.data, self.st = rel, shown, path, data, st
+        self.dfd: int | None = dfd
         self.tmp: str | None = None
         self.tmp_fd: int | None = None
         self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
@@ -744,15 +756,21 @@ class _Staged:
         return offset == size and sha.hexdigest() == digest
 
     def commit(self) -> None:
-        """Rename the staged file over the target, once it is shown intact."""
+        """Rename the staged file over the target, once it is shown intact and, immediately before the rename, its
+        temporary name still holds the very file the descriptor verified (_names). That last look narrows the window
+        in which another writer could put a different file under the name; it does not close it: the name is
+        looked at, then renamed, as two steps."""
         if not self.intact():
             raise ToolError(FileOps._changed(self.shown))
-        assert self.tmp is not None
+        assert self.tmp is not None and self.tmp_fd is not None
+        if not _names(self.tmp, self.dfd, self.tmp_fd):
+            raise ToolError(FileOps._changed(self.shown))
         os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
         self.tmp = None
 
     def restore(self) -> None:
-        """Put back what was read, after a later file of the same change failed to go in."""
+        """Put back what was read, after a later file of the same change failed to go in: staged and looked at as
+        commit does (the same narrowing, not a closing, of the window before the rename)."""
         if self.data is None:
             os.unlink(self.path.name, dir_fd=self.dfd)
             return
@@ -762,21 +780,29 @@ class _Staged:
             if self.st is not None and _KEEP_MODE:
                 os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
             _write_all(fd, self.data)
+            if not _names(tmp, self.dfd, fd):
+                raise ToolError(f"{self.shown} could not be put back: its copy was replaced by another writer")
+            os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        except BaseException:
+            if _names(tmp, self.dfd, fd):  # clean up only a file this step created
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=self.dfd)
+            raise
         finally:
             os.close(fd)
-        os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
 
     def close(self) -> None:
+        if self.tmp is not None:
+            if self.tmp_fd is not None and _names(self.tmp, self.dfd, self.tmp_fd):  # only a file this step made
+                with contextlib.suppress(OSError):
+                    os.unlink(self.tmp, dir_fd=self.dfd)
+            self.tmp = None
         if self.tmp_fd is not None:
             os.close(self.tmp_fd)
             self.tmp_fd = None
-        if self.tmp is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(self.tmp, dir_fd=self.dfd)
-            self.tmp = None
         if self.dfd is not None:
             os.close(self.dfd)
-            self.dfd = None  # type: ignore[assignment]
+            self.dfd = None
 
 
 class FileOps:
@@ -1081,10 +1107,15 @@ class FileOps:
                     for s in staged:
                         s.commit()
                         done.append(s)
-                except BaseException:
+                except BaseException as e:
+                    failed = []
                     for s in done:
-                        with contextlib.suppress(OSError):
+                        try:
                             s.restore()
+                        except (OSError, ToolError):
+                            failed.append(s.shown)
+                    if failed:
+                        raise ToolError(f"write failed: {e}. Could not put back: {', '.join(failed)}.") from None
                     raise
             finally:
                 for s in staged:

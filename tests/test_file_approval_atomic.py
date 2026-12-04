@@ -189,7 +189,9 @@ def test_staged_contents_changed_before_the_rename_are_not_installed(harness, mo
         asyncio.run(m.runner._dispatch(sid, s, call, "write_file", args, ws, None))
     assert hit
     assert target.read_bytes() == OLD
-    assert not list(ws.root.glob(".notes.md.*.tmp")), "the staged file was left behind"
+    # Only a file the harness made is cleaned up: its own (rewritten in place) is removed, another writer's is not.
+    left = [p.read_bytes() for p in ws.root.glob(".notes.md.*.tmp")]
+    assert left == ([] if how == "rewritten" else [b"substituted\n"])
 
 
 def _swap_name(staged, data: bytes = b"substituted\n"):
