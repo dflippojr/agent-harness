@@ -18,6 +18,7 @@ import logging
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -99,6 +100,8 @@ CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give you
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
+ARTIFACT_PROBE = {"artifact_id": "0" * 64}  # the read_artifact call whose policy decision offers the tool
+ARTIFACT_ANSWERS = 64  # policy fingerprints whose read_artifact answer is kept
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
     "description": "Recover up to 20,000 characters from a previously masked tool result.",
@@ -283,6 +286,7 @@ class Runner(HostedRuns):
         self._cli_turns: dict = {}                   # a local-model CLI turn's agent lease on the inference gate
         self._quota_checked: dict[str, float] = {}
         self.checkpointer = Checkpointer(cfg, db, bus)
+        self._artifact_answers: OrderedDict[str, bool] = OrderedDict()  # policy fingerprint -> read_artifact offered
         self._checkpoints: dict[str, tuple[asyncio.Task, dict]] = {}   # a session's background checkpoint and its stats, until joined
         self.guard = None                       # gpu_guard.GpuGuard, set by the manager when enabled
         self.ram = None                         # gpu_guard.MemoryWatch (the guard's RAM check), set with the guard
@@ -428,13 +432,52 @@ class Runner(HostedRuns):
 
     def artifact_tool_available(self, s: dict) -> bool:
         """Whether this session can call read_artifact. The one source of truth for offering the tool, running it,
-        storing artifacts and masking results: a receipt may only point at a tool the model can actually use."""
+        storing artifacts and masking results: a receipt may only point at a tool the model can actually use.
+
+        Synchronous helpers (schemas, result formatting) ask it, so it never matches a rule pattern here: the answer
+        for the session's effective policy (its fingerprint) comes from refresh_artifact_availability, which decides
+        off the event loop before each turn. Until then a policy that needs no pattern for it is decided here, and
+        one that does offers nothing."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return False
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        known = self._artifact_answers.get(key)
+        if known is not None:
+            return known
         try:
-            return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
-        except (SearchTimeLimit, re.error):  # a rule that cannot be decided offers nothing
+            answer = policy.decide("read_artifact", ARTIFACT_PROBE, Budget(0)).action != DENY
+        except (SearchTimeLimit, re.error):  # a rule pattern decides it; refresh_artifact_availability will
             return False
+        self._remember_artifact_answer(key, answer)
+        return answer
+
+    async def refresh_artifact_availability(self, s: dict) -> None:
+        """Decide read_artifact's availability for the session's effective policy off the event loop, once per
+        policy fingerprint (a changed policy has a new one). An undecided answer is not kept: it offers nothing now
+        and is decided again next turn."""
+        if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
+            return
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        if key in self._artifact_answers:
+            return
+        decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+        if not decision.undecided:
+            self._remember_artifact_answer(key, decision.action != DENY)
+
+    def _remember_artifact_answer(self, key: str, answer: bool) -> None:
+        self._artifact_answers[key] = answer
+        self._artifact_answers.move_to_end(key)
+        while len(self._artifact_answers) > ARTIFACT_ANSWERS:
+            self._artifact_answers.popitem(last=False)
+
+    async def _policy_decide(self, sid: str, policy, name: str, args: dict) -> Decision:
+        """policy.decide off the event loop; a rule that cannot be decided is an undecided DENY."""
+        try:
+            return await asyncio.to_thread(lambda: policy.decide(name, args))
+        except (SearchTimeLimit, re.error) as e:  # past its time limit, or a pattern the matcher refuses
+            return Decision(DENY, f"a policy rule could not be decided: {e}", undecided=True)
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -1314,6 +1357,7 @@ class Runner(HostedRuns):
             await reading(processed, total, cache)
 
         run = s["run"]
+        await self.refresh_artifact_availability(s)  # the turn's schemas and result formatting read its answer
         tools = self.tool_schemas(s, ws)
         try:
             sent = self._outgoing(s)
@@ -1476,6 +1520,7 @@ class Runner(HostedRuns):
     async def _resolve_calls(self, s: dict, pending: list[dict]) -> bool:
         """Run the unresolved tool calls of the last assistant message. Returns True if `finish` was called."""
         sid = s["id"]
+        await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
         executing = s["run"].get("executing") or {}
         model = self.cfg.models[s["model"]]
         # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
@@ -1831,7 +1876,7 @@ class Runner(HostedRuns):
         try:
             rules = await asyncio.to_thread(self._decide_rules, s, name, args, policy)
         except (SearchTimeLimit, re.error) as e:  # past its time limit, or a pattern the matcher refuses
-            return Decision(DENY, f"a policy rule could not be decided: {e}")
+            return Decision(DENY, f"a policy rule could not be decided: {e}", undecided=True)
         return self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):

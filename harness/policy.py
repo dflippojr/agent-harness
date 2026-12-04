@@ -116,6 +116,7 @@ class Decision:
     action: str
     reason: str = ""
     smart_eligible: bool = False
+    undecided: bool = False  # a DENY because a rule could not be decided (time limit, refused pattern, busy)
 
 
 def _in_workspace(value) -> bool:
@@ -219,6 +220,7 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
         return False
     for key, pattern in (rule.get("args") or {}).items():
         budget = budget or Budget()
+        budget.check()  # no pattern work, not even preparing one, once the decision's time is spent
         if budget.search(compile_pattern(pattern).line, str(args.get(key, ""))) is None:
             return False
     if "path" in rule and not _path_rule_matches(rule, args):

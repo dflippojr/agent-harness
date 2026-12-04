@@ -440,6 +440,10 @@ class Budget:
             raise _expired(self.seconds)
         return self.left
 
+    def check(self) -> None:
+        """SearchTimeLimit if no time is left (before work such as preparing a pattern)."""
+        self._timeout()
+
     def search(self, rx: regex.Pattern, text: str, pos: int = 0) -> regex.Match | None:
         started = time.monotonic()
         try:
