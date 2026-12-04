@@ -4,12 +4,12 @@ less than the 1 MiB default say so. The streaming behaviour itself is tested in 
 from __future__ import annotations
 
 from fastapi.routing import APIRoute
-from starlette.requests import Request
 
 from harness.api import create_app
-from harness.body_limit import LimitedRoute, limit_of
+from harness.body_limit import BODY_LIMIT_ATTR, LimitedRoute
 from harness.request_body import JSON_BODY_BYTES, UNAUTHENTICATED_BODY_BYTES
 from harness_modules.endpoint.service import MAX_BODY, ROUTES
+from harness_modules.images.routes import upload_form_limit
 from harness_modules.runners.routes import RUNNER_BODY_LIMIT
 from test_module_runners import runner_manager
 
@@ -30,10 +30,6 @@ def _routes(tmp_path):
     return app, m, [route for route in app.routes if isinstance(route, APIRoute)]
 
 
-def _limit(app, route: APIRoute) -> int:
-    return limit_of(route.endpoint, Request({"type": "http", "app": app, "headers": []}))
-
-
 def test_every_route_limits_its_body_while_it_streams(tmp_path):
     app, m, routes = _routes(tmp_path)
     try:
@@ -50,11 +46,24 @@ def test_every_route_limits_its_body_while_it_streams(tmp_path):
 def test_the_routes_that_take_more_or_less_than_the_default_say_so(tmp_path):
     app, m, routes = _routes(tmp_path)
     try:
-        found = {(method, route.path): _limit(app, route) for route in routes for method in route.methods}
+        found = {(method, route.path): getattr(route.endpoint, BODY_LIMIT_ATTR, JSON_BODY_BYTES)
+                 for route in routes for method in route.methods}
         missing = [key for key in EXPECTED if key not in found]
         assert not missing, f"expected routes not installed: {missing}"
         assert {key: found[key] for key in EXPECTED} == EXPECTED
-        others = {key: limit for key, limit in found.items() if key not in EXPECTED and limit != JSON_BODY_BYTES}
+        others = {key: limit for key, limit in found.items()
+                  if key not in EXPECTED and limit not in (JSON_BODY_BYTES, upload_form_limit)}
         assert others == {}, f"routes with an unexpected body limit: {others}"
+    finally:
+        m.db.close()
+
+
+def test_the_image_upload_routes_follow_the_upload_setting(tmp_path):
+    """Their limit is read per request from images.max_upload_bytes (tests/test_image_upload_streaming.py)."""
+    app, m, routes = _routes(tmp_path)
+    try:
+        limits = {route.path: getattr(route.endpoint, BODY_LIMIT_ATTR, None) for route in routes
+                  if route.path in ("/images/uploads", "/images/{iid}/edit")}
+        assert limits == {"/images/uploads": upload_form_limit, "/images/{iid}/edit": upload_form_limit}
     finally:
         m.db.close()

@@ -127,6 +127,7 @@ _PUBLIC = {
     "read_body_limited": ("harness.request_body", "read_limited"),  # a request body up to a size, never past it
     "BodyTooLarge": ("harness.request_body", "BodyTooLarge"),
     "body_limit": ("harness.body_limit", "body_limit"),  # a route's request body limit, in place of the 1 MiB default
+    "JSON_BODY_BYTES": ("harness.request_body", "JSON_BODY_BYTES"),  # a route's body limit unless it sets its own
     "UNAUTHENTICATED_BODY_BYTES": ("harness.request_body", "UNAUTHENTICATED_BODY_BYTES"),  # a no-token route's body
     "compile_pattern": ("harness.pattern_search", "compile_pattern"),  # a model-written pattern, time-limited
     "SearchBudget": ("harness.pattern_search", "Budget"),
