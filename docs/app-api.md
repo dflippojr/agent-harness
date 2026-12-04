@@ -908,8 +908,10 @@ A hosted-CLI session's own copy of the conversation, in the CLI's state, is eras
 (part of it could not be removed, or the session's backend is no longer configured) the answer is `503
 erase_incomplete` (retryable) and the session is kept, so nothing is reported erased that may remain; retry, after
 configuring the backend again in the second case. When the erase of that copy timed out and the server cannot confirm
-that it has stopped, the answer is `503 erase_unconfirmed`: the session is kept, and later deletes in the same App get
-`503 audit_record_incomplete` until the owner has checked. It is idempotent: deleting a session that is already gone returns
+that it has stopped, the answer is `503 erase_unconfirmed`: the session is kept, and every later delete in the same
+App (and erasing the App) also answers `503 erase_unconfirmed` while that stays unconfirmed. To recover, retry the
+delete once Docker is reachable again: the server first force-removes the earlier eraser container by its recorded
+name and confirms it is gone, and only then erases again; the other deletes in the App work again too. It is idempotent: deleting a session that is already gone returns
 `204` again. A create retried with the
 `Idempotency-Key` that made the session gets `410 idempotency_session_erased` until the key expires. Usage counters (tokens, cost) stay
 with the owner as metadata. Older nightly backups keep the session until they rotate out (see Backups above). A

@@ -262,8 +262,11 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   force-removes it by that name, and the failure counts as settled only once Docker answers (`docker version`
   succeeds) and `docker inspect` then reports exactly "No such container" (or "No such object") for that name; any
   other answer, a transport error included, is not confirmation. This holds for every failed run, including an
-  OpenCode answer that the session is already gone. Otherwise the answer is `503 erase_unconfirmed` and the receipt stays unresolved, so no other erase
-  in that namespace starts while the first may still write. Erasing an App
+  OpenCode answer that the session is already gone. Otherwise the answer is `503 erase_unconfirmed` and the receipt
+  stays unresolved, with the container's name in it, so no other erase in that namespace starts while the first may
+  still write. Every later erase in the namespace (session or App) first force-removes and inspects that recorded
+  container; once Docker confirms it is gone, the old receipt is settled as a failure and the erase goes ahead, so
+  retrying once Docker is back recovers. Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
   shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
   removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when

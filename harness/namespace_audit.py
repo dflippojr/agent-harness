@@ -5,11 +5,13 @@ import logging
 import asyncio
 import functools
 import inspect
+import re
 from contextvars import ContextVar
 
 from . import audit_context, operation_audit
 
 log = logging.getLogger(__name__)
+ERASER = re.compile(r"harness-erase-[0-9a-f]{16}")  # an eraser container name (cli_domains.ERASER_NAME)
 gap = ContextVar("namespace_audit_gap", default=None)
 FIELDS = frozenset({"prompt", "context", "title", "tools", "metadata", "content", "output", "ok"})
 REASONS = frozenset({"manual", "retention", "revoked_app", "account_erasure"})
@@ -144,10 +146,12 @@ class ReceiptStore:
         self.db, self.category, self.reason, self.count = db, category, reason, count
 
     def insert_audit(self, actor, target, action, outcome, *, context, target_kind, metadata):
+        data = {"operation_id": metadata["operation_id"], "count": self.count, "reason": self.reason,
+                "category": self.category}
+        if isinstance(metadata.get("eraser"), str) and ERASER.fullmatch(metadata["eraser"]):
+            data["eraser"] = metadata["eraser"]  # a container name of the daemon's own choosing, never user data
         self.db.main.accounts.insert_audit(actor, target, "namespace.erase", outcome, context=context,
-                                           target_kind=self.category,
-                                           metadata={"operation_id": metadata["operation_id"], "count": self.count,
-                                            "reason": self.reason, "category": self.category})
+                                           target_kind=self.category, metadata=data)
 
 
 def login_operation(db, app_id, end_user, context, action, target="", backend=""):
@@ -161,6 +165,38 @@ def erase_operation(db, scope, context, category, reason, count):
         raise ValueError("invalid erasure reason")
     return operation_audit.async_operation(ReceiptStore(db, category, reason, count),
                                            context or audit_context.SYSTEM, scope, "namespace.erase")
+
+
+def _erase_rows(db, scope):
+    before = None
+    while True:
+        page = db.main.accounts.audit_page(target_id=scope, action="namespace.erase", before_id=before, limit=500)
+        yield from page["items"]
+        before = page["next_before_id"]
+        if before is None:
+            return
+
+
+def pending_erasers(db, scope) -> list[dict]:
+    """The namespace's unresolved erases that recorded an eraser container which may still run (newest first)."""
+    settled, pending = set(), {}
+    for row in _erase_rows(db, scope):
+        data = row["metadata"]
+        op = data.get("operation_id")
+        if row["outcome"] in ("ok", "failure"):
+            settled.add(op)
+        elif row["outcome"] == "unknown" and op not in settled and op not in pending \
+                and ERASER.fullmatch(str(data.get("eraser") or "")):
+            pending[op] = {"operation_id": op, "eraser": data["eraser"], "category": data.get("category"),
+                           "reason": data.get("reason"), "count": data.get("count", 0)}
+    return list(pending.values())
+
+
+def settle_eraser(db, scope, pending: dict) -> None:
+    """Settle an unresolved erase as a known failure once its eraser container is confirmed gone."""
+    store = ReceiptStore(db, pending["category"], pending["reason"], pending["count"])
+    operation_audit.append(store, audit_context.SYSTEM, scope, "namespace.erase", "failure",
+                           {"operation_id": pending["operation_id"], "eraser": pending["eraser"]})
 
 
 def refuse_unresolved_erase(db, scope):

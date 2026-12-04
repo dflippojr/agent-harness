@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import secrets
@@ -139,6 +140,10 @@ class HarnessError(Exception):
                              429: "rate_limited"}.get(status, "server_error" if status >= 500 else "http_error")
         self.keys = keys or {}
         self.details = details or {}
+
+
+# The namespace erase receipt of the session erase running in this task (its audit metadata), if any.
+_ERASE_RECEIPT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("erase_receipt", default=None)
 
 
 class EraseIncomplete(HarnessError):
@@ -2005,11 +2010,16 @@ class Manager:
         async with self.erase_locks.setdefault(scope, asyncio.Lock()):
             if self.db.sessions.get_session(sid) is None:
                 return False
+            await self._recover_erasers(scope)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, scope)
             async with namespace_audit.erase_operation(self.db, scope, context,
-                                                      "app" if s.get("app_id") else "account", reason, 1):
+                                                      "app" if s.get("app_id") else "account", reason, 1) as receipt:
                 async with self._erase_claim(sid):
-                    return await self._erase_session(sid)
+                    token = _ERASE_RECEIPT.set(receipt)
+                    try:
+                        return await self._erase_session(sid)
+                    finally:
+                        _ERASE_RECEIPT.reset(token)
 
     @contextlib.asynccontextmanager
     async def _erase_claim(self, sid):
@@ -2025,6 +2035,17 @@ class Manager:
         finally:
             if claimed:
                 self.operations.pop(sid, None)
+
+    async def _recover_erasers(self, scope: str) -> None:
+        """Settle the namespace's earlier erases that failed with their CLI history eraser unconfirmed, once Docker
+        confirms that eraser container is gone (`erase_unconfirmed` is recovered by a retry). Call under the
+        namespace's erase lock, before `refuse_unresolved_erase`."""
+        from . import cli_domains
+        for pending in await asyncio.to_thread(namespace_audit.pending_erasers, self.db, scope):
+            if not await cli_domains.container_gone(pending["eraser"]):
+                raise HarnessError(503, "an earlier erase's CLI history eraser may still be running; retry once "
+                                        "Docker is reachable", code="erase_unconfirmed")
+            await asyncio.to_thread(namespace_audit.settle_eraser, self.db, scope, pending)
 
     async def _erase_session(self, sid: str) -> bool:
         """Erase session `sid` and everything tied to it: stop it if it runs, remove its sandbox, its hosted CLI's own
@@ -2075,9 +2096,12 @@ class Manager:
                                             conversation, end_user=s.get("end_user") or "")
         except cli_domains.EraseFailed as e:
             log.warning("could not erase a session's %s CLI history; the session is kept", backend)
-            if not e.stopped:  # the eraser may still be writing: no other erase may start until someone checks
+            if not e.stopped:  # the eraser may still be writing: no other erase starts until it is confirmed gone
+                receipt = _ERASE_RECEIPT.get()
+                if receipt is not None:
+                    receipt["eraser"] = e.name  # kept in the unresolved receipt, so a retry can confirm it
                 raise HarnessError(503, f"the {backend} CLI history eraser of this session may still be running; "
-                                        "the session is kept; inspect before retry",
+                                        "the session is kept; retry once Docker is reachable",
                                    code="erase_unconfirmed") from None
             raise EraseIncomplete(f"the {backend} CLI history of this session could not be erased; the session is "
                                   "kept, retry") from None
@@ -2123,6 +2147,7 @@ class Manager:
 
     async def erase_app(self, app_id: str, *, context=None, reason="revoked_app") -> None:
         async with self.erase_locks.setdefault(app_id, asyncio.Lock()):
+            await self._recover_erasers(app_id)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, app_id)
             async with namespace_audit.erase_operation(self.db, app_id, context, "app", reason,
                                                       len(self.db.app_session_ids(app_id))):
