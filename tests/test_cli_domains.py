@@ -408,6 +408,30 @@ def test_erase_is_incomplete_while_an_index_has_another_name(tmp_path):
     assert (tmp_path / "history.jsonl").read_bytes() == body
 
 
+def test_a_later_erase_removes_an_index_copy_left_by_an_interrupted_one(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    (tmp_path / "history.jsonl").write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    leftover = tmp_path / ".history.jsonl.k3x9_q2a.erase"  # an eraser killed between writing its copy and the rename
+    leftover.write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    (tmp_path / ".session_index.jsonl.a1b2c3d4.erase").write_text(json.dumps({"id": keep}) + "\n")
+    (tmp_path / "projects" / "-workspace").mkdir(parents=True)
+    (tmp_path / "projects" / "-workspace" / f"{gone}.jsonl").write_text("{}\n")
+    other = tmp_path / ".history.jsonl.backup"  # not the eraser's name
+    other.write_text("x")
+    assert erase(str(tmp_path), gone) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".history.jsonl.backup", "history.jsonl", "projects"]
+
+
+def test_erase_is_incomplete_while_an_index_copy_cannot_be_removed(tmp_path):
+    gone = str(uuid.uuid4())
+    stuck = tmp_path / ".history.jsonl.k3x9_q2a.erase"
+    stuck.mkdir()  # not a file: unlink fails
+    (stuck / "x").write_text("x")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert stuck.exists()
+
+
 posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                                        reason="needs POSIX directory permissions as a non-root user")
 
