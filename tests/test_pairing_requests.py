@@ -618,3 +618,24 @@ def test_sdk_requests_and_redeems_against_the_daemon(hh, monkeypatch):
         assert native.token.startswith("ha-") and native.paired_app["origins"] == []
     finally:
         native.close()
+
+
+@pytest.mark.parametrize("escape", ["\\ud800", "\\udc00", "12\\ud83d", "\\udfff34"])
+def test_approve_and_confirm_refuse_an_unpaired_surrogate_like_any_wrong_code(hh, escape):
+    """A JSON body whose match holds an unpaired surrogate escape gets the same 4xx as any wrong code."""
+    client, m = hh
+    asked, _ = _ask(client)
+    rid = asked.json()["id"]
+    body = ('{"match": "%s"}' % escape).encode("ascii")
+    headers = {**H(OWNER), "Content-Type": "application/json"}
+    approve = client.post(f"{BASE}/{rid}/approve", content=body, headers=headers)
+    assert approve.status_code == 422, approve.text
+    assert [e["loc"] for e in approve.json()["detail"]] == [["body", "match"]]
+    slot = client.post(BASE, json={"catalog_app_id": CATALOG_ID}, headers=H(OWNER)).json()["id"]
+    assert client.post(f"/api/v1/pair/requests/{slot}/claim", json={"code_challenge": _pkce()[1]}).status_code == 200
+    confirm = client.post(f"{BASE}/{slot}/confirm", content=body, headers=headers)
+    assert confirm.status_code == 422, confirm.text
+    assert [e["loc"] for e in confirm.json()["detail"]] == [["body", "match"]]
+    rows = {r["id"]: r for r in client.get(BASE, headers=H(OWNER)).json()}
+    assert rows[rid]["state"] == "pending" and rows[slot]["state"] == "claimed"
+    assert _app_keys(m) == []
