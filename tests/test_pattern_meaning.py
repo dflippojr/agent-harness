@@ -172,3 +172,40 @@ def test_writing_out_a_case_insensitive_pattern_counts_against_the_time_limit(mo
     letters = "".join(chr(cp) for cp in range(0x10A0, 0x10C6))  # Georgian capitals: each needs its own lookup
     with pytest.raises(pattern_search.SearchTimeLimit, match="time limit"):
         pattern_search.compile_pattern(letters, ignore_case=True)
+
+
+def test_a_pattern_that_writes_out_too_long_is_refused_quickly_without_much_memory():
+    """Each \\b is written out as lookarounds on the full word set; thousands of them are refused as a bad pattern
+    before the text is built, not after. It runs in a child process so that a pattern which is not refused cannot
+    hold the test run."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = """
+import re, sys, time, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from harness import pattern_search
+pattern_search.compile_pattern(r"\\w")
+tracemalloc.start()
+started = time.perf_counter()
+try:
+    pattern_search.compile_pattern(r"\\b" * 2000)
+    outcome = "compiled"
+except re.error as e:
+    outcome = "refused: " + str(e)
+except Exception as e:
+    outcome = type(e).__name__ + ": " + str(e)
+print(outcome)
+print(time.perf_counter() - started)
+print(tracemalloc.get_traced_memory()[1])
+"""
+    root = str(Path(__file__).resolve().parents[1])
+    try:
+        done = subprocess.run([sys.executable, "-c", script, root], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("compiling the pattern ran for more than 60 seconds")
+    outcome, elapsed, peak = done.stdout.strip().splitlines()[-3:]
+    assert outcome.startswith("refused:") and "too long" in outcome, outcome
+    assert float(elapsed) < 1.0, f"refusing took {float(elapsed):.2f}s"
+    assert int(peak) < 16 * 2**20, f"refusing allocated {peak} bytes at its peak"
