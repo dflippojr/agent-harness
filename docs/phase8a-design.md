@@ -249,10 +249,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   `history.jsonl` / `session_index.jsonl`, and its rows in the thread-keyed tables of Codex 0.154.0's top-level
   SQLite stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
-  shared login. Session erase used to look only in the domain's state volume, so the CLI history of an end-user
-  session erased before it used the end user's own volume can remain in that volume; it is removed with the whole
-  volume when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
-  the App is erased, or, for a household member, when their key for that backend is removed.
+  shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
+  removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
+  a household member's key for it is removed, or when the App is erased.
 - **Migration (owner, once):** `ops/backends/migrate-cli-state.ps1` (or `.sh`) moves the Claude and Cursor
   credentials out of `harness-auth-claude` / `harness-auth-cursor` into the login volumes. Everything else stays: the
   old volumes are Web's state. App sessions start with fresh CLI state; the history of App sessions that ran before
