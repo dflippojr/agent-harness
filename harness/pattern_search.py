@@ -9,18 +9,28 @@ the event loop. These tools match with the `regex` engine instead: it releases t
 `compile_pattern` checks a pattern with `re` first, so a pattern `re` refuses fails as it always did (re.error,
 OverflowError or RecursionError, with that cause), and a pattern `re` accepts but `regex` does not is an re.error.
 A `Budget` counts only the time spent matching, so a search over many files is not cut short by reading them.
+
+`matching_lines` finds the lines a pattern matches without one engine call per line (each call with a time limit
+costs far more than a stdlib match): it searches the whole text in multiline mode for candidates and checks each
+candidate line on its own. A per-line match is also a whole-text match unless the pattern can look past a line's
+edges (\\A, \\Z, \\z, \\G or a lookaround), so those patterns are matched line by line instead.
 """
 from __future__ import annotations
 
 import re
 import time
+from bisect import bisect_right
 from collections.abc import Iterator
+from itertools import accumulate
 
 import regex
 
 from .fileops import ToolError
 
 SEARCH_SECONDS = 2.0
+# Pattern text that can make a match depend on what lies past a line's edges; a backslash pair before it only makes
+# the check stricter than needed, never looser.
+_EDGE_SENSITIVE = ("\\A", "\\Z", "\\z", "\\G", "(?=", "(?!", "(?<=", "(?<!")
 
 
 class SearchTimeLimit(ToolError):
@@ -51,10 +61,10 @@ class Budget:
             raise self._expired()
         return self.left
 
-    def search(self, rx: regex.Pattern, text: str) -> regex.Match | None:
+    def search(self, rx: regex.Pattern, text: str, pos: int = 0) -> regex.Match | None:
         started = time.monotonic()
         try:
-            return rx.search(text, timeout=self._timeout(), concurrent=True)
+            return rx.search(text, pos, timeout=self._timeout(), concurrent=True)
         except TimeoutError:
             self.left = 0
             raise self._expired() from None
@@ -73,6 +83,29 @@ class Budget:
             raise self._expired() from None
         finally:
             self.left -= time.monotonic() - started
+
+
+def matching_lines(rx: regex.Pattern, lines: list[str], budget: Budget) -> Iterator[int]:
+    """The indexes of the lines `rx.search(line)` matches, in order. `lines` hold no LF (split_file_lines)."""
+    if any(token in rx.pattern for token in _EDGE_SENSITIVE):
+        for i, line in enumerate(lines):
+            if budget.search(rx, line):
+                yield i
+        return
+    whole = regex.compile(rx.pattern, rx.flags | regex.MULTILINE)
+    text = "\n".join(lines)
+    starts = [0, *accumulate(len(line) + 1 for line in lines)][:len(lines)]
+    pos = 0
+    while lines:
+        m = budget.search(whole, text, pos)
+        if m is None:
+            return
+        i = bisect_right(starts, m.start()) - 1
+        if budget.search(rx, lines[i]):
+            yield i
+        if i + 1 >= len(lines):
+            return
+        pos = starts[i + 1]
 
 
 def find_passages(text: str, pattern: str, context: int = 400, limit: int = 12) -> tuple[int, list[tuple[int, int]]]:

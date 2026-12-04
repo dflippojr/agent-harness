@@ -129,6 +129,7 @@ _PUBLIC = {
     "compile_pattern": ("harness.pattern_search", "compile_pattern"),  # a model-written pattern, time-limited
     "SearchBudget": ("harness.pattern_search", "Budget"),
     "find_passages": ("harness.pattern_search", "find_passages"),
+    "matching_lines": ("harness.pattern_search", "matching_lines"),
     "run_cmd": ("harness.sandbox", "run_cmd"),
     "HarnessError": ("harness.manager", "HarnessError"),
     "normalize_origin": ("harness.origins", "normalize_origin"),  # canonical browser origin, as keys and pairing use it

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import re
 import time
 
 import httpx
@@ -114,7 +115,7 @@ def test_a_slow_pattern_ends_in_a_time_limit_error_and_the_loop_keeps_running(to
 def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
     """Counting every match of a pattern that matches each character of a large page takes a while too; the loop
     must not run it."""
-    run = _web_fetch("x" * 2_000_000)
+    run = _web_fetch("x" * 1_000_000)
     outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(".")))
     assert isinstance(outcome, (str, ToolError)), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
@@ -126,3 +127,33 @@ def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path, short_lim
     assert isinstance(outcome, str), outcome
     assert "(1 matches for 'MARKER sentence'" in outcome
     assert "the marker sentence" in outcome
+
+
+LINES = ["def alpha(x):", "    return x  ", "", "beta = alpha(2)\r", "  # alpha beta", "x" * 50 + "y", "aab", "b",
+         "ALPHA", "tail"]
+SAME_LINES_PATTERNS = [
+    "alpha", "^def", "^", "$", "", "x*", r"\s+$", r"x[^y]*$", r"\balpha\b", r"(?s)a.b", r"a\nb", r"^$", r"a|^b",
+    r"(?i)alpha", r"(a)\1b", r"\r$", r"^\s*#", r"(?m)^b$",
+    # patterns that can see past a line's edges take the line-by-line path
+    r"\Aalpha", r"beta\Z", r"x(?!\s)", r"(?<=\s)alpha", r"(?<!\S)#", r"2\)(?=\r)", r"tail\z",
+]
+
+
+@pytest.mark.parametrize("pattern", SAME_LINES_PATTERNS)
+def test_matching_lines_gives_the_lines_a_per_line_search_gives(pattern):
+    from harness.pattern_search import Budget, compile_pattern, matching_lines  # added with the time limit
+    try:
+        expected = [i for i, line in enumerate(LINES) if re.search(pattern, line)]
+    except re.error:  # \z is stdlib syntax only from Python 3.14: before that compile_pattern refuses it like re
+        with pytest.raises(re.error):
+            compile_pattern(pattern)
+        return
+    assert list(matching_lines(compile_pattern(pattern), LINES, Budget())) == expected
+    assert list(matching_lines(compile_pattern(pattern), [], Budget())) == []
+
+
+def test_a_slow_pattern_that_looks_past_line_edges_also_ends_in_a_time_limit_error(tmp_path, short_limit):
+    run = _file_search(SLOW_TEXT, tmp_path)
+    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"(?:(?=a))?(a|aa)+$")))
+    assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
+    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"

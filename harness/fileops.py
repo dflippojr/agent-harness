@@ -963,7 +963,7 @@ class FileOps:
         return found
 
     def search(self, pattern: str, path: str = ".", offset: int = 0, max_matches=None) -> str:
-        from .pattern_search import Budget, compile_pattern  # it imports ToolError from here
+        from .pattern_search import Budget, compile_pattern, matching_lines  # it imports ToolError from here
         try:
             regex = compile_pattern(pattern)
         except re.error:
@@ -984,9 +984,9 @@ class FileOps:
                 text = self.read_checked(resolve_path(f) if f.is_symlink() else f, str(f))
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
-            for n, line in enumerate(split_file_lines(text), 1):
-                if not budget.search(regex, line):
-                    continue
+            lines = split_file_lines(text)
+            for i in matching_lines(regex, lines, budget):
+                n, line = i + 1, lines[i]
                 if seen < skip:
                     seen += 1
                     continue
