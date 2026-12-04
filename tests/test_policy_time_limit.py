@@ -74,3 +74,26 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
     assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while the policy decided"
+
+
+def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
+    """A pattern re accepts but the time-limited matcher will not translate (a case-insensitive back-reference)
+    denies the call with the reason, rather than ending the run."""
+    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "args": {"content": r"(?i)(a)\1"}, "action": "deny"}])
+    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="aa")]),
+                     Completion(content="ok")])
+
+    async def body():
+        m = Manager(cfg, chat=script)
+        await m.start()
+        try:
+            sid = m.create("write it", project="guarded")["id"]
+            s = await wait_status(m, sid, "done", "failed")
+            return s["status"], {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}
+        finally:
+            await m.stop()
+
+    status, results = asyncio.run(body())
+    assert status == "done"
+    assert "a policy rule could not be decided" in results["c0-write_file"], results
+    assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"

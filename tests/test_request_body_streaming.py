@@ -179,3 +179,18 @@ def test_a_runner_result_at_its_limit_reaches_the_handler(runners, declared):
                                      headers=((b"authorization", b"Bearer not-the-runner-token"),))
     assert status == 401, body[:300]  # the handler ran: the token is not the runner's
     assert pulled == RUNNER_LIMIT
+
+
+@pytest.mark.parametrize("too_long", [True, False], ids=["too long to convert", "leading zeros"])
+def test_a_content_length_of_many_digits_is_judged_by_its_value(server, too_long):
+    """A Content-Length too long to convert is over the limit (413, nothing read); leading zeros do not count."""
+    client, app = server
+    request = _pairing_request(128)
+    length = b"9" * 5000 if too_long else b"0" * 30 + str(len(request)).encode()
+    status, body, pulled = send_body(client, app, "/api/v1/pair/requests", request, declared=False,
+                                     limit=PAIRING_LIMIT, headers=((b"content-length", length),))
+    if too_long:
+        assert_too_large(status, body, PAIRING_LIMIT)
+        assert pulled == 0
+    else:
+        assert status == 201, body[:300]
