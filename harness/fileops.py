@@ -17,6 +17,8 @@ import re
 import shutil
 import stat
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -331,7 +333,26 @@ def _mode_to_keep(name, at: dict) -> int | None:
     return stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else None
 
 
+# Every harness write to a file holds that file's lock, so an approved change's check and write (FileOps.replace_bound)
+# can't interleave with another harness write to it. Paths share a fixed set of locks, taken in index order.
+_PATH_LOCKS = tuple(threading.RLock() for _ in range(64))
+
+
+@contextlib.contextmanager
+def _locked(*paths: Path):
+    indexes = sorted({hash(os.path.normcase(str(p))) % len(_PATH_LOCKS) for p in paths})
+    with contextlib.ExitStack() as stack:
+        for i in indexes:
+            stack.enter_context(_PATH_LOCKS[i])
+        yield
+
+
 def _replace_within(root: Path, dest: Path, data: bytes, refusal: str) -> None:
+    with _locked(dest):
+        _replace_within_unlocked(root, dest, data, refusal)
+
+
+def _replace_within_unlocked(root: Path, dest: Path, data: bytes, refusal: str) -> None:
     """Replace the file at the resolved path `dest` (inside the resolved `root`) with `data`.
 
     The bytes go to a new O_EXCL file beside `dest` that is then renamed over it, so a link at `dest` is replaced
@@ -383,6 +404,13 @@ def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines:
     dest.parent.mkdir(parents=True, exist_ok=True)
     _replace_within(root_r, dest, data, refusal)
     return dest
+
+
+def write_bound_within(root: Path, rel: str, binding: dict, data: bytes) -> None:
+    """Replace the file `rel` inside `root` with `data`, only while it is in its approved `binding` state
+    (file_state), checked and written as one step (FileOps.replace_bound). For a module's approved writes."""
+    files = FileOps(root, 8000, prefixes=())
+    files.replace_bound({rel: (files.target(rel), rel)}, binding, lambda _datas: {rel: data})
 
 
 def normalize_path(path: str | None, prefixes: tuple[str, ...] = ("/workspace",)) -> str:
@@ -626,6 +654,86 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def _read_at(dfd: int, name: str, shown: str, link: str) -> tuple[bytes | None, os.stat_result | None]:
+    """The bytes and stat of the regular file `name` in the directory open on `dfd`, (None, None) when it is
+    missing. A link there, another kind of file, or a file with other hard links raises ToolError."""
+    try:
+        fd = os.open(name, os.O_RDONLY | _O_BINARY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        if e.errno in _LINK_ERRNOS:
+            raise ToolError(link) from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"not a file: {shown}")
+        if st.st_nlink > 1:
+            raise ToolError(f"not written: {shown} has other hard links")
+        return _read_all(fd), st
+    finally:
+        os.close(fd)
+
+
+class _Staged:
+    """One file of FileOps.replace_bound: what was read, and the new file waiting beside it."""
+
+    def __init__(self, rel: str, shown: str, dfd: int | None, path: Path, data: bytes | None,
+                 st: os.stat_result | None):
+        self.rel, self.shown, self.dfd, self.path, self.data, self.st = rel, shown, dfd, path, data, st
+        self.tmp: str | None = None
+        self.committed = False
+
+    def _at(self) -> dict:
+        return {} if self.dfd is None else {"dir_fd": self.dfd}
+
+    def _name(self, name: str) -> str:
+        return name if self.dfd is not None else str(self.path.parent / name)
+
+    def unchanged(self) -> bool:
+        """Whether the target is still the file that was read, as it was read (or is still missing)."""
+        try:
+            now = os.stat(self._name(self.path.name), follow_symlinks=False, **self._at())
+        except FileNotFoundError:
+            return self.st is None
+        st = self.st
+        return st is not None and os.path.samestat(now, st) and (now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def commit(self) -> None:
+        assert self.tmp is not None
+        dirs = {} if self.dfd is None else {"src_dir_fd": self.dfd, "dst_dir_fd": self.dfd}
+        os.replace(self._name(self.tmp), self._name(self.path.name), **dirs)
+        self.tmp, self.committed = None, True
+
+    def restore(self) -> None:
+        """Put back what was read, after a later file of the same change failed to go in."""
+        at = self._at()
+        if self.data is None:
+            os.unlink(self._name(self.path.name), **at)
+            return
+        tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        fd = os.open(self._name(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, **at)
+        try:
+            if self.st is not None and _KEEP_MODE:
+                os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
+            _write_all(fd, self.data)
+        finally:
+            os.close(fd)
+        dirs = {} if self.dfd is None else {"src_dir_fd": self.dfd, "dst_dir_fd": self.dfd}
+        os.replace(self._name(tmp), self._name(self.path.name), **dirs)
+
+    def close(self) -> None:
+        if self.tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(self._name(self.tmp), **self._at())
+            self.tmp = None
+        if self.dfd is not None:
+            os.close(self.dfd)
+            self.dfd = None
+
+
 class FileOps:
     def __init__(self, root: Path, context_tokens: int, prefixes: tuple[str, ...] = ("/workspace",),
                  read_lines: int = 400, read_lines_max: int = 2000,
@@ -679,8 +787,8 @@ class FileOps:
         for part in parts:
             p = p / part
             if _is_reparse_point(str(p)):
-                raise ToolError(f"{shown} is a link or is inside a linked directory; an approved change is made "
-                                "only to the file it names, so use the real path")
+                raise ToolError(f"{shown} is a link or is inside a linked directory. Nothing was written: an "
+                                "approved change is made only to the file it names, so use the real path.")
         return p
 
     def contains(self, p: Path) -> bool:
@@ -841,13 +949,7 @@ class FileOps:
     def edit_file(self, path: str, old_text: str, new_text: str) -> str:
         """Match the CRLF-normalized read view; retain original text outside the replacement span."""
         p = self.resolve(path)
-        original = self.read_checked(p, path, normalize_newlines=False)
-        text = original.replace("\r\n", "\n")
-        count = text.count(old_text)
-        if count != 1:
-            raise ToolError(f"old_text must appear exactly once, found {count} occurrences")
-        start = text.index(old_text)
-        new = replace_file_spans(original, [(start, start + len(old_text), new_text)])
+        new = self._edited(self.read_checked(p, path, normalize_newlines=False), old_text, new_text)
         self.write_replacing(p, path, new.encode("utf-8"))
         return f"edited {self.rel(p)}"
 
@@ -867,6 +969,145 @@ class FileOps:
             state = self._state(self.target(path), path)
             states[state["path"]] = state
         return states
+
+    def write_bound(self, name: str, args: dict, binding: dict) -> str:
+        """An approved write_file or edit_file: written only while its file is in the state its card was made from
+        (`binding`, from approval_state), checked and written as one step (replace_bound). The edit is worked out
+        again from the bytes that check read."""
+        shown = str(args.get("path"))
+        p = self.target(args.get("path"))
+        rel = self.rel(p)
+        if name == "write_file":
+            content = args.get("content", "")
+
+            def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+                return {rel: content.encode("utf-8")}
+        elif name == "edit_file":
+            def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+                data = datas[rel]
+                if data is None:
+                    raise ToolError(f"no such file: {shown}")
+                return {rel: self._edited(data.decode("utf-8"), args.get("old_text", ""), args.get("new_text", ""))
+                        .encode("utf-8")}
+        else:
+            raise ToolError(f"not a file change: {name}")
+        self.replace_bound({rel: (p, shown)}, binding, make)
+        if name == "write_file":
+            return f"wrote {len(content.replace(chr(13) + chr(10), chr(10)))} characters to {rel}"
+        return f"edited {rel}"
+
+    @staticmethod
+    def _edited(original: str, old_text: str, new_text: str) -> str:
+        """edit_file's replacement on `original`: matched on the CRLF-normalized view, the rest kept as it was."""
+        count = original.replace("\r\n", "\n").count(old_text)
+        if count != 1:
+            raise ToolError(f"old_text must appear exactly once, found {count} occurrences")
+        start = original.replace("\r\n", "\n").index(old_text)
+        return replace_file_spans(original, [(start, start + len(old_text), new_text)])
+
+    def replace_bound(self, targets: dict[str, tuple[Path, str]], binding: dict,
+                      make: Callable[[dict[str, bytes | None]], dict[str, bytes]]) -> None:
+        """Replace the files `targets` ({rel: (target path, shown name)}) with make(their current bytes), all or
+        none, only while each is in its `binding` state (file_state). One step: under every target's lock (which
+        all harness writes take), each file is read through descriptors pinned from the root without following a
+        link, compared with its binding, and its new bytes go to a new file beside it; just before the renames,
+        every file is looked at again and must be the very file that was read, unchanged (or still missing). Any
+        difference writes nothing. A writer outside the harness that changes a file in the moment between that last
+        look and the rename is not excluded: no portable lock can make it wait."""
+        if set(binding) != set(targets):
+            raise ToolError(self._changed(", ".join(sorted(targets))))
+        with _locked(*(p for p, _ in targets.values())):
+            staged: list[_Staged] = []
+            try:
+                for rel, (p, shown) in sorted(targets.items()):
+                    staged.append(self._read_pinned(rel, p, shown, binding[rel]))
+                news = make({s.rel: s.data for s in staged})
+                for s in staged:
+                    s.tmp = self._write_beside(s, news[s.rel])
+                for s in staged:
+                    if not s.unchanged():
+                        raise ToolError(self._changed(s.shown))
+                done: list[_Staged] = []
+                try:
+                    for s in staged:
+                        s.commit()
+                        done.append(s)
+                except BaseException:
+                    for s in done:
+                        with contextlib.suppress(OSError):
+                            s.restore()
+                    raise
+            finally:
+                for s in staged:
+                    s.close()
+
+    @staticmethod
+    def _changed(shown: str) -> str:
+        return (f"{shown} changed after this change was approved, so the approved diff no longer matches. Nothing was "
+                "written: read the file again and propose the change again.")
+
+    def _read_pinned(self, rel: str, p: Path, shown: str, expected: dict) -> _Staged:
+        """The file at `p` (from target), read through its directory pinned from the root, and checked against
+        `expected`. Missing directories are made only for a file the approval expects to be new."""
+        link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
+                "made only to the file it names, so use the real path.")
+        parts = p.relative_to(self.root).parts
+        if not _DIR_FD:  # Windows: by path, refusing links again under the lock
+            self.target(shown)
+            st = None
+            data = None
+            if p.exists():
+                fd = self._open_checked(p, shown)
+                try:
+                    st, data = os.fstat(fd), _read_all(fd)
+                finally:
+                    os.close(fd)
+            staged = _Staged(rel, shown, None, p, data, st)
+        else:
+            dfd = _open_dir(self.root, link)
+            try:
+                for part in parts[:-1]:
+                    if not expected.get("exists"):
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(part, dir_fd=dfd)
+                    try:
+                        nfd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd)
+                    except FileNotFoundError:
+                        raise ToolError(self._changed(shown)) from None
+                    except OSError as e:
+                        if e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR:
+                            raise ToolError(link) from None
+                        raise
+                    os.close(dfd)
+                    dfd = nfd
+                data, st = _read_at(dfd, parts[-1], shown, link)
+            except BaseException:
+                os.close(dfd)
+                raise
+            staged = _Staged(rel, shown, dfd, p, data, st)
+        state = file_state(rel, data, stat.S_IMODE(st.st_mode) if st is not None else None)
+        if state != expected:
+            staged.close()
+            raise ToolError(self._changed(shown))
+        return staged
+
+    def _write_beside(self, s: _Staged, data: bytes) -> str:
+        """A new file holding `data` beside the target, with the target's permission bits; its name."""
+        tmp = f".{s.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
+        at = {} if s.dfd is None else {"dir_fd": s.dfd}
+        new = tmp if s.dfd is not None else str(s.path.parent / tmp)
+        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, **at)
+        try:
+            if s.st is not None and _KEEP_MODE:
+                os.fchmod(fd, stat.S_IMODE(s.st.st_mode))
+            _write_all(fd, data)
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(new, **at)
+            raise
+        os.close(fd)
+        return tmp
 
     def _state(self, p: Path, shown: str) -> dict:
         try:

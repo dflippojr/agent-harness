@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, file_state, harness_tool_names,
-                             replace_file_spans, run_cmd, split_file_lines, write_text_within)
+                             replace_file_spans, run_cmd, split_file_lines, write_bound_within, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -417,7 +417,8 @@ class MemoryLibrary:
             if _card_or_none(diff) != approved_diff or binding != approval.get("binding"):
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
-            write_text_within(self.root, f, new, preserve_newlines=True)
+            # Checked against the binding again and written as one step, under the file's lock.
+            write_bound_within(self.root, rel, approval["binding"], new.encode("utf-8"))
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
             for step in (("add", "--", rel), ("commit", "-q", "-m", message)):

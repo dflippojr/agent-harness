@@ -553,9 +553,10 @@ class Runner(HostedRuns):
             args = self._shell_within_budget(s, args)
         ws = self.split_workspace(s)
         schema = next(t for t in ws.schemas() if t["function"]["name"] == name)
-        await self._check_card(s["id"], call_id, name, args, ws)
+        binding = self._approved_binding(s["id"], call_id, name, args)
         try:
-            output = await ws.call(name, validate_args(schema, args))
+            checked = validate_args(schema, args)
+            output = await (ws.call(name, checked) if binding is None else ws.write_bound(name, checked, binding))
         except TypeError as e:
             raise ToolError(f"bad arguments for {name}: {e}") from None
         if name == "run_shell":
@@ -2157,29 +2158,27 @@ class Runner(HostedRuns):
             output = await kit.call(name, args)  # daemon-side for every target
         elif isinstance(ws, RemoteWorkspace):
             await self._wait_for_target(sid)
-            await self._check_card(sid, call["id"], name, args, ws)
-            output = await self._remote_call(sid, ws, name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (self._remote_call(sid, ws, name, args) if binding is None
+                            else self._remote_await(sid, ws, name, ws.write_bound(name, args, binding)))
         else:
-            await self._check_card(sid, call["id"], name, args, ws)
-            output = await ws.call(name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (ws.call(name, args) if binding is None else ws.write_bound(name, args, binding))
         return output
 
-    async def _check_card(self, sid: str, call_id: str, name: str, args: dict, ws) -> None:
-        """Just before an approved write_file or edit_file writes: the file must still be in the state its card was
-        made from (its binding: bytes, existence and mode), or nothing is written. A call the policy allowed showed
-        no card."""
+    def _approved_binding(self, sid: str, call_id: str, name: str, args: dict) -> dict | None:
+        """For an approved write_file or edit_file, the state its card was made from (its binding: each file's bytes,
+        existence and mode), which the write checks as it writes (write_bound); None for a call the policy allowed,
+        which showed no card."""
         if name not in ("write_file", "edit_file"):
-            return
+            return None
         approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
         if approval is None or approval["status"] != "approved":
-            return
-        try:
-            state = await ws.approval_state(name, args)
-        except ToolError:
-            state = None
-        if not approval.get("binding") or state != approval["binding"]:
+            return None
+        if not approval.get("binding"):  # asked before approvals recorded it: it can't be checked, so ask again
             raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
                             "longer matches. Nothing was written: read the file again and propose the change again.")
+        return approval["binding"]
 
     # delegated edits (#157)
     @staticmethod
@@ -2240,18 +2239,19 @@ class Runner(HostedRuns):
             if proposal is None:
                 raise ToolError(f"unknown patch_id {patch_id!r}; call delegate_edit first")
             approval = self.db.sessions.approval_for_exact_call(sid, call_id, delegate_edit.APPLY, args)
+            binding = None
             if approval is not None and approval["status"] == "approved":
                 diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
                 try:
                     card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
-                    state = await asyncio.to_thread(ws.files.approval_states, list(proposal["hashes"]))
                 except ToolError:
-                    card = state = None
-                if card is None or card != approval["detail"] or not approval.get("binding") \
-                        or state != approval["binding"]:
+                    card = None
+                binding = approval.get("binding")
+                if card is None or card != approval["detail"] or not binding:
                     raise ToolError("the files changed after this proposal was approved, so the approved diff no "
                                     "longer matches. Nothing was written: call delegate_edit again.")
-            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal)
+            # Approved: checked against its binding and written as one step.
+            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal, binding)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
         run = self.db.sessions.get_session(sid)["run"]

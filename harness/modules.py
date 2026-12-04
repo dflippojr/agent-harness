@@ -91,6 +91,7 @@ _PUBLIC = {
     "file_diff": ("harness.fileops", "file_diff"),
     "replace_file_spans": ("harness.fileops", "replace_file_spans"),
     "write_text_within": ("harness.fileops", "write_text_within"),
+    "write_bound_within": ("harness.fileops", "write_bound_within"),
     "HomelabConfig": ("harness.config", "HomelabConfig"),
     "app_allows": ("harness.settings", "app_allows"),
     "SkillsConfig": ('harness.config', 'SkillsConfig'),

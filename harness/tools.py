@@ -211,6 +211,9 @@ class Workspace:
     async def approval_state(self, name: str, args: dict) -> dict:
         return await asyncio.to_thread(self.files.approval_state, name, args)
 
+    async def write_bound(self, name: str, args: dict, binding: dict) -> str:
+        return await asyncio.to_thread(self.files.write_bound, name, args, binding)
+
     async def size_bytes(self) -> int:
         return await asyncio.to_thread(dir_size, self.root)
 

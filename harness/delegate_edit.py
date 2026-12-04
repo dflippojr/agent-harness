@@ -253,8 +253,12 @@ def preview(files: FileOps, proposal: dict) -> str:
     return "\n".join(out)
 
 
-def apply(files: FileOps, proposal: dict) -> str:
-    """Write the whole proposal or nothing: hashes and every edit are checked before the first write."""
+def apply(files: FileOps, proposal: dict, binding: dict | None = None) -> str:
+    """Write the whole proposal or nothing: hashes and every edit are checked before the first write. With the
+    `binding` of its approval (each file's state when its card was made), the check and the writes are one step
+    (FileOps.replace_bound), and the edits are worked out again from the bytes that check read."""
+    if binding is not None:
+        return _apply_bound(files, proposal, binding)
     current = _current(files, proposal)
     originals = {p: t for p, (_, t) in current.items()}
     texts = {p: t.replace("\r\n", "\n") for p, t in originals.items()}
@@ -274,3 +278,35 @@ def apply(files: FileOps, proposal: dict) -> str:
         note = f" Could not restore: {', '.join(failed)}." if failed else " Earlier writes were rolled back."
         raise ToolError(f"write failed: {e}.{note}") from None
     return "applied " + ", ".join(new_texts)
+
+
+def _apply_bound(files: FileOps, proposal: dict, binding: dict) -> str:
+    """apply for an approved proposal: under its files' locks, each file must be in its approved state, and the
+    edits are worked out from the bytes read there."""
+    targets = {}
+    rels = {}
+    for path in proposal["hashes"]:
+        p = files.target(path)
+        rels[path] = files.rel(p)
+        targets[rels[path]] = (p, path)
+
+    def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+        originals = {}
+        for path, digest in proposal["hashes"].items():
+            data = datas[rels[path]]
+            if data is None:
+                raise ToolError(f"stale proposal: no such file: {path}. Nothing was written; delegate again.")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ToolError(f"stale proposal: {path} is not UTF-8 text. Nothing was written; delegate again.") \
+                    from None
+            if "\x00" in text or text_digest(text.replace("\r\n", "\n")) != digest:
+                raise ToolError(f"stale proposal: {path} changed since the edit was proposed. Nothing was written; "
+                                "delegate again.")
+            originals[path] = text
+        texts = {p: t.replace("\r\n", "\n") for p, t in originals.items()}
+        new_texts = apply_to_texts(texts, proposal["edits"], originals=originals)
+        return {rels[path]: new.encode("utf-8") for path, new in new_texts.items()}
+    files.replace_bound(targets, binding, make)
+    return "applied " + ", ".join(p for p in proposal["hashes"] if any(e["path"] == p for e in proposal["edits"]))
