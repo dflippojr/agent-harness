@@ -164,157 +164,187 @@ def _refuse(what: str) -> re.error:
 
 
 class _Writer:
-    def __init__(self, seconds: float):
+    """Writes a parse tree out as regex syntax. Every fragment goes through `put`, which counts it against
+    MAX_WRITTEN_CHARS and checks the deadline before it is kept, and the fragments are joined only at the end; `tick`
+    checks the deadline at every node, empty ones too. A long class is counted once, when it is first defined."""
+
+    def __init__(self, seconds: float, deadline: float):
         self.seconds = seconds
-        self.deadline = time.monotonic() + seconds
+        self.deadline = deadline
         self.written = 0
+        self.out: list[str] = []
         self.defined: dict[str, str] = {}
+
+    def tick(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _expired(self.seconds)
+
+    def count(self, size: int) -> None:
+        self.written += size
+        if self.written > MAX_WRITTEN_CHARS:
+            raise re.error(f"the pattern is too long once written out for matching (more than {MAX_WRITTEN_CHARS} "
+                           "characters); use a shorter pattern or fewer \\b, \\w, \\d or \\s")
+        self.tick()
+
+    def put(self, *fragments: str) -> None:
+        for fragment in fragments:
+            self.count(len(fragment))
+            self.out.append(fragment)
 
     def write(self, tree, flags: int, whole: bool) -> str:
         """The pattern text, with each long class defined once after it. The definitions come last, so the groups
         they need are numbered after every group of the pattern, whose numbers stay re's."""
-        self.defined = {}
-        body = self.start_filter(tree, flags) + self.items(tree, flags, whole)
-        if not self.defined:
-            return body
-        return body + "(?(DEFINE)" + "".join(f"(?P<{name}>{text})" for text, name in self.defined.items()) + ")"
+        self.out, self.defined = [], {}
+        self.start_filter(tree, flags)
+        self.items(tree, flags, whole)
+        if self.defined:
+            self.put("(?(DEFINE)")
+            for text, name in self.defined.items():
+                self.out.append(f"(?P<{name}>{text})")  # counted by cls when it was defined
+            self.put(")")
+        return "".join(self.out)
 
     def cls(self, text: str) -> str:
-        """A class, or a call to its definition when it is long; a definition is counted once."""
+        """A class, or a call to its definition when it is long; a definition is counted once, here."""
         if len(text) <= _INLINE_CLASS:
             return text
         name = self.defined.get(text)
         if name is None:
-            name = self.defined[text] = f"_c{len(self.defined)}"
-            self.leaf(text)
+            name = f"_c{len(self.defined)}"
+            self.count(len(text) + len(f"(?P<{name}>)"))
+            self.defined[text] = name
         return f"(?&{name})"
 
-    def leaf(self, text: str) -> str:
-        """A written piece, counted against MAX_WRITTEN_CHARS and the deadline before anything joins it."""
-        self.written += len(text)
-        if self.written > MAX_WRITTEN_CHARS:
-            raise re.error(f"the pattern is too long once written out for matching (more than {MAX_WRITTEN_CHARS} "
-                           "characters); use a shorter pattern or fewer \\b, \\w, \\d or \\s")
-        if time.monotonic() > self.deadline:
-            raise _expired(self.seconds)
-        return text
-
     def scan(self, set_text: str, flags: int) -> str:
-        if time.monotonic() > self.deadline:
-            raise _expired(self.seconds)
+        self.tick()
         flags &= _SET_FLAGS
         return self.cls(_scanned(set_text, flags) if len(set_text) <= _CACHED_SET_TEXT else _scan(set_text, flags))
 
     def literal(self, cp: int, flags: int) -> str:
-        if time.monotonic() > self.deadline:
-            raise _expired(self.seconds)
+        self.tick()
         return self.cls(_scanned_literal(cp, flags & _SET_FLAGS))
 
     def word(self, flags: int) -> str:
         return self.scan(r"\w", flags & re.ASCII)
 
-    def items(self, items, flags: int, whole: bool) -> str:
-        return "".join(self.node(op, av, flags, whole) for op, av in items)
+    def items(self, items, flags: int, whole: bool) -> None:
+        for op, av in items:
+            self.node(op, av, flags, whole)
 
     def set(self, items, flags: int) -> str:
         text, has_category = _set_text(items)
         return f"[{text}]" if not (has_category or flags & re.IGNORECASE) else self.scan(text, flags)
 
-    def start_filter(self, tree, flags: int) -> str:
+    def start_filter(self, tree, flags: int) -> None:
         """re's search skips to positions whose character is in the pattern's leading set, and its compiler builds
         that set with the pattern's global flags even when the set sits in a group with another ASCII/Unicode mode
         (re/_compiler.py, _compile_info). Where that differs from the set's own meaning, the same filter goes first
         as a lookahead; elsewhere it adds nothing and is left out."""
         if tree.getwidth()[0] == 0:
-            return ""
+            return
         items, inner = tree, flags
         while True:
+            self.tick()
             if not len(items):
-                return ""
+                return
             op, av = items[0]
             if op is not C.SUBPATTERN:
                 break
             inner = _combine_flags(inner, av[1], av[2])
             items = av[3]
         if op is not C.IN or (inner & P.TYPE_FLAGS) == (flags & P.TYPE_FLAGS):
-            return ""
+            return
         text, has_category = _set_text(av)
         if not has_category:
-            return ""
+            return
         if inner & re.IGNORECASE:  # re builds no filter from a set that holds a cased character
             for item, value in av:
                 if item is C.LITERAL and self.cased(value, inner):
-                    return ""
+                    return
                 if item is C.RANGE and (value[1] > 0xFFFF or any(self.cased(cp, inner)
                                                                   for cp in range(value[0], value[1] + 1))):
-                    return ""
-        return f"(?={self.scan(text, flags & re.ASCII)})"
+                    return
+        self.put("(?=", self.scan(text, flags & re.ASCII), ")")
 
     def cased(self, cp: int, flags: int) -> bool:
         if not flags & re.IGNORECASE:
             return False
         return _sre.ascii_iscased(cp) if flags & re.ASCII else _sre.unicode_iscased(cp)
 
-    def at(self, code, flags: int, whole: bool) -> str:
+    def at(self, code, flags: int, whole: bool) -> None:
         if code is C.AT_BEGINNING:
-            return r"(?:\A|(?<=\n))" if whole or flags & re.MULTILINE else r"\A"
-        if code is C.AT_END:
-            return r"(?=\n|\Z)" if whole or flags & re.MULTILINE else r"(?=\n?\Z)"
-        if code is C.AT_BEGINNING_STRING:
-            return r"\A"
-        if code is C.AT_END_STRING:
-            return r"\Z"
-        if code in (C.AT_BOUNDARY, C.AT_NON_BOUNDARY):
+            self.put(r"(?:\A|(?<=\n))" if whole or flags & re.MULTILINE else r"\A")
+        elif code is C.AT_END:
+            self.put(r"(?=\n|\Z)" if whole or flags & re.MULTILINE else r"(?=\n?\Z)")
+        elif code is C.AT_BEGINNING_STRING:
+            self.put(r"\A")
+        elif code is C.AT_END_STRING:
+            self.put(r"\Z")
+        elif code is C.AT_BOUNDARY:
             w = self.word(flags)
-            if code is C.AT_BOUNDARY:
-                return f"(?:(?<={w})(?!{w})|(?<!{w})(?={w}))"
-            inside = f"(?:(?<={w})(?={w})|(?<!{w})(?!{w}))"
-            return inside if _EMPTY_B else rf"(?!\A\Z){inside}"
-        raise _refuse(f"the position {code}")
+            self.put("(?:(?<=", w, ")(?!", w, ")|(?<!", w, ")(?=", w, "))")
+        elif code is C.AT_NON_BOUNDARY:
+            w = self.word(flags)
+            if not _EMPTY_B:
+                self.put(r"(?!\A\Z)")
+            self.put("(?:(?<=", w, ")(?=", w, ")|(?<!", w, ")(?!", w, "))")
+        else:
+            raise _refuse(f"the position {code}")
 
-    def node(self, op, av, flags: int, whole: bool) -> str:
-        if op in (C.LITERAL, C.NOT_LITERAL, C.ANY, C.IN, C.AT, C.GROUPREF):
-            return self.leaf(self.write_leaf(op, av, flags, whole))
-        return self.write_inner(op, av, flags, whole)
-
-    def write_leaf(self, op, av, flags: int, whole: bool) -> str:
+    def node(self, op, av, flags: int, whole: bool) -> None:
+        self.tick()
         if op is C.LITERAL:
-            return self.literal(av, flags) if self.cased(av, flags) else _member(av)
-        if op is C.NOT_LITERAL:
-            return self.scan("^" + _esc(av), flags) if self.cased(av, flags) else f"[^{_esc(av)}]"
-        if op is C.ANY:
-            return f"[{_esc(0)}-{_esc(sys.maxunicode)}]" if flags & re.DOTALL else r"[^\n]"
-        if op is C.IN:
-            return self.set(av, flags)
-        if op is C.AT:
-            return self.at(av, flags, whole)
-        if flags & re.IGNORECASE:  # GROUPREF
-            raise _refuse("a back-reference in a case-insensitive search")
-        return f"(?:\\g<{av}>)"
-
-    def write_inner(self, op, av, flags: int, whole: bool) -> str:
-        if op is C.BRANCH:
-            return "(?:" + "|".join(self.items(alt, flags, whole) for alt in av[1]) + ")"
-        if op is C.SUBPATTERN:
+            self.put(self.literal(av, flags) if self.cased(av, flags) else _member(av))
+        elif op is C.NOT_LITERAL:
+            self.put(self.scan("^" + _esc(av), flags) if self.cased(av, flags) else f"[^{_esc(av)}]")
+        elif op is C.ANY:
+            self.put(f"[{_esc(0)}-{_esc(sys.maxunicode)}]" if flags & re.DOTALL else r"[^\n]")
+        elif op is C.IN:
+            self.put(self.set(av, flags))
+        elif op is C.AT:
+            self.at(av, flags, whole)
+        elif op is C.GROUPREF:
+            if flags & re.IGNORECASE:
+                raise _refuse("a back-reference in a case-insensitive search")
+            self.put(f"(?:\\g<{av}>)")
+        elif op is C.BRANCH:
+            self.put("(?:")
+            for i, alt in enumerate(av[1]):
+                if i:
+                    self.put("|")
+                self.items(alt, flags, whole)
+            self.put(")")
+        elif op is C.SUBPATTERN:
             group, add, delete, sub = av
-            body = self.items(sub, _combine_flags(flags, add, delete), whole)
-            return f"({body})" if group is not None else f"(?:{body})"
-        if op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
+            self.put("(" if group is not None else "(?:")
+            self.items(sub, _combine_flags(flags, add, delete), whole)
+            self.put(")")
+        elif op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
             lo, hi, sub = av
+            self.put("(?:")
+            self.items(sub, flags, whole)
             count = f"{{{lo},}}" if hi == C.MAXREPEAT else f"{{{lo},{hi}}}"
-            mark = {C.MAX_REPEAT: "", C.MIN_REPEAT: "?", C.POSSESSIVE_REPEAT: "+"}[op]
-            return f"(?:{self.items(sub, flags, whole)}){count}{mark}"
-        if op in (C.ASSERT, C.ASSERT_NOT):
+            self.put(")", count, {C.MAX_REPEAT: "", C.MIN_REPEAT: "?", C.POSSESSIVE_REPEAT: "+"}[op])
+        elif op in (C.ASSERT, C.ASSERT_NOT):
             direction, sub = av
             kind = ("=" if op is C.ASSERT else "!") if direction > 0 else ("<=" if op is C.ASSERT else "<!")
-            return f"(?{kind}{self.items(sub, flags, whole)})"
-        if op is C.ATOMIC_GROUP:
-            return f"(?>{self.items(av, flags, whole)})"
-        if op is C.GROUPREF_EXISTS:
+            self.put(f"(?{kind}")
+            self.items(sub, flags, whole)
+            self.put(")")
+        elif op is C.ATOMIC_GROUP:
+            self.put("(?>")
+            self.items(av, flags, whole)
+            self.put(")")
+        elif op is C.GROUPREF_EXISTS:
             group, yes, no = av
-            return (f"(?({group}){self.items(yes, flags, whole)}"
-                    + (f"|{self.items(no, flags, whole)}" if no is not None else "") + ")")
-        raise _refuse(f"the construct {op}")
+            self.put(f"(?({group})")
+            self.items(yes, flags, whole)
+            if no is not None:
+                self.put("|")
+                self.items(no, flags, whole)
+            self.put(")")
+        else:
+            raise _refuse(f"the construct {op}")
 
 
 def _line_safe(items) -> bool:
@@ -343,7 +373,7 @@ def _compile_regex(text: str) -> regex.Pattern:
 @lru_cache(maxsize=64)  # each entry is at most MAX_WRITTEN_CHARS of pattern text, compiled
 def _compile(pattern: str, flags: int, seconds: float) -> Compiled:
     tree = P.parse(pattern, flags)
-    writer = _Writer(seconds)
+    writer = _Writer(seconds, time.monotonic() + seconds)
     base = tree.state.flags
     line_text = writer.write(tree, base, whole=False)
     inline_flags = (base ^ flags) & ~re.UNICODE

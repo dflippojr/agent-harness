@@ -265,7 +265,9 @@ def test_every_written_fragment_counts_against_the_cap_before_regex_compiles(mon
     compiled: list[int] = []
     real = pattern_search._compile_regex
     monkeypatch.setattr(pattern_search, "_compile_regex", lambda text: compiled.append(len(text)) or real(text))
-    for pattern in ("()" * 40000, "(?:)" * 30000, "(|)" * 30000, "(?=)" * 30000, "(?>)" * 30000, "(?:){0,1}" * 15000):
+    # (re parses an empty (?:) to nothing at all, so it has nothing to write out.)
+    for pattern in ("()" * 40000, "(|)" * 30000, "(?=)" * 40000, "(?>)" * 40000, "(?:x){0,1}" * 15000,
+                    "()" + "(?(1)|)" * 30000):
         with pytest.raises(re.error, match="too long"):
             pattern_search.compile_pattern(pattern)
     assert compiled == []
