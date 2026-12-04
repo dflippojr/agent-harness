@@ -258,6 +258,59 @@ def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_p
     assert not (tmp_path / "projects" / "-workspace" / gone).exists()
 
 
+posix_links = pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard and symbolic links")
+
+
+@posix_links
+@pytest.mark.parametrize("own", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_erase_is_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_path, own):
+    gone = str(uuid.uuid4())
+    path = tmp_path / own.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.write_text("transcript")
+    (tmp_path / "cache").mkdir()
+    os.link(path, tmp_path / "cache" / "saved.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+
+
+@posix_links
+def test_erase_succeeds_when_every_hard_link_is_the_conversations_own(tmp_path):
+    gone = str(uuid.uuid4())
+    own = tmp_path / "projects" / "-workspace" / gone
+    own.mkdir(parents=True)
+    (own / "a.jsonl").write_text("transcript")
+    os.link(own / "a.jsonl", own / "b.jsonl")
+    assert erase(str(tmp_path), gone) == 1
+    assert not own.exists()
+
+
+@posix_links
+@pytest.mark.parametrize("target", ["/nonexistent-cli-home/.claude/prompt-cache.jsonl", "prompt-cache.jsonl"])
+def test_erase_is_incomplete_while_an_index_is_a_link(tmp_path, target):
+    gone = str(uuid.uuid4())
+    (tmp_path / "prompt-cache.jsonl").write_text(json.dumps({"sessionId": gone}) + "\n")
+    (tmp_path / "history.jsonl").symlink_to(target)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").is_symlink()
+
+
+@posix_links
+@pytest.mark.parametrize("link", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link):
+    gone = str(uuid.uuid4())
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "real.jsonl").write_text("transcript")
+    path = tmp_path / link.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / "cache" / "real.jsonl")
+    for _ in range(2):  # a retry does not pass either: the link is still there to show the alias
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), gone)
+    assert path.is_symlink() and (tmp_path / "cache" / "real.jsonl").exists()
+
+
 posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                                        reason="needs POSIX directory permissions as a non-root user")
 
