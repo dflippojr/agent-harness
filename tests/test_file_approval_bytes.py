@@ -19,6 +19,7 @@ from harness_modules.memory_library.service import MemoryLibrary
 from test_daemon import Script, call, make_cfg, wait_status
 from test_phase7 import git, library_remote
 
+POSIX_MODES = pytest.mark.skipif(os.name == "nt", reason="Windows keeps only a read-only flag, not mode bits")
 RULES = [{"tool": name, "action": "ask", "reason": "test"} for name in ("write_file", "edit_file")]
 PATH = "notes.md"
 OLD = b"line 1\nline 2\nline 3\n"
@@ -80,6 +81,7 @@ def test_a_file_deleted_after_a_card_for_an_empty_file_stops_the_write(tmp_path,
     assert data is None
 
 
+@POSIX_MODES
 def test_a_mode_change_after_the_card_stops_an_approved_edit(tmp_path, monkeypatch):
     result, data = _run(tmp_path, monkeypatch,
                         call("edit_file", 0, path=PATH, old_text="line 2\n", new_text="line two\n"), OLD,
@@ -126,6 +128,7 @@ def _push_bytes(tmp_path, bare, path: str, data: bytes) -> None:
     git(other, "push", "-q")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="core.autocrlf checks out LF and CRLF blobs as the same bytes")
 def test_a_memory_file_line_ending_change_after_the_card_stops_the_write(tmp_path):
     bare, lib_cfg = library_remote(tmp_path)
     path = "categories/sport/memory.md"
@@ -155,6 +158,7 @@ def test_a_memory_file_that_is_not_utf8_is_not_asked_about(tmp_path):
         asyncio.run(lib.preview("memory_write", {"path": path, "content": "# Sport\n", "summary": "Fix"}))
 
 
+@POSIX_MODES
 def test_a_mac_runner_reports_the_state_an_approval_binds(tmp_path):
     from test_phase4 import executor
     ex = executor(tmp_path, [tmp_path])
