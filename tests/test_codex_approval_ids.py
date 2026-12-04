@@ -1,0 +1,105 @@
+"""Codex approval requests that name no thread item.
+
+The app-server's JSON-RPC request ids start again with each process, so they cannot stand in for a tool call id: two
+runs that ask about the same command without an `itemId` would share one, and the first run's decision would be
+found for the second. A request without an item gets a call id of its own instead, so it is asked every time; and a
+file change Codex does not describe (no item, no paths) is declined rather than shown as an empty change."""
+from __future__ import annotations
+
+import asyncio
+
+from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
+from harness.backends.events import PermissionRequest
+from harness.manager import Manager
+from test_daemon import make_cfg
+
+RULES = [{"tool": "exec_command", "action": "ask", "reason": "runs a command"}]
+
+
+def _request(method: str, request_id: int = 7, **params) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "method": method,
+            "params": {"threadId": "thread-1", "turnId": "turn-1", **params}}
+
+
+def _permission(translator: CodexTranslator, record: dict) -> PermissionRequest:
+    [event] = translator.translate(record)
+    assert isinstance(event, PermissionRequest)
+    return event
+
+
+class FakeCli:
+    def __init__(self):
+        self.answers: list[tuple[object, str]] = []
+
+    async def respond_permission(self, request_id, behavior, _args, _message=""):
+        self.answers.append((request_id, behavior))
+
+
+def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tmp_path):
+    m = Manager(make_cfg(tmp_path, rules=RULES))
+    sid = "s-codex-1"
+    m.db.sessions.insert_session({"id": sid, "title": "t", "project": "guarded", "target": "tower", "model": "m",
+                                  "backend": "codex", "status": "running", "workspace": "", "created_at": 1.0,
+                                  "updated_at": 1.0, "context": [], "run": {}})
+    record = _request(COMMAND_APPROVAL, command="make deploy", cwd="/workspace")
+
+    async def ask(event: PermissionRequest, cli: FakeCli) -> None:
+        await m.runner._permission_request(sid, cli, event, recovered=False)
+
+    async def body():
+        # The first app-server process asks; the owner approves.
+        first, cli1 = _permission(CodexTranslator(), record), FakeCli()
+        task = asyncio.create_task(ask(first, cli1))
+        for _ in range(500):
+            if m.db.sessions.pending_approvals(sid):
+                break
+            await asyncio.sleep(0.01)
+        [approval] = m.db.sessions.pending_approvals(sid)
+        m.decide(sid, approval["id"], approve=True)
+        await asyncio.wait_for(task, 5)
+        assert cli1.answers == [(7, "allow")]
+
+        # A later process asks about the same command under the same JSON-RPC id, again with no item: it is asked
+        # anew, not allowed on the earlier decision.
+        second, cli2 = _permission(CodexTranslator(), record), FakeCli()
+        task = asyncio.create_task(ask(second, cli2))
+        for _ in range(500):
+            if cli2.answers or m.db.sessions.pending_approvals(sid):
+                break
+            await asyncio.sleep(0.01)
+        assert cli2.answers == [], "the second run was answered on the first run's decision"
+        assert len(m.db.sessions.pending_approvals(sid)) == 1
+        assert second.call_id != first.call_id
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        asyncio.run(body())
+    finally:
+        m.db.close()
+
+
+def test_each_request_without_an_item_gets_its_own_call_id():
+    translator = CodexTranslator()
+    ids = {_permission(translator, _request(COMMAND_APPROVAL, n, command="ls")).call_id for n in (1, 1, 2)}
+    assert len(ids) == 3 and "" not in ids and not ids & {"1", "2"}
+
+
+def test_a_request_naming_its_item_keeps_the_item_id():
+    translator = CodexTranslator()
+    translator.translate({"method": "item/started", "params": {"item": {
+        "id": "item-9", "type": "commandExecution", "command": "ls", "cwd": "/workspace"}}})
+    event = _permission(translator, _request(COMMAND_APPROVAL, 3, itemId="item-9"))
+    assert (event.call_id, event.tool, event.args) == ("item-9", "exec_command",
+                                                        {"command": "ls", "cwd": "/workspace"})
+
+
+def test_a_file_change_request_with_no_item_or_paths_is_declined_not_shown_empty():
+    event = _permission(CodexTranslator(), _request(FILE_APPROVAL, 4, reason="needs to write"))
+    assert not event.decidable
+
+
+def test_a_file_change_request_for_a_root_is_still_asked():
+    event = _permission(CodexTranslator(), _request(FILE_APPROVAL, 5, grantRoot="/workspace/out"))
+    assert event.decidable
+    assert event.args["file_paths"] == ["/workspace/out"]
