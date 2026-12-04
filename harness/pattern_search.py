@@ -52,6 +52,12 @@ P = importlib.import_module("re._parser")
 _sre = importlib.import_module("_sre")
 
 SEARCH_SECONDS = 2.0
+# The longest a pattern may be once written out (line and whole-text forms together). Each \\b or \\w carries re's
+# whole word set (a few thousand characters), and regex.compile takes time and memory in proportion to the text, so
+# the cap bounds both; it is checked as each piece is written, before the text is joined.
+MAX_WRITTEN_CHARS = 128 * 1024
+_CACHED_SET_TEXT = 512  # longer set texts are written out each time rather than kept in the cache
+_INLINE_CLASS = 64  # a longer class is defined once per pattern, (?(DEFINE)...) at the end, and called by name
 _CATEGORY_TEXT = {C.CATEGORY_DIGIT: r"\d", C.CATEGORY_NOT_DIGIT: r"\D", C.CATEGORY_SPACE: r"\s",
                   C.CATEGORY_NOT_SPACE: r"\S", C.CATEGORY_WORD: r"\w", C.CATEGORY_NOT_WORD: r"\W"}
 _SET_FLAGS = re.IGNORECASE | re.ASCII  # the flags that change which code points a set holds
@@ -83,25 +89,38 @@ def _esc(cp: int) -> str:
     return f"\\U{cp:08x}"
 
 
+def _member(cp: int) -> str:
+    """A code point, in a class or on its own: as itself when that cannot mean anything else, otherwise escaped."""
+    c = chr(cp)
+    if cp < 0x80:
+        return c if c.isalnum() else _esc(cp)
+    return c if c.isprintable() and not 0xD800 <= cp <= 0xDFFF else _esc(cp)
+
+
 def _class(ranges: list[tuple[int, int]]) -> str:
     if not ranges:
         return "(?!)"
-    return "[" + "".join(_esc(lo) if lo == hi else f"{_esc(lo)}-{_esc(hi)}" for lo, hi in ranges) + "]"
+    return "[" + "".join(_member(lo) if lo == hi else f"{_member(lo)}-{_member(hi)}" for lo, hi in ranges) + "]"
 
 
 @lru_cache(maxsize=1)
 def _all_code_points() -> str:
-    return "".join(map(chr, range(sys.maxunicode + 1)))
+    # Built in slices: one join over all of them is a single call of about 0.1 s that holds the interpreter lock.
+    step = 0x10000
+    return "".join(["".join(map(chr, range(lo, min(lo + step, sys.maxunicode + 1))))
+                    for lo in range(0, sys.maxunicode + 1, step)])
 
 
-@lru_cache(maxsize=4096)
-def _scanned(set_text: str, flags: int) -> str:
+def _scan(set_text: str, flags: int) -> str:
     """The class holding exactly the code points re's `[set_text]` matches under `flags`."""
     rx = re.compile(f"[{set_text}]+", flags)
     return _class([(m.start(), m.end() - 1) for m in rx.finditer(_all_code_points())])
 
 
-@lru_cache(maxsize=8192)
+_scanned = lru_cache(maxsize=1024)(_scan)  # at most 1024 classes of a few thousand characters each
+
+
+@lru_cache(maxsize=4096)
 def _scanned_literal(cp: int, flags: int) -> str:
     """The class holding exactly the code points re matches with the one-character pattern chr(cp) under `flags`."""
     rx = re.compile(re.escape(chr(cp)), flags)
@@ -117,16 +136,48 @@ class _Writer:
     def __init__(self, seconds: float):
         self.seconds = seconds
         self.deadline = time.monotonic() + seconds
+        self.written = 0
+        self.defined: dict[str, str] = {}
+
+    def write(self, tree, flags: int, whole: bool) -> str:
+        """The pattern text, with each long class defined once after it. The definitions come last, so the groups
+        they need are numbered after every group of the pattern, whose numbers stay re's."""
+        self.defined = {}
+        body = self.items(tree, flags, whole)
+        if not self.defined:
+            return body
+        return body + "(?(DEFINE)" + "".join(f"(?P<{name}>{text})" for text, name in self.defined.items()) + ")"
+
+    def cls(self, text: str) -> str:
+        """A class, or a call to its definition when it is long; a definition is counted once."""
+        if len(text) <= _INLINE_CLASS:
+            return text
+        name = self.defined.get(text)
+        if name is None:
+            name = self.defined[text] = f"_c{len(self.defined)}"
+            self.leaf(text)
+        return f"(?&{name})"
+
+    def leaf(self, text: str) -> str:
+        """A written piece, counted against MAX_WRITTEN_CHARS and the deadline before anything joins it."""
+        self.written += len(text)
+        if self.written > MAX_WRITTEN_CHARS:
+            raise re.error(f"the pattern is too long once written out for matching (more than {MAX_WRITTEN_CHARS} "
+                           "characters); use a shorter pattern or fewer \\b, \\w, \\d or \\s")
+        if time.monotonic() > self.deadline:
+            raise _expired(self.seconds)
+        return text
 
     def scan(self, set_text: str, flags: int) -> str:
         if time.monotonic() > self.deadline:
             raise _expired(self.seconds)
-        return _scanned(set_text, flags & _SET_FLAGS)
+        flags &= _SET_FLAGS
+        return self.cls(_scanned(set_text, flags) if len(set_text) <= _CACHED_SET_TEXT else _scan(set_text, flags))
 
     def literal(self, cp: int, flags: int) -> str:
         if time.monotonic() > self.deadline:
             raise _expired(self.seconds)
-        return _scanned_literal(cp, flags & _SET_FLAGS)
+        return self.cls(_scanned_literal(cp, flags & _SET_FLAGS))
 
     def word(self, flags: int) -> str:
         return self.scan(r"\w", flags & re.ASCII)
@@ -174,8 +225,13 @@ class _Writer:
         raise _refuse(f"the position {code}")
 
     def node(self, op, av, flags: int, whole: bool) -> str:
+        if op in (C.LITERAL, C.NOT_LITERAL, C.ANY, C.IN, C.AT, C.GROUPREF):
+            return self.leaf(self.write_leaf(op, av, flags, whole))
+        return self.write_inner(op, av, flags, whole)
+
+    def write_leaf(self, op, av, flags: int, whole: bool) -> str:
         if op is C.LITERAL:
-            return self.literal(av, flags) if self.cased(av, flags) else _esc(av)
+            return self.literal(av, flags) if self.cased(av, flags) else _member(av)
         if op is C.NOT_LITERAL:
             return self.scan("^" + _esc(av), flags) if self.cased(av, flags) else f"[^{_esc(av)}]"
         if op is C.ANY:
@@ -184,6 +240,11 @@ class _Writer:
             return self.set(av, flags)
         if op is C.AT:
             return self.at(av, flags, whole)
+        if flags & re.IGNORECASE:  # GROUPREF
+            raise _refuse("a back-reference in a case-insensitive search")
+        return f"(?:\\g<{av}>)"
+
+    def write_inner(self, op, av, flags: int, whole: bool) -> str:
         if op is C.BRANCH:
             return "(?:" + "|".join(self.items(alt, flags, whole) for alt in av[1]) + ")"
         if op is C.SUBPATTERN:
@@ -201,10 +262,6 @@ class _Writer:
             return f"(?{kind}{self.items(sub, flags, whole)})"
         if op is C.ATOMIC_GROUP:
             return f"(?>{self.items(av, flags, whole)})"
-        if op is C.GROUPREF:
-            if flags & re.IGNORECASE:
-                raise _refuse("a back-reference in a case-insensitive search")
-            return f"(?:\\g<{av}>)"
         if op is C.GROUPREF_EXISTS:
             group, yes, no = av
             return (f"(?({group}){self.items(yes, flags, whole)}"
@@ -235,17 +292,16 @@ def _compile_regex(text: str) -> regex.Pattern:
         raise re.error(f"the pattern can't be matched here: {e}") from e
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=64)  # each entry is at most MAX_WRITTEN_CHARS of pattern text, compiled
 def _compile(pattern: str, flags: int, seconds: float) -> Compiled:
     tree = P.parse(pattern, flags)
     writer = _Writer(seconds)
     base = tree.state.flags
-    line = _compile_regex(writer.items(tree, base, whole=False))
+    line_text = writer.write(tree, base, whole=False)
     inline_flags = (base ^ flags) & ~re.UNICODE
-    whole = None
-    if not inline_flags and _line_safe(tree):
-        whole = _compile_regex(writer.items(tree, base, whole=True))
-    return Compiled(pattern, line, whole)
+    whole_text = writer.write(tree, base, whole=True) if not inline_flags and _line_safe(tree) else None
+    # Both texts are written (and counted against the cap) before either is compiled.
+    return Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
 
 
 def compile_pattern(pattern: str, ignore_case: bool = False) -> Compiled:

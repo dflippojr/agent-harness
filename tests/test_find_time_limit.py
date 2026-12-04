@@ -172,3 +172,15 @@ def test_matching_lines_gives_a_per_line_answer_for_patterns_that_change_across_
     from harness.pattern_search import Budget, compile_pattern, matching_lines
     assert [i for i, line in enumerate(lines) if re.search(pattern, line)] == expected
     assert list(matching_lines(compile_pattern(pattern), lines, Budget())) == expected
+
+
+def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
+    """The first find of a process builds re's character sets over all code points; that work stays off the loop."""
+    from harness import pattern_search
+    for cache in (pattern_search._all_code_points, pattern_search._scanned, pattern_search._scanned_literal,
+                  pattern_search._compile):
+        cache.cache_clear()
+    run = _web_fetch("intro text " * 1000)
+    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"\bMarker\w*\b")))
+    assert isinstance(outcome, str), outcome
+    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
