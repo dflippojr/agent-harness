@@ -486,7 +486,7 @@ def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
         assert stores
         for path in stores + [p.with_name(p.name + "-wal") for p in stores if p.with_name(p.name + "-wal").is_file()]:
             assert link.encode() not in path.read_bytes(), path
-        assert client.post(f"/a/{link[:-1]}x/approve").status_code == 404
+        assert client.post(f"/a/{link}x/approve").status_code == 404  # never equal to the real link
         assert client.post(f"/a/{row['token']}/approve").status_code == 404  # the stored digest is no link
         assert client.post("/a/%ED%A0%80/approve").status_code == 404
         assert m.db.sessions.get_approval(row["id"])["status"] == "pending"
