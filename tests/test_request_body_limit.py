@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tracemalloc
 
 import pytest
 from starlette.requests import Request
@@ -48,3 +49,47 @@ def test_a_short_hand_read_json_body_is_still_parsed():
     body = json.dumps({"code_verifier": "v" * 64}).encode()
     request, _ = _request([(b"content-length", str(len(body)).encode())], body, len(body))
     assert asyncio.run(request_body.json_body(request)) == {"code_verifier": "v" * 64}
+
+
+LIMIT = 4 * CHUNK_BYTES
+
+
+def _events_request(headers: list[tuple[bytes, bytes]], chunks: list[bytes]):
+    """A Request whose body arrives as exactly these ASGI events (the chunks are built by the caller)."""
+    pending = list(chunks)
+
+    async def receive():
+        if not pending:
+            return {"type": "http.disconnect"}
+        chunk = pending.pop(0)
+        return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
+
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": headers, "query_string": b""}
+    return Request(scope, receive)
+
+
+BUFFER_CASES = {
+    "one event past the limit, no Content-Length": ([], [b"x" * (4 * LIMIT)]),
+    "a small Content-Length, then a large event": ([(b"content-length", b"10")], [b"x" * (4 * LIMIT)]),
+    "an accepted prefix, then an event past the limit": ([], [b"x" * (LIMIT - 10), b"y" * CHUNK_BYTES]),
+}
+
+
+@pytest.mark.parametrize("case", list(BUFFER_CASES))
+def test_a_body_past_the_limit_is_refused_without_buffering_past_it(case):
+    """Peak memory traced while reading stays below the limit: the event that crosses it is never copied in."""
+    headers, chunks = BUFFER_CASES[case]
+    request = _events_request(headers, chunks)
+    tracemalloc.start()
+    try:
+        with pytest.raises(request_body.BodyTooLarge):
+            asyncio.run(request_body.read_limited(request, LIMIT))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < LIMIT, f"reading allocated {peak} bytes at its peak, past the {LIMIT}-byte limit"
+
+
+def test_a_body_in_several_events_up_to_the_limit_is_read_whole():
+    chunks = [b"a" * CHUNK_BYTES, b"b" * CHUNK_BYTES, b"c" * (LIMIT - 2 * CHUNK_BYTES)]
+    assert asyncio.run(request_body.read_limited(_events_request([], chunks), LIMIT)) == b"".join(chunks)
