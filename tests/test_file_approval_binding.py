@@ -12,7 +12,9 @@ from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.tools import Workspace
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
+
+pytestmark = needs_pinned_dirs
 
 RULES = [{"tool": name, "action": "ask", "reason": "test"}
          for name in ("write_file", "edit_file", "mcp__harness__write_file")]

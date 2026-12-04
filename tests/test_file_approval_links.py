@@ -14,9 +14,9 @@ from harness import delegate_edit
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.tools import Workspace
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 
-pytestmark = pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="needs POSIX symlinks")
+pytestmark = [pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="needs POSIX symlinks"), needs_pinned_dirs]
 
 RULES = [{"tool": name, "action": "ask", "reason": "test"} for name in ("write_file", "edit_file")]
 SAME = "value=old\n"

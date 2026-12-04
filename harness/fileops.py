@@ -406,6 +406,22 @@ def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines:
     return dest
 
 
+UNPINNED_REFUSAL = ("Approved file changes can't be made safely on this platform: it can't open directories "
+                    "without following links (no dir_fd support, as on Windows). This change was not asked and "
+                    "nothing was written; ask the owner to make it, or run the session on Linux or macOS.")
+
+
+def bound_writes_supported() -> bool:
+    """Whether approved changes can be checked and written through pinned directories (replace_bound) here."""
+    return _DIR_FD
+
+
+def require_bound_writes() -> None:
+    """ToolError unless approved changes can be checked and written through pinned directories (replace_bound)."""
+    if not bound_writes_supported():
+        raise ToolError(UNPINNED_REFUSAL)
+
+
 def write_bound_within(root: Path, rel: str, binding: dict, data: bytes) -> None:
     """Replace the file `rel` inside `root` with `data`, only while it is in its approved `binding` state
     (file_state), checked and written as one step (FileOps.replace_bound). For a module's approved writes."""
@@ -958,12 +974,14 @@ class FileOps:
         its card could not show the file exactly (not UTF-8 text, or not a regular file)."""
         if name not in ("write_file", "edit_file"):
             return {}
+        require_bound_writes()
         shown = str(args.get("path"))
         state = self._state(self.target(args.get("path")), shown)
         return {state["path"]: state}
 
     def approval_states(self, paths: list[str]) -> dict:
         """The binding of an approval that writes `paths` (a delegated edit's files): {path: file_state}."""
+        require_bound_writes()
         states = {}
         for path in paths:
             state = self._state(self.target(path), path)
@@ -1014,6 +1032,7 @@ class FileOps:
         every file is looked at again and must be the very file that was read, unchanged (or still missing). Any
         difference writes nothing. A writer outside the harness that changes a file in the moment between that last
         look and the rename is not excluded: no portable lock can make it wait."""
+        require_bound_writes()
         if set(binding) != set(targets):
             raise ToolError(self._changed(", ".join(sorted(targets))))
         with _locked(*(p for p, _ in targets.values())):
@@ -1052,42 +1071,27 @@ class FileOps:
         link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
                 "made only to the file it names, so use the real path.")
         parts = p.relative_to(self.root).parts
-        if not _DIR_FD:  # Windows: by path, refusing links again under the lock
-            self.target(shown)
-            if not expected.get("exists"):
-                p.parent.mkdir(parents=True, exist_ok=True)
-                self.target(shown)
-            st = None
-            data = None
-            if p.exists():
-                fd = self._open_checked(p, shown)
+        dfd = _open_dir(self.root, link)
+        try:
+            for part in parts[:-1]:
+                if not expected.get("exists"):
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, dir_fd=dfd)
                 try:
-                    st, data = os.fstat(fd), _read_all(fd)
-                finally:
-                    os.close(fd)
-            staged = _Staged(rel, shown, None, p, data, st)
-        else:
-            dfd = _open_dir(self.root, link)
-            try:
-                for part in parts[:-1]:
-                    if not expected.get("exists"):
-                        with contextlib.suppress(FileExistsError):
-                            os.mkdir(part, dir_fd=dfd)
-                    try:
-                        nfd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd)
-                    except FileNotFoundError:
-                        raise ToolError(self._changed(shown)) from None
-                    except OSError as e:
-                        if e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR:
-                            raise ToolError(link) from None
-                        raise
-                    os.close(dfd)
-                    dfd = nfd
-                data, st = _read_at(dfd, parts[-1], shown, link)
-            except BaseException:
+                    nfd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd)
+                except FileNotFoundError:
+                    raise ToolError(self._changed(shown)) from None
+                except OSError as e:
+                    if e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR:
+                        raise ToolError(link) from None
+                    raise
                 os.close(dfd)
-                raise
-            staged = _Staged(rel, shown, dfd, p, data, st)
+                dfd = nfd
+            data, st = _read_at(dfd, parts[-1], shown, link)
+        except BaseException:
+            os.close(dfd)
+            raise
+        staged = _Staged(rel, shown, dfd, p, data, st)
         state = file_state(rel, data, stat.S_IMODE(st.st_mode) if st is not None else None)
         if state != expected:
             staged.close()

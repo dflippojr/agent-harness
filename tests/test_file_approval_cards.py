@@ -12,7 +12,9 @@ from harness import delegate_edit
 from harness.fileops import file_diff
 from harness.manager import Manager
 from harness.tools import Workspace
-from test_daemon import make_cfg
+from test_daemon import make_cfg, needs_pinned_dirs
+
+pytestmark = needs_pinned_dirs
 
 PATH = "rounds.md"
 LINES = 600

@@ -13,6 +13,7 @@ import pytest
 from harness.fileops import MAX_CARD_DIFF_CHARS, ToolError
 from harness_modules.memory_library.service import MemoryLibrary
 from test_phase7 import git, library_remote, remote_file
+from test_daemon import needs_pinned_dirs
 
 PATH = "categories/sport/rounds.md"
 LINES = 600
@@ -59,6 +60,7 @@ def long_change(tmp_path):
     return tmp_path, bare, lib, args
 
 
+@needs_pinned_dirs
 def test_an_edit_in_the_middle_of_a_long_change_since_the_proposal_is_not_overwritten(long_change):
     tmp_path, bare, lib, args = long_change
 
@@ -79,6 +81,7 @@ def test_an_edit_in_the_middle_of_a_long_change_since_the_proposal_is_not_overwr
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_the_card_of_a_long_change_shows_all_of_it_and_says_it_is_long(long_change):
     _, _, lib, args = long_change
 
@@ -97,6 +100,7 @@ def test_the_card_of_a_long_change_shows_all_of_it_and_says_it_is_long(long_chan
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_a_long_change_applies_while_the_file_is_unchanged(long_change):
     tmp_path, bare, lib, args = long_change
 
@@ -110,6 +114,7 @@ def test_a_long_change_applies_while_the_file_is_unchanged(long_change):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_a_change_too_long_to_review_in_one_approval_is_refused_before_asking(long_change):
     tmp_path, bare, lib, _ = long_change
     lines = 2 * LINES * 2  # a rewrite whose diff is past the card's ceiling
@@ -126,6 +131,7 @@ def test_a_change_too_long_to_review_in_one_approval_is_refused_before_asking(lo
     assert "rewritten" not in remote_file(tmp_path, bare, PATH)[0]
 
 
+@needs_pinned_dirs
 def test_a_short_change_card_is_the_diff_alone(long_change):
     _, _, lib, _ = long_change
     args = {"path": PATH, "content": _old_text() + "- one more round\n", "summary": "Add  a\nround"}

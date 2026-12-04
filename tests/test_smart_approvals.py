@@ -866,7 +866,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.metrics import render as render_metrics
 from harness.transcript import render as render_transcript
-from test_daemon import Script, call, events, make_cfg, wait_status
+from test_daemon import Script, call, events, make_cfg, wait_status, needs_pinned_dirs
 from test_phase8 import _claude_manager, _codex_manager
 from waits import scaled
 
@@ -886,6 +886,7 @@ def _approve(_payload):
     return {"recommendation": "approve", "confidence": 0.95, "reason": "routine tests", "risk_flags": []}
 
 
+@needs_pinned_dirs
 def test_local_allow_and_untagged_ask_never_call_reviewer(tmp_path):
     cfg = _enable_smart(make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}]),
                         tmp_path, "auto")

@@ -9,6 +9,7 @@ from harness import delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
 from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary, sensitive_hits
+from test_daemon import needs_pinned_dirs
 
 
 SEPARATORS = ["\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
@@ -118,6 +119,7 @@ def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind, original, snipp
 
 
 @pytest.mark.parametrize("original", [b"one\rline\r\ntwo\r\n", b"one\rtwo\n"])
+@needs_pinned_dirs
 def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, original):
     """A newline change made after the card stops the write, whether or not the card's text view would show it."""
     path = "categories/work/a.txt"
@@ -220,6 +222,7 @@ def test_write_file_preview_uses_the_written_normalized_view(tmp_path):
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize("owner", [False, True])
+@needs_pinned_dirs
 def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline, owner):
     monkeypatch.setattr("harness.fileops.os.linesep", newline)
     target = tmp_path / "categories/work/a.txt"

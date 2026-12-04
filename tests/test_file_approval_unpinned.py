@@ -10,7 +10,7 @@ import asyncio
 import pytest
 
 from harness import fileops
-from harness.fileops import FileOps, ToolError, write_bound_within
+from harness.fileops import FileOps, ToolError, file_state, write_bound_within
 from harness.manager import Manager
 from harness.tools import Workspace
 from harness_modules.memory_library.service import MemoryLibrary
@@ -42,7 +42,7 @@ def test_an_approved_change_is_not_asked(tmp_path, unpinned):
 
 def test_an_approval_already_given_writes_nothing(tmp_path, monkeypatch):
     files = FileOps(tmp_path, 8000)
-    binding = files.approval_state("write_file", ARGS)  # given where directories could be pinned
+    binding = {"docs/notes.md": file_state("docs/notes.md", None, None)}  # given where directories could be pinned
     monkeypatch.setattr(fileops, "_DIR_FD", False)
     with pytest.raises(ToolError, match=REFUSED):
         files.write_bound("write_file", ARGS, binding)

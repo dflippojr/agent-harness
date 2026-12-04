@@ -28,7 +28,8 @@ import time
 from pathlib import Path
 
 from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, file_state, harness_tool_names,
-                             replace_file_spans, run_cmd, split_file_lines, write_bound_within, write_text_within)
+                             replace_file_spans, require_bound_writes, run_cmd, split_file_lines, write_bound_within,
+                             write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -389,6 +390,7 @@ class MemoryLibrary:
     async def preview_bound(self, name: str, args: dict) -> tuple[str, str, dict]:
         """preview and the binding the approval records with its card (_bound_proposal); apply writes only while
         both still hold."""
+        require_bound_writes()  # an approval it could not apply safely is never asked
         async with self._lock:
             try:
                 await self._refresh()

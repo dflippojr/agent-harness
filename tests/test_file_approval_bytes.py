@@ -16,8 +16,10 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.tools import Workspace
 from harness_modules.memory_library.service import MemoryLibrary
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 from test_phase7 import git, library_remote
+
+pytestmark = needs_pinned_dirs
 
 POSIX_MODES = pytest.mark.skipif(os.name == "nt", reason="Windows keeps only a read-only flag, not mode bits")
 RULES = [{"tool": name, "action": "ask", "reason": "test"} for name in ("write_file", "edit_file")]

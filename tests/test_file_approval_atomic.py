@@ -16,10 +16,10 @@ from harness.manager import Manager
 from harness.runner_contract import RunnerError
 from harness.tools import Workspace
 from harness_modules.runners.service import RemoteWorkspace
-from test_daemon import make_cfg
+from test_daemon import make_cfg, needs_pinned_dirs
 from test_phase4 import executor
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the last-moment change needs POSIX file semantics")
+pytestmark = [pytest.mark.skipif(os.name == "nt", reason="the last-moment change needs POSIX file semantics"), needs_pinned_dirs]
 
 OLD = b"old\n"
 OUTSIDE = b"new owner data\n"
