@@ -482,10 +482,11 @@ class _EscapedJSONResponse(JSONResponse):
             return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
 
 
-async def validation_error(request: Request, exc: RequestValidationError):
-    """FastAPI's 422 for a body that fails validation, also when the rejected input echoed back holds a string
-    UTF-8 cannot encode."""
-    return _EscapedJSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+async def validation_error(request: Request, exc: Exception):
+    """FastAPI's 422 for a request that fails validation (`RequestValidationError`), also when the rejected input
+    echoed back holds a string UTF-8 cannot encode."""
+    errors = exc.errors() if isinstance(exc, RequestValidationError) else []
+    return _EscapedJSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
 
 
 # Stables, the bundled browser client: installed only when its shell is present (see stables_shell)
