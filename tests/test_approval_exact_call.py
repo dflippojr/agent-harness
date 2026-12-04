@@ -107,7 +107,7 @@ CALL_ID, TOOL, ARGS = "tool-1", "Bash", {"command": "git push origin main", "tim
 def _session(db, sid: str, backend: str = "claude") -> None:
     db.sessions.insert_session({"id": sid, "title": "t", "project": "p", "target": "tower", "model": "m",
                                 "backend": backend, "status": "running", "workspace": "",
-                                "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {}})
+                                "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {"run_id": "r-" + sid}})
 
 
 @pytest.fixture

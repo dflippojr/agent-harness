@@ -1165,7 +1165,7 @@ def test_member_approval_cannot_grant_owner_only_tool(tmp_path):
     row = {
         "id": sid, "project": "scratch", "target": "tower", "model": "fake", "backend": "local",
         "title": sid, "status": "running", "workspace": str(ws_path), "created_at": now, "updated_at": now,
-        "context": [], "run": {}, "totals": {}, "inbox": [], "owner_id": alice["user_id"],
+        "context": [], "run": {"run_id": "r-membert001"}, "totals": {}, "inbox": [], "owner_id": alice["user_id"],
     }
     m.db.sessions.insert_session(row)
     m.db.sessions.insert_approval({

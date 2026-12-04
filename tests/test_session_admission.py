@@ -18,7 +18,7 @@ from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 from harness.principal import OWNER_USER_ID
-from harness.runner import HOLDS_PLACE, RUN_SECONDS, WAITING, CliLimitError, RunClock, admission_key, unresolved_calls
+from harness.runner import HOLDS_PLACE, RUN_SECONDS, WAITING, CliLimitError, RunClock, admission_key, new_run, unresolved_calls
 from harness.storage import workspaces_dir
 
 from test_app_stores import _key
@@ -395,7 +395,8 @@ def test_runs_saved_before_places_were_recorded_get_them_before_any_run_resumes(
         assert m.db.apps.set_app_limits(app_id, {"max_running": 1})
         _insert(m, "oldpark002", "waiting_approval", app_id=app_id, holds=False)
         pending = call("write_file", 0, path="a.txt", content="x")
-        m.db.sessions.update_session("oldpark002", context=[
+        # A run saved before places were recorded (an approval belongs to its run, so the run has an id).
+        m.db.sessions.update_session("oldpark002", run=new_run(), context=[
             {"role": "user", "content": "write it"}, {"role": "assistant", "content": "", "tool_calls": [pending]}])
         m.db.sessions.insert_approval({"id": "a-oldpark2", "session_id": "oldpark002", "tool_call_id": pending["id"],
                               "tool": "write_file", "args": {"path": "a.txt", "content": "x"}, "reason": "test"})
@@ -404,6 +405,7 @@ def test_runs_saved_before_places_were_recorded_get_them_before_any_run_resumes(
         assert m.db.sessions.get_session("oldpark002")["run"].get(HOLDS_PLACE)  # recorded before the runs were spawned
         await asyncio.sleep(0.5)
         assert m.get("queued0006")["status"] == "queued"
+        assert m.get("oldpark002")["status"] == "waiting_approval"
         await m.stop()
     asyncio.run(body())
 
@@ -834,7 +836,9 @@ def test_an_approval_expires_while_its_recovered_run_waits_for_an_offline_mac(tm
         m.runner.hub = OfflineMac()
         _insert(m, "macpark001", "waiting_approval")
         pending = call("write_file", 0, path="a.txt", content="x")
-        m.db.sessions.update_session("macpark001", target="macbook", context=[
+        # The approval belongs to the parked run, so the run has an id.
+        run = {**m.db.sessions.get_session("macpark001")["run"], "run_id": "r-macpark001"}
+        m.db.sessions.update_session("macpark001", target="macbook", run=run, context=[
             {"role": "user", "content": "write it"}, {"role": "assistant", "content": "", "tool_calls": [pending]}])
         m.db.sessions.insert_approval({"id": "a-mac00001", "session_id": "macpark001", "tool_call_id": pending["id"],
                               "tool": "write_file", "args": {"path": "a.txt", "content": "x"}, "reason": "test"})

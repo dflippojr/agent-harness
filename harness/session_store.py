@@ -19,6 +19,7 @@ import json
 import secrets
 import sqlite3
 import time
+import uuid
 from typing import cast
 
 from .db import (AND_APP, AND_JOIN, AND_KIND, AND_OWNER, JSON_COLUMNS, CoreStore, _reads, _row, _rows, _writes,
@@ -28,6 +29,7 @@ from .policy import canonical_args
 
 
 # The run a session is on now, as SQL taking the session id: its `run.run_id`, '' for a run started before runs had ids.
+# An approval with no run ('', every row from before runs had ids) matches no run: recovery gives such a run an id.
 _CURRENT_RUN = "COALESCE((SELECT json_extract(run, '$.run_id') FROM sessions WHERE id = ?), '')"
 
 
@@ -92,6 +94,20 @@ class SessionStore(CoreStore):
         run.update(fields)
         self.update_session(sid, run=run)
         return run
+
+    @_writes
+    def adopt_unnamed_run(self, sid: str, /) -> bool:
+        """Give session `sid`'s run an id if it was saved before runs had them, and cancel its pending approvals,
+        which were recorded with no run and so can never be decided for it (approval_for_exact_call): its calls are
+        asked again. One writer transaction. True when the run had no id."""
+        current = self.get_session(sid)
+        if current is None or (current.get("run") or {}).get("run_id"):
+            return False
+        self.update_session(sid, run={**(current.get("run") or {}), "run_id": uuid.uuid4().hex})
+        with self.lock:
+            self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
+                              "WHERE session_id = ? AND status = 'pending' AND run_id = ''", (time.time(), sid))
+        return True
 
     @_writes
     def unset_run(self, sid: str, /, *keys: str) -> dict | None:
@@ -540,14 +556,14 @@ class SessionStore(CoreStore):
         """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063), asked
         in the session's current run. A backend whose call ids come from model output can reuse an id; a reused id
         with another tool or other arguments is a different call, and the same call in a later run is another
-        call too, so it finds nothing here and is asked anew. `tool` may name each form the same tool is recorded
-        under (a harness tool asked natively or over MCP)."""
+        call too, so it finds nothing here and is asked anew. An approval recorded with no run matches nothing.
+        `tool` may name each form the same tool is recorded under (a harness tool asked natively or over MCP)."""
         tools = (tool,) if isinstance(tool, str) else tuple(tool)
         wanted = canonical_args(args)
         with self.lock:
             rows = _rows(self.conn.execute(
                 f"SELECT * FROM approvals WHERE session_id = ? AND tool_call_id = ? "
-                f"AND tool IN ({', '.join('?' * len(tools))}) AND run_id = {_CURRENT_RUN} "
+                f"AND tool IN ({', '.join('?' * len(tools))}) AND run_id != '' AND run_id = {_CURRENT_RUN} "
                 "ORDER BY created_at DESC, rowid DESC",
                 (sid, call_id, *tools, sid),
             ).fetchall())

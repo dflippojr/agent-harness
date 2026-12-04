@@ -334,6 +334,8 @@ class Manager:
         # admission can count without it (#524).
         for s in recovering:
             await self.runner.mark_recovered_place(s)
+            if self.db.sessions.adopt_unnamed_run(s["id"]):  # saved before runs had ids: its calls are asked again
+                log.info("session %s: its run was saved before runs had ids; it gets one", s["id"])
         for s in recovering:
             log.info("resuming session %s (%s)", s["id"], s["status"])
             self._spawn(s["id"], recovered=True)
