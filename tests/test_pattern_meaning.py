@@ -279,3 +279,58 @@ def test_writing_out_checks_the_deadline_at_every_node(monkeypatch):
     monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.0)
     with pytest.raises(pattern_search.SearchTimeLimit):
         pattern_search.compile_pattern("()" * 100)
+
+
+LONG_PATTERNS = {"a long comment": "(?#" + "x" * 9000 + ")word", "a long class": "[" + "ab" * 4600 + "]"}
+
+
+@pytest.mark.parametrize("kind", list(LONG_PATTERNS))
+def test_every_tool_refuses_a_pattern_longer_than_the_source_limit(kind, tmp_path):
+    pattern = LONG_PATTERNS[kind]
+    web = WebTools(WebConfig(enabled=True), resolver=_public,
+                   transport=httpx.MockTransport(lambda r: httpx.Response(200, text="a word here")))
+    with pytest.raises(ToolError, match="bad find pattern: .*longer than 8192"):
+        asyncio.run(web.web_fetch("https://example.com/page", find=pattern))
+    with pytest.raises(ToolError, match="bad find pattern: .*longer than 8192"):
+        find_passages("a word here", pattern)
+    cfg = make_cfg(tmp_path).memory_library
+    cfg.clone_dir = str(tmp_path)
+    cfg.categories = ["work"]
+    (tmp_path / "categories" / "work").mkdir(parents=True)
+    (tmp_path / "categories" / "work" / "notes.md").write_text("a word here\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="bad regular expression: .*longer than 8192"):
+        memory_service.MemoryLibrary(cfg).memory_search(pattern)
+    (tmp_path / "notes.txt").write_text("a word here\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="bad search pattern: .*longer than 8192"):
+        FileOps(tmp_path, context_tokens=32000).search(pattern)
+
+
+def test_a_long_pattern_is_refused_before_either_engine_compiles(monkeypatch, tmp_path):
+    from harness import pattern_search
+    assert pattern_search.MAX_PATTERN_CHARS == 8192
+    seen: list[int] = []
+    real_compile = re.compile
+    monkeypatch.setattr(re, "compile", lambda p, *a, **k: seen.append(len(p)) or real_compile(p, *a, **k))
+    monkeypatch.setattr(pattern_search, "_compile_regex", lambda text: seen.append(-len(text)))
+    with pytest.raises(re.error, match="longer than 8192"):
+        pattern_search.compile_pattern("()" * 40000)
+    (tmp_path / "notes.txt").write_text("x\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="longer than 8192"):  # also before file search's own first re.compile
+        FileOps(tmp_path, context_tokens=32000).search("(" * 9000)
+    assert [n for n in seen if abs(n) > 8192] == []
+
+
+def test_the_preparation_deadline_covers_re_compile_and_parsing(monkeypatch):
+    """The time limit for preparing a pattern starts before re.compile, so a slow parse counts against it."""
+    from harness import pattern_search
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.05)
+    real_parse = pattern_search.P.parse
+
+    def slow_parse(*args, **kwargs):
+        import time
+        time.sleep(0.2)
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(pattern_search.P, "parse", slow_parse)
+    with pytest.raises(pattern_search.SearchTimeLimit):
+        pattern_search.compile_pattern("a slow pattern to prepare, used once")
