@@ -238,6 +238,26 @@ def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
                                                    cli_domains.state_volume("claude", cfg, "app-a")]
 
 
+def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    own = [f"projects/-workspace/{gone}.jsonl", f"projects/-workspace/{gone}/subagents/agent-1.jsonl",
+           f"file-history/{gone}/v1", f"session-env/{gone}/env", f"todos/{gone}-agent-{keep}.json",
+           f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-{gone}.jsonl",
+           f"archived_sessions/rollout-2026-10-03T00-00-00-{gone}.jsonl", f"config/chats/abc/{gone}/store.db"]
+    others = [f"exports/comparison-with-{gone}/notes.md", f"notes-about-{gone}.txt",
+              f"projects/-workspace/{keep}-follow-up-{gone}.jsonl", f"projects/-workspace/copy-{gone}/a.jsonl",
+              f"file-history/{gone}-backup/v1", f"todos/{keep}-agent-{gone}.json",
+              f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-x{gone}.jsonl", f"sessions/2026/10/04/{gone}.txt",
+              f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json"]
+    for relative in own + others:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x")
+    assert erase(str(tmp_path), gone) > 0
+    assert [r for r in own if (tmp_path / r).exists()] == []
+    assert [r for r in others if not (tmp_path / r).exists()] == []
+    assert not (tmp_path / "projects" / "-workspace" / gone).exists()
+
+
 posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                                        reason="needs POSIX directory permissions as a non-root user")
 
