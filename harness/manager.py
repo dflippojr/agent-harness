@@ -393,6 +393,7 @@ class Manager:
         await self.snippets.stop()
         await self.maintenance.stop()
         await self.modules.stop()
+        self.runner.policy_checks.close()
 
     def _spawn(self, sid: str, recovered: bool = False) -> None:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))

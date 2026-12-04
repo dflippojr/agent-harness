@@ -38,6 +38,7 @@ from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
 from .pattern_search import Budget, SearchTimeLimit
+from .policy_checks import PolicyChecks
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
                      ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
@@ -286,6 +287,7 @@ class Runner(HostedRuns):
         self._cli_turns: dict = {}                   # a local-model CLI turn's agent lease on the inference gate
         self._quota_checked: dict[str, float] = {}
         self.checkpointer = Checkpointer(cfg, db, bus)
+        self.policy_checks = PolicyChecks()  # rule matching off the event loop, bounded (harness/policy_checks.py)
         self._artifact_answers: OrderedDict[str, bool] = OrderedDict()  # policy fingerprint -> read_artifact offered
         self._checkpoints: dict[str, tuple[asyncio.Task, dict]] = {}   # a session's background checkpoint and its stats, until joined
         self.guard = None                       # gpu_guard.GpuGuard, set by the manager when enabled
@@ -473,11 +475,8 @@ class Runner(HostedRuns):
             self._artifact_answers.popitem(last=False)
 
     async def _policy_decide(self, sid: str, policy, name: str, args: dict) -> Decision:
-        """policy.decide off the event loop; a rule that cannot be decided is an undecided DENY."""
-        try:
-            return await asyncio.to_thread(lambda: policy.decide(name, args))
-        except (SearchTimeLimit, re.error) as e:  # past its time limit, or a pattern the matcher refuses
-            return Decision(DENY, f"a policy rule could not be decided: {e}", undecided=True)
+        """policy.decide on the policy pool; a rule that cannot be decided is an undecided DENY."""
+        return await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget))
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -1869,15 +1868,13 @@ class Runner(HostedRuns):
         return self._taint_layer(s, name, args, self._decide_rules(s, name, args))
 
     async def _decide_off_loop(self, s: dict, name: str, args: dict):
-        """`_decide`, with the rule matching (model-chosen text against rule patterns) in a worker thread so the event
-        loop keeps running. A rule that runs past its time limit, or whose pattern the matcher refuses, denies the
-        call: it was not decided."""
+        """`_decide`, with the rule matching (model-chosen text against rule patterns) on the policy pool
+        (harness/policy_checks.py) so the event loop keeps running. A rule that runs past the decision's deadline, or
+        whose pattern the matcher refuses, or a full pool, denies the call: it was not decided."""
         policy = self.policy(s)
-        try:
-            rules = await asyncio.to_thread(self._decide_rules, s, name, args, policy)
-        except (SearchTimeLimit, re.error) as e:  # past its time limit, or a pattern the matcher refuses
-            return Decision(DENY, f"a policy rule could not be decided: {e}", undecided=True)
-        return self._taint_layer(s, name, args, rules)
+        rules = await self.policy_checks.decide(s["id"], lambda budget: self._decide_rules(s, name, args, policy,
+                                                                                            budget))
+        return rules if rules.undecided else self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):
         sources = self._taint_of(s)
@@ -1906,9 +1903,9 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "taint_added", {"kind": kind, "origin": origin, "sources": len(updated)})
         self.db.for_session(sid).write(add_taint)
 
-    def _decide_rules(self, s: dict, name: str, args: dict, policy=None):
+    def _decide_rules(self, s: dict, name: str, args: dict, policy=None, budget: Budget | None = None):
         policy = policy or self.policy(s)
-        budget = Budget()  # one decision, one time limit, however many edits it covers
+        budget = budget or Budget()  # one decision, one time limit, however many edits it covers
         if name != delegate_edit.APPLY:
             return policy.decide(name, args, budget)
         proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))

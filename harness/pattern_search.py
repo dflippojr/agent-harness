@@ -468,6 +468,27 @@ class Budget:
             self.left -= time.monotonic() - started
 
 
+class Deadline(Budget):
+    """A Budget that counts wall-clock time from its creation (SEARCH_SECONDS, read then): waiting, preparing
+    patterns and matching them all count. A policy decision has one (harness/policy_checks.py)."""
+
+    def __init__(self, seconds: float | None = None):
+        super().__init__(seconds)
+        self.deadline = time.monotonic() + self.seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def expired(self) -> SearchTimeLimit:
+        return _expired(self.seconds)
+
+    def _timeout(self) -> float:
+        left = self.deadline - time.monotonic()
+        if left <= 0 or self.left <= 0:
+            raise _expired(self.seconds)
+        return left
+
+
 def matching_lines(compiled: Compiled, lines: list[str], budget: Budget) -> Iterator[int]:
     """The indexes of the lines re.search(pattern, line) matches, in order. `lines` hold no LF (split_file_lines)."""
     if compiled.whole is None:

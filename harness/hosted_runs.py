@@ -11,7 +11,6 @@ state and helpers it shares with the native loop are declared below and defined 
 from __future__ import annotations
 
 import asyncio
-import re
 import contextlib
 import json
 import time
@@ -31,7 +30,6 @@ from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
-from .pattern_search import SearchTimeLimit
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool
 from .tools import truncate_middle
 
@@ -41,6 +39,7 @@ if TYPE_CHECKING:
     from .db import Database
     from .mcp_server import McpServer, McpTokens
     from .policy import AppToolsPolicy, ChatPolicy, Policy
+    from .policy_checks import PolicyChecks
     from .scheduler import GpuScheduler, InferenceGate
 
 Transport = ClaudeSession | CodexSession | CursorSession | PrintModeSession
@@ -133,6 +132,7 @@ class HostedRuns:
         _mcp_grants: dict[str, list[dict]]
         _locks: credential_sources.KeyedLocks
         _app_waits: dict[str, int]
+        policy_checks: PolicyChecks
 
         async def aset_status(self, sid: str, status: str, **fields) -> None: ...
         def _status_writer(self, sid: str, status: str, fields: dict) -> Callable[[], None]: ...
@@ -652,11 +652,9 @@ class HostedRuns:
         sid = s["id"]
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
         policy = self.policy(s)
-        try:  # rule patterns match model-chosen text: off the loop, and a rule past its time limit denies
-            rules = await asyncio.to_thread(lambda: policy.decide(name, args))
-        except (SearchTimeLimit, re.error) as e:
-            rules = Decision(DENY, f"a policy rule could not be decided: {e}")
-        decision = self._taint_layer(s, bare or name, args, rules)
+        # Rule patterns match model-chosen text: on the policy pool, and a rule that cannot be decided denies.
+        rules = await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget))
+        decision = rules if rules.undecided else self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
