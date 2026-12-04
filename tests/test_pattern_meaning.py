@@ -63,6 +63,14 @@ CASES = [
 ]
 
 
+# A back-reference compares text; under case-insensitivity it compares case-folded text, which these tools refuse.
+CASE_INSENSITIVE_REFUSED = {r"(?P<q>['\"]).*?(?P=q)"}
+
+
+def _refused_when_case_insensitive(pattern: str) -> bool:
+    return pattern in CASE_INSENSITIVE_REFUSED
+
+
 def _reference_spans(pattern: str, text: str, context: int = 400, limit: int = 12):
     spans: list[list[int]] = []
     total = 0
@@ -97,6 +105,10 @@ def _quiet_nested_set_warnings():
 
 @pytest.mark.parametrize(("pattern", "text"), CASES)
 def test_session_read_find_counts_and_places_matches_as_re_does(pattern, text):
+    if _refused_when_case_insensitive(pattern):
+        with pytest.raises(ToolError, match="bad find pattern"):
+            find_passages(text, pattern)
+        return
     assert find_passages(text, pattern) == _reference_spans(pattern, text)
 
 
@@ -106,6 +118,10 @@ def test_web_fetch_find_counts_matches_as_re_does(pattern, text):
         pytest.skip("web_fetch strips a page's outer white space, and an empty find pages instead of finding")
     web = WebTools(WebConfig(enabled=True), resolver=_public,
                    transport=httpx.MockTransport(lambda r: httpx.Response(200, text=text)))
+    if _refused_when_case_insensitive(pattern):
+        with pytest.raises(ToolError, match="bad find pattern"):
+            asyncio.run(web.web_fetch("https://example.com/page", find=pattern))
+        return
     out = asyncio.run(web.web_fetch("https://example.com/page", find=pattern))
     total, spans = _reference_spans(pattern, text)
     if total:
@@ -124,6 +140,10 @@ def test_memory_search_lists_the_lines_re_accepts(pattern, text, tmp_path):
     (tmp_path / "categories" / "work").mkdir(parents=True)
     body = f"{text}\nunrelated line\n{text.upper()}\n"
     (tmp_path / "categories" / "work" / "notes.md").write_text(body, encoding="utf-8")
+    if _refused_when_case_insensitive(pattern):
+        with pytest.raises(ToolError, match="bad regular expression"):
+            memory_service.MemoryLibrary(cfg).memory_search(pattern)
+        return
     out = memory_service.MemoryLibrary(cfg).memory_search(pattern)
     assert _listed_lines(out) == _reference_lines(pattern, body.removesuffix("\n"), re.IGNORECASE)
 
@@ -140,3 +160,14 @@ def test_a_backreference_in_a_case_insensitive_find_is_refused():
     """A case-insensitive backreference compares case-folded text, which a set of characters cannot express."""
     with pytest.raises(ToolError, match="bad find pattern"):
         find_passages("aA", r"(a)\1")
+
+
+def test_writing_out_a_case_insensitive_pattern_counts_against_the_time_limit(monkeypatch):
+    """Each cased character of a case-insensitive pattern is looked up across all code points once; a pattern of
+    many such characters ends in the time limit error rather than running on."""
+    from harness import pattern_search
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.05)
+    pattern_search._scanned_literal.cache_clear()
+    letters = "".join(chr(cp) for cp in range(0x10A0, 0x10C6))  # Georgian capitals: each needs its own lookup
+    with pytest.raises(pattern_search.SearchTimeLimit, match="time limit"):
+        pattern_search.compile_pattern(letters, ignore_case=True)

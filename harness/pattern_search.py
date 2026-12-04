@@ -1,4 +1,4 @@
-"""Matching a pattern the model wrote, with a time limit and off the interpreter lock.
+"""Matching a pattern the model wrote, with the standard library's meaning, a time limit, and off the interpreter lock.
 
 web_fetch's find, session_read's find, memory_search and the file search tool all match a regular expression the
 model chose against text it did not write. Some patterns take a very long time on some text, and the standard
@@ -6,43 +6,254 @@ library's matcher holds the interpreter lock for a whole match, so running it in
 the event loop. These tools match with the `regex` engine instead: it releases the lock while it works
 (`concurrent=True`) and stops at a time limit, which the tool reports as a plain error in fixed wording.
 
-`compile_pattern` checks a pattern with `re` first, so a pattern `re` refuses fails as it always did (re.error,
-OverflowError or RecursionError, with that cause), and a pattern `re` accepts but `regex` does not is an re.error.
+What a pattern means is what it means to `re`, which the model writes for. `regex` has its own Unicode tables, word
+characters, case folding and extra syntax (fuzzy `{e<=1}`, POSIX classes), so a pattern is never handed to it as
+written. `compile_pattern` checks it with `re.compile` (so a pattern `re` refuses fails as it always did, with that
+error), parses it with re's own parser, and writes the parse tree out as explicit `regex` syntax in which no part
+depends on `regex`'s own definitions:
+
+- every character set, `\\w \\d \\s` and their negations, and every case-insensitive literal becomes an explicit list of
+  code point ranges taken from re's own verdict on each code point (cached), so case-insensitivity is built in and
+  `regex` runs without IGNORECASE;
+- `\\b` and `\\B` become lookarounds on re's word characters; `.`, `^`, `$`, `\\A` and `\\Z` become explicit forms for the
+  flags in force where they stand;
+- groups, repeats (greedy, lazy, possessive), alternation, lookarounds, atomic groups and conditionals keep their form.
+
+A back-reference under case-insensitivity compares case-folded text, which no set of characters expresses, so it is
+refused as a bad pattern; so is any parse node this module does not know. Building the sets counts against the same
+time limit as matching.
+
 A `Budget` counts only the time spent matching, so a search over many files is not cut short by reading them.
 
-`matching_lines` finds the lines a pattern matches without one engine call per line (each call with a time limit
-costs far more than a stdlib match): it searches the whole text in multiline mode for candidates and checks each
-candidate line on its own. A per-line match is also a whole-text match unless the pattern can look past a line's
-edges (\\A, \\Z, \\z, \\G or a lookaround), so those patterns are matched line by line instead.
+`matching_lines` matches line by line. For a pattern whose parse tree uses only constructs that match the same span
+within a line as within the whole text (literals, sets, `.`, alternation, plain groups, greedy and lazy repeats,
+`^ $ \\b \\B` and back-references, with no inline flags), it first searches the whole text once for candidate lines
+and then checks each candidate on its own, which is far cheaper than one time-limited call per line. Anything else
+(possessive repeats, atomic groups, lookarounds, conditionals, `\\A \\Z`, inline flags) takes the per-line path.
 """
 from __future__ import annotations
 
+import importlib
 import re
+import sys
 import time
 from bisect import bisect_right
 from collections.abc import Iterator
+from functools import lru_cache
 from itertools import accumulate
 
 import regex
 
 from .fileops import ToolError
 
+# re's own parser and the case test its compiler uses: the meaning re gives a pattern (private, stable since 3.11)
+C = importlib.import_module("re._constants")
+P = importlib.import_module("re._parser")
+_sre = importlib.import_module("_sre")
+
 SEARCH_SECONDS = 2.0
-# Pattern text that can make a match depend on what lies past a line's edges; a backslash pair before it only makes
-# the check stricter than needed, never looser.
-_EDGE_SENSITIVE = ("\\A", "\\Z", "\\z", "\\G", "(?=", "(?!", "(?<=", "(?<!")
+_CATEGORY_TEXT = {C.CATEGORY_DIGIT: r"\d", C.CATEGORY_NOT_DIGIT: r"\D", C.CATEGORY_SPACE: r"\s",
+                  C.CATEGORY_NOT_SPACE: r"\S", C.CATEGORY_WORD: r"\w", C.CATEGORY_NOT_WORD: r"\W"}
+_SET_FLAGS = re.IGNORECASE | re.ASCII  # the flags that change which code points a set holds
+_LINE_SAFE_OPS = {C.LITERAL, C.NOT_LITERAL, C.ANY, C.IN, C.BRANCH, C.SUBPATTERN, C.MAX_REPEAT, C.MIN_REPEAT, C.AT,
+                  C.GROUPREF}
+_LINE_SAFE_AT = {C.AT_BEGINNING, C.AT_END, C.AT_BOUNDARY, C.AT_NON_BOUNDARY}
+_EMPTY_B = sys.version_info >= (3, 14)  # from 3.14 re's \B also matches in an empty string
 
 
 class SearchTimeLimit(ToolError):
     """A match ran past its time limit."""
 
 
-def compile_pattern(pattern: str, ignore_case: bool = False) -> regex.Pattern:
-    re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+def _expired(seconds: float) -> SearchTimeLimit:
+    return SearchTimeLimit(f"the pattern ran past its time limit ({seconds:g} seconds of matching); "
+                           "use a simpler or more specific pattern")
+
+
+class Compiled:
+    """A pattern written out for `regex`: `line` has re's meaning; `whole`, when set, finds candidate lines."""
+
+    __slots__ = ("pattern", "line", "whole")
+
+    def __init__(self, pattern: str, line: regex.Pattern, whole: regex.Pattern | None):
+        self.pattern, self.line, self.whole = pattern, line, whole
+
+
+def _esc(cp: int) -> str:
+    return f"\\U{cp:08x}"
+
+
+def _class(ranges: list[tuple[int, int]]) -> str:
+    if not ranges:
+        return "(?!)"
+    return "[" + "".join(_esc(lo) if lo == hi else f"{_esc(lo)}-{_esc(hi)}" for lo, hi in ranges) + "]"
+
+
+@lru_cache(maxsize=1)
+def _all_code_points() -> str:
+    return "".join(map(chr, range(sys.maxunicode + 1)))
+
+
+@lru_cache(maxsize=4096)
+def _scanned(set_text: str, flags: int) -> str:
+    """The class holding exactly the code points re's `[set_text]` matches under `flags`."""
+    rx = re.compile(f"[{set_text}]+", flags)
+    return _class([(m.start(), m.end() - 1) for m in rx.finditer(_all_code_points())])
+
+
+@lru_cache(maxsize=8192)
+def _scanned_literal(cp: int, flags: int) -> str:
+    """The class holding exactly the code points re matches with the one-character pattern chr(cp) under `flags`."""
+    rx = re.compile(re.escape(chr(cp)), flags)
+    points = [m.start() for m in rx.finditer(_all_code_points())]
+    return _class([(point, point) for point in points])
+
+
+def _refuse(what: str) -> re.error:
+    return re.error(f"{what} can't be matched with its standard meaning here")
+
+
+class _Writer:
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self.deadline = time.monotonic() + seconds
+
+    def scan(self, set_text: str, flags: int) -> str:
+        if time.monotonic() > self.deadline:
+            raise _expired(self.seconds)
+        return _scanned(set_text, flags & _SET_FLAGS)
+
+    def literal(self, cp: int, flags: int) -> str:
+        if time.monotonic() > self.deadline:
+            raise _expired(self.seconds)
+        return _scanned_literal(cp, flags & _SET_FLAGS)
+
+    def word(self, flags: int) -> str:
+        return self.scan(r"\w", flags & re.ASCII)
+
+    def items(self, items, flags: int, whole: bool) -> str:
+        return "".join(self.node(op, av, flags, whole) for op, av in items)
+
+    def set(self, items, flags: int) -> str:
+        parts, negate, direct = [], False, not flags & re.IGNORECASE
+        for op, av in items:
+            if op is C.NEGATE:
+                negate = True
+            elif op is C.LITERAL:
+                parts.append(_esc(av))
+            elif op is C.RANGE:
+                parts.append(f"{_esc(av[0])}-{_esc(av[1])}")
+            elif op is C.CATEGORY and av in _CATEGORY_TEXT:
+                parts.append(_CATEGORY_TEXT[av])
+                direct = False
+            else:
+                raise _refuse(f"the set item {op}")
+        text = ("^" if negate else "") + "".join(parts)
+        return f"[{text}]" if direct else self.scan(text, flags)
+
+    def cased(self, cp: int, flags: int) -> bool:
+        if not flags & re.IGNORECASE:
+            return False
+        return _sre.ascii_iscased(cp) if flags & re.ASCII else _sre.unicode_iscased(cp)
+
+    def at(self, code, flags: int, whole: bool) -> str:
+        if code is C.AT_BEGINNING:
+            return r"(?:\A|(?<=\n))" if whole or flags & re.MULTILINE else r"\A"
+        if code is C.AT_END:
+            return r"(?=\n|\Z)" if whole or flags & re.MULTILINE else r"(?=\n?\Z)"
+        if code is C.AT_BEGINNING_STRING:
+            return r"\A"
+        if code is C.AT_END_STRING:
+            return r"\Z"
+        if code in (C.AT_BOUNDARY, C.AT_NON_BOUNDARY):
+            w = self.word(flags)
+            if code is C.AT_BOUNDARY:
+                return f"(?:(?<={w})(?!{w})|(?<!{w})(?={w}))"
+            inside = f"(?:(?<={w})(?={w})|(?<!{w})(?!{w}))"
+            return inside if _EMPTY_B else rf"(?!\A\Z){inside}"
+        raise _refuse(f"the position {code}")
+
+    def node(self, op, av, flags: int, whole: bool) -> str:
+        if op is C.LITERAL:
+            return self.literal(av, flags) if self.cased(av, flags) else _esc(av)
+        if op is C.NOT_LITERAL:
+            return self.scan("^" + _esc(av), flags) if self.cased(av, flags) else f"[^{_esc(av)}]"
+        if op is C.ANY:
+            return f"[{_esc(0)}-{_esc(sys.maxunicode)}]" if flags & re.DOTALL else r"[^\n]"
+        if op is C.IN:
+            return self.set(av, flags)
+        if op is C.AT:
+            return self.at(av, flags, whole)
+        if op is C.BRANCH:
+            return "(?:" + "|".join(self.items(alt, flags, whole) for alt in av[1]) + ")"
+        if op is C.SUBPATTERN:
+            group, add, delete, sub = av
+            body = self.items(sub, (flags | add) & ~delete, whole)
+            return f"({body})" if group is not None else f"(?:{body})"
+        if op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
+            lo, hi, sub = av
+            count = f"{{{lo},}}" if hi == C.MAXREPEAT else f"{{{lo},{hi}}}"
+            mark = {C.MAX_REPEAT: "", C.MIN_REPEAT: "?", C.POSSESSIVE_REPEAT: "+"}[op]
+            return f"(?:{self.items(sub, flags, whole)}){count}{mark}"
+        if op in (C.ASSERT, C.ASSERT_NOT):
+            direction, sub = av
+            kind = ("=" if op is C.ASSERT else "!") if direction > 0 else ("<=" if op is C.ASSERT else "<!")
+            return f"(?{kind}{self.items(sub, flags, whole)})"
+        if op is C.ATOMIC_GROUP:
+            return f"(?>{self.items(av, flags, whole)})"
+        if op is C.GROUPREF:
+            if flags & re.IGNORECASE:
+                raise _refuse("a back-reference in a case-insensitive search")
+            return f"(?:\\g<{av}>)"
+        if op is C.GROUPREF_EXISTS:
+            group, yes, no = av
+            return (f"(?({group}){self.items(yes, flags, whole)}"
+                    + (f"|{self.items(no, flags, whole)}" if no is not None else "") + ")")
+        raise _refuse(f"the construct {op}")
+
+
+def _line_safe(items) -> bool:
+    """Whether every node matches the same span within a line as within the whole text (module docstring)."""
+    for op, av in items:
+        if op not in _LINE_SAFE_OPS:
+            return False
+        if op is C.AT and av not in _LINE_SAFE_AT:
+            return False
+        if op is C.SUBPATTERN and (av[1] or av[2] or not _line_safe(av[3])):
+            return False
+        if op is C.BRANCH and not all(_line_safe(alt) for alt in av[1]):
+            return False
+        if op in (C.MAX_REPEAT, C.MIN_REPEAT) and not _line_safe(av[2]):
+            return False
+    return True
+
+
+def _compile_regex(text: str) -> regex.Pattern:
     try:
-        return regex.compile(pattern, regex.VERSION0 | (regex.IGNORECASE if ignore_case else 0))
-    except Exception as e:  # noqa: BLE001 - any refusal by the second engine is a bad pattern
-        raise re.error(str(e)) from e
+        return regex.compile(text, regex.VERSION0)
+    except Exception as e:  # noqa: BLE001 - a form the engine refuses (a count too large) is a bad pattern
+        raise re.error(f"the pattern can't be matched here: {e}") from e
+
+
+@lru_cache(maxsize=256)
+def _compile(pattern: str, flags: int, seconds: float) -> Compiled:
+    tree = P.parse(pattern, flags)
+    writer = _Writer(seconds)
+    base = tree.state.flags
+    line = _compile_regex(writer.items(tree, base, whole=False))
+    inline_flags = (base ^ flags) & ~re.UNICODE
+    whole = None
+    if not inline_flags and _line_safe(tree):
+        whole = _compile_regex(writer.items(tree, base, whole=True))
+    return Compiled(pattern, line, whole)
+
+
+def compile_pattern(pattern: str, ignore_case: bool = False) -> Compiled:
+    """`pattern` with re's meaning, ready for Budget and matching_lines. Raises what re.compile raises for a pattern
+    re refuses, re.error for one this module refuses, and SearchTimeLimit if writing it out runs past the limit."""
+    flags = re.IGNORECASE if ignore_case else 0
+    re.compile(pattern, flags)
+    return _compile(pattern, flags, SEARCH_SECONDS)
 
 
 class Budget:
@@ -52,13 +263,9 @@ class Budget:
         self.seconds = SEARCH_SECONDS if seconds is None else seconds
         self.left = self.seconds
 
-    def _expired(self) -> SearchTimeLimit:
-        return SearchTimeLimit(f"the pattern ran past its time limit ({self.seconds:g} seconds of matching); "
-                               "use a simpler or more specific pattern")
-
     def _timeout(self) -> float:
         if self.left <= 0:
-            raise self._expired()
+            raise _expired(self.seconds)
         return self.left
 
     def search(self, rx: regex.Pattern, text: str, pos: int = 0) -> regex.Match | None:
@@ -67,7 +274,7 @@ class Budget:
             return rx.search(text, pos, timeout=self._timeout(), concurrent=True)
         except TimeoutError:
             self.left = 0
-            raise self._expired() from None
+            raise _expired(self.seconds) from None
         finally:
             self.left -= time.monotonic() - started
 
@@ -77,31 +284,30 @@ class Budget:
         try:
             for m in rx.finditer(text, timeout=self._timeout(), concurrent=True):
                 if time.monotonic() - started >= self.left:
-                    raise self._expired()
+                    raise _expired(self.seconds)
                 yield m
         except TimeoutError:
-            raise self._expired() from None
+            raise _expired(self.seconds) from None
         finally:
             self.left -= time.monotonic() - started
 
 
-def matching_lines(rx: regex.Pattern, lines: list[str], budget: Budget) -> Iterator[int]:
-    """The indexes of the lines `rx.search(line)` matches, in order. `lines` hold no LF (split_file_lines)."""
-    if any(token in rx.pattern for token in _EDGE_SENSITIVE):
+def matching_lines(compiled: Compiled, lines: list[str], budget: Budget) -> Iterator[int]:
+    """The indexes of the lines re.search(pattern, line) matches, in order. `lines` hold no LF (split_file_lines)."""
+    if compiled.whole is None:
         for i, line in enumerate(lines):
-            if budget.search(rx, line):
+            if budget.search(compiled.line, line):
                 yield i
         return
-    whole = regex.compile(rx.pattern, rx.flags | regex.MULTILINE)
     text = "\n".join(lines)
     starts = [0, *accumulate(len(line) + 1 for line in lines)][:len(lines)]
     pos = 0
     while lines:
-        m = budget.search(whole, text, pos)
+        m = budget.search(compiled.whole, text, pos)
         if m is None:
             return
         i = bisect_right(starts, m.start()) - 1
-        if budget.search(rx, lines[i]):
+        if budget.search(compiled.line, lines[i]):
             yield i
         if i + 1 >= len(lines):
             return
@@ -111,7 +317,7 @@ def matching_lines(rx: regex.Pattern, lines: list[str], budget: Budget) -> Itera
 def find_passages(text: str, pattern: str, context: int = 400, limit: int = 12) -> tuple[int, list[tuple[int, int]]]:
     """(total matches, merged (start, end) spans around the first `limit` of them), case-insensitive. A pattern that
     does not compile raises what compile_pattern raises; one that runs past the time limit raises SearchTimeLimit."""
-    rx = compile_pattern(pattern, ignore_case=True)
+    rx = compile_pattern(pattern, ignore_case=True).line
     spans: list[list[int]] = []
     total = 0
     for m in Budget().finditer(rx, text):

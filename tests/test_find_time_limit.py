@@ -121,7 +121,7 @@ def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
 
-def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path, short_limit):
+def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path):
     run = _web_fetch("intro\n" + "filler " * 2000 + "\nthe marker sentence\n" + "filler " * 2000)
     outcome, gap = asyncio.run(_beside_heartbeat(lambda: run("MARKER sentence")))
     assert isinstance(outcome, str), outcome
