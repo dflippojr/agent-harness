@@ -10,9 +10,12 @@ decision's time limit (pattern_search). That work runs here rather than on the e
 - one deadline per decision, from the moment it is submitted, covering its wait in the queue and its matching
   (pattern_search.Deadline); past it the call is denied with the time limit error. Cancelling the wait does not
   stop a thread that is already matching, so its tokens stay taken until that thread ends;
+- given the policy, a decision whose rule set has not been loaded yet first loads it (Policy.load) as a job of its
+  own, under the load limit, so the decision itself only matches;
 - close() refuses new work at once (stopped) and lets the workers exit; open() starts new workers only once every
-  old one has exited, waiting up to its timeout, and until then decisions stay refused. Close and open run one at a
-  time, so no more than `workers` decisions ever run at once, across pools.
+  old one has exited. If they are still running when its timeout passes, decisions stay refused and one background
+  thread opens the pool once they have exited (unless close() is called again first); a decision never starts a
+  thread. Close and open run one at a time, so no more than `workers` decisions ever run at once, across pools.
 
 Every refusal is an undecided DENY (Decision.undecided), never an ALLOW.
 """
@@ -26,9 +29,11 @@ import re
 import threading
 import weakref
 from collections.abc import Callable
+from typing import Any
 from concurrent.futures import Future
 
 from .pattern_search import Budget, Deadline, SearchTimeLimit
+from . import policy as policy_module
 from .policy import DENY, UNDECIDED, Decision
 
 WORKERS = min(4, os.cpu_count() or 1)
@@ -37,6 +42,7 @@ PER_SESSION = 4
 JOIN_SECONDS = 5.0  # how long open() waits for the previous workers to exit
 BUSY = UNDECIDED + "policy checks are busy; try again shortly"
 STOPPED = UNDECIDED + "policy checks are stopped while the daemon stops or restarts"
+PREPARING = UNDECIDED + "the policy's rule patterns are still being prepared; try again shortly"
 
 _generations = itertools.count(1)
 
@@ -117,11 +123,9 @@ class PolicyChecks:
             else:
                 del self._by_session[sid]
 
-    def _submit(self, sid: str, work: Callable[[Budget], Decision], deadline: Deadline) -> Future | Decision:
+    def _submit(self, sid: str, work: Callable[[Budget], Any], deadline: Deadline) -> Future | Decision:
         """Take the tokens and queue the decision, or the refusal; both under one lock, so close() cannot slip in
         between and leave a queued item no worker will take."""
-        if self._reopen and not self._current[0].alive():
-            self.open(0)
         with self._lock:
             workers = self._current[0]
             if workers.closed:
@@ -130,14 +134,36 @@ class PolicyChecks:
                 return undecided(BUSY)
             self.outstanding += 1
             self._by_session[sid] = self._by_session.get(sid, 0) + 1
-            future: Future[Decision] = Future()
+            future: Future = Future()
             workers.queue.put_nowait((future, work, deadline, workers, lambda: self._release(sid)))
             return future
 
-    async def decide(self, sid: str, work: Callable[[Budget], Decision]) -> Decision:
+    async def decide(self, sid: str, work: Callable[[Budget], Decision], policy=None) -> Decision:
         """`work(budget)` on the pool, under one deadline from now; an undecided DENY when the pool is stopped or
-        full, the deadline passes or a rule pattern is refused."""
-        deadline = Deadline()
+        full, the deadline passes or a rule pattern is refused. With `policy`, its rule set is loaded first if no
+        load has prepared it yet (see load)."""
+        refused = await self.load(sid, policy) if policy is not None else None
+        if refused is not None:
+            return refused
+        return await self._run(sid, work, Deadline())
+
+    async def load(self, sid: str, policy) -> Decision | None:
+        """Prepare `policy`'s rule patterns on the pool, as a job of its own, unless a load has already. None when
+        they are ready; an undecided DENY when the pool refuses the job or the load does not finish in time (it goes
+        on, and what it prepares is kept for the next decision)."""
+        loaded = getattr(policy, "loaded", None)
+        if loaded is None or loaded() is not None:
+            return None
+
+        def load(_budget: Budget) -> None:
+            policy.load()
+
+        outcome = await self._run(sid, load, Deadline(policy_module.LOAD_SECONDS + 1.0))
+        if outcome is None:
+            return None
+        return outcome if outcome.reason in (BUSY, STOPPED) else undecided(PREPARING)
+
+    async def _run(self, sid: str, work: Callable[[Budget], Any], deadline: Deadline) -> Any:
         submitted = self._submit(sid, work, deadline)
         if isinstance(submitted, Decision):
             return submitted
@@ -166,10 +192,24 @@ class PolicyChecks:
             for thread in old.threads:
                 thread.join(max(0.0, timeout))
             if old.alive():
-                self._reopen = True
+                if not self._reopen:
+                    self._reopen = True
+                    threading.Thread(target=self._reopen_when_gone, args=(old,), name="policy-check-reopen",
+                                     daemon=True).start()
                 return False
-            fresh = _Workers(self.workers, self.total)
-            with self._lock:
-                self._current[0] = fresh
-                self._reopen = False
+            self._start_fresh()
             return True
+
+    def _start_fresh(self) -> None:
+        fresh = _Workers(self.workers, self.total)
+        with self._lock:
+            self._current[0] = fresh
+            self._reopen = False
+
+    def _reopen_when_gone(self, old: _Workers) -> None:
+        """Open the pool once the closed generation's workers have exited, unless close() came again first."""
+        for thread in old.threads:
+            thread.join()
+        with self._transition:
+            if self._reopen and self._current[0] is old:
+                self._start_fresh()

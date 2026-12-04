@@ -653,7 +653,7 @@ class HostedRuns:
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
         policy = self.policy(s)
         # Rule patterns match model-chosen text: on the policy pool, and a rule that cannot be decided denies.
-        rules = await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget))
+        rules = await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
         decision = rules if rules.undecided else self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")

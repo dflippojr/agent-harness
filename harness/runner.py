@@ -492,7 +492,7 @@ class Runner(HostedRuns):
 
     async def _policy_decide(self, sid: str, policy, name: str, args: dict) -> Decision:
         """policy.decide on the policy pool; a rule that cannot be decided is an undecided DENY."""
-        return await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget))
+        return await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -1888,8 +1888,8 @@ class Runner(HostedRuns):
         (harness/policy_checks.py) so the event loop keeps running. A rule that runs past the decision's deadline, or
         whose pattern the matcher refuses, or a full pool, denies the call: it was not decided."""
         policy = self.policy(s)
-        rules = await self.policy_checks.decide(s["id"], lambda budget: self._decide_rules(s, name, args, policy,
-                                                                                            budget))
+        rules = await self.policy_checks.decide(
+            s["id"], lambda budget: self._decide_rules(s, name, args, policy, budget), policy)
         return rules if rules.undecided else self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):

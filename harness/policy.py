@@ -915,6 +915,10 @@ def _patterns_in_load_order(rules: list[dict]) -> list[str]:
     return list(ordered)
 
 
+def _rule_set_key(patterns: list[str]) -> str:
+    return hashlib.sha256(json.dumps(patterns).encode()).hexdigest()
+
+
 def _prepare_all(patterns: list[str]) -> Prepared:
     budget = Budget(LOAD_SECONDS)
     ready: dict[str, Compiled] = {}
@@ -947,6 +951,15 @@ class Policy:
         self.rules = cleaned + (REPO_RULES if repo else []) + DEFAULT_RULES
         self._prepared: Prepared | None = None
 
+    def loaded(self) -> Prepared | None:
+        """The prepared patterns if a load of these rules has finished (kept by rule set), else None. Prepares
+        nothing: cheap enough for the event loop."""
+        if self._prepared is None:
+            key = _rule_set_key(_patterns_in_load_order(self.rules))
+            with _LOADED_LOCK:
+                self._prepared = _LOADED.get(key)
+        return self._prepared
+
     def load(self, wait: float | None = None) -> Prepared:
         """The prepared patterns of this policy's rules: kept from an earlier load of the same rules, or prepared
         now under LOAD_SECONDS (one load at a time per rule set; a pattern refused or past the limit is recorded in
@@ -955,7 +968,7 @@ class Policy:
         if self._prepared is not None:
             return self._prepared
         patterns = _patterns_in_load_order(self.rules)
-        key = hashlib.sha256(json.dumps(patterns).encode()).hexdigest()
+        key = _rule_set_key(patterns)
         with _LOADED_LOCK:
             found = _LOADED.get(key)
             if found is not None:
@@ -993,9 +1006,10 @@ class Policy:
         return hashlib.sha256(payload).hexdigest()[:16]
 
     def decide(self, name: str, args: dict, budget: Budget | None = None) -> Decision:
-        """The decision for one call, from the prepared rules (loaded first if nothing has loaded them). Matching
-        is charged to `budget` (a new one if None): SearchTimeLimit when a match runs past it, or when the rules
-        still need a load that does not finish within what it has left."""
+        """The decision for one call, from the prepared rules. The daemon loads them before deciding, as a pool job
+        of its own (PolicyChecks.decide with the policy), so its decisions only match; a direct caller that has not
+        loaded them gets them loaded first. Matching is charged to `budget` (a new one if None): SearchTimeLimit when
+        a match runs past it, or when the rules still need a load that does not finish within what it has left."""
         budget = budget or Budget()
         # Configured client names may themselves contain __, including harness__docs. Their complete prefix takes
         # precedence over the hosted harness relay alias; the literal server name harness remains reserved.
@@ -1007,7 +1021,7 @@ class Policy:
             return Decision(DENY, reason)
         alias = name if bare else ""
         name = bare or name
-        prepared = self.load(wait=budget.remaining())
+        prepared = self.loaded() or self.load(wait=budget.remaining())
         shell = None
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
