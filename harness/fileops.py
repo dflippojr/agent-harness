@@ -60,6 +60,26 @@ def truncate_middle(text: str, limit: int) -> str:
     return f"{text[:half]}\n... [{len(text) - limit} characters truncated] ...\n{tail}"
 
 
+# An approval card holds a change's whole diff, so what is applied is what the user saw. Past CARD_NOTE_CHARS it opens
+# with a line saying how long it is; past MAX_CARD_DIFF_CHARS (about 2,500 lines, more than one person reviews in one
+# sitting) the change goes back to the agent to make in smaller steps, before anyone is asked.
+CARD_NOTE_CHARS = 12_000
+MAX_CARD_DIFF_CHARS = 100_000
+
+
+def card_diff(diff: str, split_hint: str) -> str:
+    """The diff as an approval card shows it: every line of it. A long one opens with a line, written here and before
+    any of the change's own text, that says how long it is, so the user knows to read to the end. ToolError when it is
+    too long for one approval; `split_hint` tells the agent how to make the change in smaller steps."""
+    if len(diff) > MAX_CARD_DIFF_CHARS:
+        raise ToolError(f"the diff of this change is {len(diff):,} characters; one approval shows at most "
+                        f"{MAX_CARD_DIFF_CHARS:,}. Make it in smaller steps: {split_hint}.")
+    if len(diff) <= CARD_NOTE_CHARS:
+        return diff
+    lines = diff.count("\n") + 1
+    return f"This change is long: all {len(diff):,} characters ({lines:,} lines) of its diff follow.\n{diff}"
+
+
 def split_file_lines(text: str) -> list[str]:
     """Split text whose CRLFs are already normalized, without a phantom line after a final LF.
 
@@ -804,7 +824,8 @@ class FileOps:
         return f"edited {self.rel(p)}"
 
     def preview_diff(self, name: str, args: dict) -> str:
-        """Approval diff of normalized views, with the same LF boundaries as numbered reads."""
+        """Approval diff of normalized views, with the same LF boundaries as numbered reads: the whole of it (the
+        runner makes the card, card_diff); "" when the change can't be worked out."""
         try:
             p = self.resolve(args.get("path"))
             old = self.read_checked(p, str(args.get("path")), errors="replace") if p.is_file() else ""
@@ -817,8 +838,7 @@ class FileOps:
         else:
             return ""
         rel = normalize_path(args.get("path"), self.prefixes)
-        diff = file_diff(old, new, f"a/{rel}", f"b/{rel}")
-        return truncate_middle("\n".join(diff), 12000)
+        return "\n".join(file_diff(old, new, f"a/{rel}", f"b/{rel}"))
 
 
 FILE_TOOLS = ("list_files", "read_file", "search", "write_file", "edit_file")

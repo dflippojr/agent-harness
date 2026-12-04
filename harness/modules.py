@@ -84,6 +84,8 @@ _PUBLIC = {
     'RemoteWorkspaceContract': ('harness.runner_contract', 'RemoteWorkspace'),
     "MemoryLibraryConfig": ("harness.config", "MemoryLibraryConfig"),
     "truncate_middle": ("harness.fileops", "truncate_middle"),
+    "card_diff": ("harness.fileops", "card_diff"),
+    "MAX_CARD_DIFF_CHARS": ("harness.fileops", "MAX_CARD_DIFF_CHARS"),
     "split_file_lines": ("harness.fileops", "split_file_lines"),
     "file_diff": ("harness.fileops", "file_diff"),
     "replace_file_spans": ("harness.fileops", "replace_file_spans"),

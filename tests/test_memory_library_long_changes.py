@@ -10,8 +10,8 @@ import subprocess
 
 import pytest
 
-from harness.fileops import ToolError
-from harness_modules.memory_library.service import MAX_CARD_DIFF_CHARS, MemoryLibrary
+from harness.fileops import MAX_CARD_DIFF_CHARS, ToolError
+from harness_modules.memory_library.service import MemoryLibrary
 from test_phase7 import git, library_remote, remote_file
 
 PATH = "categories/sport/rounds.md"

@@ -43,7 +43,7 @@ from .disk_watch import AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
-from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
+from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
 from .tools import ToolError, Workspace, artifact_footer, bound_shell_text, truncate_middle, utf8_text, validate_args
 from .verify import ToolOutput, bound_rendered, render_verify
 from .local_inference import EXPECTED_WAKE_SECONDS, SLEEPING, UNLOADED, WAKING, NoWarmer
@@ -78,6 +78,12 @@ ACTIVE = ("queued", "running", *WAITING)
 # run ends, parked or queued again meanwhile (and across a daemon restart). new_run() does not carry it (#524).
 HOLDS_PLACE = "holds_place"
 RUN_SECONDS = "run_seconds"  # on `run`: its time spent running so far, kept for a restart (#524)
+# How to make a file change too long for one approval card (card_diff) in smaller steps, by the tool that asks.
+FILE_SPLIT_HINTS = {
+    "write_file": "write part of the file first, then add the rest with edit_file, one section at a time",
+    "edit_file": "replace a smaller old_text in each edit_file call",
+    delegate_edit.APPLY: "delegate fewer edits at a time and apply each proposal on its own",
+}
 # Set on `run` in the write that commits a live run's final status, RUN_FINISHED once its run_finished commits, and
 # cleared after its branch save and transcript: a daemon stopped in between leaves it set, and the next start finishes
 # that run's end from where it stopped (Manager.start).
@@ -1898,12 +1904,21 @@ class Runner(HostedRuns):
         """What the user sees when asked to approve a call: (detail, reason, error). An error means the call can't
         be applied as proposed, so the agent is told instead of bothering the user."""
         if name in ("write_file", "edit_file"):
-            return await ws.preview(name, args), reason, None
-        if name == delegate_edit.APPLY:
+            diff = await ws.preview(name, args)
+        elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
                 return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first."
-            return await asyncio.to_thread(delegate_edit.preview, ws.files, proposal), reason, None
+            diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
+        else:
+            return await self._kit_details(s, name, args, reason)
+        try:
+            return card_diff(diff, FILE_SPLIT_HINTS[name]), reason, None
+        except ToolError as e:
+            return "", reason, f"Error: {e}"
+
+    async def _kit_details(self, s: dict, name: str, args: dict, reason: str) -> tuple[str, str, str | None]:
+        """_ask_details for a module tool whose toolkit makes its own card (the memory library)."""
         kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names and hasattr(k, "preview")), None)
         if kit is None:
             return "", reason, None

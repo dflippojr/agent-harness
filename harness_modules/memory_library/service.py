@@ -27,8 +27,8 @@ import re
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, file_diff, harness_tool_names, replace_file_spans, run_cmd,
-                             split_file_lines, write_text_within)
+from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, harness_tool_names, replace_file_spans,
+                             run_cmd, split_file_lines, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -38,11 +38,8 @@ TOOLS = READ_TOOLS + WRITE_TOOLS
 TEXT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".json", ".csv"}
 MAX_READ_CHARS = 60_000
 MAX_FILE_CHARS = 200_000
-# The approval card holds a change's whole diff. Past CARD_NOTE_CHARS it opens with a line saying how long it is;
-# past MAX_CARD_DIFF_CHARS (about 2,500 lines, more than one person reviews in one sitting) the change is refused
-# before anyone is asked, and the agent makes it in smaller steps.
-CARD_NOTE_CHARS = 12_000
-MAX_CARD_DIFF_CHARS = 100_000
+# How to make a change too long for one approval card (card_diff) in smaller steps.
+SPLIT_HINT = "change or write part of the file, then the rest with memory_edit, one section at a time"
 # Never prompt for credentials: a push that needs a login fails instead of hanging the daemon.
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 # Added lines matching these get a warning on the approval request. A hint for the reviewer, not a filter.
@@ -114,6 +111,14 @@ def sensitive_hits(diff: str) -> list[str]:
 
 ALERT_AFTER = 3          # consecutive failed refreshes before one alert per episode
 CHANGED_PATHS_CAP = 50
+
+
+def _card_or_none(diff: str) -> str | None:
+    """The card a diff gets now; None when it is now too long for one (so it can't match an approved card)."""
+    try:
+        return card_diff(diff, SPLIT_HINT)
+    except ToolError:
+        return None
 
 
 class MemoryLibrary:
@@ -367,15 +372,6 @@ class MemoryLibrary:
         diff = file_diff(old.replace("\r\n", "\n"), new.replace("\r\n", "\n"), f"a/{rel}", f"b/{rel}")
         return "\n".join(diff)
 
-    @staticmethod
-    def _card_diff(diff: str) -> str:
-        """The diff as the approval card shows it: every line of it. A long one opens with a line, written here and
-        before any of the change's own text, that says how long it is, so the user knows to read to the end."""
-        if len(diff) <= CARD_NOTE_CHARS:
-            return diff
-        lines = diff.count("\n") + 1
-        return f"This change is long: all {len(diff):,} characters ({lines:,} lines) of its diff follow.\n{diff}"
-
     async def preview(self, name: str, args: dict) -> tuple[str, str]:
         """(detail for the approval card: summary, blank line, the whole diff; extra reason text). ToolError when the
         change can't be applied, or is too long to review in one approval, so the agent hears about it without
@@ -387,13 +383,10 @@ class MemoryLibrary:
                 pass
             _, rel, old, new = self._proposal(name, args)
         diff = self._diff(rel, old, new)
-        if len(diff) > MAX_CARD_DIFF_CHARS:
-            raise ToolError(f"the diff of this change to {rel} is {len(diff):,} characters; one approval shows at most "
-                            f"{MAX_CARD_DIFF_CHARS:,}. Make it in smaller steps: change or write part of the file, then "
-                            "the rest with memory_edit, one section at a time.")
+        card = card_diff(diff, SPLIT_HINT)
         hits = sensitive_hits(diff)
         warning = f"⚠ added lines may mention {', '.join(hits)} details" if hits else ""
-        return f"{' '.join(args['summary'].split())}\n\n{self._card_diff(diff)}", warning
+        return f"{' '.join(args['summary'].split())}\n\n{card}", warning
 
     async def apply(self, name: str, args: dict, session_id: str, call_id: str) -> str:
         # The approval of this exact call (#1063), asked natively or over MCP: a reused call id is another call.
@@ -407,7 +400,7 @@ class MemoryLibrary:
             diff = self._diff(rel, old, new)
             # The card holds the whole diff (the summary has no blank line, so the card's part starts after the first).
             approved_diff = approval["detail"].split("\n\n", 1)[-1]
-            if self._card_diff(diff) != approved_diff:
+            if _card_or_none(diff) != approved_diff:
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
             write_text_within(self.root, f, new, preserve_newlines=True)
