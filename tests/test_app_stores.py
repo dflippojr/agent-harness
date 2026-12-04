@@ -567,7 +567,16 @@ def test_an_apps_approvals_never_reach_the_owners_phone_or_one_tap_links(tmp_pat
         notifier = Notifier(cfg, m.db)
         notifier.listener({"type": "approval_requested", "session_id": sid, "data": {"id": approval["id"]}})
         assert notifier.queue.empty()
-        assert client.post(f"/a/{approval['token']}/approve").status_code == 404
+        assert approval["token"] == "" and m.db.sessions.issue_approval_link(approval["id"]) is None
+        # Even a link an older store still holds for an App's approval decides nothing.
+        from harness.digests import sha256_hex
+        link = "synthetic-link-of-an-older-app-store"
+        db = m.db.for_session(sid)
+        db.write(lambda: db.conn.execute("UPDATE approvals SET token = ? WHERE id = ?",
+                                         (sha256_hex(link), approval["id"])))
+        m.db._tokens[sha256_hex(link)] = m.db.app_of(sid)
+        assert m.db.sessions.approval_by_token(link)["id"] == approval["id"]
+        assert client.post(f"/a/{link}/approve").status_code == 404
         assert m.db.sessions.get_approval(approval["id"])["status"] == "pending"
 
 

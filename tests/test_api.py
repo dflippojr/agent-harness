@@ -247,7 +247,7 @@ def test_approval_notification_and_token_buttons(tmp_path):
         assert note["sequence_id"] == approval["id"]
         assert note["click"] == f"{PUBLIC}/#/s/{sid}/approval/{approval['id']}"
         approve_url = note["actions"][0]["url"]
-        assert approve_url == f"{PUBLIC}/a/{approval['token']}/approve"
+        assert approve_url.startswith(f"{PUBLIC}/a/") and approve_url.endswith("/approve")
         # tokens never leak through the API
         assert "token" not in client.get(f"/sessions/{sid}").json()["pending_approvals"][0]
         assert all("token" not in a for a in client.get(f"/sessions/{sid}/approvals?all=1").json())
