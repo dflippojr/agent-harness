@@ -248,7 +248,8 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   uid 1000 in a throwaway container and removes the conversation's own paths in the supported CLI layouts, by exact
   name (Claude `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
   `session-env/<id>`; Codex `rollout-<timestamp>-<id>.jsonl` under `sessions/` and `archived_sessions/`; Cursor
-  `config/chats/<hash>/<id>/`; nothing goes merely because its name contains the id), its lines in
+  `config/chats/<hash>/<id>/`; nothing goes merely because its name contains the id; every directory on the way is
+  checked without following links, and a link there, dangling or not, makes the erase incomplete), its lines in
   `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
   is the id (a damaged line, being not valid JSON, not UTF-8, with a key given twice or not an object, whatever it
   holds, and a line that names the id with conflicting or missing conversation fields are kept and make the erase

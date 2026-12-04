@@ -9,7 +9,8 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 - the conversation's own files and directories in the supported layouts, by exact name only (Claude
   `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
   `session-env/<id>`; Codex `sessions/**/rollout-<timestamp>-<id>.jsonl` and the same under `archived_sessions`;
-  Cursor `config/chats/<hash>/<id>/`). Nothing is removed merely because its name contains the id;
+  Cursor `config/chats/<hash>/<id>/`). Nothing is removed merely because its name contains the id. Every directory on
+  the way must be a real directory: a link there, dangling or not, is never followed and makes the erase incomplete;
 - the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
   A damaged line (not valid JSON, not UTF-8, a key given twice, not an object), whatever it holds, and a line that
@@ -89,24 +90,55 @@ def _exists(path: str, errors: list) -> bool:
         return False
 
 
+def _layout_dir(root: str, parts: tuple, errors: list) -> bool:
+    """True when `root`/`parts` is a real directory, checked one component at a time without following any link. A
+    link on the way, dangling or not, is an error: what it leads to is neither erased nor skipped unseen."""
+    path = root
+    for part in parts:
+        path = os.path.join(path, part)
+        try:
+            st = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError as e:
+            errors.append(e)
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            errors.append(ValueError("a directory of a CLI layout is a link"))
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return True
+
+
 def _targets(root: str, conv_id: str, errors: list) -> list[str]:
     """The conversation's own paths in the supported CLI layouts that exist: exact names only, never a path merely
-    because its name contains the id."""
+    because its name contains the id. Every directory on the way must be a real directory, not a link."""
     join = os.path.join
     rollout = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-" + re.escape(conv_id) + r"\.jsonl")
     candidates = []
-    for project in _children(join(root, "projects"), errors):  # Claude
-        candidates += [join(root, "projects", project, f"{conv_id}.jsonl"), join(root, "projects", project, conv_id)]
-    candidates += [join(root, "file-history", conv_id), join(root, "session-env", conv_id)]
-    candidates += [join(root, "todos", name) for name in _children(join(root, "todos"), errors)
-                   if name.startswith(f"{conv_id}-agent-") and name.endswith(".json")]
+    if _layout_dir(root, ("projects",), errors):  # Claude
+        for project in _children(join(root, "projects"), errors):
+            if _layout_dir(root, ("projects", project), errors):
+                candidates += [join(root, "projects", project, f"{conv_id}.jsonl"),
+                               join(root, "projects", project, conv_id)]
+    for top in ("file-history", "session-env"):
+        if _layout_dir(root, (top,), errors):
+            candidates.append(join(root, top, conv_id))
+    if _layout_dir(root, ("todos",), errors):
+        candidates += [join(root, "todos", name) for name in _children(join(root, "todos"), errors)
+                       if name.startswith(f"{conv_id}-agent-") and name.endswith(".json")]
     for top in ("sessions", "archived_sessions"):  # Codex
-        top = join(root, top)
-        if os.path.isdir(top) and not os.path.islink(top):
-            for dirpath, dirnames, filenames in os.walk(top, onerror=errors.append):
+        if _layout_dir(root, (top,), errors):
+            for dirpath, dirnames, filenames in os.walk(join(root, top), onerror=errors.append):
+                for name in (*dirnames, *filenames):  # os.walk lists a link, even a dangling one, never follows it
+                    if os.path.islink(join(dirpath, name)):
+                        errors.append(ValueError("an entry of a CLI layout is a link"))
                 candidates += [join(dirpath, name) for name in (*dirnames, *filenames) if rollout.fullmatch(name)]
-    for chat in _children(join(root, "config", "chats"), errors):  # Cursor
-        candidates.append(join(root, "config", "chats", chat, conv_id))
+    if _layout_dir(root, ("config", "chats"), errors):  # Cursor
+        for chat in _children(join(root, "config", "chats"), errors):
+            if _layout_dir(root, ("config", "chats", chat), errors):
+                candidates.append(join(root, "config", "chats", chat, conv_id))
     return [path for path in candidates if _exists(path, errors)]
 
 
