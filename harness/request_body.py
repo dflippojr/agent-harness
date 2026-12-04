@@ -7,7 +7,8 @@ catches `BODY_PARSE_ERRORS` (a module under harness_modules/, which imports only
 tuple); tests/test_request_body_parse.py audits the source for it.
 
 `read_limited` reads a body only up to a size: a declared Content-Length over it is refused before any byte is read,
-and a body sent without one is read in chunks and refused at the first byte past it."""
+and a body sent without one (or with a Content-Length that undercounts it) is read event by event and refused at
+the first event that would take it past the limit, before that event is kept."""
 from __future__ import annotations
 
 import json
@@ -34,12 +35,14 @@ async def read_limited(request: Request, limit: int) -> bytes:
             raise ValueError("Content-Length is not a number")
         if int(declared) > limit:
             raise BodyTooLarge
-    body = bytearray()
+    chunks: list[bytes] = []
+    size = 0
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > limit:
+        if len(chunk) > limit - size:  # checked before keeping it: an event past the limit is never copied
             raise BodyTooLarge
-    return bytes(body)
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
 
 
 async def json_body(request: Request, limit: int = HAND_READ_BODY_BYTES) -> Any:
