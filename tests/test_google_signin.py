@@ -717,6 +717,16 @@ def test_callback_state_pkce_replay_timeout_denial_and_mixup(env):
     assert env.callback(b, state, code).headers["location"] == "/#/signin/failed"
 
 
+def test_callback_non_ascii_state_is_a_state_mismatch(env):
+    env.link(ALICE, ALICE_SUB)
+    b = env.browser(KITCHEN)
+    r = env.start(b, "signin")
+    state, code = env.google.authorize(r.json()["authorization_url"], ALICE_SUB, ALICE)
+    assert env.callback(b, state[:-1] + "\u00e9", code).headers["location"] == "/#/signin/failed"
+    rows = [row for row in env.owner("GET", f"{PREFIX}/accounts/audit").json() if row["action"] == "google_callback"]
+    assert rows and (rows[0]["outcome"], rows[0]["detail"]) == ("denied", "state_mismatch"), rows[0]
+
+
 def test_callback_login_must_match_start(env):
     env.link(ALICE, ALICE_SUB)
     b = env.browser(KITCHEN)
@@ -823,6 +833,22 @@ def test_csrf_and_origin_required_for_cookie_mutations(env):
     assert b.post("/api/v1/projects", json={"name": "noorigin"}, origin=False).status_code == 403
     r = b.post("/api/v1/projects", json={"name": "ok"})
     assert r.status_code in (200, 201), r.text
+
+
+def test_non_ascii_csrf_header_is_refused_like_a_wrong_token(env):
+    env.link(ALICE, ALICE_SUB)
+    b = env.kitchen_signin()
+    csrf = b.csrf
+    b.csrf = ""
+    for value in (b"\xe9" + csrf.encode(), csrf.encode()[:-1] + b"\xff"):
+        r = b.post("/api/v1/projects", json={"name": "latin1"}, headers={gs.CSRF_HEADER: value})
+        assert r.status_code == 403 and "CSRF" in r.json()["detail"], r.text
+        r = b.post("/api/v1/auth/logout", headers={gs.CSRF_HEADER: value})
+        assert r.status_code == 403 and "CSRF" in r.json()["detail"], r.text
+    assert "latin1" not in env.m.cfg.projects
+    assert me(b).status_code == 200  # the refused logout left the session signed in
+    b.csrf = csrf
+    assert b.post("/api/v1/auth/logout").status_code == 200
 
 
 def test_cross_origin_requests_cannot_use_the_cookie(env):
