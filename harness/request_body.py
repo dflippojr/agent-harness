@@ -35,14 +35,12 @@ async def read_limited(request: Request, limit: int) -> bytes:
             raise ValueError("Content-Length is not a number")
         if int(declared) > limit:
             raise BodyTooLarge
-    chunks: list[bytes] = []
-    size = 0
+    body = bytearray()
     async for chunk in request.stream():
-        if len(chunk) > limit - size:  # checked before keeping it: an event past the limit is never copied
+        if len(chunk) > limit - len(body):  # checked before keeping it: an event past the limit is never copied
             raise BodyTooLarge
-        chunks.append(chunk)
-        size += len(chunk)
-    return b"".join(chunks)
+        body += chunk  # one growing buffer: many small events cost no more than one large one
+    return bytes(body)
 
 
 async def json_body(request: Request, limit: int = HAND_READ_BODY_BYTES) -> Any:
