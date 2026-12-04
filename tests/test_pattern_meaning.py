@@ -1,0 +1,142 @@
+"""A find or search pattern means what it means to the standard library's re, in every tool that takes one.
+
+Each tool is compared with a reference computed by `re` itself: web_fetch's find and session_read's find count and
+place re.finditer(pattern, text, re.IGNORECASE) matches; memory_search (case-insensitive) and the file search tool
+(case-sensitive) list the lines re.search accepts. The cases are where another engine's notion of a word character,
+a digit, white space, case folding or brace syntax could differ from re's.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import warnings
+
+import httpx
+import pytest
+
+from harness.config import WebConfig
+from harness.fileops import FileOps, ToolError
+from harness.web_tools import WebTools
+from harness_modules.memory_library import service as memory_service
+from harness_modules.search.service import find_passages
+from test_daemon import make_cfg
+
+CASES = [
+    (r"^\w+$", "\u0301"),                 # a combining mark on its own is not a word character to re
+    (r"\w", "x\u00b2y"),                    # superscript two
+    (r"\w+", "\u00bd and \u2153"),          # vulgar fractions
+    (r"^\w+$", "e\u0301"),
+    (r"\bfoo\b", "foo\u00b2bar foo\u0301 foo"),
+    (r"\B", "ab \u00b2 c"),
+    (r"[^\W\d]+", "ab12\u00b2\u0301cd"),
+    (r"\s", "a\x1cb\x1fc"),
+    (r"\S+$", "a\x1c"),
+    (r"\d", "a\U00011de0b7"),
+    (r"\D+", "\U00011de0"),
+    (r"i", "\u0131 i I \u0130"),
+    (r"I", "\u0131"),
+    (r"\u0131", "i I"),
+    (r"k", "\u212a K k"),
+    (r"[a-z]+", "\u212a\u017f\u0131"),
+    (r"s", "\u017f S"),
+    (r"(?i)STRASSE", "stra\u00dfe strasse"),
+    (r"(dog){e<=1}", "dog{e<=1} dg dog"),
+    (r"a{,2}b", "aaab a{,2}b"),
+    (r"[[:alpha:]]+", "a:b [[:alpha:]] c"),
+    (r"(?a)\w+", "\u00e9t\u00e9 x"),
+    (r"(?a:\s)", "a\x1cb c"),
+    (r"x*", "axxb"),
+    (r"", "ab"),
+    (r"\b", "ab c"),
+    (r"$", "ab"),
+    (r"\Z", "ab"),
+    (r"^", "ab"),
+    (r"(?s:.)", "a\u2028b"),
+    (r".", "\u0085\u2028"),
+    (r"(a|ab)(c|bcd)(d*)", "abcd"),
+    (r"(?P<q>['\"]).*?(?P=q)", "say 'hi' and \"yo\""),
+    (r"(?<=\w)\u0301", "e\u0301 \u0301"),
+    (r"(?>a+)b", "aaab"),
+    (r"a++b", "aaab"),
+    (r"(a)?(?(1)b|c)", "ab c"),
+    (r"[\u00e0-\u00ff]+", "\u00c0\u00e0\u00ff\u0178"),
+]
+
+
+def _reference_spans(pattern: str, text: str, context: int = 400, limit: int = 12):
+    spans: list[list[int]] = []
+    total = 0
+    for m in re.finditer(pattern, text, re.IGNORECASE):
+        total += 1
+        lo, hi = max(0, m.start() - context), min(len(text), m.end() + context)
+        if spans and lo <= spans[-1][1]:
+            spans[-1][1] = hi
+        elif len(spans) < limit:
+            spans.append([lo, hi])
+    return total, [(lo, hi) for lo, hi in spans]
+
+
+def _reference_lines(pattern: str, text: str, flags: int) -> list[int]:
+    return [n for n, line in enumerate(text.split("\n"), 1) if re.search(pattern, line, flags)]
+
+
+def _listed_lines(out: str) -> list[int]:
+    return [] if out == "no matches" else [int(row.split(":")[1]) for row in out.splitlines() if row.count(":") >= 2]
+
+
+async def _public(host, port):
+    return ["93.184.216.34"]
+
+
+@pytest.fixture(autouse=True)
+def _quiet_nested_set_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)  # re warns that "[[" may change meaning one day
+        yield
+
+
+@pytest.mark.parametrize(("pattern", "text"), CASES)
+def test_session_read_find_counts_and_places_matches_as_re_does(pattern, text):
+    assert find_passages(text, pattern) == _reference_spans(pattern, text)
+
+
+@pytest.mark.parametrize(("pattern", "text"), CASES)
+def test_web_fetch_find_counts_matches_as_re_does(pattern, text):
+    if not pattern or text != text.strip():
+        pytest.skip("web_fetch strips a page's outer white space, and an empty find pages instead of finding")
+    web = WebTools(WebConfig(enabled=True), resolver=_public,
+                   transport=httpx.MockTransport(lambda r: httpx.Response(200, text=text)))
+    out = asyncio.run(web.web_fetch("https://example.com/page", find=pattern))
+    total, spans = _reference_spans(pattern, text)
+    if total:
+        assert f"({total} matches for {pattern!r}" in out
+        for lo, hi in spans:
+            assert f"--- characters {lo}-{hi} ---" in out
+    else:
+        assert "No matches" in out
+
+
+@pytest.mark.parametrize(("pattern", "text"), CASES)
+def test_memory_search_lists_the_lines_re_accepts(pattern, text, tmp_path):
+    cfg = make_cfg(tmp_path).memory_library
+    cfg.clone_dir = str(tmp_path)
+    cfg.categories = ["work"]
+    (tmp_path / "categories" / "work").mkdir(parents=True)
+    body = f"{text}\nunrelated line\n{text.upper()}\n"
+    (tmp_path / "categories" / "work" / "notes.md").write_text(body, encoding="utf-8")
+    out = memory_service.MemoryLibrary(cfg).memory_search(pattern)
+    assert _listed_lines(out) == _reference_lines(pattern, body.removesuffix("\n"), re.IGNORECASE)
+
+
+@pytest.mark.parametrize(("pattern", "text"), CASES)
+def test_file_search_lists_the_lines_re_accepts(pattern, text, tmp_path):
+    body = f"{text}\nunrelated line\n{text.upper()}\n"
+    (tmp_path / "notes.txt").write_text(body, encoding="utf-8", newline="")
+    out = FileOps(tmp_path, context_tokens=32000).search(pattern, max_matches=500)
+    assert _listed_lines(out) == _reference_lines(pattern, body.removesuffix("\n"), 0)
+
+
+def test_a_backreference_in_a_case_insensitive_find_is_refused():
+    """A case-insensitive backreference compares case-folded text, which a set of characters cannot express."""
+    with pytest.raises(ToolError, match="bad find pattern"):
+        find_passages("aA", r"(a)\1")
