@@ -55,7 +55,7 @@ APP_STORE_FILE = "harness.sqlite3"
 # call reopens it, so this only bounds the threads and file handles of Apps that have gone quiet.
 APP_STORE_IDLE_SECONDS = 300.0
 _APP_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_DIGEST = re.compile(r"[0-9a-f]{64}")
+LINK_DIGEST_VERSION = 67  # migration 0067 keeps each approval link as its digest
 # Rows tied to one session (by session_id) that live in its App's store. The search index is rebuilt there from the
 # events; `usage` (metadata) and `stream_tickets` (auth) stay in the main store.
 SESSION_TABLES = ("events", "artifacts", "approvals", "app_tool_calls", "smart_reviews", "review_comments",
@@ -929,6 +929,8 @@ class SessionStores:
             try:
                 sessions = conn.execute("SELECT id, owner_id, kind, status FROM sessions").fetchall()
                 approvals = conn.execute("SELECT id, token FROM approvals").fetchall()
+                # Below the digest migration a store holds each link as issued, whatever its shape.
+                links_as_issued = conn.execute("PRAGMA user_version").fetchone()[0] < LINK_DIGEST_VERSION
             except sqlite3.OperationalError:  # created but never migrated: no sessions yet
                 continue
             finally:
@@ -940,8 +942,8 @@ class SessionStores:
                                                "seq": 0, "committed": True}
                 for r in approvals:
                     self._approvals[r["id"]] = folder.name
-                    if r["token"]:  # a store not yet migrated still holds a link as issued: keyed by its digest
-                        digest = r["token"] if _DIGEST.fullmatch(r["token"]) else approval_link_digest(r["token"])
+                    if r["token"]:
+                        digest = approval_link_digest(r["token"]) if links_as_issued else r["token"]
                         self._tokens[digest] = folder.name
 
     def migrate_app_sessions(self) -> Path | None:
