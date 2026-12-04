@@ -325,6 +325,42 @@ def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link)
     assert path.is_symlink() and (tmp_path / "cache" / "real.jsonl").exists()
 
 
+@posix_links
+@pytest.mark.parametrize("link, own", [
+    ("projects", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE/subagents/a.jsonl"),
+    ("file-history", "file-history/GONE/v1"),
+    ("session-env", "session-env/GONE/env"),
+    ("todos", "todos/GONE-agent-1.json"),
+    ("sessions", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026/10/04", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("archived_sessions", "archived_sessions/rollout-2026-10-03T00-00-00-GONE.jsonl"),
+    ("config", "config/chats/abc/GONE/store.db"),
+    ("config/chats", "config/chats/abc/GONE/store.db"),
+    ("config/chats/abc", "config/chats/abc/GONE/store.db"),
+])
+@pytest.mark.parametrize("where", ["inside", "outside", "dangling"])
+def test_erase_is_incomplete_while_a_layout_directory_is_a_link(tmp_path, link, own, where):
+    gone = str(uuid.uuid4())
+    root = tmp_path / "state"
+    real = (root / "saved") if where == "inside" else (tmp_path / "outside")
+    linked = root / link
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    if where != "dangling":
+        kept = real / own.replace("GONE", gone).removeprefix(link)[1:]
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text("transcript")
+    linked.symlink_to(real)
+    for _ in range(2):  # never followed, never skipped: a retry fails the same way
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(root), gone)
+    assert linked.is_symlink()
+    if where != "dangling":
+        assert kept.read_text() == "transcript"
+
+
 posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                                        reason="needs POSIX directory permissions as a non-root user")
 
