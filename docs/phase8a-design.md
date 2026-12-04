@@ -246,7 +246,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   `backend_session_id`, from the volume the session ran on (an App end user's or household member's own
   `harness-eu-*` volume when the session had one, else its domain's state volume): `harness/cli_erase.py` runs as
   uid 1000 in a throwaway container and removes every file or directory named with the id, its lines in
-  `history.jsonl` / `session_index.jsonl` whose conversation field (`sessionId`, `session_id` or `id`) is the id, and
+  `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
+  is the id (a line that names the id but cannot be attributed, being damaged, ambiguous or without that field, is
+  kept and makes the erase incomplete), and
   its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite stores (`threads`, `logs`, goals,
   memories, queue; recheck them when the pin moves). It then checks that nothing named with the id is left; if
   anything is, or a part could not be read or removed, it exits non-zero and the session erase fails with

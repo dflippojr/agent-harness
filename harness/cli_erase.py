@@ -9,8 +9,10 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 - every file or directory whose name contains the id, at any depth (Claude `projects/*/<id>.jsonl` and `<id>/`,
   `file-history/<id>`, `todos/<id>-*`, `session-env/<id>`; Codex `sessions/**/rollout-*-<id>.jsonl` and
   `archived_sessions`; Cursor `config/chats/<hash>/<id>/`);
-- the lines of the top-level prompt indexes (`history.jsonl`, `session_index.jsonl`) whose conversation field
-  (`sessionId`, `session_id` or `id`) is the id; a line that is not a JSON object is kept;
+- the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
+  `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
+  A line that names the id but cannot be attributed (damaged, not UTF-8, a key given twice, conflicting or missing
+  conversation fields) is kept and makes the erase incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
   the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
 
@@ -29,7 +31,9 @@ import sqlite3
 import sys
 
 STATE_DIR = "/state"  # where erase_history mounts the state volume; never taken from the command line
-INDEXES = ("history.jsonl", "session_index.jsonl")
+INDEX_ID_FIELDS = {"history.jsonl": ("sessionId", "session_id"),  # Claude's, Codex's
+                   "session_index.jsonl": ("id",)}                  # Codex's
+INDEXES = tuple(INDEX_ID_FIELDS)
 ROW_DELETES = {
     "threads": "DELETE FROM threads WHERE id = ?",
     "thread_dynamic_tools": "DELETE FROM thread_dynamic_tools WHERE thread_id = ?",
@@ -43,7 +47,6 @@ ROW_DELETES = {
     "queued_thread_revisions": "DELETE FROM queued_thread_revisions WHERE thread_id = ?",
 }
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,127}")
-INDEX_ID_FIELDS = ("sessionId", "session_id", "id")  # Claude's history.jsonl, Codex's history and session index
 
 
 class EraseIncomplete(Exception):
@@ -88,18 +91,46 @@ def _remaining(root: str, conv_id: str, errors: list) -> int:
     return left
 
 
-def _names_conversation(line: bytes, conv_id: str) -> bool:
+def _no_duplicate_keys(pairs: list) -> dict:
+    record: dict = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError("a key is given twice")
+        record[key] = value
+    return record
+
+
+def _mentions(value, conv_id: str) -> bool:
+    if isinstance(value, str):
+        return conv_id in value
+    if isinstance(value, dict):
+        return any(_mentions(k, conv_id) or _mentions(v, conv_id) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_mentions(v, conv_id) for v in value)
+    return False
+
+
+def _index_line(line: bytes, conv_id: str, fields: tuple) -> str:
+    """"erase" for the conversation's own line, "keep" for any other, "unsure" for a line that names the id but
+    cannot be attributed to one conversation."""
+    named = conv_id.encode() in line
     try:
-        record = json.loads(line)
-    except ValueError:  # not JSON, or not UTF-8: kept
-        return False
-    return isinstance(record, dict) and any(record.get(field) == conv_id for field in INDEX_ID_FIELDS)
+        record = json.loads(line, object_pairs_hook=_no_duplicate_keys)
+    except ValueError:  # damaged, not UTF-8, or a key given twice
+        return "unsure" if named else "keep"
+    ids = [record[field] for field in fields if field in record] if isinstance(record, dict) else []
+    if ids and all(isinstance(i, str) for i in ids) and len(set(ids)) == 1:
+        return "erase" if ids[0] == conv_id else "keep"
+    return "unsure" if named or _mentions(record, conv_id) else "keep"
 
 
-def _filter_index(path: str, conv_id: str) -> int:
+def _filter_index(path: str, conv_id: str, fields: tuple, errors: list) -> int:
     with open(path, "rb") as f:
         lines = f.readlines()
-    kept = [line for line in lines if not _names_conversation(line, conv_id)]
+    verdicts = [_index_line(line, conv_id, fields) for line in lines]
+    errors += [ValueError("an index line names the conversation but cannot be attributed")
+               for v in verdicts if v == "unsure"]
+    kept = [line for line, verdict in zip(lines, verdicts, strict=True) if verdict != "erase"]
     if len(kept) == len(lines):
         return 0
     with open(path, "r+b") as f:  # in place, so the file keeps its owner and mode
@@ -132,7 +163,7 @@ def erase(root: str, conv_id: str) -> int:
         if not os.path.isfile(path):
             continue
         if name in INDEXES:
-            removed += _filter_index(path, conv_id)
+            removed += _filter_index(path, conv_id, INDEX_ID_FIELDS[name], errors)
         elif name.endswith((".sqlite", ".db")):
             removed += _delete_rows(path, conv_id)
     left = _remaining(root, conv_id, errors)
