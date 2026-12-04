@@ -142,9 +142,15 @@ def test_publish_reports_delivery_and_retries_only_server_and_network_errors(
     (tmp_path / "token").write_text("secret", encoding="utf-8")
     n = enabled_manager(tmp_path, token_file=str(tmp_path / "token")).notifier
     slept, calls = [], []
+    real_sleep, publishing = asyncio.sleep, []
 
-    async def no_sleep(seconds):
-        slept.append(seconds)
+    async def no_sleep(seconds, *args, **kwargs):
+        # The patch is process-wide: pollers other tests left running in this worker call it too (#1132). Record
+        # only the publish task's back-off; every other caller sleeps for real.
+        if asyncio.current_task() in publishing:
+            slept.append(seconds)
+            return
+        await real_sleep(seconds, *args, **kwargs)
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
     foreign_poller.wait_ticks(2)  # another thread's sleeps now go through the patch too
 
@@ -156,6 +162,7 @@ def test_publish_reports_delivery_and_retries_only_server_and_network_errors(
         return httpx.Response(answer)
 
     async def go():
+        publishing.append(asyncio.current_task())
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             await n.publish(client, {"title": "p"})
     if reason is None:
