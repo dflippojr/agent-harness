@@ -258,10 +258,12 @@ def test_a_find_over_text_of_several_lines_matches_as_re_does(pattern, text):
 
 def test_every_written_fragment_counts_against_the_cap_before_regex_compiles(monkeypatch):
     """Group parentheses and other wrappers count too: a pattern of empty groups has no characters to match but
-    writes out longer than the cap, and is refused before regex.compile runs (the source length limit is lifted
-    here so the written-out cap is what decides)."""
+    writes out longer than the cap, and is refused before regex.compile runs (the source length limit and the
+    preparation deadline are lifted here so the written-out cap is what decides: re.compile and parsing alone take
+    about a second for these 80,000-character patterns)."""
     from harness import pattern_search
-    monkeypatch.setattr(pattern_search, "MAX_PATTERN_CHARS", 10**6, raising=False)
+    monkeypatch.setattr(pattern_search, "MAX_PATTERN_CHARS", 10**6)
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 120.0)
     compiled: list[int] = []
     real = pattern_search._compile_regex
     monkeypatch.setattr(pattern_search, "_compile_regex", lambda text: compiled.append(len(text)) or real(text))
