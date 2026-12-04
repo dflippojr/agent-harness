@@ -93,3 +93,12 @@ def test_a_body_at_the_limit_is_still_read(endpoint):
     status, _, pulled = _send_streamed(client, app, key, [(b"content-length", str(LIMIT).encode())], LIMIT)
     assert status == 400
     assert pulled == LIMIT
+
+
+@pytest.mark.parametrize("length", [b"12abc", b"-1", b"1_000", b"\xc2\xb2"])
+def test_a_content_length_that_is_not_a_number_is_the_flavor_400(endpoint, length):
+    client, app, key = endpoint
+    status, body, pulled = _send_streamed(client, app, key, [(b"content-length", length)], 2)
+    assert status == 400
+    assert json.loads(body)["error"]["type"] == "invalid_request_error"
+    assert pulled == 0

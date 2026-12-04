@@ -124,6 +124,8 @@ _PUBLIC = {
     "frozen_app_defaults": ("harness.settings", "frozen_app_defaults"),
     "use_live_app_settings": ("harness.settings", "use_live_app_settings"),
     "ToolError": ("harness.fileops", "ToolError"),
+    "read_body_limited": ("harness.request_body", "read_limited"),  # a request body up to a size, never past it
+    "BodyTooLarge": ("harness.request_body", "BodyTooLarge"),
     "compile_pattern": ("harness.pattern_search", "compile_pattern"),  # a model-written pattern, time-limited
     "SearchBudget": ("harness.pattern_search", "Budget"),
     "find_passages": ("harness.pattern_search", "find_passages"),
