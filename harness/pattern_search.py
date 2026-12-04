@@ -72,6 +72,14 @@ _LINE_SAFE_AT = {C.AT_BEGINNING, C.AT_END, C.AT_BOUNDARY, C.AT_NON_BOUNDARY}
 _EMPTY_B = sys.version_info >= (3, 14)  # from 3.14 re's \B also matches in an empty string
 
 
+def _combine_flags(flags: int, add: int, delete: int) -> int:
+    """The flags inside a scoped group, as re's compiler combines them: a type flag (ASCII, UNICODE, LOCALE) added
+    there replaces the inherited type rather than joining it."""
+    if add & P.TYPE_FLAGS:
+        flags &= ~P.TYPE_FLAGS
+    return (flags | add) & ~delete
+
+
 class SearchTimeLimit(ToolError):
     """A match ran past its time limit."""
 
@@ -133,6 +141,24 @@ def _scanned_literal(cp: int, flags: int) -> str:
     return _class([(point, point) for point in points])
 
 
+def _set_text(items) -> tuple[str, bool]:
+    """re's text for a parsed set, and whether it holds a category (\\w \\d \\s or a negation)."""
+    parts, negate, has_category = [], False, False
+    for op, av in items:
+        if op is C.NEGATE:
+            negate = True
+        elif op is C.LITERAL:
+            parts.append(_esc(av))
+        elif op is C.RANGE:
+            parts.append(f"{_esc(av[0])}-{_esc(av[1])}")
+        elif op is C.CATEGORY and av in _CATEGORY_TEXT:
+            parts.append(_CATEGORY_TEXT[av])
+            has_category = True
+        else:
+            raise _refuse(f"the set item {op}")
+    return ("^" if negate else "") + "".join(parts), has_category
+
+
 def _refuse(what: str) -> re.error:
     return re.error(f"{what} can't be matched with its standard meaning here")
 
@@ -148,7 +174,7 @@ class _Writer:
         """The pattern text, with each long class defined once after it. The definitions come last, so the groups
         they need are numbered after every group of the pattern, whose numbers stay re's."""
         self.defined = {}
-        body = self.items(tree, flags, whole)
+        body = self.start_filter(tree, flags) + self.items(tree, flags, whole)
         if not self.defined:
             return body
         return body + "(?(DEFINE)" + "".join(f"(?P<{name}>{text})" for text, name in self.defined.items()) + ")"
@@ -191,21 +217,38 @@ class _Writer:
         return "".join(self.node(op, av, flags, whole) for op, av in items)
 
     def set(self, items, flags: int) -> str:
-        parts, negate, direct = [], False, not flags & re.IGNORECASE
-        for op, av in items:
-            if op is C.NEGATE:
-                negate = True
-            elif op is C.LITERAL:
-                parts.append(_esc(av))
-            elif op is C.RANGE:
-                parts.append(f"{_esc(av[0])}-{_esc(av[1])}")
-            elif op is C.CATEGORY and av in _CATEGORY_TEXT:
-                parts.append(_CATEGORY_TEXT[av])
-                direct = False
-            else:
-                raise _refuse(f"the set item {op}")
-        text = ("^" if negate else "") + "".join(parts)
-        return f"[{text}]" if direct else self.scan(text, flags)
+        text, has_category = _set_text(items)
+        return f"[{text}]" if not (has_category or flags & re.IGNORECASE) else self.scan(text, flags)
+
+    def start_filter(self, tree, flags: int) -> str:
+        """re's search skips to positions whose character is in the pattern's leading set, and its compiler builds
+        that set with the pattern's global flags even when the set sits in a group with another ASCII/Unicode mode
+        (re/_compiler.py, _compile_info). Where that differs from the set's own meaning, the same filter goes first
+        as a lookahead; elsewhere it adds nothing and is left out."""
+        if tree.getwidth()[0] == 0:
+            return ""
+        items, inner = tree, flags
+        while True:
+            if not len(items):
+                return ""
+            op, av = items[0]
+            if op is not C.SUBPATTERN:
+                break
+            inner = _combine_flags(inner, av[1], av[2])
+            items = av[3]
+        if op is not C.IN or (inner & P.TYPE_FLAGS) == (flags & P.TYPE_FLAGS):
+            return ""
+        text, has_category = _set_text(av)
+        if not has_category:
+            return ""
+        if inner & re.IGNORECASE:  # re builds no filter from a set that holds a cased character
+            for item, value in av:
+                if item is C.LITERAL and self.cased(value, inner):
+                    return ""
+                if item is C.RANGE and (value[1] > 0xFFFF or any(self.cased(cp, inner)
+                                                                  for cp in range(value[0], value[1] + 1))):
+                    return ""
+        return f"(?={self.scan(text, flags & re.ASCII)})"
 
     def cased(self, cp: int, flags: int) -> bool:
         if not flags & re.IGNORECASE:
@@ -254,7 +297,7 @@ class _Writer:
             return "(?:" + "|".join(self.items(alt, flags, whole) for alt in av[1]) + ")"
         if op is C.SUBPATTERN:
             group, add, delete, sub = av
-            body = self.items(sub, (flags | add) & ~delete, whole)
+            body = self.items(sub, _combine_flags(flags, add, delete), whole)
             return f"({body})" if group is not None else f"(?:{body})"
         if op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
             lo, hi, sub = av

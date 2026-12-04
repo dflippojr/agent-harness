@@ -74,6 +74,14 @@ CASES = [
     (r"(?u)(?a:\w+)", "\u00e9x"),
     (r"(?a)\w(?u:\W)", "a\u00e9 a!"),
     (r"(?a)(?u:\B\w)", "\u00e9\u00e9 ab"),
+    # re's search filters start positions by the leading set built with the global flags (see start_filter)
+    (r"(?a)(?u:\s)*x", "\x85x"),
+    (r"(?a)(?u:\s+)", "a\x85 b"),
+    (r"(?a)x(?u:\s)", "x\x85"),
+    (r"(?a)(?u:\d)?\d", "\u06633"),
+    (r"(?a)(?u:[\d\s])", "\u0663 \x85"),
+    (r"(?a)(?u:(?a:\w))", "\u00e9a"),
+    (r"(?a:(?u:\w))", "\u00e9"),
 ]
 
 
