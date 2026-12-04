@@ -221,3 +221,15 @@ def test_file_search_reports_a_refused_pattern_instead_of_searching_its_text(tmp
     assert _listed_lines(files.search("(unclosed")) == []  # re refuses it: searched as text, as before
     (tmp_path / "notes.txt").write_text("call(unclosed\n", encoding="utf-8")
     assert _listed_lines(files.search("(unclosed")) == [1]
+
+
+MULTI_LINE_TEXTS = ["ab\ncd\n", "ab\ncd", "\nab\n\ncd\n\n"]
+MULTI_LINE_PATTERNS = [r"ab$", r"cd$", r"cd\Z", r"^cd", r"(?m)^cd$", r"(?m)$", r"\A", r"$", r"\Z", r"^", r".+",
+                       r"(?s).+", r"(?m)^$", r"b\n^c", r"(?m)b\n^c", r"\n", r"\s+", r"[^a]+", r"\B", r"\b",
+                       r"(?m:^)\w", r"(?-m:^)\w", r"(?ms)^.*?$"]
+
+
+@pytest.mark.parametrize("text", MULTI_LINE_TEXTS)
+@pytest.mark.parametrize("pattern", MULTI_LINE_PATTERNS)
+def test_a_find_over_text_of_several_lines_matches_as_re_does(pattern, text):
+    assert find_passages(text, pattern) == _reference_spans(pattern, text)
