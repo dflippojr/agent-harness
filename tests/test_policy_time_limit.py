@@ -125,39 +125,3 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
     assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while read_artifact's availability was decided"
-
-
-class _FakeClock:
-    """pattern_search's clock, advanced by hand: preparing a pattern costs exactly what the test says."""
-
-    def __init__(self):
-        self.now = 1000.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-
-@pytest.mark.parametrize("budget", ["default", "deadline"])
-def test_preparing_a_decisions_patterns_counts_against_its_time_limit(monkeypatch, budget):
-    """Five patterns that each take 0.15 s to prepare, under a 0.5 s limit: the decision runs out while preparing
-    them, instead of giving each pattern a fresh allowance."""
-    clock = _FakeClock()
-    real_prepare = pattern_search._prepare
-
-    def slow_prepare(pattern, flags, seconds):
-        compiled = real_prepare(pattern, flags, 60.0)
-        clock.now += 0.15
-        if 0.15 > seconds:
-            raise pattern_search.SearchTimeLimit("the pattern ran past its time limit")
-        return compiled
-
-    monkeypatch.setattr(pattern_search, "time", clock)
-    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.5)
-    monkeypatch.setattr(pattern_search, "_prepare", slow_prepare)
-    monkeypatch.setattr(pattern_search, "_COMPILED", type(pattern_search._COMPILED)())
-    patterns = [f"[\\w\\uE00{i}]Z$" for i in range(5)]
-    policy = Policy([{"tool": "write_file", "args": {"content": p}, "action": "deny"} for p in patterns]
-                    + [{"tool": "write_file", "action": "allow"}])
-    chosen = pattern_search.Budget() if budget == "default" else pattern_search.Deadline()
-    with pytest.raises(pattern_search.SearchTimeLimit):
-        policy.decide("write_file", {"path": "a.txt", "content": "!"}, chosen)

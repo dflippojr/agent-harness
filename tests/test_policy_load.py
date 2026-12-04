@@ -1,0 +1,111 @@
+"""A policy prepares its rule patterns once, when it is loaded; its decisions only match.
+
+Loading an effective policy prepares and validates every argument pattern of its rules under one load time limit,
+and keeps the prepared patterns with it, apart from the search cache that other tool calls share. A decision reads
+them and never prepares. A rule whose pattern was refused, or was not prepared within the load limit, denies when a
+call reaches it; every other rule decides as before. Synthetic data only.
+"""
+from __future__ import annotations
+
+import uuid
+
+import pytest
+
+from harness import pattern_search
+from harness import policy as policy_module
+from harness.policy import ALLOW, DENY, Policy
+
+LOAD_SECONDS = 2.0
+SLOW = "SLOWPREP"  # a pattern holding this costs the fake clock what the test sets
+REFUSED = r"(?i)(a)\1"  # re accepts it; the time-limited matcher does not translate it
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def token():
+    """Patterns unique to one test, so no earlier load or search has prepared them."""
+    return uuid.uuid4().hex[:10]
+
+
+@pytest.fixture
+def slow_preparation(monkeypatch):
+    """Preparing a pattern that holds SLOW costs `cost[0]` seconds on a fake clock; others cost nothing."""
+    clock, cost = _FakeClock(), [0.0]
+    real_prepare = pattern_search._prepare
+
+    def prepare(pattern, flags, seconds):
+        compiled = real_prepare(pattern, flags, 60.0)
+        if SLOW in pattern:
+            clock.now += min(cost[0], seconds)
+            if cost[0] > seconds:
+                raise pattern_search.SearchTimeLimit("the pattern ran past its time limit")
+        return compiled
+
+    monkeypatch.setattr(pattern_search, "time", clock)
+    monkeypatch.setattr(pattern_search, "_prepare", prepare)
+    monkeypatch.setattr(policy_module, "LOAD_SECONDS", LOAD_SECONDS, raising=False)
+    return cost
+
+
+def test_repeated_decisions_only_match_while_another_session_churns_the_search_cache(monkeypatch, token):
+    rules = [{"tool": "write_file", "args": {"content": f"^{token}-{i}-[a-z]+$"}, "action": "deny"} for i in range(5)]
+    rules.append({"tool": "write_file", "action": "allow"})
+    matching = {"path": "a.txt", "content": f"{token}-3-abc"}
+    assert Policy(rules).decide("write_file", matching).action == DENY
+    for i in range(3 * pattern_search._COMPILED_ENTRIES):  # another session's searches, each a new pattern
+        pattern_search.compile_pattern(f"{token}-churn-{i}")
+
+    def no_preparing(*_args, **_kwargs):
+        raise AssertionError("a decision prepared a rule pattern")
+
+    monkeypatch.setattr(pattern_search, "_prepare", no_preparing)
+    for _ in range(5):
+        policy = Policy(rules)  # the runner builds the effective policy afresh for each decision
+        assert policy.decide("write_file", matching, pattern_search.Deadline()).action == DENY
+        assert policy.decide("write_file", {"path": "a.txt", "content": "hello"}).action == ALLOW
+
+
+def test_a_first_unconditional_allow_allows_although_later_patterns_are_slow_or_refused(slow_preparation, token):
+    slow_preparation[0] = 3 * LOAD_SECONDS
+    rules = [{"tool": "write_file", "action": "allow"},
+             {"tool": "write_file", "args": {"content": REFUSED}, "action": "deny"}]
+    rules += [{"tool": "write_file", "args": {"content": f"{SLOW}{token}{i}$"}, "action": "deny"} for i in range(3)]
+    for budget in (pattern_search.Budget(), pattern_search.Deadline()):
+        decision = Policy(rules).decide("write_file", {"path": "a.txt", "content": "!"}, budget)
+        assert decision.action == ALLOW, decision
+
+
+@pytest.mark.parametrize("failing", ["refused", "over the load limit"])
+def test_a_pattern_that_failed_to_load_denies_only_its_own_rule(slow_preparation, token, failing):
+    slow_preparation[0] = 3 * LOAD_SECONDS
+    bad = REFUSED if failing == "refused" else f"{SLOW}{token}$"
+    rules = [{"tool": "write_file", "args": {"content": f"^ok-{token}$"}, "action": "deny", "reason": "kept"},
+             {"tool": "edit_file", "args": {"new_text": bad}, "action": "allow"},
+             {"tool": "write_file", "action": "allow"},
+             {"tool": "edit_file", "action": "allow"}]
+    policy = Policy(rules)
+    edit = policy.decide("edit_file", {"path": "a.txt", "old_text": "x", "new_text": "y"})
+    assert edit.action == DENY and "a policy rule could not be decided" in edit.reason, edit
+    kept = policy.decide("write_file", {"path": "a.txt", "content": f"ok-{token}"})
+    assert (kept.action, kept.reason) == (DENY, "kept")
+    assert policy.decide("write_file", {"path": "a.txt", "content": "other"}).action == ALLOW
+    assert list(policy.load().failed) == [bad], "the load does not record the pattern it could not prepare"
+
+
+def test_loading_counts_every_pattern_against_one_load_limit(slow_preparation, token):
+    """Five patterns that each take 0.6 s to prepare, under a 2 s load limit: the first three are prepared, the
+    last two are recorded as not prepared, and only their rules deny."""
+    slow_preparation[0] = 0.6
+    patterns = [f"{SLOW}{token}{i}Z$" for i in range(5)]
+    policy = Policy([{"tool": "write_file", "args": {"content": p}, "action": "deny"} for p in patterns]
+                    + [{"tool": "write_file", "action": "allow"}])
+    assert list(policy.load().failed) == patterns[3:]
+    decision = policy.decide("write_file", {"path": "a.txt", "content": "!"}, pattern_search.Deadline())
+    assert decision.action == DENY and decision.undecided and "could not be decided" in decision.reason, decision
