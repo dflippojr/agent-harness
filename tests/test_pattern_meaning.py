@@ -209,3 +209,15 @@ print(tracemalloc.get_traced_memory()[1])
     assert outcome.startswith("refused:") and "too long" in outcome, outcome
     assert float(elapsed) < 1.0, f"refusing took {float(elapsed):.2f}s"
     assert int(peak) < 16 * 2**20, f"refusing allocated {peak} bytes at its peak"
+
+
+def test_file_search_reports_a_refused_pattern_instead_of_searching_its_text(tmp_path):
+    """Only a pattern re itself cannot compile is searched as literal text; one re accepts but this search refuses
+    (a case-insensitive back-reference) is an error, not a silent search for its characters."""
+    (tmp_path / "notes.txt").write_text("aA\n(?i)(a)\\1\n", encoding="utf-8")
+    files = FileOps(tmp_path, context_tokens=32000)
+    with pytest.raises(ToolError, match="back-reference"):
+        files.search(r"(?i)(a)\1")
+    assert _listed_lines(files.search("(unclosed")) == []  # re refuses it: searched as text, as before
+    (tmp_path / "notes.txt").write_text("call(unclosed\n", encoding="utf-8")
+    assert _listed_lines(files.search("(unclosed")) == [1]
