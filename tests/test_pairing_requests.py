@@ -640,3 +640,49 @@ def test_approve_and_confirm_refuse_an_unpaired_surrogate_like_any_wrong_code(hh
     rows = {r["id"]: r for r in client.get(BASE, headers=H(OWNER)).json()}
     assert rows[rid]["state"] == "pending" and rows[slot]["state"] == "claimed"
     assert _app_keys(m) == []
+
+
+def _loose(client):
+    """The same app, answering a server error with a 500 instead of raising it into the test."""
+    from fastapi.testclient import TestClient
+    return TestClient(client.app, raise_server_exceptions=False)
+
+
+JSON = {"Content-Type": "application/json"}
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/sessions", b'{"prompt": "check", "skills": "\\ud800"}'),
+    ("/api/v1/pair/requests", b'{"name": "\\ud800", "code_challenge": "c"}'),
+])
+def test_an_unpaired_surrogate_in_rejected_input_gets_a_422_not_a_500(hh, path, body):
+    """The rejected input is echoed back in the 422; one UTF-8 cannot encode is escaped instead of failing."""
+    client, _ = hh
+    r = _loose(client).post(path, content=body, headers={**H(OWNER), **JSON})
+    assert r.status_code == 422, r.text
+    assert r.content.isascii() and "\\ud800" in r.text
+    assert [e["input"] for e in r.json()["detail"]] == ["\ud800"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/sessions", {"prompt": 5}),
+    ("/sessions", {}),
+    ("/api/v1/pair/requests", {"name": "é" * 61, "code_challenge": "c"}),
+    ("/api/v1/pair/requests", {"name": "Liste de courses", "code_challenge": "c", "scopes": "sessions"}),
+    (f"{BASE}/pr-x/approve", {"match": "ü" * 40}),
+    (f"{BASE}/pr-x/confirm", {}),
+])
+def test_a_422_that_encodes_is_byte_identical_to_fastapis_default(hh, path, body):
+    """Every other 422 is exactly FastAPI's own rendering, non-ASCII input included."""
+    import asyncio
+    from fastapi.exception_handlers import request_validation_exception_handler
+    from fastapi.exceptions import RequestValidationError
+    from starlette.requests import Request
+    client, _ = hh
+    r = client.post(path, json=body, headers=H(OWNER))
+    assert r.status_code == 422, r.text
+    request = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""})
+    default = asyncio.run(request_validation_exception_handler(
+        request, RequestValidationError(r.json()["detail"])))
+    assert (r.status_code, r.content, r.headers["content-type"]) == (
+        default.status_code, bytes(default.body), default.headers["content-type"])
