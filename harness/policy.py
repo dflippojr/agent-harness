@@ -5,7 +5,8 @@ errs toward asking.
 
 A rule's `args` patterns (the owner's and the built-in ones) are matched against arguments the model chose, with
 re's meaning but through pattern_search: with a time limit, and releasing the interpreter lock, so the runner can
-decide in a worker thread while the event loop keeps running. One decision shares one Budget. A pattern that runs
+decide in a worker thread while the event loop keeps running. One decision shares one Budget, which preparing the
+patterns of the rules for its tool (once, before any is matched) is charged to as well as matching them. A pattern that runs
 past it raises SearchTimeLimit out of `decide` (and one the matcher refuses, re.error); callers treat either as a
 denial, never as "no match".
 """
@@ -22,7 +23,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
-from .pattern_search import Budget, compile_pattern
+from .pattern_search import Budget, Compiled, compile_pattern
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -211,7 +212,8 @@ def _tool_matches(rule: dict, name: str) -> bool:
 
 
 def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
-             shell: _ShellAnalysis | None = None, budget: Budget | None = None) -> bool:
+             shell: _ShellAnalysis | None = None, budget: Budget | None = None,
+             prepared: dict[str, Compiled | re.error] | None = None) -> bool:
     if not _tool_matches(rule, name):
         return False
     if "network" in rule and bool(args.get("network", False)) != bool(rule["network"]):
@@ -221,7 +223,12 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
     for key, pattern in (rule.get("args") or {}).items():
         budget = budget or Budget()
         budget.check()  # no pattern work, not even preparing one, once the decision's time is spent
-        if budget.search(compile_pattern(pattern).line, str(args.get(key, ""))) is None:
+        compiled = (prepared or {}).get(pattern)
+        if isinstance(compiled, re.error):  # refused when the decision prepared its patterns: this rule fails closed
+            raise compiled
+        if compiled is None:
+            compiled = compile_pattern(pattern, budget=budget)
+        if budget.search(compiled.line, str(args.get(key, ""))) is None:
             return False
     if "path" in rule and not _path_rule_matches(rule, args):
         return False
@@ -899,11 +906,12 @@ class Policy:
             return Decision(DENY, reason)
         alias = name if bare else ""
         name = bare or name
+        prepared = self._prepare_patterns(name, alias, budget)
         shell = None
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
             _analyze_shell(str(args.get("command", "")), shell)
-        decision = self._rule_decision(name, args, alias, shell, budget=budget)
+        decision = self._rule_decision(name, args, alias, shell, budget=budget, prepared=prepared)
         if shell is not None and (decision is None or decision.action != DENY):
             # Decision 1: syntax outside the closed grammar cannot inherit a
             # project allow or the smart-eligible Bash catchall. Known push
@@ -914,7 +922,8 @@ class Policy:
                 # Opacity requires a human, but must not erase a known hazard's
                 # explanation. Reuse default rule priority, including network,
                 # publication and deletion, even if a project rule allowed it.
-                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES, budget=budget)
+                hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES, budget=budget,
+                                             prepared=prepared)
                 return Decision(ASK, hazard.reason if hazard else "cannot determine what the shell command does")
         if (decision is None or decision.action != DENY) and self._writes_claude_dir(name, args):
             return Decision(ASK, CLAUDE_DIR_REASON)
@@ -924,13 +933,32 @@ class Policy:
             return Decision(ASK, ALWAYS_ASK[name])
         return Decision(ASK, "owner-configured MCP tool requires approval") if client else Decision(ALLOW)
 
+    def _prepare_patterns(self, name: str, alias: str, budget: Budget) -> dict[str, Compiled | re.error]:
+        """Prepare (and validate) the argument patterns of every rule for this tool before any is matched, charged to
+        the decision's budget. A pattern the matcher refuses is kept as its error, so only its own rule fails closed
+        when it is reached; running out of time here ends the decision (SearchTimeLimit)."""
+        prepared: dict[str, Compiled | re.error] = {}
+        for rule in self.rules:
+            if not (_tool_matches(rule, name) or (alias and _tool_matches(rule, alias))):
+                continue
+            for pattern in (rule.get("args") or {}).values():
+                if pattern in prepared:
+                    continue
+                budget.check()
+                try:
+                    prepared[pattern] = compile_pattern(pattern, budget=budget)
+                except re.error as e:
+                    prepared[pattern] = e
+        return prepared
+
     def _rule_decision(self, name: str, args: dict, alias: str, shell: _ShellAnalysis | None = None, *,
-                       rules: list[dict] | None = None, budget: Budget | None = None) -> Decision | None:
+                       rules: list[dict] | None = None, budget: Budget | None = None,
+                       prepared: dict[str, Compiled | re.error] | None = None) -> Decision | None:
         budget = budget or Budget()
         for rule in self.rules if rules is None else rules:
             root = self.workspace_root
-            if _matches(rule, name, args, root, shell, budget) or (alias and _matches(rule, alias, args, root, shell,
-                                                                                       budget)):
+            if (_matches(rule, name, args, root, shell, budget, prepared)
+                    or (alias and _matches(rule, alias, args, root, shell, budget, prepared))):
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
                 return Decision(rule["action"], rule.get("reason", ""),

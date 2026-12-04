@@ -401,11 +401,13 @@ def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
     return Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
 
 
-def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = False) -> Compiled:
+def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = False,
+                    budget: Budget | None = None) -> Compiled:
     """`pattern` with re's meaning, ready for Budget and matching_lines. Raises re.error for a pattern longer than
     MAX_PATTERN_CHARS (checked first; twice that for a pattern re.escape made from one within it), what re.compile
     raises for a pattern re refuses, re.error for one this module refuses, and SearchTimeLimit if preparing it
-    (re.compile, parsing and writing out) runs past SEARCH_SECONDS."""
+    (re.compile, parsing and writing out) runs past SEARCH_SECONDS, or past what `budget` has left: preparing then
+    counts against `budget`, as matching does (a cached pattern costs nothing)."""
     check_length(pattern, 2 * MAX_PATTERN_CHARS if escaped else None)
     flags = re.IGNORECASE if ignore_case else 0
     key = (pattern, flags)
@@ -414,7 +416,15 @@ def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = Fal
         if hit is not None:
             _COMPILED.move_to_end(key)
             return hit
-    compiled = _prepare(pattern, flags, SEARCH_SECONDS)
+    if budget is None:
+        compiled = _prepare(pattern, flags, SEARCH_SECONDS)
+    else:
+        started = time.monotonic()
+        try:
+            compiled = _prepare(pattern, flags, budget._timeout())
+        finally:
+            budget.spend(time.monotonic() - started)
+        budget.check()  # compiling the written-out pattern has no deadline check of its own
     with _COMPILED_LOCK:
         _COMPILED[key] = compiled
         while len(_COMPILED) > _COMPILED_ENTRIES:
@@ -443,6 +453,10 @@ class Budget:
     def check(self) -> None:
         """SearchTimeLimit if no time is left (before work such as preparing a pattern)."""
         self._timeout()
+
+    def spend(self, seconds: float) -> None:
+        """Count work other than matching (preparing a pattern) against this budget."""
+        self.left -= seconds
 
     def search(self, rx: regex.Pattern, text: str, pos: int = 0) -> regex.Match | None:
         started = time.monotonic()
@@ -484,9 +498,12 @@ class Deadline(Budget):
 
     def _timeout(self) -> float:
         left = self.deadline - time.monotonic()
-        if left <= 0 or self.left <= 0:
+        if left <= 0:
             raise _expired(self.seconds)
         return left
+
+    def spend(self, seconds: float) -> None:
+        """Nothing to add: the deadline already counts all elapsed time."""
 
 
 def matching_lines(compiled: Compiled, lines: list[str], budget: Budget) -> Iterator[int]:
