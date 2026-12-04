@@ -12,6 +12,7 @@ import errno
 import functools
 import hashlib
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -663,6 +664,25 @@ class FileOps:
             raise ToolError(f"path escapes the workspace: {path}")
         return candidate
 
+    def target(self, path: str | None) -> Path:
+        """The file an approved change writes, resolved once: the workspace root joined with the path's own
+        components. ToolError when that file, or any directory between it and the root, is a link (or a junction):
+        a link could point the name on the card at another file with the same contents."""
+        shown = str(path)
+        rel = posixpath.normpath(normalize_path(path, self.prefixes))
+        if rel == ".." or rel.startswith("../"):
+            raise ToolError(f"path escapes the workspace: {shown}")
+        parts = [part for part in rel.split("/") if part not in ("", ".")]
+        if not parts:
+            raise ToolError(f"not a file: {shown}")
+        p = self.root
+        for part in parts:
+            p = p / part
+            if _is_reparse_point(str(p)):
+                raise ToolError(f"{shown} is a link or is inside a linked directory; an approved change is made "
+                                "only to the file it names, so use the real path")
+        return p
+
     def contains(self, p: Path) -> bool:
         return p == self.root or p.is_relative_to(self.root)
 
@@ -837,15 +857,14 @@ class FileOps:
         if name not in ("write_file", "edit_file"):
             return {}
         shown = str(args.get("path"))
-        p = self.resolve(args.get("path"))
-        state = self._state(p, shown)
+        state = self._state(self.target(args.get("path")), shown)
         return {state["path"]: state}
 
     def approval_states(self, paths: list[str]) -> dict:
         """The binding of an approval that writes `paths` (a delegated edit's files): {path: file_state}."""
         states = {}
         for path in paths:
-            state = self._state(self.resolve(path), path)
+            state = self._state(self.target(path), path)
             states[state["path"]] = state
         return states
 
