@@ -52,6 +52,7 @@ package-data = [
     "harness/gitleaks/*.json",
     "harness/gitleaks/*.toml",
     "harness/mcp_relay.js",
+    "harness/seccomp/*.json",
 ]
 # Besides pyproject.toml and the packages: what building the wheel again from the source distribution needs.
 sdist = ["README.md", "scripts/packaging/agent_harness_build.py", "sdk/harness_client.py"]

@@ -1,0 +1,9 @@
+{
+  "profile": "sandbox.json",
+  "license": "Apache-2.0 (third_party/moby-profiles.LICENSE)",
+  "source": "https://github.com/moby/profiles/blob/seccomp/v0.2.4/seccomp/default.json",
+  "module": "github.com/moby/profiles/seccomp v0.2.4",
+  "commit": "245180c51918481c0525424b3ee025d2b435d46c",
+  "engine": "Docker Engine 29.9.3 vendors this module version as its built-in default profile",
+  "sha256": "785b2429264afba4d594320337cb17f144f3c7d51585f9805eef72e28f4f9334"
+}
