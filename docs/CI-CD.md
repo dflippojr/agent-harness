@@ -62,7 +62,8 @@ after that workflow succeeds for the exact commit pushed to `main`:
    Ubuntu tower (`agent-harness-tower-linux`, #812) runs `ops/harness/deploy-ci.ps1` under `pwsh`. It pulls the
    immutable images, verifies that the live checkout is clean `main` and can fast-forward, builds a fresh side-by-side
    virtual environment, stops the daemon (`systemctl --user stop agent-harness-main-daemon.service`, as the runner's
-   user), swaps environments, fast-forwards, retags the images, starts the daemon, and waits for `/health`.
+   user), swaps environments, fast-forwards, retags the images, brings the egress proxies up to date (below), starts
+   the daemon, and waits for `/health`.
 
 The SHA tags are immutable deployment inputs; the stable tags match the local names already expected by the daemon.
 The CLI Dockerfile accepts `SANDBOX_IMAGE` so its hosted build is based on the exact sandbox image from the same commit.
@@ -77,6 +78,19 @@ no user session, so when `XDG_RUNTIME_DIR` is unset the script sets it to `/run/
 the user unit is installed and runs that supervisor for the live checkout, and stops, naming the problem, otherwise;
 while the daemon is stopped it replaces the supervisor with the release's `install/run-daemon.sh`, and a rollback
 restores the previous one. The Hub, llama-server and metrics proxy units are not touched.
+The egress proxies (`ops/egress/compose.yaml`) are built on the tower, not published. While the daemon is stopped,
+after the fast-forward, the deployment runs `docker compose -f ops/egress/compose.yaml build` for the session
+sandbox's proxy and every provider proxy that has a container, then compares each container with the checkout: running,
+on the image its tag now names, with the definition compose hashes (`com.docker.compose.config-hash`), and reading the
+same bytes at each bind-mounted policy file (`sha256sum` inside the container). A rewritten policy file is a new file,
+so a running proxy keeps reading the old one until it is recreated. Each proxy that differs is recreated with
+`up -d --no-build --no-deps --force-recreate` and checked again; the others are left alone. A missing sandbox proxy is
+created, but a provider proxy the install never created stays absent. A failed build, recreation or check fails the
+deployment, which rolls back. A rollback after a successful recreation leaves those proxies on the new release; the
+next deployment compares them with its own checkout.
+A rerun of the already-deployed commit verifies the same egress services before reporting success, without building
+or recreating anything. Image, definition or mounted-policy drift, or an inability to verify them, fails with an
+egress-specific message and leaves the active daemon and its environment in place for operator recovery.
 Deploys (production and staging) install `requirements.txt` plus, when present, `requirements-telemetry.txt`, so tracing
 works in production; `requirements-repomap.txt` stays opt-in.
 

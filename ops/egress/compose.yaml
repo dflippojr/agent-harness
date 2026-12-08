@@ -5,6 +5,8 @@
 # Backend sandboxes join their provider's internal `harness-cli-<backend>` network and set
 # HTTPS_PROXY=http://harness-egress-<backend>:8888. Separate networks prevent one backend from selecting another
 # provider's proxy. Each proxy also joins `harness-egress`, the only network with a route out.
+# ops/harness/deploy-ci.ps1 inspects each service's container as harness-egress-<service> and recreates it when its
+# image, definition or a bind-mounted file differs from the checkout, so keep that container name for a new service.
 name: harness-egress
 
 x-proxy: &proxy
