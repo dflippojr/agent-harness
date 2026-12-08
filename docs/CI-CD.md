@@ -88,6 +88,9 @@ so a running proxy keeps reading the old one until it is recreated. Each proxy t
 created, but a provider proxy the install never created stays absent. A failed build, recreation or check fails the
 deployment, which rolls back. A rollback after a successful recreation leaves those proxies on the new release; the
 next deployment compares them with its own checkout.
+A rerun of the already-deployed commit verifies the same egress services before reporting success, without building
+or recreating anything. Image, definition or mounted-policy drift, or an inability to verify them, fails with an
+egress-specific message and leaves the active daemon and its environment in place for operator recovery.
 Deploys (production and staging) install `requirements.txt` plus, when present, `requirements-telemetry.txt`, so tracing
 works in production; `requirements-repomap.txt` stays opt-in.
 

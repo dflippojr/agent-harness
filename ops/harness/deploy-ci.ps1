@@ -262,6 +262,118 @@ $managedStablesPrefix = Join-Path $deployParent ".$deployName.stables-"
 $stagedStablesRoot = "$managedStablesPrefix$stablesCommit"
 $stagedStables = Join-Path $stagedStablesRoot 'public'
 
+# The egress proxies (ops/egress/compose.yaml) on Linux. Each service's container is harness-egress-<service>. A
+# container does not follow its checkout by itself: `docker compose up` keeps one whose image tag was rebuilt under it,
+# and a bind-mounted file that git rewrites (as a new file) stays the old one inside the container. So the deployment
+# rebuilds their images and compares each container with the checkout, and recreates only the ones that differ.
+$egressCompose = [System.IO.Path]::Combine($deploy, 'ops', 'egress', 'compose.yaml')
+$egressInspectFormat = '{"status":{{json .State.Status}},"image":{{json .Image}},"tag":{{json .Config.Image}},' +
+    '"hash":{{json (index .Config.Labels "com.docker.compose.config-hash")}},"mounts":{{json .Mounts}}}'
+function Get-EgressServiceHashes {
+    # Each service and compose's hash of its definition, which compose also labels each container it creates with.
+    $shown = & docker compose -f $egressCompose config --hash '*'
+    if ($LASTEXITCODE -ne 0) { throw "egress proxies: could not read $egressCompose (docker compose exit code $LASTEXITCODE)" }
+    $hashes = [ordered]@{}
+    foreach ($line in [string[]]@($shown)) {
+        $name, $hash = ([string]$line).Trim() -split '\s+', 2
+        if ($name -and -not $hash) { throw "egress proxies: could not determine the definition hash for $name" }
+        if ($name) { $hashes[$name] = [string]$hash }
+    }
+    if (-not $hashes.Contains('sandbox')) { throw "egress proxies: $egressCompose defines no sandbox service" }
+    return $hashes
+}
+function Get-EgressContainerNames {
+    $shown = & docker ps --all --filter 'name=harness-egress-' --format '{{.Names}}'
+    if ($LASTEXITCODE -ne 0) { throw "egress proxies: could not list their containers (docker exit code $LASTEXITCODE)" }
+    return [string[]]@($shown | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
+}
+function Get-EgressDrift([string]$Service, [string]$DefinitionHash) {
+    # Why the service's container does not run what the checkout describes: none when it does.
+    $name = "harness-egress-$Service"
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    $shown = & docker container inspect --format $egressInspectFormat $name
+    if ($LASTEXITCODE -ne 0) { $reasons.Add("$name could not be inspected (docker exit code $LASTEXITCODE)"); return $reasons }
+    $container = [string]::Join("`n", [string[]]@($shown)) | ConvertFrom-Json
+    $running = $container.status -eq 'running'
+    if (-not $running) { $reasons.Add("it is $($container.status)") }
+    if ($container.hash -ne $DefinitionHash) { $reasons.Add('its definition in ops/egress/compose.yaml changed') }
+    try {
+        $tagged = Get-DockerImageId $container.tag
+        if (-not $tagged) { throw "could not determine the image id for $($container.tag)" }
+        if ($tagged -ne $container.image) { $reasons.Add("it runs image $($container.image), not $($container.tag) ($tagged)") }
+    } catch { $reasons.Add($_.Exception.Message) }
+    foreach ($mount in @($container.mounts | Where-Object { $_.Type -eq 'bind' })) {
+        if (-not (Test-Path -LiteralPath $mount.Source -PathType Leaf)) {
+            $reasons.Add("could not read the policy file $($mount.Source)")
+            continue
+        }
+        if (-not $running) { continue }
+        $wanted = (Get-FileHash -Algorithm SHA256 -LiteralPath $mount.Source).Hash.ToLowerInvariant()
+        $read = & docker exec $name sha256sum $mount.Destination 2>$null
+        $seen = if ($LASTEXITCODE -eq 0) { (([string]::Join(' ', [string[]]@($read))).Trim() -split '\s+')[0] } else { '' }
+        if ($seen -ne $wanted) { $reasons.Add("it reads an older $($mount.Source) at $($mount.Destination)") }
+    }
+    return $reasons
+}
+function Test-EgressProxies {
+    # Reruns verify the same services without rebuilding images or interrupting the active daemon.
+    $hashes = Get-EgressServiceHashes
+    $existing = Get-EgressContainerNames
+    foreach ($service in $hashes.Keys) {
+        if ($service -ne 'sandbox' -and "harness-egress-$service" -notin $existing) { continue }
+        $reasons = @(Get-EgressDrift $service $hashes[$service])
+        if ($reasons.Count -gt 0) {
+            throw "harness-egress-$service does not match this release ($($reasons -join '; '))"
+        }
+    }
+}
+function Update-EgressProxies {
+    # Returns the services it recreated. The provider proxies run only where the service profile installed them, so
+    # one without a container is left out; the session sandbox's proxy runs on every install and is created if missing.
+    if ($DryRun) {
+        Write-Host "[dry run] docker compose -f $egressCompose build <sandbox and every installed proxy>"
+        Write-Host "[dry run] docker compose -f $egressCompose up -d --no-build --no-deps --force-recreate <each one whose image, definition or mounted file changed>"
+        return @()
+    }
+    $hashes = Get-EgressServiceHashes
+    $existing = Get-EgressContainerNames
+    $services = [System.Collections.Generic.List[string]]::new()
+    foreach ($service in $hashes.Keys) {
+        if ($service -eq 'sandbox' -or "harness-egress-$service" -in $existing) { $services.Add($service) }
+        else { Write-Host "[deploy] egress proxy $service is not installed here; left alone" }
+    }
+    try { Run docker (@('compose', '-f', $egressCompose, 'build') + $services) | Out-Host }
+    catch {
+        throw "egress proxies: could not rebuild $($services -join ', ') ($($_.Exception.Message)); the running proxies " +
+            'were not changed'
+    }
+    $stale = [ordered]@{}
+    foreach ($service in $services) {
+        $reasons = @(if ("harness-egress-$service" -in $existing) { Get-EgressDrift $service $hashes[$service] }
+            else { 'it has no container' })
+        if ($reasons.Count -gt 0) { $stale[$service] = $reasons -join '; ' }
+    }
+    if ($stale.Count -eq 0) {
+        Write-Host "[deploy] egress proxies unchanged: $($services -join ', ')"
+        return @()
+    }
+    foreach ($service in $stale.Keys) { Write-Host "[deploy] egress proxy ${service}: $($stale[$service])" }
+    $recreate = [string[]]@($stale.Keys)
+    $script:egressRecreateInitiated = $recreate
+    try { Run docker (@('compose', '-f', $egressCompose, 'up', '-d', '--no-build', '--no-deps', '--force-recreate') + $recreate) | Out-Host }
+    catch { throw "egress proxies: could not recreate $($recreate -join ', ') ($($_.Exception.Message))" }
+    # A proxy that exits at once (a policy it cannot load) still lets `up` succeed, so each one is checked again.
+    Start-Sleep -Seconds 2
+    foreach ($service in $recreate) {
+        $reasons = @(Get-EgressDrift $service $hashes[$service])
+        if ($reasons.Count -gt 0) {
+            throw "egress proxies: harness-egress-$service does not run this release after it was recreated ($($reasons -join '; '))"
+        }
+    }
+    Write-Host "[deploy] egress proxies recreated: $($recreate -join ', ')"
+    return $recreate
+}
+
 # A rerun of the live commit (#812). Its environment is the active one, which a deployment never restages or removes,
 # so a commit that is fully deployed and healthy is a verified no-op, and anything less fails without touching it.
 # That includes a pointer whose interpreter or Stables index is gone: /health answers without either, and redeploying
@@ -291,6 +403,8 @@ if (-not $DryRun -and $previousCommit -eq $Commit) {
         }
         $unitState = Get-LinuxUnitState
         if ($unitState -ne 'active') { $mismatches.Add("$DaemonUnit is $unitState") }
+        try { Test-EgressProxies }
+        catch { $mismatches.Add("egress proxies: $($_.Exception.Message)") }
     }
     if ($mismatches.Count -eq 0 -and -not (Test-DaemonHealth)) { $mismatches.Add('the daemon does not answer /health') }
     if ($mismatches.Count -gt 0) {
@@ -442,100 +556,6 @@ function Test-SandboxNetworkVerified {
         Write-Warning "[rollback] sandbox network check failed: $($_.Exception.Message)"
         return $false
     } finally { Pop-Location }
-}
-# The egress proxies (ops/egress/compose.yaml) on Linux. Each service's container is harness-egress-<service>. A
-# container does not follow its checkout by itself: `docker compose up` keeps one whose image tag was rebuilt under it,
-# and a bind-mounted file that git rewrites (as a new file) stays the old one inside the container. So the deployment
-# rebuilds their images and compares each container with the checkout, and recreates only the ones that differ.
-$egressCompose = [System.IO.Path]::Combine($deploy, 'ops', 'egress', 'compose.yaml')
-$egressInspectFormat = '{"status":{{json .State.Status}},"image":{{json .Image}},"tag":{{json .Config.Image}},' +
-    '"hash":{{json (index .Config.Labels "com.docker.compose.config-hash")}},"mounts":{{json .Mounts}}}'
-function Get-EgressServiceHashes {
-    # Each service and compose's hash of its definition, which compose also labels each container it creates with.
-    $shown = & docker compose -f $egressCompose config --hash '*'
-    if ($LASTEXITCODE -ne 0) { throw "egress proxies: could not read $egressCompose (docker compose exit code $LASTEXITCODE)" }
-    $hashes = [ordered]@{}
-    foreach ($line in [string[]]@($shown)) {
-        $name, $hash = ([string]$line).Trim() -split '\s+', 2
-        if ($name) { $hashes[$name] = [string]$hash }
-    }
-    if (-not $hashes.Contains('sandbox')) { throw "egress proxies: $egressCompose defines no sandbox service" }
-    return $hashes
-}
-function Get-EgressContainerNames {
-    $shown = & docker ps --all --filter 'name=harness-egress-' --format '{{.Names}}'
-    if ($LASTEXITCODE -ne 0) { throw "egress proxies: could not list their containers (docker exit code $LASTEXITCODE)" }
-    return [string[]]@($shown | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() })
-}
-function Get-EgressDrift([string]$Service, [string]$DefinitionHash) {
-    # Why the service's container does not run what the checkout describes: none when it does.
-    $name = "harness-egress-$Service"
-    $reasons = [System.Collections.Generic.List[string]]::new()
-    $shown = & docker container inspect --format $egressInspectFormat $name
-    if ($LASTEXITCODE -ne 0) { $reasons.Add("$name could not be inspected (docker exit code $LASTEXITCODE)"); return $reasons }
-    $container = [string]::Join("`n", [string[]]@($shown)) | ConvertFrom-Json
-    $running = $container.status -eq 'running'
-    if (-not $running) { $reasons.Add("it is $($container.status)") }
-    if ($container.hash -ne $DefinitionHash) { $reasons.Add('its definition in ops/egress/compose.yaml changed') }
-    try {
-        $tagged = Get-DockerImageId $container.tag
-        if ($tagged -ne $container.image) { $reasons.Add("it runs image $($container.image), not $($container.tag) ($tagged)") }
-    } catch { $reasons.Add($_.Exception.Message) }
-    foreach ($mount in @($container.mounts | Where-Object { $_.Type -eq 'bind' })) {
-        if (-not (Test-Path -LiteralPath $mount.Source -PathType Leaf)) { continue }
-        if (-not $running) { continue }
-        $wanted = (Get-FileHash -Algorithm SHA256 -LiteralPath $mount.Source).Hash.ToLowerInvariant()
-        $read = & docker exec $name sha256sum $mount.Destination 2>$null
-        $seen = if ($LASTEXITCODE -eq 0) { (([string]::Join(' ', [string[]]@($read))).Trim() -split '\s+')[0] } else { '' }
-        if ($seen -ne $wanted) { $reasons.Add("it reads an older $($mount.Source) at $($mount.Destination)") }
-    }
-    return $reasons
-}
-function Update-EgressProxies {
-    # Returns the services it recreated. The provider proxies run only where the service profile installed them, so
-    # one without a container is left out; the session sandbox's proxy runs on every install and is created if missing.
-    if ($DryRun) {
-        Write-Host "[dry run] docker compose -f $egressCompose build <sandbox and every installed proxy>"
-        Write-Host "[dry run] docker compose -f $egressCompose up -d --no-build --no-deps --force-recreate <each one whose image, definition or mounted file changed>"
-        return @()
-    }
-    $hashes = Get-EgressServiceHashes
-    $existing = Get-EgressContainerNames
-    $services = [System.Collections.Generic.List[string]]::new()
-    foreach ($service in $hashes.Keys) {
-        if ($service -eq 'sandbox' -or "harness-egress-$service" -in $existing) { $services.Add($service) }
-        else { Write-Host "[deploy] egress proxy $service is not installed here; left alone" }
-    }
-    try { Run docker (@('compose', '-f', $egressCompose, 'build') + $services) | Out-Host }
-    catch {
-        throw "egress proxies: could not rebuild $($services -join ', ') ($($_.Exception.Message)); the running proxies " +
-            'were not changed'
-    }
-    $stale = [ordered]@{}
-    foreach ($service in $services) {
-        $reasons = @(if ("harness-egress-$service" -in $existing) { Get-EgressDrift $service $hashes[$service] }
-            else { 'it has no container' })
-        if ($reasons.Count -gt 0) { $stale[$service] = $reasons -join '; ' }
-    }
-    if ($stale.Count -eq 0) {
-        Write-Host "[deploy] egress proxies unchanged: $($services -join ', ')"
-        return @()
-    }
-    foreach ($service in $stale.Keys) { Write-Host "[deploy] egress proxy ${service}: $($stale[$service])" }
-    $recreate = [string[]]@($stale.Keys)
-    $script:egressRecreateInitiated = $recreate
-    try { Run docker (@('compose', '-f', $egressCompose, 'up', '-d', '--no-build', '--no-deps', '--force-recreate') + $recreate) | Out-Host }
-    catch { throw "egress proxies: could not recreate $($recreate -join ', ') ($($_.Exception.Message))" }
-    # A proxy that exits at once (a policy it cannot load) still lets `up` succeed, so each one is checked again.
-    Start-Sleep -Seconds 2
-    foreach ($service in $recreate) {
-        $reasons = @(Get-EgressDrift $service $hashes[$service])
-        if ($reasons.Count -gt 0) {
-            throw "egress proxies: harness-egress-$service does not run this release after it was recreated ($($reasons -join '; '))"
-        }
-    }
-    Write-Host "[deploy] egress proxies recreated: $($recreate -join ', ')"
-    return $recreate
 }
 $egressRecreateInitiated = [string[]]@()
 $egressRecreated = [string[]]@()

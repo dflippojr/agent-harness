@@ -659,7 +659,9 @@ seconds instead of hanging. Change the policy only with a pull request the owner
 Every profile's installer starts the proxy; `harness doctor` reports it as `Sandbox egress`. On the Ubuntu tower,
 each deployment (`ops/harness/deploy-ci.ps1`) rebuilds the proxy images and, while the daemon is stopped, recreates
 each egress proxy whose image, compose definition or mounted policy file changed, and creates the sandbox proxy if it
-is missing (docs/CI-CD.md, deploy-tower). Elsewhere, after pulling a change to `ops/egress/` or
+is missing (docs/CI-CD.md, deploy-tower). A same-commit rerun verifies the proxies without rebuilding or recreating
+them; drift or an unverifiable image or configuration fails the deploy and leaves the active daemon running for
+operator recovery. Elsewhere, after pulling a change to `ops/egress/` or
 `harness/egress_proxy.py`, rerun the command below with `--force-recreate`: a running proxy keeps reading the policy
 file it started with. If it is not running, network commands fail and name the command that starts it, from the
 checkout:
