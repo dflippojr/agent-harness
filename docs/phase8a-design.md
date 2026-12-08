@@ -271,7 +271,12 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   stays unresolved, with the container's name in it, so no other erase in that namespace starts while the first may
   still write. Every later erase in the namespace (session or App) first force-removes and inspects that recorded
   container; once Docker confirms it is gone, the old receipt is settled as a failure and the erase goes ahead, so
-  retrying once Docker is back recovers. Erasing an App
+  retrying once Docker is back recovers. What an erase guarantees is the removal of the conversation's own files,
+  index lines and rows in the known layouts above. It does not guarantee that copies the session made of its
+  conversation inside its own writable volume are gone (a file copied or hard-linked under another name there; the
+  hard-link and link checks catch what they can see when the erase runs, no more), nor anything that other sessions
+  or processes writing to the same volume change while the erase runs (a folder swapped for a link mid-erase, another
+  session's open prompt index written after the erase replaced it). Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
   shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
   removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when

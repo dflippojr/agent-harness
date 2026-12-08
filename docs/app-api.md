@@ -904,9 +904,15 @@ and the response waits for its run to end, including a run that just reached `do
 and transcript, so nothing of it is written after the erase. Then its sandbox container, working directory, checkpoint
 snapshots, transcript and its `agent/<session id>` branch in a local project's repository are removed, and last its rows:
 the session, its events, tool calls and results, approvals, artifacts, checkpoints, review drafts and search entries.
-A hosted-CLI session's own copy of the conversation, in the CLI's state, is erased too. When that cannot be confirmed
-(part of it could not be removed, or the session's backend is no longer configured) the answer is `503
-erase_incomplete` (retryable) and the session is kept, so nothing is reported erased that may remain; retry, after
+A hosted-CLI session's own copy of the conversation, in the CLI's state, is erased too: the conversation's own files
+in the CLI's known state layouts, its lines in the CLI's prompt indexes and its rows in the CLI's thread tables. That
+is what an erase guarantees. It does not guarantee that copies the session made of its conversation inside its own
+writable state volume are gone (a file copied or hard-linked under another name there), nor anything that other
+sessions or processes writing to the same volume change while the erase runs (a folder replaced by a link mid-erase,
+or another session's open prompt index written after the erase replaced it). The erase checks for links and extra
+hard links it can see when it runs, but those checks do not widen the guarantee. When the erase of the
+conversation's own files cannot be confirmed (part of it could not be removed, or the session's backend is no
+longer configured) the answer is `503 erase_incomplete` (retryable) and the session is kept; retry, after
 configuring the backend again in the second case. When the erase of that copy timed out and the server cannot confirm
 that it has stopped, the answer is `503 erase_unconfirmed`: the session is kept, and every later delete in the same
 App (and erasing the App) also answers `503 erase_unconfirmed` while that stays unconfirmed. To recover, retry the
