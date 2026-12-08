@@ -24,8 +24,15 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 The erase fails (`EraseIncomplete`, a non-zero exit) when any of those paths is left afterwards, when a file of
 the conversation keeps another name in the state (a hard link), when one of those paths or a prompt index is a
 symbolic link (a link, dangling or not, is left in place: removing it would not remove what it points to), or when
-some part of the state could not be read or removed, so that the caller never reports a removal it cannot confirm.
+some part of the state could not be read or removed, so that the caller does not report a removal of these paths that
+it cannot confirm.
 It prints counts only, never a path or the id.
+
+What this guarantees is the removal of the conversation's own files, index lines and rows listed above. It does not
+guarantee that copies the session made of its conversation elsewhere in its own writable state are gone (a copy or a
+hard link under another name; the hard-link and link checks catch what they can see when they run, no more), nor
+anything other sessions or processes writing to the same state change while the erase runs (a directory swapped for a
+link mid-erase, another session's open prompt index written after the erase replaced it).
 """
 
 from __future__ import annotations
