@@ -815,6 +815,52 @@ def test_linux_rerun_of_the_deployed_commit_is_a_verified_no_op(tmp_path, deploy
     assert status["systemctl"] == ["stop", "start", "is-active"]
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert (layout["staged_venv"] / "bin" / "python").exists()
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+
+
+@pytest.mark.parametrize("service", INSTALLED_EGRESS)
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    ("image", "sha256:previous-image", "it runs image sha256:previous-image"),
+    ("mounted", "0" * 64, "it reads an older"),
+    ("hash", "previous-definition", "its definition in ops/egress/compose.yaml changed"),
+])
+def test_linux_rerun_verifies_each_egress_proxy_without_redeploying(
+    tmp_path, deploy_venv, service, field, value, reason,
+):
+    result, _, layout = real_deploy(tmp_path, deploy_venv, "None")
+    assert result.returncode == 0, output(result)
+    (layout["egress"] / f"{service}.{field}").write_text(value + "\n", encoding="utf-8")
+
+    rerun, status = invoke(tmp_path, layout)
+    assert rerun.returncode != 0, output(rerun)
+    assert f"egress proxies: harness-egress-{service}" in status["error"]
+    assert reason in status["error"]
+    assert status["error"].endswith("refusing to redeploy over the active environment")
+    assert "nothing to do" not in output(rerun)
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["unit_state"] == "active"
+    assert status["supervisor_venv"] == str(layout["staged_venv"])
+    assert (layout["staged_venv"] / "bin" / "python").exists()
+    assert (layout["deploy"] / ".venv-path").read_text(encoding="utf-8") == str(layout["staged_venv"])
+
+
+@pytest.mark.parametrize("missing", ["image", "definition"])
+def test_linux_rerun_requires_expected_egress_image_and_definition(tmp_path, deploy_venv, missing):
+    result, _, layout = real_deploy(tmp_path, deploy_venv, "None")
+    assert result.returncode == 0, output(result)
+    target = "tag-sandbox" if missing == "image" else "desired-sandbox"
+    (layout["egress"] / target).write_text("\n", encoding="utf-8")
+
+    rerun, status = invoke(tmp_path, layout)
+    assert rerun.returncode != 0, output(rerun)
+    assert "egress proxies:" in status["error"]
+    assert "sandbox" in status["error"]
+    assert "nothing to do" not in output(rerun)
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["unit_state"] == "active"
+    assert (layout["staged_venv"] / "bin" / "python").exists()
 
 
 def test_linux_rerun_of_an_unhealthy_deployed_commit_fails_without_touching_it(tmp_path, deploy_venv):
