@@ -845,12 +845,15 @@ def test_linux_rerun_verifies_each_egress_proxy_without_redeploying(
     assert (layout["deploy"] / ".venv-path").read_text(encoding="utf-8") == str(layout["staged_venv"])
 
 
-@pytest.mark.parametrize("missing", ["image", "definition"])
+@pytest.mark.parametrize("missing", ["image", "definition", "policy"])
 def test_linux_rerun_requires_expected_egress_image_and_definition(tmp_path, deploy_venv, missing):
     result, _, layout = real_deploy(tmp_path, deploy_venv, "None")
     assert result.returncode == 0, output(result)
-    target = "tag-sandbox" if missing == "image" else "desired-sandbox"
-    (layout["egress"] / target).write_text("\n", encoding="utf-8")
+    if missing == "policy":
+        (layout["deploy"] / "ops/egress/sandbox-proxy.conf").unlink()
+    else:
+        target = "tag-sandbox" if missing == "image" else "desired-sandbox"
+        (layout["egress"] / target).write_text("\n", encoding="utf-8")
 
     rerun, status = invoke(tmp_path, layout)
     assert rerun.returncode != 0, output(rerun)
