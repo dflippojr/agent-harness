@@ -932,15 +932,14 @@ Any difference found up to step 3, in any file of the change, writes nothing: th
 changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
 renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be.
 
-**The bound.** Steps 3 and 4 are separate system calls, and the lock in step 1 holds back only the harness's own
-writers. Another process with write access to the same workspace (a shell command the session started, or another
-tool outside the harness) that changes a target, or the new file waiting beside it, in the instant between the last
-look and the rename is not seen: the approved contents replace what that process wrote to the target, or its
-replacement for the waiting file is renamed in. The step keeps that instant as short as it can (the last look at
-each new file comes immediately before its rename) but does not exclude it; that would need staging outside the
-workspace and an operating-system lock that every writer honours, which the harness does not use. A change made at
-any time before the last look is refused. Where the platform can't open directories without following links (no
-`dir_fd` support, as on Windows), approved file changes are refused rather than made without these checks.
+**The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
+Another process with write access to the same workspace (a shell command the session started, or another tool
+outside the harness) is not excluded. A change it makes to a target between step 3's look at that target and the
+target's rename, or to a new file between that file's last check and its rename, is not seen. For a target that time
+covers reading the new file back and, in a change of several files, the renames before its own; each new file's last
+check comes immediately before its rename. A change made at any time before step 3's look is refused. Where the
+platform can't open directories without following links (no `dir_fd` support, as on Windows), approved file changes
+are refused rather than made without these checks.
 
 ### `POST /api/v1/images`, `GET /api/v1/images/{id}`, `GET /api/v1/images/{id}.png`, `POST /api/v1/images/{id}/upscale`  (scope `images`)
 `{"prompt": "...", "model": "fast" | "quality" | "quality-fast" | "flux-fast", "aspect_ratio": "1:1", "upscale": "none" | "2x" | "4x"}`
