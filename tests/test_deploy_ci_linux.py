@@ -7,6 +7,7 @@ PATH only records calls, and every run asserts there were none.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,22 +45,74 @@ exit 0
 """
 
 # A pulled tag's image id is its name; a stable tag's is whatever was last tagged to it.
+# The egress proxies (ops/egress/compose.yaml) live in $FAKE_EGRESS: compose's definition hash of each service
+# (desired-<service>), each container's state, image id, config-hash label and the sha256 it reads at its mount
+# (<service>.status, .image, .hash, .mounted; no .status file means no container), each proxy image tag's id
+# (tag-sandbox, tag-proxy) and the id its build produces (build-sandbox, build-proxy). `compose build` and
+# `compose up` append their arguments and the daemon unit's state at that moment to $FAKE_EGRESS/log.
 FAKE_DOCKER = r"""#!/usr/bin/env bash
+eg=$FAKE_EGRESS
+kind() { [[ $1 == sandbox ]] && echo sandbox || echo proxy; }
+source_of() { [[ $1 == sandbox ]] && echo "$FAKE_DEPLOY/ops/egress/sandbox-proxy.conf" || echo "$FAKE_DEPLOY/ops/egress/filters/$1.txt"; }
+target_of() { [[ $1 == sandbox ]] && echo /etc/egress/sandbox-proxy.conf || echo /etc/tinyproxy/filter; }
 case $1 in
     pull) ;;
     image)
         case $5 in
             agent-harness-sandbox:py312) cat "$FAKE_SANDBOX_STATE" ;;
             agent-harness-cli:1) cat "$FAKE_CLI_STATE" ;;
+            agent-harness-egress-sandbox:1) cat "$eg/tag-sandbox" ;;
+            agent-harness-egress:1) cat "$eg/tag-proxy" ;;
             *) echo "$5" ;;
         esac ;;
     tag)
         [[ $3 == agent-harness-sandbox:py312 ]] && echo "$2" >"$FAKE_SANDBOX_STATE"
         [[ $3 == agent-harness-cli:1 ]] && echo "$2" >"$FAKE_CLI_STATE" ;;
+    ps)
+        [[ $2 == --all && $4 == name=harness-egress- ]] || exit 102
+        for f in "$eg"/*.status; do [[ -e $f ]] && echo "harness-egress-$(basename "$f" .status)"; done ;;
+    container)
+        [[ $2 == inspect ]] || exit 103
+        s=${5#harness-egress-}
+        [[ -f $eg/$s.status ]] || { echo "Error: No such container: $5" >&2; exit 1; }
+        [[ $(kind "$s") == sandbox ]] && tag=agent-harness-egress-sandbox:1 || tag=agent-harness-egress:1
+        printf '{"status":"%s","image":"%s","tag":"%s","hash":"%s","mounts":[{"Type":"bind","Source":"%s","Destination":"%s","Mode":"ro","RW":false}]}\n' \
+            "$(cat "$eg/$s.status")" "$(cat "$eg/$s.image")" "$tag" "$(cat "$eg/$s.hash")" "$(source_of "$s")" "$(target_of "$s")" ;;
+    exec)
+        s=${2#harness-egress-}
+        [[ $3 == sha256sum && $4 == "$(target_of "$s")" && $(cat "$eg/$s.status") == running ]] || exit 126
+        echo "$(cat "$eg/$s.mounted")  $4" ;;
+    compose)
+        [[ $2 == -f && $3 == "$FAKE_DEPLOY/ops/egress/compose.yaml" ]] || exit 104
+        case $4 in
+            config)
+                [[ $5 == --hash && $6 == '*' ]] || exit 105
+                for s in $FAKE_EGRESS_SERVICES; do echo "$s $(cat "$eg/desired-$s")"; done ;;
+            build)
+                echo "build $(cat "$FAKE_UNIT_STATE") ${*:5}" >>"$eg/log"
+                [[ $FAKE_EGRESS_FAIL == build ]] && { echo "failed to solve: process did not complete" >&2; exit 17; }
+                for s in "${@:5}"; do k=$(kind "$s"); cp "$eg/build-$k" "$eg/tag-$k"; done ;;
+            up)
+                [[ $5 == -d && $6 == --no-build && $7 == --no-deps && $8 == --force-recreate ]] || exit 106
+                echo "up $(cat "$FAKE_UNIT_STATE") ${*:9}" >>"$eg/log"
+                [[ $FAKE_EGRESS_FAIL == up ]] && { echo "Error response from daemon: Conflict" >&2; exit 18; }
+                for s in "${@:9}"; do
+                    cp "$eg/tag-$(kind "$s")" "$eg/$s.image"
+                    cp "$eg/desired-$s" "$eg/$s.hash"
+                    sha256sum "$(source_of "$s")" | cut -d' ' -f1 >"$eg/$s.mounted"
+                    if [[ $FAKE_EGRESS_FAIL == exits ]]; then echo exited; else echo running; fi >"$eg/$s.status"
+                done ;;
+            *) exit 107 ;;
+        esac ;;
     *) exit 92 ;;
 esac
 exit 0
 """
+
+EGRESS_SERVICES = ("claude", "codex", "cursor", "reviewer", "sandbox")
+# The tower's service profile has every proxy; the default layout has the sandbox's and one provider's.
+INSTALLED_EGRESS = ("claude", "sandbox")
+
 
 # The user manager, as `systemctl --user` reaches it: only through $XDG_RUNTIME_DIR, the way systemd connects when
 # DBUS_SESSION_BUS_ADDRESS is unset. The system manager has no such unit. A start or restart that launches the unit's
@@ -195,6 +248,22 @@ def _layout(
     _executable(bin_dir / "sudo", FAKE_SUDO)
     _executable(bin_dir / "busctl", FAKE_BUSCTL)
 
+    egress_dir = deploy / "ops" / "egress"
+    (egress_dir / "filters").mkdir(parents=True)
+    (egress_dir / "sandbox-proxy.conf").write_text("# the reviewed sandbox proxy policy\n", encoding="utf-8")
+    for service in EGRESS_SERVICES[:-1]:
+        (egress_dir / "filters" / f"{service}.txt").write_text(f"^{service}\\.example$\n", encoding="utf-8")
+    egress = tmp_path / "egress-state"
+    egress.mkdir()
+    for kind in ("sandbox", "proxy"):
+        (egress / f"tag-{kind}").write_text(f"sha256:egress-{kind}-v1\n", encoding="utf-8")
+        (egress / f"build-{kind}").write_text(f"sha256:egress-{kind}-v1\n", encoding="utf-8")
+    for service in EGRESS_SERVICES:
+        (egress / f"desired-{service}").write_text(f"hash-{service}-1\n", encoding="utf-8")
+    for service in INSTALLED_EGRESS:
+        set_egress(egress, service, deploy)
+    (egress / "log").write_text("", encoding="utf-8")
+
     state = {name: tmp_path / f"{name}.txt"
              for name in ("checkout", "unit", "supervisor_venv", "supervisor_stables", "systemctl_log", "sudo_log",
                           "runtime_dir", "sandbox", "cli", "migrate", "network")}
@@ -246,13 +315,30 @@ def _layout(
         "FAKE_MIGRATE_EXIT": "0",
         "FAKE_MIGRATE_LEAVES": "verified",
         "FAKE_NETWORK_STATE": str(state["network"]),
+        "FAKE_EGRESS": str(egress),
+        "FAKE_EGRESS_SERVICES": " ".join(EGRESS_SERVICES),
+        "FAKE_EGRESS_FAIL": "",
     }
     if home is not None:
         env["HOME"] = str(home)
     return {
         "release": release, "deploy": deploy, "install": install, "supervisor": supervisor,
-        "stables": stables, "env": env, "state": state, "config": config,
+        "stables": stables, "env": env, "state": state, "config": config, "egress": egress,
     }
+
+
+def set_egress(egress: Path, service: str, deploy: Path, *, status: str = "running", image: str | None = None,
+               mounted: str | None = None, label: str | None = None) -> None:
+    """One proxy container; by default it runs exactly what the checkout describes."""
+    kind = "sandbox" if service == "sandbox" else "proxy"
+    source = deploy / "ops" / "egress" / ("sandbox-proxy.conf" if kind == "sandbox" else f"filters/{service}.txt")
+    (egress / f"{service}.status").write_text(status + "\n", encoding="utf-8")
+    (egress / f"{service}.image").write_text(
+        (image or (egress / f"tag-{kind}").read_text(encoding="utf-8").strip()) + "\n", encoding="utf-8")
+    (egress / f"{service}.hash").write_text(
+        (label or (egress / f"desired-{service}").read_text(encoding="utf-8").strip()) + "\n", encoding="utf-8")
+    (egress / f"{service}.mounted").write_text(
+        (mounted or hashlib.sha256(source.read_bytes()).hexdigest()) + "\n", encoding="utf-8")
 
 
 def _deploy_object(layout: dict[str, object]) -> dict[str, str]:
@@ -774,6 +860,239 @@ def test_linux_rerun_with_a_missing_pointer_target_fails_without_touching_it(tmp
     assert (layout["staged_venv"] / "pyvenv.cfg").is_file()
     assert layout["staged_stables"].is_dir()
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == COMMIT
+
+
+# The egress proxies (ops/egress/compose.yaml): the deployment rebuilds their images and recreates each container
+# that does not run what the fast-forwarded checkout describes, only while the daemon is stopped.
+def egress_calls(layout: dict[str, object]) -> list[list[str]]:
+    """Each `compose build` and `compose up`: [verb, the daemon unit's state at the call, *services]."""
+    return [line.split() for line in (layout["egress"] / "log").read_text(encoding="utf-8").splitlines()]
+
+
+def egress_state(layout: dict[str, object], service: str) -> dict[str, str]:
+    return {field: (layout["egress"] / f"{service}.{field}").read_text(encoding="utf-8").strip()
+            for field in ("status", "image", "hash", "mounted")}
+
+
+def egress_deploy(tmp_path: Path, deploy_venv: Path, prepare=None, failure: str = "None", **env: str):
+    """A real deployment whose egress proxies `prepare(layout)` sets up first."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"].update(env)
+    if prepare is not None:
+        prepare(layout)
+    result, status = invoke(tmp_path, layout, failure)
+    return result, status, layout
+
+
+def test_linux_deploy_leaves_unchanged_egress_proxies_alone(tmp_path, deploy_venv):
+    before = {}
+
+    def prepare(layout):
+        before.update({service: egress_state(layout, service) for service in INSTALLED_EGRESS})
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    # The images are rebuilt (a cached build changes nothing), but no container is recreated.
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+    assert {service: egress_state(layout, service) for service in INSTALLED_EGRESS} == before
+    out = output(result)
+    assert "[deploy] egress proxies unchanged: claude, sandbox" in out
+    for absent in ("codex", "cursor", "reviewer"):
+        assert f"[deploy] egress proxy {absent} is not installed here; left alone" in out
+        assert not (layout["egress"] / f"{absent}.status").exists()
+    assert "egress:  unchanged" in out
+
+
+def test_linux_deploy_recreates_the_sandbox_proxy_when_its_policy_file_changed(tmp_path, deploy_venv):
+    """git writes a changed file as a new one, so the running proxy keeps reading the old policy until it is
+    recreated; the claude proxy, whose filter did not change, is left alone."""
+    claude_before = {}
+
+    def prepare(layout):
+        conf = layout["deploy"] / "ops" / "egress" / "sandbox-proxy.conf"
+        set_egress(layout["egress"], "sandbox", layout["deploy"], mounted=hashlib.sha256(conf.read_bytes()).hexdigest())
+        conf.write_text("# the reviewed sandbox proxy policy, revised\n", encoding="utf-8")
+        claude_before.update(egress_state(layout, "claude"))
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"], ["up", "inactive", "sandbox"]]
+    conf = layout["deploy"] / "ops" / "egress" / "sandbox-proxy.conf"
+    assert egress_state(layout, "sandbox")["mounted"] == hashlib.sha256(conf.read_bytes()).hexdigest()
+    assert egress_state(layout, "claude") == claude_before
+    out = output(result)
+    assert f"[deploy] egress proxy sandbox: it reads an older {conf} at /etc/egress/sandbox-proxy.conf" in out
+    assert "[deploy] egress proxies recreated: sandbox" in out
+    assert "egress:  recreated sandbox" in out
+
+
+@pytest.mark.parametrize(("kind", "recreated", "kept"), [("sandbox", "sandbox", "claude"), ("proxy", "claude", "sandbox")])
+def test_linux_deploy_recreates_egress_proxies_whose_image_was_rebuilt(tmp_path, deploy_venv, kind, recreated, kept):
+    kept_before = {}
+
+    def prepare(layout):
+        (layout["egress"] / f"build-{kind}").write_text(f"sha256:egress-{kind}-v2\n", encoding="utf-8")
+        kept_before.update(egress_state(layout, kept))
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    assert egress_calls(layout)[1:] == [["up", "inactive", recreated]]
+    assert egress_state(layout, recreated)["image"] == f"sha256:egress-{kind}-v2"
+    assert egress_state(layout, recreated)["status"] == "running"
+    assert egress_state(layout, kept) == kept_before
+    assert f"[deploy] egress proxy {recreated}: it runs image sha256:egress-{kind}-v1" in output(result)
+
+
+@pytest.mark.parametrize("drift", ["behind its tag", "definition", "stopped", "missing sandbox"])
+def test_linux_deploy_recreates_an_egress_proxy_that_already_differs(tmp_path, deploy_venv, drift):
+    """A proxy can differ before this release changes anything: its tag was rebuilt without recreating it, its compose
+    definition changed, or it is not running. The session sandbox's proxy runs on every install, so a missing one is
+    created."""
+
+    def prepare(layout):
+        egress, deploy = layout["egress"], layout["deploy"]
+        if drift == "behind its tag":
+            set_egress(egress, "sandbox", deploy, image="sha256:egress-sandbox-v0")
+        elif drift == "definition":
+            set_egress(egress, "sandbox", deploy, label="hash-sandbox-0")
+        elif drift == "stopped":
+            set_egress(egress, "sandbox", deploy, status="exited")
+        else:
+            for field in ("status", "image", "hash", "mounted"):
+                (egress / f"sandbox.{field}").unlink()
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"], ["up", "inactive", "sandbox"]]
+    assert egress_state(layout, "sandbox") == {
+        "status": "running", "image": "sha256:egress-sandbox-v1", "hash": "hash-sandbox-1",
+        "mounted": hashlib.sha256((layout["deploy"] / "ops/egress/sandbox-proxy.conf").read_bytes()).hexdigest(),
+    }
+    reason = {"behind its tag": "it runs image sha256:egress-sandbox-v0, not agent-harness-egress-sandbox:1",
+              "definition": "its definition in ops/egress/compose.yaml changed",
+              "stopped": "it is exited", "missing sandbox": "it has no container"}[drift]
+    assert f"[deploy] egress proxy sandbox: {reason}" in output(result)
+
+
+def test_linux_deploy_recreates_every_installed_egress_proxy_that_changed(tmp_path, deploy_venv):
+    """On a service-profile install every proxy is checked; each one that changed is recreated, in one call."""
+
+    def prepare(layout):
+        for service in EGRESS_SERVICES:
+            set_egress(layout["egress"], service, layout["deploy"])
+        (layout["egress"] / "build-proxy").write_text("sha256:egress-proxy-v2\n", encoding="utf-8")
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    assert egress_calls(layout) == [["build", "inactive", *EGRESS_SERVICES],
+                                    ["up", "inactive", "claude", "codex", "cursor", "reviewer"]]
+    for service in ("claude", "codex", "cursor", "reviewer"):
+        assert egress_state(layout, service)["image"] == "sha256:egress-proxy-v2"
+    assert egress_state(layout, "sandbox")["image"] == "sha256:egress-sandbox-v1"
+
+
+def test_linux_deploy_recreates_egress_proxies_only_while_the_daemon_is_stopped(tmp_path, deploy_venv):
+    def prepare(layout):
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
+    assert result.returncode == 0, output(result)
+    assert status["systemctl"] == ["stop", "start"]
+    assert [call[1] for call in egress_calls(layout)] == ["inactive", "inactive"]
+    out = output(result)
+    assert out.index("[deploy] daemon stopped") < out.index("[deploy] checkout fast-forwarded") < \
+        out.index("[deploy] egress proxy sandbox:") < out.index("[deploy] egress proxies recreated: sandbox") < \
+        out.index("[deploy] sandbox network checked") < out.index("[deploy] daemon started and healthy")
+
+
+def test_linux_dry_run_plans_the_egress_step_without_touching_docker(tmp_path):
+    result, layout = dry_run(tmp_path)
+    assert result.returncode == 0, output(result)
+    plan = result.stdout
+    compose = f"{layout['deploy']}/ops/egress/compose.yaml"
+    build = plan.index(f"[dry run] docker compose -f {compose} build")
+    up = plan.index(f"[dry run] docker compose -f {compose} up -d --no-build --no-deps --force-recreate")
+    assert plan.index("[deploy] checkout fast-forwarded") < build < up < plan.index("[deploy] sandbox network checked")
+    assert egress_calls(layout) == []
+
+
+def test_linux_failed_egress_rebuild_fails_the_deployment_and_keeps_the_proxies(tmp_path, deploy_venv):
+    before = {}
+
+    def prepare(layout):
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+        before.update({service: egress_state(layout, service) for service in INSTALLED_EGRESS})
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare, FAKE_EGRESS_FAIL="build")
+    assert result.returncode != 0
+    assert status["error"].startswith(
+        "deployment failed after daemon stop; previous deployment restored: egress proxies: could not rebuild "
+        "claude, sandbox (docker failed with exit code 17); the running proxies were not changed"), status["error"]
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+    assert {service: egress_state(layout, service) for service in INSTALLED_EGRESS} == before
+    # The previous release is restored and its daemon started again.
+    assert status["systemctl"] == ["stop", "stop", "is-active", "start"]
+    assert status["unit_state"] == "active"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert migrations(layout) == []
+
+
+@pytest.mark.parametrize("fail", ["up", "exits"])
+def test_linux_failed_egress_recreation_fails_the_deployment_naming_the_proxy(tmp_path, deploy_venv, fail):
+    """`compose up` fails, or succeeds while the proxy exits at once: the deployment fails, the previous release is
+    restored, and the error names the proxy and the command that starts it."""
+
+    def prepare(layout):
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare, FAKE_EGRESS_FAIL=fail)
+    assert result.returncode != 0
+    error = status["error"]
+    cause = {"up": "egress proxies: could not recreate sandbox (docker failed with exit code 18)",
+             "exits": "egress proxies: harness-egress-sandbox does not run this release after it was recreated "
+                      "(it is exited)"}[fail]
+    assert error.startswith(f"deployment failed after daemon stop ({cause}); rollback also failed: "), error
+    compose = f"{layout['deploy']}/ops/egress/compose.yaml"
+    assert ("egress proxies: sandbox may be stopped or missing after the failed recreation; start them from the "
+            f"checkout with docker compose -f {compose} up -d --build sandbox") in error
+    assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"], ["up", "inactive", "sandbox"]]
+    assert "[deploy] daemon started and healthy" not in output(result)
+    assert status["systemctl"] == ["stop", "stop", "is-active", "start"]
+    assert status["unit_state"] == "active"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+
+
+def test_linux_rollback_after_egress_recreation_says_the_proxies_keep_the_release(tmp_path, deploy_venv):
+    def prepare(layout):
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+
+    result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare, failure="AfterStart")
+    assert result.returncode != 0
+    assert status["error"] == ("deployment failed after daemon stop; previous deployment restored: simulated dry-run "
+                               f"failure after start; egress proxies sandbox keep release {COMMIT} until the next "
+                               "deployment")
+    assert egress_state(layout, "sandbox")["image"] == "sha256:egress-sandbox-v1"
+    assert status["unit_state"] == "active"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+
+
+def test_egress_compose_services_follow_the_names_the_deployment_inspects():
+    """The deployment inspects harness-egress-<service> and compares every bind-mounted file. A new proxy service
+    must keep that container name, an image tag and file mounts, or the deployment would not see it."""
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "ops/egress/compose.yaml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    assert tuple(services) == EGRESS_SERVICES
+    for name, service in services.items():
+        assert service["container_name"] == f"harness-egress-{name}"
+        assert service["image"] in ("agent-harness-egress:1", "agent-harness-egress-sandbox:1")
+        assert "build" in service
+        for volume in service["volumes"]:
+            source, _, mode = volume.split(":")
+            assert mode == "ro" and (ROOT / "ops/egress" / source).is_file(), volume
 
 
 # install/run-daemon.sh: the systemd unit's supervisor reads the pointers a deployment writes.
