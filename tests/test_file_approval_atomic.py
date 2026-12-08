@@ -1,9 +1,10 @@
 """An approved file change is checked and written as one step.
 
 The check that the file is still as its card was made and the write itself happen together, under the same lock as
-every other harness write to that file, and the write goes in only if nothing changed the file after the check
-read it. Each test changes the file at the last moment: after the final read, while the new contents are being
-written beside it, before they replace it."""
+every other harness write to that file, and the write goes in only if the file is unchanged, at one last look, since
+the check read it. Each test changes the file after that read, while the new contents are being written beside it:
+before the last look, which refuses the write. A change another process makes between the last look and the rename
+is outside what the step can see (docs/app-api.md, "What an approved file change is checked against")."""
 from __future__ import annotations
 
 import asyncio
@@ -39,8 +40,9 @@ def harness(tmp_path):
     m.db.close()
 
 
-def _change_at_the_last_moment(monkeypatch, path, data: bytes = OUTSIDE):
-    """Change the file at `path` the first time new contents are written to disk, once the check has read it."""
+def _change_while_staging(monkeypatch, path, data: bytes = OUTSIDE):
+    """Change the file at `path` the first time new contents are written to disk: after the check has read it and
+    before it is looked at for the last time."""
     real = fileops._write_all
     done = []
 
@@ -60,7 +62,7 @@ def _approve(m, sid, call_id, name, args, detail, binding):
 
 
 @pytest.mark.parametrize("name", sorted(CALLS))
-def test_a_change_after_the_final_check_stops_an_approved_write(harness, monkeypatch, name):
+def test_a_change_while_the_new_contents_are_staged_stops_an_approved_write(harness, monkeypatch, name):
     m, sid, ws = harness
     target = ws.root / "notes.md"
     target.write_bytes(OLD)
@@ -69,7 +71,7 @@ def test_a_change_after_the_final_check_stops_an_approved_write(harness, monkeyp
     detail, _, error, binding = asyncio.run(m.runner._ask_card(s, name, args, ws, "asks"))
     assert error is None
     _approve(m, sid, "c1", name, args, detail, binding)
-    hit = _change_at_the_last_moment(monkeypatch, target)
+    hit = _change_while_staging(monkeypatch, target)
     call = {"id": "c1", "type": "function", "function": {"name": name, "arguments": "{}"}}
     with pytest.raises(Exception, match="Nothing was written"):
         asyncio.run(m.runner._dispatch(sid, s, call, name, args, ws, None))
@@ -77,7 +79,7 @@ def test_a_change_after_the_final_check_stops_an_approved_write(harness, monkeyp
     assert target.read_bytes() == OUTSIDE
 
 
-def test_a_change_after_the_final_check_stops_a_whole_delegated_edit(harness, monkeypatch):
+def test_a_change_while_the_new_contents_are_staged_stops_a_whole_delegated_edit(harness, monkeypatch):
     m, sid, ws = harness
     for file in ("a.txt", "b.txt"):
         (ws.root / file).write_bytes(OLD)
@@ -91,7 +93,7 @@ def test_a_change_after_the_final_check_stops_a_whole_delegated_edit(harness, mo
     assert error is None
     _approve(m, sid, "c1", delegate_edit.APPLY, args, detail, binding)
     # The second file changes while the first one's new contents are written.
-    _change_at_the_last_moment(monkeypatch, ws.root / "b.txt")
+    _change_while_staging(monkeypatch, ws.root / "b.txt")
     call = {"id": "c1", "type": "function", "function": {"name": delegate_edit.APPLY, "arguments": "{}"}}
     with pytest.raises(Exception, match="Nothing was written"):
         asyncio.run(m.runner._dispatch(sid, s, call, delegate_edit.APPLY, args, ws, None))
@@ -131,7 +133,7 @@ def test_a_runner_checks_and_writes_an_approved_change_as_one_step(harness, monk
     detail, _, error, binding = asyncio.run(m.runner._ask_card(s, name, args, ws, "asks"))  # type: ignore[arg-type]
     assert error is None, error
     _approve(m, sid, "c1", name, args, detail, binding)
-    _change_at_the_last_moment(monkeypatch, root / "notes.md")
+    _change_while_staging(monkeypatch, root / "notes.md")
     call = {"id": "c1", "type": "function", "function": {"name": name, "arguments": "{}"}}
     with pytest.raises(Exception, match="Nothing was written"):
         asyncio.run(m.runner._dispatch(sid, s, call, name, args, ws, None))  # type: ignore[arg-type]

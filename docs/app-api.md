@@ -914,6 +914,34 @@ awake; otherwise they stay until that runner's own cleanup.
 `{"decision": "approve" | "deny", "note": "..."}`. The note is recorded with your app's name. The owner's Web doesn't
 list your sessions' approvals (#330), so an App whose sessions can ask for approval needs this scope.
 
+#### What an approved file change is checked against
+
+An approval of a file change (`write_file`, `edit_file`, an applied delegated edit, a memory library write) is for the
+diff on its card, and the change is made only while each file is still in the state that diff was worked out from:
+the same bytes, the same permission bits, and still present or still missing. The session's host (the Server, or the
+runner that holds the workspace) checks and writes in one step:
+
+1. Under the lock every harness write to those files takes, each file is read again, without following a link, and
+   compared with the approved state. An edit is worked out again from the bytes this read returned.
+2. The new contents are written to a new file beside each target.
+3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
+   then (or must still be missing), and each new file must hold exactly the bytes and mode that were written to it.
+4. Each new file is checked again and renamed over its target.
+
+Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
+changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
+renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be.
+
+**The bound.** Steps 3 and 4 are separate system calls, and the lock in step 1 holds back only the harness's own
+writers. Another process with write access to the same workspace (a shell command the session started, or another
+tool outside the harness) that changes a target, or the new file waiting beside it, in the instant between the last
+look and the rename is not seen: the approved contents replace what that process wrote to the target, or its
+replacement for the waiting file is renamed in. The step keeps that instant as short as it can (the last look at
+each new file comes immediately before its rename) but does not exclude it; that would need staging outside the
+workspace and an operating-system lock that every writer honours, which the harness does not use. A change made at
+any time before the last look is refused. Where the platform can't open directories without following links (no
+`dir_fd` support, as on Windows), approved file changes are refused rather than made without these checks.
+
 ### `POST /api/v1/images`, `GET /api/v1/images/{id}`, `GET /api/v1/images/{id}.png`, `POST /api/v1/images/{id}/upscale`  (scope `images`)
 `{"prompt": "...", "model": "fast" | "quality" | "quality-fast" | "flux-fast", "aspect_ratio": "1:1", "upscale": "none" | "2x" | "4x"}`
 queues a job; `upscale` defaults to `none` and must stay that way unless the caller asks. These routes, the
