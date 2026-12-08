@@ -439,3 +439,48 @@ def test_approval_links_in_old_databases_are_kept_as_digests_and_still_resolve(t
     assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
     assert db.sessions.approval_by_token(sha256_hex(legacy)) is None and db.sessions.approval_by_token("") is None
     db.close()
+
+
+@pytest.mark.parametrize("version", [45, 66])
+def test_approval_link_upgrade_finishes_snapshot_and_live_storage(tmp_path, version):
+    from harness.digests import sha256_hex
+
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    legacy = "SyntheticApprovalLink0123456789ab"
+    hex_legacy = "a" * 64
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= version])) as db:
+        db.sessions.insert_session({"id": "s1", "project": "scratch", "target": "tower", "model": "fake",
+                                    "title": "s1", "status": "waiting_approval", "workspace": "",
+                                    "created_at": 0.0, "updated_at": 0.0, "context": []})
+        for aid, token in [("ap1", legacy), ("ap2", hex_legacy), ("ap3", "")]:
+            db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                            "created_at, token) VALUES (?, 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                            (aid, token))
+        # Leave an older copy on a freed page as well as in the current approval rows.
+        db.conn.execute("PRAGMA secure_delete = OFF")
+        db.conn.execute("CREATE TABLE retired_content (value TEXT)")
+        db.conn.execute("INSERT INTO retired_content VALUES (?)", (legacy + "x" * 10000,))
+        db.conn.execute("DROP TABLE retired_content")
+    assert legacy.encode() in path.read_bytes()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+        assert db.sessions.approval_by_token(hex_legacy)["id"] == "ap2"
+        assert db.sessions.approval_by_token(legacy + "x") is None
+        assert db.sessions.approval_by_token(sha256_hex(legacy)) is None
+        assert dict(db.conn.execute("SELECT id, token FROM approvals")) == {
+            "ap1": sha256_hex(legacy), "ap2": sha256_hex(hex_legacy), "ap3": ""}
+        snapshots = list((tmp_path / "pre-migration").glob("*.sqlite3"))
+        assert len(snapshots) == 1
+        assert _version(snapshots[0]) == version
+        with closing(sqlite3.connect(str(snapshots[0]))) as snapshot:
+            assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {
+                "ap1": "", "ap2": "", "ap3": ""}
+            assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        # Inspect every primary file and sidecar while the upgraded database is still open.
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                data = stored_file.read_bytes()
+                assert legacy.encode() not in data, stored_file
+                assert hex_legacy.encode() not in data, stored_file
