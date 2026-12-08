@@ -1144,6 +1144,20 @@ def test_egress_compose_services_follow_the_names_the_deployment_inspects():
             assert mode == "ro" and (ROOT / "ops/egress" / source).is_file(), volume
 
 
+def test_egress_compose_contract_does_not_require_pyyaml(monkeypatch):
+    import builtins
+
+    original_import = builtins.__import__
+
+    def without_yaml(name, *args, **kwargs):
+        if name == "yaml" or name.startswith("yaml."):
+            raise ModuleNotFoundError("the compose contract must not require PyYAML")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_yaml)
+    test_egress_compose_services_follow_the_names_the_deployment_inspects()
+
+
 # install/run-daemon.sh: the systemd unit's supervisor reads the pointers a deployment writes.
 FAKE_DAEMON_PYTHON = r"""#!/usr/bin/env bash
 {
