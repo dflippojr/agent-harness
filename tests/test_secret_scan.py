@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -579,13 +580,11 @@ def test_stop_during_the_start_up_fetch_returns_and_installs_nothing(tmp_path, g
 
 
 def _real_archive(tools: Path) -> bytes:
-    """The pinned release archive, kept next to the shared test binary so only one download ever happens."""
+    """The pinned release archive, kept next to the shared test binary so only one download ever happens. A restored CI
+    cache already holds it, and a fetch then fails (#1116)."""
+    from conftest import archive_fetch, scanner_fetch
     asset = secret_scan.PIN["assets"][secret_scan.asset_key()]
-    cached = tools / asset["name"]
-    if not cached.exists():
-        from conftest import _real_download
-        cached.write_bytes(_real_download(secret_scan.PIN["url"].format(name=asset["name"])))
-    return cached.read_bytes()
+    return archive_fetch(tools, scanner_fetch(os.environ))(secret_scan.PIN["url"].format(name=asset["name"]))
 
 
 # API: Ask agent to fix, Dismiss (owner only)
