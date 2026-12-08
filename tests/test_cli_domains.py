@@ -273,6 +273,57 @@ def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_p
     assert not (tmp_path / "projects" / "-workspace" / gone).exists()
 
 
+KNOWN_LAYOUTS = {  # each CLI's own paths for a conversation, spread over several projects and chats where it can be
+    "claude": ["projects/-workspace/ID.jsonl", "projects/-workspace/ID/subagents/agent-1.jsonl",
+               "projects/-workspace-app/ID.jsonl", "projects/-workspace-app/ID/subagents/agent-2.jsonl",
+               "file-history/ID/v1", "file-history/ID/v2", "session-env/ID/env",
+               "todos/ID-agent-ID.json", "todos/ID-agent-1234.json"],
+    "codex": ["sessions/2026/10/04/rollout-2026-10-04T00-00-00-ID.jsonl",
+              "sessions/2026/11/30/rollout-2026-11-30T23-59-59-ID.jsonl",
+              "archived_sessions/rollout-2026-10-03T00-00-00-ID.jsonl",
+              "archived_sessions/2026/09/01/rollout-2026-09-01T12-00-00-ID.jsonl"],
+    "cursor": ["config/chats/abc/ID/store.db", "config/chats/abc/ID/meta.json", "config/chats/def/ID/store.db"],
+}
+KNOWN_INDEXES = {"claude": {"history.jsonl": "sessionId"},
+                 "codex": {"history.jsonl": "session_id", "session_index.jsonl": "id"}, "cursor": {}}
+
+
+@pytest.mark.parametrize("backend", sorted(KNOWN_LAYOUTS))
+def test_erase_removes_the_conversations_own_files_in_each_known_layout(tmp_path, backend, capsys):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    for conv in (keep, gone):
+        for relative in KNOWN_LAYOUTS[backend]:
+            path = tmp_path / relative.replace("ID", conv)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"{}\n")
+    for index, field in KNOWN_INDEXES[backend].items():
+        (tmp_path / index).write_bytes(
+            b"".join(json.dumps({field: conv, "text": "hi"}).encode() + b"\n" for conv in (keep, gone, keep)))
+    if backend == "codex":
+        db = sqlite3.connect(tmp_path / "state_5.sqlite")
+        db.execute("CREATE TABLE threads (id TEXT)")
+        db.execute("CREATE TABLE logs (thread_id TEXT, line TEXT)")
+        db.executemany("INSERT INTO threads VALUES (?)", [(keep,), (gone,)])
+        db.executemany("INSERT INTO logs VALUES (?, 'x')", [(keep,), (gone,), (gone,)])
+        db.commit()
+        db.close()
+    assert cli_erase.main([gone], root=str(tmp_path)) == 0
+    assert int(capsys.readouterr().out) > 0
+    remaining = [str(p.relative_to(tmp_path).as_posix()) for p in tmp_path.rglob("*")]
+    assert [r for r in remaining if gone in r] == []
+    for relative in KNOWN_LAYOUTS[backend]:
+        assert (tmp_path / relative.replace("ID", keep)).read_bytes() == b"{}\n", relative
+    for index, field in KNOWN_INDEXES[backend].items():
+        lines = [json.loads(line) for line in (tmp_path / index).read_bytes().splitlines()]
+        assert lines == [{field: keep, "text": "hi"}] * 2, index
+    if backend == "codex":
+        db = sqlite3.connect(tmp_path / "state_5.sqlite")
+        assert db.execute("SELECT id FROM threads").fetchall() == [(keep,)]
+        assert db.execute("SELECT thread_id FROM logs").fetchall() == [(keep,)]
+        db.close()
+    assert cli_erase.main([gone], root=str(tmp_path)) == 0  # erasing it again finds nothing left and succeeds
+
+
 posix_links = pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard and symbolic links")
 
 
