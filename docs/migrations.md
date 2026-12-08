@@ -63,6 +63,17 @@ Before the first pending step on an existing database, the runner writes a verif
 (version 0) that already held tables: it is bootstrapped to 45 first (add-only), then backed up as v45 before
 any numbered step. Only a fresh, empty database gets no backup. These files are never deleted automatically.
 
+A step that rewrites stored values can expose a callable `StorageRewrite(migrate, sanitize_backup, finish)` in place
+of `up`. The runner applies `sanitize_backup` to an in-memory copy before writing the snapshot, then compacts that
+copy. The snapshot retains its original schema version, so its transformed values must still suit that version.
+`finish` runs after the step commits and on later opens: it must track unfinished work durably and return quickly
+once done. A cleanup failure prevents startup; the next open retries it before any further migration or request.
+
+Step 0067 keeps existing approval links working in the live database. Its pre-migration snapshot has empty link
+fields, which both the older and newer schemas understand as unissued links; restoring it keeps the approvals
+pending, with owner decisions still available, and permits new links to be issued after upgrading. The live
+database is compacted and its WAL truncated before startup completes, with a durable marker for cleanup retries.
+
 If a step raises, that step is rolled back (its `user_version` bump with it), earlier steps stay applied, and
 the daemon fails to start with a `MigrationError` naming the step and the backup path. Fixing the migration
 and restarting resumes from the failed step.

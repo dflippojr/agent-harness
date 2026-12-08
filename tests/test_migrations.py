@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -484,3 +485,59 @@ def test_approval_link_upgrade_finishes_snapshot_and_live_storage(tmp_path, vers
                 data = stored_file.read_bytes()
                 assert legacy.encode() not in data, stored_file
                 assert hex_legacy.encode() not in data, stored_file
+
+    restored_path = tmp_path / "restored" / "harness.sqlite3"
+    restored_path.parent.mkdir()
+    restored_path.write_bytes(snapshots[0].read_bytes())
+    with closing(Database(restored_path, migrations=shipped)) as restored:
+        assert restored.sessions.approval_by_token(legacy) is None
+        assert restored.sessions.get_approval("ap1")["status"] == "pending"
+        new_link = restored.sessions.issue_approval_link("ap1")
+        assert new_link and restored.sessions.approval_by_token(new_link)["id"] == "ap1"
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_approval_link_upgrade_resumes_storage_cleanup(tmp_path, blocked):
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    legacy = "SyntheticApprovalLinkForRestart01"
+    with closing(Database(path, migrations=[step for step in shipped if step[0] < 67])) as db:
+        db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                        "created_at, token) VALUES ('ap1', 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                        (legacy,))
+    rewrite = next(up for number, up in shipped if number == 67)
+    assert isinstance(rewrite, migrations.StorageRewrite)
+
+    def interrupted(conn):
+        raise RuntimeError("interrupted storage cleanup")
+
+    reader = sqlite3.connect(str(path))
+    try:
+        if blocked:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM approvals").fetchall()
+            failing_steps = shipped
+            message = "waiting for other database readers"
+        else:
+            failing_steps = [(number, replace(rewrite, finish=interrupted) if number == 67 else up)
+                             for number, up in shipped]
+            message = "interrupted storage cleanup"
+        with pytest.raises(migrations.MigrationError, match=message):
+            Database(path, migrations=failing_steps)
+        assert _version(path) == 67
+        assert reader.execute("SELECT value FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone() == (
+            None if blocked else ("1",))
+    finally:
+        reader.close()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                assert legacy.encode() not in stored_file.read_bytes(), stored_file
+
+    # Subsequent opens need no further backup or compaction.
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert len(list((tmp_path / "pre-migration").glob("*.sqlite3"))) == 1
