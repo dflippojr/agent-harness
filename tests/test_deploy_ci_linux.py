@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1127,13 +1128,57 @@ def test_linux_rollback_after_egress_recreation_says_the_proxies_keep_the_releas
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
 
 
+def egress_compose_services(text):
+    """Read this compose file's small mapping/inline-list subset without a YAML dependency.
+
+    Only the shared proxy anchor is supported. Unexpected syntax, duplicate keys or indentation must fail rather
+    than silently omitting a service or a mount from the deployment contract check.
+    """
+    document = {}
+    stack = [(-2, document)]
+    explicit_keys = set()
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = re.fullmatch(r"( *)([\w.-]+|<<):(?: (.+))?", line)
+        assert match, f"unsupported compose syntax at line {number}: {line}"
+        indent, key, value = len(match[1]), match[2], match[3]
+        while stack[-1][0] >= indent:
+            stack.pop()
+        assert indent == stack[-1][0] + 2, f"unexpected compose indentation at line {number}"
+        mapping = stack[-1][1]
+        identity = (id(mapping), key)
+        assert identity not in explicit_keys, f"duplicate compose key at line {number}: {key}"
+        explicit_keys.add(identity)
+        if key == "<<":
+            assert value == "*proxy" and indent == 4, "unsupported compose merge"
+            assert stack[-2][1] is document.get("services"), "merge must belong to a service"
+            assert "x-proxy" in document, "proxy anchor must precede services"
+            for inherited, setting in document["x-proxy"].items():
+                mapping.setdefault(inherited, setting)
+        elif value is None or value == "&proxy":
+            if key == "x-proxy" or value is not None:
+                assert indent == 0 and key == "x-proxy", "unsupported compose anchor"
+                assert value == "&proxy", "shared proxy must define its anchor"
+            mapping[key] = {}
+            stack.append((indent, mapping[key]))
+        elif value.startswith('["'):
+            mapping[key] = json.loads(value)
+            assert isinstance(mapping[key], list) and all(isinstance(item, str) for item in mapping[key])
+        elif value.startswith("["):
+            assert re.fullmatch(r"\[[\w./-]+(?:, [\w./-]+)*\]", value), f"unsupported compose list: {value}"
+            mapping[key] = value[1:-1].split(", ")
+        else:
+            assert re.fullmatch(r'[\w./:-]+|"(?:true|false)"', value), f"unsupported compose scalar: {value}"
+            mapping[key] = value
+    assert set(document) == {"name", "x-proxy", "services", "networks"}, "unexpected compose sections"
+    return document["services"]
+
+
 def test_egress_compose_services_follow_the_names_the_deployment_inspects():
     """The deployment inspects harness-egress-<service> and compares every bind-mounted file. A new proxy service
     must keep that container name, an image tag and file mounts, or the deployment would not see it."""
-    import yaml
-
-    compose = yaml.safe_load((ROOT / "ops/egress/compose.yaml").read_text(encoding="utf-8"))
-    services = compose["services"]
+    services = egress_compose_services((ROOT / "ops/egress/compose.yaml").read_text(encoding="utf-8"))
     assert tuple(services) == EGRESS_SERVICES
     for name, service in services.items():
         assert service["container_name"] == f"harness-egress-{name}"
