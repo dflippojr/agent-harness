@@ -5,11 +5,14 @@ following a link. An open directory stays open even after it is moved, so anothe
 directory away (out of the workspace, or elsewhere inside it) and put another directory, or a link to the moved one, in
 its place. The change must not follow the moved directory. Each test moves the directory at one point: just before the
 file is read, just before its new contents are staged, just before the last look at it, or just before the rename.
-Nothing is written to the moved directory or to what took its place, and no staged file is left behind."""
+Nothing is written to the moved directory or to what took its place, and no staged file is left behind. A new file's
+missing parent directories are made one at a time on the way down; a directory that moves just after it was opened
+gets none of them."""
 from __future__ import annotations
 
 import asyncio
 import os
+import sys
 
 import pytest
 
@@ -97,6 +100,61 @@ def test_a_directory_moved_during_an_approved_change_is_not_written_to(harness, 
     if where != "linked back":
         assert (ws.root / "pages" / "notes.md").read_bytes() == OWNER
     assert sorted(away.glob(".*.tmp")) == [] and sorted((ws.root / "pages").glob(".*.tmp")) == []
+
+
+NEW_FILE = {"path": "pages/new/deeper/notes.md", "content": "approved\n"}
+
+
+def _move_away(root, rel: str, where: str):
+    """Move root/`rel` away (out of the workspace, or elsewhere inside it), put an empty directory (or a link to the
+    moved one) in its place, and return where it went."""
+    d = root / rel
+    away = root / ("elsewhere-" + d.name) if where == "inside" else root.parent / ("moved-" + d.name)
+    os.rename(d, away)
+    if where == "linked back":
+        os.symlink(away, d, target_is_directory=True)
+    else:
+        d.mkdir()
+    return away
+
+
+def _move_when_opened(monkeypatch, root, rel: str, where: str) -> list:
+    """Move root/`rel` once, just after the approved change's walk from the root opens it, before anything below it
+    is made or opened; the returned list holds where it went once it has moved."""
+    real_open, moved = os.open, []
+    name = rel.rsplit("/", 1)[-1]
+
+    def walk_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if (not moved and path == name and kwargs.get("dir_fd") is not None
+                and sys._getframe(1).f_code.co_name == "_read_pinned"):  # the walk itself, not a later look
+            moved.append(_move_away(root, rel, where))
+        return fd
+    monkeypatch.setattr(fileops.os, "open", walk_open)
+    return moved
+
+
+@pytest.mark.parametrize("where", ["outside", "inside", "linked back"])
+@pytest.mark.parametrize("rel", ["pages", "pages/new"])
+def test_a_directory_moved_while_a_new_files_parents_are_made_gets_none_of_them(harness, monkeypatch, rel, where):  # noqa: F811
+    """An approved new file whose parent directories are missing (pages/new/deeper): they are made one at a time on
+    the way down. Just after the walk opens a directory (pages, which was there, or pages/new, which this change made),
+    it moves away. Nothing is made in the moved directory or in what took its place, and nothing is written."""
+    m, sid, ws = harness
+    (ws.root / "pages").mkdir()
+    s = m.db.sessions.get_session(sid)
+    detail, _, error, binding = asyncio.run(m.runner._ask_card(s, "write_file", NEW_FILE, ws, "asks"))
+    assert error is None, error
+    assert binding[NEW_FILE["path"]]["exists"] is False
+    _approve(m, sid, "c1", "write_file", NEW_FILE, detail, binding)
+    moved = _move_when_opened(monkeypatch, ws.root, rel, where)
+    _dispatch(m, sid, s, "write_file", NEW_FILE, ws)
+    assert moved, "the directory was never moved"
+    away = moved[0]
+    assert sorted(p.name for p in away.rglob("*")) == [], "the change made a directory in the moved one"
+    if where != "linked back":
+        assert sorted(p.name for p in (ws.root / rel).rglob("*")) == [], "the change made a directory in its place"
+    assert not (ws.root / NEW_FILE["path"]).exists()
 
 
 def test_a_directory_moved_between_two_renames_stops_the_second_and_puts_the_first_back(harness, monkeypatch):  # noqa: F811
