@@ -1207,9 +1207,12 @@ class FileOps:
 
     def _read_pinned(self, rel: str, p: Path, shown: str, expected: dict) -> _Staged:
         """The file at `p` (from target), read through its directory pinned from the root, and checked against
-        `expected`. Missing directories are made only for a file the approval expects to be new. Once the file is
-        read, its directory must still be where the approved path names it (_Staged.in_place), so the bytes checked
-        are the ones at that path."""
+        `expected`. Missing directories are made only for a file the approval expects to be new. Before each directory
+        is made or opened below the one open now, and before the file is read, the directories opened so far must
+        still be where the approved path names them (_same_dirs): a directory moved away after it was opened gets
+        nothing made in it. Once the file is read, its directory must still be there too (_Staged.in_place), so the
+        bytes checked are the ones at that path. Each look and the step after it are separate steps, so a directory
+        moved in the moment between them is not excluded."""
         link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
                 "made only to the file it names, so use the real path.")
         parts = p.relative_to(self.root).parts
@@ -1217,7 +1220,9 @@ class FileOps:
         opened: list[os.stat_result] = []
         try:
             opened.append(os.fstat(dfd))
-            for part in parts[:-1]:
+            for depth, part in enumerate(parts[:-1]):
+                if not _same_dirs(self.root, parts[:depth], opened):
+                    raise ToolError(self._changed(shown))
                 if not expected.get("exists"):
                     with contextlib.suppress(FileExistsError):
                         os.mkdir(part, dir_fd=dfd)
@@ -1232,6 +1237,8 @@ class FileOps:
                 os.close(dfd)
                 dfd = nfd
                 opened.append(os.fstat(dfd))
+            if not _same_dirs(self.root, parts[:-1], opened):
+                raise ToolError(self._changed(shown))
             data, st = _read_at(dfd, parts[-1], shown, link)
         except BaseException:
             os.close(dfd)

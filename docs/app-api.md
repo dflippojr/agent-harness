@@ -922,17 +922,19 @@ the same bytes, the same permission bits, and still present or still missing. Th
 runner that holds the workspace) checks and writes in one step:
 
 1. Under the lock every harness write to those files takes, each file is read again through directories opened one
-   at a time from the workspace root, without following a link, and compared with the approved state. An edit is
-   worked out again from the bytes this read returned.
+   at a time from the workspace root, without following a link, and compared with the approved state. A new file's
+   missing parent directories are made on the way, one at a time. An edit is worked out again from the bytes this
+   read returned.
 2. The new contents are written to a new file beside each target.
 3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
    then (or must still be missing), and each new file must hold exactly the bytes and mode that were written to it.
 4. Each new file is checked again and renamed over its target.
 
-A directory stays open even after it is moved, so each time a file is read, written, looked at or renamed through
-its directory, that directory must still be where the file's path names it: walked again from the workspace root
-without following a link, each directory on the way must be the one step 1 opened. A directory moved since then (out
-of the workspace or within it), replaced, or swapped for a link stops the change.
+A directory stays open even after it is moved, so before step 1 makes or opens each directory below the one it has
+open, and each time a file is read, written, looked at or renamed through its directory, the directories opened so
+far must still be where the file's path names them: walked again from the workspace root without following a link,
+each directory on the way must be the one step 1 opened. A directory moved since then (out of the workspace or within
+it), replaced, or swapped for a link stops the change, and gets nothing made in it.
 
 Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
 changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
@@ -948,7 +950,9 @@ outside the harness) is not excluded. A change it makes to a target between step
 target's rename, or to a new file or a directory between that file's last check and its rename, is not seen. For a
 target that time covers reading the new file back and, in a change of several files, the renames before its own; each
 new file's last check, and the last look at its directories, come immediately before its rename. A change made at any
-time before step 3's look is refused. Where the
+time before step 3's look is refused. In step 1, each look at the directories comes immediately before the next
+directory is made or opened, or the file read, through them: a directory moved in the moment between that look and
+that step can still get the one directory made then, and the next look stops the change. Where the
 platform can't open directories without following links (no `dir_fd` support, as on Windows), approved file changes
 are refused rather than made without these checks.
 
