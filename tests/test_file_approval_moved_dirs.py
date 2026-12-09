@@ -122,3 +122,40 @@ def test_a_directory_moved_between_two_renames_stops_the_second_and_puts_the_fir
     assert (moved[0] / "notes.md").read_bytes() == OLD, "the change followed the moved directory"
     assert (ws.root / "docs" / "notes.md").read_bytes() == OWNER
     assert (ws.root / "a" / "first.txt").read_bytes() == OLD, "the first file was not put back"
+
+
+def test_a_rollback_does_not_follow_a_directory_moved_after_its_file_went_in(harness, monkeypatch):  # noqa: F811
+    """A delegated edit of two files in two directories: once the first file is renamed in, its directory moves out of
+    the workspace, and the second file can't go in. The first file is not put back through the moved directory, and
+    the failure says it could not be put back."""
+    m, sid, ws = harness
+    for folder in ("docs", "z"):
+        (ws.root / folder).mkdir()
+    (ws.root / "docs" / "notes.md").write_bytes(OLD)
+    (ws.root / "z" / "last.txt").write_bytes(OLD)
+    edits = [{"path": path, "old_text": "old", "new_text": "approved"} for path in ("docs/notes.md", "z/last.txt")]
+    patch_id, proposal = delegate_edit.new_proposal({"docs/notes.md": "old\n", "z/last.txt": "old\n"}, edits, "k",
+                                                    "both")
+    s = m.db.sessions.get_session(sid)
+    m.db.sessions.update_session(sid, run={**s["run"], "delegate_proposals": {patch_id: proposal}})
+    s = m.db.sessions.get_session(sid)
+    args = {"patch_id": patch_id}
+    detail, _, error, binding = asyncio.run(m.runner._ask_card(s, delegate_edit.APPLY, args, ws, "asks"))
+    assert error is None, error
+    _approve(m, sid, "c1", delegate_edit.APPLY, args, detail, binding)
+    real, moved = fileops._Staged.commit, []
+
+    def commit(self):
+        if self.rel == "z/last.txt":  # the first file is in: its directory moves, and this one can't go in
+            moved.append(_move_docs(ws.root, "outside"))
+            raise OSError("disk full")
+        return real(self)
+    monkeypatch.setattr(fileops._Staged, "commit", commit)
+    call = {"id": "c1", "type": "function", "function": {"name": delegate_edit.APPLY, "arguments": "{}"}}
+    with pytest.raises(Exception, match="Could not put back: docs/notes.md"):
+        asyncio.run(m.runner._dispatch(sid, s, call, delegate_edit.APPLY, args, ws, None))
+    assert moved, "the second file never came to its rename"
+    assert (moved[0] / "notes.md").read_bytes() == b"approved\n", "the rollback wrote through the moved directory"
+    assert sorted(moved[0].glob(".*.tmp")) == []
+    assert (ws.root / "docs" / "notes.md").read_bytes() == OWNER
+    assert (ws.root / "z" / "last.txt").read_bytes() == OLD
