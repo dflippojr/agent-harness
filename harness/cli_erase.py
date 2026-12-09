@@ -9,8 +9,10 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
 - the conversation's own files and directories in the supported layouts, by exact name only (Claude
   `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
   `session-env/<id>`; Codex `sessions/**/rollout-<timestamp>-<id>.jsonl` and the same under `archived_sessions`;
-  Cursor `config/chats/<hash>/<id>/`). Nothing is removed merely because its name contains the id. Every directory on
-  the way must be a real directory: a link there, dangling or not, is never followed and makes the erase incomplete;
+  Cursor `config/chats/<hash>/<id>/`, and its transcripts `data/projects/*/agent-transcripts/<id>/` and
+  `data/projects/*/agent-transcripts/<id>.jsonl` (`.txt`, `.json`)). Nothing is removed merely because its name
+  contains the id. Every directory on the way must be a real directory: a link there, dangling or not, is never
+  followed and makes the erase incomplete;
 - the lines of the top-level prompt indexes whose conversation field is the id (`history.jsonl`: `sessionId` or
   `session_id`; `session_index.jsonl`: `id`). Another conversation's line is kept even when its text mentions the id.
   A damaged line (not valid JSON, not strict UTF-8, NaN or Infinity, a key given twice, not an object), whatever it
@@ -63,6 +65,9 @@ ROW_DELETES = {
     "queued_items": "DELETE FROM queued_items WHERE thread_id = ?",
     "queued_thread_revisions": "DELETE FROM queued_thread_revisions WHERE thread_id = ?",
 }
+# What Cursor Agent 2026.11.22 writes a transcript as: <id>.jsonl, <id>.txt or <id>.json, in a directory <id>/ (beside
+# its subagents' transcripts in <id>/subagents/) or, in the older layout, flat in agent-transcripts.
+CURSOR_TRANSCRIPT_EXTS = ("jsonl", "txt", "json")
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,127}")
 
 
@@ -146,10 +151,16 @@ def _targets(root: str, conv_id: str, errors: list) -> list[str]:
                     if os.path.islink(join(dirpath, name)):
                         errors.append(ValueError("an entry of a CLI layout is a link"))
                 candidates += [join(dirpath, name) for name in (*dirnames, *filenames) if rollout.fullmatch(name)]
-    if _layout_dir(root, ("config", "chats"), errors):  # Cursor
+    if _layout_dir(root, ("config", "chats"), errors):  # Cursor's chat stores
         for chat in _children(join(root, "config", "chats"), errors):
             if _layout_dir(root, ("config", "chats", chat), errors):
                 candidates.append(join(root, "config", "chats", chat, conv_id))
+    if _layout_dir(root, ("data", "projects"), errors):  # Cursor's transcripts
+        for project in _children(join(root, "data", "projects"), errors):
+            if _layout_dir(root, ("data", "projects", project, "agent-transcripts"), errors):
+                transcripts = join(root, "data", "projects", project, "agent-transcripts")
+                candidates += [join(transcripts, conv_id),
+                               *(join(transcripts, f"{conv_id}.{ext}") for ext in CURSOR_TRANSCRIPT_EXTS)]
     return [path for path in candidates if _exists(path, errors)]
 
 
