@@ -130,15 +130,17 @@ owner. Runs queue one at a time, in this order:
 | Retry after a model error | session | `done` | One retry row with "HTTP 500: simulated model server error"; answer starting "The model server failed once" |
 | Failed run | session | `failed` | Error "HTTP 400: simulated fatal model error (fake model mode)" |
 | Long task with compaction | session | `done` | Three long replies, two compaction summaries; answer starting "Done. The transcript shows the compaction rows" |
-| Protected settings | session | `waiting_approval` | A pending `write_file protected/settings.json` approval, reason "protected file (fake-model UI testing)" |
+| Protected settings | session | `waiting_approval` | A pending `read_file protected/settings.json` approval, reason "protected file (fake-model UI testing)" |
 | "Hello from Chat. What can you do?" | chat | `done` | The tab-bar-tour answer |
 | Nightly report | job, `0 3 * * *`, enabled | – | Prompt "Write the nightly report.", project `ui` |
 | Weekly cleanup | job, `0 4 * * 1`, disabled | – | The same prompt |
 
 Session and job IDs are random. Find seeded rows by title or name. The recent list is bounded; after many mutations, use the search field and the exact seed title to find older sessions rather than expecting them in Recent. Read-only deep-link cases may reuse the IDs found at the start of that disposable instance.
 
-The `ui` project's policy asks before any `write_file` or `edit_file` under `protected/`. A `scratch` project exists
-too.
+The `ui` project's policy asks before any `read_file`, `write_file` or `edit_file` under `protected/`. The seeded and
+scripted approvals ask to read, so they are asked on every platform. Where approved file changes can't be made safely
+(no `dir_fd` support, as on Windows), a write that asks is refused before anyone is asked: its tool row is an error that
+says so. A `scratch` project exists too.
 
 Each message picks a script by a case-insensitive phrase. That works for a new task's prompt, a follow-up in a session
 and a chat message:
@@ -147,8 +149,9 @@ and a chat message:
 | --- | --- | --- |
 | "hello", "tab bar" | `tab-bar-tour` | Streamed answer with reasoning |
 | "tool rows", "tool calls" | `tool-rows` | The Tool rows sequence above |
-| "two approvals" | `approval-batch` | Two approvals in one turn (a.json and b.json under `protected/`) |
-| "protected" | `approval-sheet` | One approval, then "Finished. The tool row shows whether the write was approved or denied." |
+| "two approvals" | `approval-batch` | Two approvals in one turn (reads of a.json and b.json under `protected/`) |
+| "protected write" | `protected-write` | One `write_file protected/settings.json` that asks with its diff (on Windows it is refused instead, without asking), then "Finished. The tool row shows whether the write was approved, denied or refused." |
+| "protected" | `approval-sheet` | One approval to read `protected/settings.json`, then "Finished. The tool row shows whether the read was approved or denied." |
 | "slow", "running" | `slow-running` | Six turns 8 s apart (about 50 s running), then "Done with the slow task. It wrote three files under slow/." |
 | "retry" | `model-retry` | Retry row, then the answer |
 | "failure", "fail" | `model-failure` | Fatal error, session `failed` |
@@ -187,9 +190,9 @@ readiness signal.
 | ID | Path / ready signal | Seed | Actions | Expected outcome, and after reload | Audit expectation |
 | --- | --- | --- | --- | --- | --- |
 | AH-01 sign-in and connection | `<web>/connect` → `#/chat`; ready: `#conn[data-state="live"]` and `textarea[aria-label="Message"]` | default | Open `/connect`. | The chip `#conn` reads "Live", and the tab bar `nav#tab-bar` has Chat, Agents, Jobs, Images and Profile. After reload: still Live with no token prompt, `#boot-splash` is gone, and boot sent one `/me`, with `/health` and `/me` finished before any route data and no `POST /models/warm`. | Not applicable: sign-in writes no audit row |
-| AH-02 agents groups and search | `#/agents`; ready: `section.agent-group[aria-label="Needs you"]` with `a.agent-row` | default | Read the groups. Type "compaction" in `input[type=search]`, then clear it. | Needs you: Protected settings and Failed run. The Protected settings row links to `/approval/` and reads `write_file protected/settings.json`. Recent: the four done seeds. Search is full-text and may also return "Tab bar tour" because its reply mentions the compact header. Search the complete title "Long task with compaction" when identifying that seed. After reload: the same groups. | Not applicable (read-only; Web has no session delete) |
+| AH-02 agents groups and search | `#/agents`; ready: `section.agent-group[aria-label="Needs you"]` with `a.agent-row` | default | Read the groups. Type "compaction" in `input[type=search]`, then clear it. | Needs you: Protected settings and Failed run. The Protected settings row links to `/approval/` and reads `read_file protected/settings.json`. Recent: the four done seeds. Search is full-text and may also return "Tab bar tour" because its reply mentions the compact header. Search the complete title "Long task with compaction" when identifying that seed. After reload: the same groups. | Not applicable (read-only; Web has no session delete) |
 | AH-03 tool rows | `#/agents` → "Tool rows" → `#/s/<id>`; ready: `.tabs.session-tabs` and the `.badge` "done" | default | Expand the `read_file notes/log.txt` row, use Copy and the full-screen viewer, close it. Open Changes, then Info. | Rows as seeded; the missing read is marked "error". Changes says "No git repositories in this workspace yet.": these files are loose workspace files, not a git repository. Verify their contents in the tool output viewer. After reload: the same rows. | Not applicable (read-only) |
-| AH-04 approve | Agents → "Protected settings"; ready: `section.approval-sheet[aria-label="Approval needed"]` | default, **consumes the seeded approval** | Check the diff (`+  "theme": "system",`) and the reason. Click "✓ Approve". | The sheet closes, the card says "approved", the badge goes to done, and the answer is "Finished. The tool row shows whether the write was approved or denied." Changes still says "No git repositories in this workspace yet."; the write is confirmed by the tool result and approval audit. After reload: done and approved. | `GET <server>/api/admin/v1/audit?action=approval.decide`: newest row (after a `started` row) has outcome `ok`, `metadata.decision` `approved`, `target_kind` `approval`, `actor_kind` `owner_key` and `key_id` equal to READY `key_id` |
+| AH-04 approve | Agents → "Protected settings"; ready: `section.approval-sheet[aria-label="Approval needed"]` | default, **consumes the seeded approval** | Check the request (`"path": "protected/settings.json"`) and the reason. Click "✓ Approve". | The sheet closes, the card says "approved", the badge goes to done, and the answer is "Finished. The tool row shows whether the read was approved or denied." The read then runs: its tool row is an error, since the empty workspace has no such file. Changes still says "No git repositories in this workspace yet."; the decision is confirmed by the approval audit. After reload: done and approved. | `GET <server>/api/admin/v1/audit?action=approval.decide`: newest row (after a `started` row) has outcome `ok`, `metadata.decision` `approved`, `target_kind` `approval`, `actor_kind` `owner_key` and `key_id` equal to READY `key_id` |
 | AH-05 deny with a note | Agents → "Tab bar tour"; ready: composer `textarea` with placeholder "Continue this session…" | default | Send "Now edit the protected settings file." When the sheet shows, click "Add a note for the agent", type "UI pass deny" and click "✕ Deny". | The card says "denied" with the note, the tool row is an error, and the same final answer arrives. After reload: still denied. | As in AH-04, with `decision` `denied` |
 | AH-06 new task: create and validation | `#/new`; ready: `section.new-task-page[aria-label="New task"]` | default | Click "Start" with an empty prompt. Then pick Project `ui`, Title "UI pass markdown", Prompt "Show me some markdown." and Start. | The empty prompt gives the toast "Write a prompt first" and creates nothing. Start opens `#/s/<id>` and streams "Summary", the table and the code block, then done. After reload: the session is done and listed under Recent. | None: session creation is not audited |
 | AH-07 running, queue and cancel | `#/new` | default | Start "Run a slow task so I can watch it running.", then right away start "Hello again". On the slow session, open Session menu → "Cancel task" → "Cancel task". | The slow session is under Running and the second shows queued until the slow one ends. Cancel ends it as cancelled, and the queued one then finishes done. After reload: cancelled and done. | None: cancel is not audited |

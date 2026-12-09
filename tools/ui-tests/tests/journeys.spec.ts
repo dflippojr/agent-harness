@@ -35,7 +35,7 @@ test('AH-01/AH-02 connection persists; Agents groups and transcript search', asy
   // The pending approval is on the row: it links to the approval and names the tool and file.
   const ask = page.locator('a.agent-row', { hasText: 'Protected settings' }).first();
   await expect(ask).toHaveAttribute('href', /approval/);
-  await expect(ask).toContainText('write_file protected/settings.json');
+  await expect(ask).toContainText('read_file protected/settings.json');
   await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('compaction');
   await expect(page.getByRole('heading', { name: 'Long task with compaction', exact: true })).toBeVisible();
   await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('');
@@ -77,7 +77,7 @@ for (const decision of ['approve', 'deny'] as const) {
     const sessionId = page.url().split('/').pop()!;
     const sheet = page.getByRole('region', { name: 'Approval needed', exact: true });
     await expect(sheet).toContainText('protected file (fake-model UI testing)');
-    await expect(sheet).toContainText('"theme": "system"');
+    await expect(sheet).toContainText('"path": "protected/settings.json"');
     if (decision === 'deny') {
       await sheet.getByRole('button', { name: 'Add a note for the agent' }).click();
       await sheet.getByPlaceholder('Note for the agent (optional)').fill('UI pass deny');
