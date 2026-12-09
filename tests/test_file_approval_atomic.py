@@ -283,6 +283,37 @@ def _link_elsewhere(staged) -> None:
     os.link(staged, staged.with_name("kept-copy"))  # a second name, through which the put-back file could be changed
 
 
+@pytest.mark.parametrize("target", ["existing", "new"])
+def test_a_staged_file_whose_mode_changed_is_not_installed(harness, monkeypatch, target):
+    """Another writer changes the permission bits of the new contents waiting beside the target (the same file and the
+    same bytes): the target is not replaced with them, whether it was there (and the staged file has its bits) or is
+    new (and the staged file has the bits it was created with)."""
+    m, sid, ws = harness
+    path = ws.root / "notes.md"
+    if target == "existing":
+        path.write_bytes(OLD)
+    args = CALLS["write_file"]
+    s = m.db.sessions.get_session(sid)
+    detail, _, error, binding = asyncio.run(m.runner._ask_card(s, "write_file", args, ws, "asks"))
+    assert error is None
+    assert binding["notes.md"]["exists"] is (target == "existing")
+    _approve(m, sid, "c1", "write_file", args, detail, binding)
+    real, hit = fileops._Staged.unchanged, []
+
+    def chmod_then_look(self):
+        if self.tmp and not hit:
+            hit.append(True)
+            _toggle_mode(self.path.parent / self.tmp)
+        return real(self)
+    monkeypatch.setattr(fileops._Staged, "unchanged", chmod_then_look)
+    call = {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}
+    with pytest.raises(Exception, match="Nothing was written"):
+        asyncio.run(m.runner._dispatch(sid, s, call, "write_file", args, ws, None))
+    assert hit, "the new contents were never staged"
+    assert (path.read_bytes() if path.exists() else None) == (OLD if target == "existing" else None)
+    assert sorted(ws.root.glob(".notes.md.*.tmp")) == [], "the harness left its own staged file behind"
+
+
 ROLLBACK_COPY_CHANGES = {
     "rewritten": lambda staged: _rewrite(staged, b"unapproved\n"),
     "rewritten at the same length": lambda staged: _rewrite(staged, b"bad\n"),  # caught only by its digest
