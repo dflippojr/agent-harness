@@ -258,12 +258,18 @@ def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_p
     own = [f"projects/-workspace/{gone}.jsonl", f"projects/-workspace/{gone}/subagents/agent-1.jsonl",
            f"file-history/{gone}/v1", f"session-env/{gone}/env", f"todos/{gone}-agent-{keep}.json",
            f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-{gone}.jsonl",
-           f"archived_sessions/rollout-2026-10-03T00-00-00-{gone}.jsonl", f"config/chats/abc/{gone}/store.db"]
+           f"archived_sessions/rollout-2026-10-03T00-00-00-{gone}.jsonl", f"config/chats/abc/{gone}/store.db",
+           f"data/projects/workspace/agent-transcripts/{gone}/{gone}.jsonl",
+           f"data/projects/workspace/agent-transcripts/{gone}.txt"]
     others = [f"exports/comparison-with-{gone}/notes.md", f"notes-about-{gone}.txt",
               f"projects/-workspace/{keep}-follow-up-{gone}.jsonl", f"projects/-workspace/copy-{gone}/a.jsonl",
               f"file-history/{gone}-backup/v1", f"todos/{keep}-agent-{gone}.json",
               f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-x{gone}.jsonl", f"sessions/2026/10/04/{gone}.txt",
-              f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json"]
+              f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json",
+              f"data/projects/workspace/agent-transcripts/{gone}-copy.txt",
+              f"data/projects/workspace/agent-transcripts/{keep}/{gone}.jsonl",
+              f"data/projects/workspace/{gone}.txt", f"data/projects/workspace/agent-notes/{gone}/notes.md",
+              f"data/{gone}/{gone}.jsonl"]
     for relative in own + others:
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / relative).write_text("x")
@@ -282,7 +288,15 @@ KNOWN_LAYOUTS = {  # each CLI's own paths for a conversation, spread over severa
               "sessions/2026/11/30/rollout-2026-11-30T23-59-59-ID.jsonl",
               "archived_sessions/rollout-2026-10-03T00-00-00-ID.jsonl",
               "archived_sessions/2026/09/01/rollout-2026-09-01T12-00-00-ID.jsonl"],
-    "cursor": ["config/chats/abc/ID/store.db", "config/chats/abc/ID/meta.json", "config/chats/def/ID/store.db"],
+    # Cursor: its chat store, and its transcripts under CURSOR_DATA_DIR/projects/<workspace>/agent-transcripts: <id>/<id>.<ext>
+    # with the transcripts of the subagents it started in <id>/subagents/, and the older flat <id>.<ext>
+    "cursor": ["config/chats/abc/ID/store.db", "config/chats/abc/ID/meta.json", "config/chats/def/ID/store.db",
+               "data/projects/workspace/agent-transcripts/ID/ID.jsonl",
+               "data/projects/workspace/agent-transcripts/ID/ID.txt",
+               "data/projects/workspace/agent-transcripts/ID/subagents/sub-1.jsonl",
+               "data/projects/workspace-app/agent-transcripts/ID/ID.json",
+               "data/projects/workspace-app/agent-transcripts/ID.txt",
+               "data/projects/workspace-app/agent-transcripts/ID.jsonl"],
 }
 KNOWN_INDEXES = {"claude": {"history.jsonl": "sessionId"},
                  "codex": {"history.jsonl": "session_id", "session_index.jsonl": "id"}, "cursor": {}}
@@ -363,7 +377,9 @@ def test_erase_is_incomplete_while_an_index_is_a_link(tmp_path, target):
 
 
 @posix_links
-@pytest.mark.parametrize("link", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+@pytest.mark.parametrize("link", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl",
+                                  "data/projects/workspace/agent-transcripts/GONE.txt",
+                                  "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"])
 def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link):
     gone = str(uuid.uuid4())
     (tmp_path / "cache").mkdir()
@@ -392,6 +408,11 @@ def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link)
     ("config", "config/chats/abc/GONE/store.db"),
     ("config/chats", "config/chats/abc/GONE/store.db"),
     ("config/chats/abc", "config/chats/abc/GONE/store.db"),
+    ("data", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace/agent-transcripts", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace/agent-transcripts", "data/projects/workspace/agent-transcripts/GONE.txt"),
 ])
 @pytest.mark.parametrize("where", ["inside", "outside", "dangling"])
 def test_erase_is_incomplete_while_a_layout_directory_is_a_link(tmp_path, link, own, where):
@@ -987,3 +1008,43 @@ def test_a_session_cannot_change_or_delete_the_codex_managed_requirements(tmp_pa
         "(echo '' > $f) 2>/dev/null && echo WROTE; rm -f $f 2>/dev/null; mv $f $f.x 2>/dev/null; "
         "cmp $f /tmp/before && echo UNCHANGED"))
     assert "WROTE" not in out and "UNCHANGED" in out
+
+
+@posix_permissions
+@pytest.mark.parametrize("own", ["data/projects/workspace/agent-transcripts/CONV/CONV.jsonl",
+                                 "data/projects/workspace/agent-transcripts/CONV/subagents/sub-1.jsonl"])
+def test_erase_fails_while_a_cursor_transcript_cannot_be_removed_and_a_retry_succeeds(tmp_path, own):
+    conv = str(uuid.uuid4())
+    (tmp_path / "config" / "chats" / "abc" / conv).mkdir(parents=True)
+    (tmp_path / "config" / "chats" / "abc" / conv / "store.db").write_text("chat")
+    transcript = tmp_path / own.replace("CONV", conv)
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n")
+    stuck = transcript.parent
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        stuck.chmod(0o700)
+    assert transcript.exists()
+    assert erase(str(tmp_path), conv) > 0
+    assert not any(conv in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_permissions
+@pytest.mark.parametrize("hidden", ["data/projects/workspace/agent-transcripts",
+                                    "data/projects/workspace/agent-transcripts/CONV"])
+def test_erase_fails_while_a_cursor_transcript_cannot_be_read(tmp_path, hidden):
+    conv = str(uuid.uuid4())
+    transcripts = tmp_path / "data" / "projects" / "workspace" / "agent-transcripts"
+    (transcripts / conv).mkdir(parents=True)
+    (transcripts / conv / f"{conv}.jsonl").write_text("{}\n")
+    locked = tmp_path / hidden.replace("CONV", conv)
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        locked.chmod(0o700)
+    assert (transcripts / conv / f"{conv}.jsonl").exists()
