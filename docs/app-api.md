@@ -927,7 +927,8 @@ runner that holds the workspace) checks and writes in one step:
    read returned.
 2. The new contents are written to a new file beside each target.
 3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
-   then (or must still be missing), and each new file must hold exactly the bytes and mode that were written to it.
+   then (or must still be missing), and each new file must hold exactly the bytes that were written to it and the
+   permission bits it was given (the target's, or, for a target that was missing, those it was created with).
 4. Each new file is checked again and renamed over its target.
 
 A directory stays open even after it is moved, so before step 1 makes or opens each directory below the one it has

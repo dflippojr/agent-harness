@@ -728,26 +728,28 @@ def _same_dirs(root: Path, names: tuple[str, ...], opened: list[os.stat_result])
         os.close(fd)
 
 
-def _copy_beside(dfd: int, beside: str, data: bytes, mode: int | None) -> tuple[str, int, tuple[int, str, int | None]]:
+def _copy_beside(dfd: int, beside: str, data: bytes, mode: int | None) -> tuple[str, int, tuple[int, str, int]]:
     """`data` in a new file next to `beside`, in the directory open on `dfd`: created O_EXCL without following a link,
-    given permission bits `mode` (None: as created), and kept open read-write. Returns its temporary name, that
-    descriptor, and what was written (size, sha256, mode) for _intact."""
+    given permission bits `mode` (None: kept as created), and kept open read-write. Returns its temporary name, that
+    descriptor, and what was written (size, sha256, and the permission bits it was given: `mode`, or those it was
+    created with, read from that descriptor as soon as it is created) for _intact."""
     name = f".{beside[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"  # beside may be at the length limit
     fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=dfd)
     try:
         if mode is not None:
             os.fchmod(fd, mode)
+        kept = mode if mode is not None else stat.S_IMODE(os.fstat(fd).st_mode)
         _write_all(fd, data)
     except BaseException:
         _discard(dfd, name, fd)
         raise
-    return name, fd, (len(data), hashlib.sha256(data).hexdigest(), mode)
+    return name, fd, (len(data), hashlib.sha256(data).hexdigest(), kept)
 
 
-def _intact(dfd: int, name: str, fd: int, written: tuple[int, str, int | None]) -> bool:
+def _intact(dfd: int, name: str, fd: int, written: tuple[int, str, int]) -> bool:
     """Whether `name`, in the directory open on `dfd`, still holds the very file open on `fd` (_copy_beside's), a
-    regular file with no other name, holding exactly the bytes and mode `written` records: checked through `fd`
-    (fstat, then its bytes read back and hashed)."""
+    regular file with no other name, holding exactly the bytes and permission bits `written` records: checked through
+    `fd` (fstat, then its bytes read back and hashed)."""
     size, digest, mode = written
     try:
         mine = os.fstat(fd)
@@ -755,7 +757,7 @@ def _intact(dfd: int, name: str, fd: int, written: tuple[int, str, int | None]) 
     except FileNotFoundError:
         return False
     if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
-            and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
+            and mine.st_size == size and stat.S_IMODE(mine.st_mode) == mode):
         return False
     sha, offset = hashlib.sha256(), 0
     while chunk := os.pread(fd, 1 << 20, offset):
@@ -788,7 +790,7 @@ class _Staged:
         self.dfd: int | None = dfd
         self.tmp: str | None = None
         self.tmp_fd: int | None = None
-        self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
+        self.staged: tuple[int, str, int] | None = None  # size, sha256 and mode of what was staged
 
     def in_place(self) -> bool:
         """Whether the directory the file is read and written through is, as of this look, still where the approved
@@ -797,8 +799,9 @@ class _Staged:
         return _same_dirs(self.root, self.dirs, self.opened)
 
     def stage(self, data: bytes) -> None:
-        """Write `data` to a new file beside the target, with the target's permission bits, once its directory is
-        shown to be still where the approved path names it (in_place)."""
+        """Write `data` to a new file beside the target, with the target's permission bits (for a target that was
+        missing, those the new file is created with), once its directory is shown to be still where the approved path
+        names it (in_place). Either way the bits are recorded, and intact checks them."""
         if not self.in_place():
             raise ToolError(FileOps._changed(self.shown))
         assert self.dfd is not None
