@@ -468,11 +468,11 @@ def test_guest_demo_access(tmp_path):
 
 def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
     """The notification's approve link decides the approval; the store keeps only the link's SHA-256, issued once."""
-    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
-    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="all done")]
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
     with client:
-        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
         note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
         approve_path = note["actions"][0]["url"][len(PUBLIC):]
         deny_path = note["actions"][1]["url"][len(PUBLIC):]
