@@ -32,7 +32,7 @@ concurrency:
 # The job id names the required check: gate-guard-target / gate-guard.
 jobs:
   gate-guard-target:
-    uses: dflippojr/.github/.github/workflows/gate-guard-target.yml@27bdb76481888567a6c524ebbb19bf4a6c7e7e20
+    uses: dflippojr/.github/.github/workflows/gate-guard-target.yml@ef37207cbe460fc36d49cbdbc0984412d50249d9
     with:
       guard-ref: 27bdb76481888567a6c524ebbb19bf4a6c7e7e20
       # Private repositories run on the tower:
