@@ -263,7 +263,9 @@ def test_approval_survives_restart(tmp_path):
     asyncio.run(second(sid))
 
 
-def test_denied_call_is_reported_to_model(tmp_path):
+def test_denied_call_is_reported_to_model(tmp_path, monkeypatch):
+    """A denied call is reported to the model with the owner's note, and is never run: no tool call reaches the
+    runner's dispatch. The same call approved does reach it, so the spy sees what runs."""
     cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])  # asked everywhere
     script = Script([
         Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
@@ -272,6 +274,13 @@ def test_denied_call_is_reported_to_model(tmp_path):
 
     async def body():
         m = Manager(cfg, chat=script)
+        ran: list[tuple[str, str]] = []  # (session, tool) of every call the runner dispatches
+        dispatch = m.runner._dispatch
+
+        async def spy(sid, s, call, name, args, ws, kit):
+            ran.append((sid, name))
+            return await dispatch(sid, s, call, name, args, ws, kit)
+        monkeypatch.setattr(m.runner, "_dispatch", spy)
         await m.start()
         s = m.create("try", project="guarded")
         await wait_status(m, s["id"], "waiting_approval")
@@ -280,6 +289,12 @@ def test_denied_call_is_reported_to_model(tmp_path):
         assert "denied" in s["answer"]
         assert "not now" in s["answer"]
         assert [r["ok"] for r in events(m, s["id"], "tool_result")] == [False]
+        assert ran == [], "the denied call was run"
+        approved = m.create("try", project="guarded")
+        await wait_status(m, approved["id"], "waiting_approval")
+        m.decide(approved["id"], None, approve=True)
+        await wait_status(m, approved["id"], "done")
+        assert ran == [(approved["id"], "read_file")]
         await m.stop()
     asyncio.run(body())
 
