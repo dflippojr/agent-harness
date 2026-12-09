@@ -263,11 +263,10 @@ def test_approval_survives_restart(tmp_path):
     asyncio.run(second(sid))
 
 
-@needs_pinned_dirs
 def test_denied_call_is_reported_to_model(tmp_path):
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])  # asked everywhere
     script = Script([
-        Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+        Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
         lambda msgs: Completion(content="ok, skipped: " + msgs[-1]["content"]),
     ])
 
@@ -280,7 +279,7 @@ def test_denied_call_is_reported_to_model(tmp_path):
         s = await wait_status(m, s["id"], "done")
         assert "denied" in s["answer"]
         assert "not now" in s["answer"]
-        assert not (Path(s["workspace"]) / "a.txt").exists()
+        assert [r["ok"] for r in events(m, s["id"], "tool_result")] == [False]
         await m.stop()
     asyncio.run(body())
 
@@ -394,10 +393,9 @@ def test_a_saved_stuck_stop_runs_no_pending_call_after_restart(tmp_path):
     asyncio.run(body())
 
 
-@needs_pinned_dirs
 def test_cancel_and_follow_up_message(tmp_path):
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a", content="x")]),
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a")]),
                      Completion(content="continued")])
 
     async def body():
@@ -506,12 +504,11 @@ def test_daemon_stop_during_the_final_status_write_ends_the_run(tmp_path):
     asyncio.run(body())
 
 
-@needs_pinned_dirs
 def test_shutdown_during_a_user_cancel_still_ends_the_run(tmp_path):
     """The daemon's cancel lands while a user cancel commits the cancelled status: the run still ends, once."""
     import threading
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a", content="x")])])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a")])])
 
     async def body():
         m = Manager(cfg, chat=script)
