@@ -60,11 +60,17 @@ def test_start_refuses_an_occupied_port_or_a_used_dir(tmp_path, capsys):
     assert "not empty" in capsys.readouterr().err
 
 
-def test_serve_seeds_settles_and_shuts_down(monkeypatch, tmp_path):
-    """The instance end to end in this process: READY only once the seeded runs settled, then a clean stop."""
+@pytest.mark.parametrize("file_changes", ["as on this platform", "refused"])
+def test_serve_seeds_settles_and_shuts_down(monkeypatch, tmp_path, file_changes):
+    """The instance end to end in this process: READY only once the seeded runs settled, then a clean stop. It seeds
+    and settles where approved file changes are refused (no dir_fd support, as on Windows) too: the seeded approval
+    must not depend on them."""
     import argparse
     import httpx
+    from harness import fileops
     monkeypatch.setenv(fake_model.ENV, "")  # serve sets it for its own process; restored after the test
+    if file_changes == "refused":
+        monkeypatch.setattr(fileops, "_DIR_FD", False)
     root = tmp_path / "instance"
     root.mkdir()
     args = argparse.Namespace(port=0, web_port=0, fixtures=fake_model.DEFAULT_FIXTURES, no_seed=False, keep=False)

@@ -220,16 +220,17 @@ def test_write_file_preview_uses_the_written_normalized_view(tmp_path):
     assert diff == "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new"
 
 
-@pytest.mark.parametrize("newline", ["\n", "\r\n"])
-@pytest.mark.parametrize("owner", [False, True])
-@needs_pinned_dirs
-def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline, owner):
+WRITE_ARGS = {"path": "categories/work/a.txt", "content": "one\r\ntwo\n", "summary": "replace"}
+
+
+def _writable_library(tmp_path, monkeypatch, newline, db=None):
+    """A writable memory library in tmp_path whose sync, git and push steps succeed without a remote, on a platform
+    whose line separator is `newline`; WRITE_ARGS's file holds "old". Returns the library, the bytes a memory_write
+    of WRITE_ARGS must put on disk, and the line its diff shows for the first line."""
     monkeypatch.setattr("harness.fileops.os.linesep", newline)
-    target = tmp_path / "categories/work/a.txt"
+    target = tmp_path / WRITE_ARGS["path"]
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old\n")
-    approval = {}
-    db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
     library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], writes=True), db)
 
     async def no_sync(*a):
@@ -245,22 +246,38 @@ def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, 
         monkeypatch.setattr(library, name, no_sync)
     monkeypatch.setattr(library, "_git", git)
     monkeypatch.setattr(library, "_push", pushed)
-    content = "one\r\ntwo\n"
-    args = {"path": "categories/work/a.txt", "content": content, "summary": "replace"}
-    expected_raw = content.replace("\n", newline).encode()
-    _, _, _, planned_raw = library._proposal("memory_write", args)
+    expected_raw = WRITE_ARGS["content"].replace("\n", newline).encode()
+    _, _, _, planned_raw = library._proposal("memory_write", WRITE_ARGS)
     assert planned_raw.encode() == expected_raw
+    return library, expected_raw, "+one\r\n" if newline == "\r\n" else "+one\n"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_memory_owner_write_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline):
+    """The owner's save writes the bytes its proposal planned, and the proposal's diff shows them as a read does. The
+    save takes the ordinary write path, so this holds on every platform."""
+    library, expected_raw, expected_line = _writable_library(tmp_path, monkeypatch, newline)
+    _, rel, before, after = library._proposal("memory_write", WRITE_ARGS)
+    assert expected_line in library._diff(rel, before, after)
+    asyncio.run(library.owner_write(WRITE_ARGS["path"], WRITE_ARGS["content"], WRITE_ARGS["summary"]))
+    assert (tmp_path / WRITE_ARGS["path"]).read_bytes() == expected_raw
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@needs_pinned_dirs
+def test_memory_write_proposal_predicts_platform_write_bytes_and_view(tmp_path, monkeypatch, newline):
+    """An approved memory_write's card shows the planned bytes as a read does, and the write puts exactly those bytes
+    on disk."""
+    approval = {}
+    db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
+    library, expected_raw, expected_line = _writable_library(tmp_path, monkeypatch, newline, db)
 
     async def check():
-        detail, _, binding = await library.preview_bound("memory_write", args)
-        expected_line = "+one\r\n" if newline == "\r\n" else "+one\n"
+        detail, _, binding = await library.preview_bound("memory_write", WRITE_ARGS)
         assert expected_line in detail
-        if owner:
-            await library.owner_write(args["path"], content, args["summary"])
-        else:
-            approval.update(status="approved", detail=detail, binding=binding)
-            await library.apply("memory_write", args, "session", "call")
-        assert target.read_bytes() == expected_raw
+        approval.update(status="approved", detail=detail, binding=binding)
+        await library.apply("memory_write", WRITE_ARGS, "session", "call")
+        assert (tmp_path / WRITE_ARGS["path"]).read_bytes() == expected_raw
 
     asyncio.run(check())
 

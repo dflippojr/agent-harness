@@ -28,7 +28,9 @@ from test_phase6 import wait_for
 BALANCE = {"name": "get_balance", "description": "Balance of one account",
            "parameters": {"type": "object", "properties": {"account": {"type": "string"}},
                           "required": ["account"]}}
-RULES = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
+# A read that asks: every platform can ask about it (an approved write is refused where file changes can't be
+# made safely, as on Windows).
+RULES = [{"tool": "read_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
 
 
 def rows(path: Path, sql: str, *params) -> list[tuple]:
@@ -53,7 +55,7 @@ def rows_of(path: Path, sids: set[str]) -> dict[str, int]:
 
 
 def test_two_apps_sessions_are_written_only_to_their_own_stores(tmp_path):
-    steps = [Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x"),
+    steps = [Completion(tool_calls=[call("read_file", 0, path="secret/a.txt"),
                                     call("get_balance", 1, account="checking")]),
              Completion(content="Checking has $120."),
              Completion(content="Still $120.")]
@@ -550,7 +552,7 @@ def test_app_tool_arguments_and_results_never_reach_logs_spans_or_the_audit_log(
 def test_an_apps_approvals_never_reach_the_owners_phone_or_one_tap_links(tmp_path):
     """The ntfy push and its approve/deny link are owner credentials; an App decides its own approvals."""
     from harness_modules.notifications.service import Notifier
-    steps = [Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x")]),
+    steps = [Completion(tool_calls=[call("read_file", 0, path="secret/a.txt")]),
              Completion(content="done")]
     cfg = make_cfg(tmp_path, rules=RULES)
     m = Manager(cfg, chat=Script(steps))
@@ -560,7 +562,7 @@ def test_an_apps_approvals_never_reach_the_owners_phone_or_one_tap_links(tmp_pat
                                          "scopes": ["sessions", "approvals"]}).json()
         auth = {"Authorization": f"Bearer {key['key']}"}
         sid = client.post("/api/v1/sessions", headers=auth, json={
-            "prompt": "write the secret", "project": "guarded", "tools": [BALANCE]}).json()["id"]
+            "prompt": "read the secret", "project": "guarded", "tools": [BALANCE]}).json()["id"]
         pending = wait_for(lambda: client.get(f"/api/v1/sessions/{sid}/approvals", headers=auth).json())
         approval = m.db.sessions.get_approval(pending[0]["id"])
         cfg.notify.enabled = True

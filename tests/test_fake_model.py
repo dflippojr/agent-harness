@@ -17,6 +17,7 @@ from harness.llm import LLMError
 from harness.local_inference import NoWarmer
 from harness.manager import Manager
 from harness.runner import CONTINUE_NUDGE
+from test_daemon import needs_pinned_dirs
 from waits import scaled
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -71,8 +72,8 @@ def test_default_fixtures_load_and_cover_the_redesign_surfaces():
     def picked(prompt: str) -> str:
         script = loaded.find(prompt)
         return script.name if script else ""
-    assert {"tab-bar-tour", "tool-rows", "approval-sheet", "approval-batch", "slow-running", "model-retry",
-            "model-failure", "compaction", "nightly-report"} <= names
+    assert {"tab-bar-tour", "tool-rows", "approval-sheet", "approval-batch", "protected-write", "slow-running",
+            "model-retry", "model-failure", "compaction", "nightly-report"} <= names
     # Every seeded prompt and job reaches the script it is meant for.
     seeded = {prompt: picked(prompt) for _, prompt, _ in fake_instance.SEED_SESSIONS}
     assert seeded == {
@@ -84,6 +85,8 @@ def test_default_fixtures_load_and_cover_the_redesign_surfaces():
         "Edit the protected settings file.": "approval-sheet",
     }
     assert picked("Run a slow task so I can watch it running.") == "slow-running"
+    assert picked("Try a protected write.") == "protected-write"
+    assert picked("Please run two approvals in one turn.") == "approval-batch"
     assert {picked(job["prompt"]) for job in fake_instance.SEED_JOBS} == {"nightly-report"}
     # The harness ends a run on a reply without tool calls: only a script's last turn may lack them.
     for script in loaded.scripts:
@@ -466,11 +469,15 @@ async def fail_on_docker(args, *_rest, **_kwargs):
     raise AssertionError(f"fake mode ran a docker command: {args}")
 
 
-def test_full_stack_approval_and_compaction(monkeypatch, fake_manager):
+@pytest.mark.parametrize("file_changes", ["as on this platform", "refused"])
+def test_full_stack_approval_and_compaction(monkeypatch, fake_manager, file_changes):
     """The real server with the scripted model, never calling Docker: an approval the policy asks for, then a run that
-    compacts."""
-    from harness import sandbox
+    compacts. The approval is asked on every platform, including one where approved file changes are refused (no
+    dir_fd support, as on Windows): the disposable instance's approval sheet must not depend on file changes."""
+    from harness import fileops, sandbox
     monkeypatch.setattr(sandbox, "run_cmd", fail_on_docker)
+    if file_changes == "refused":
+        monkeypatch.setattr(fileops, "_DIR_FD", False)
     m = fake_manager
     _, token = m.db.main.credentials.create_api_key("ui-testing", "admin", "owner")
     headers = {"Authorization": f"Bearer {token}", **fake_instance.CLIENT}
@@ -479,16 +486,17 @@ def test_full_stack_approval_and_compaction(monkeypatch, fake_manager):
                            json={"prompt": "Edit the protected settings file.", "project": fake_instance.PROJECT})
         assert made.status_code == 201, made.text
         sid = made.json()["id"]
-        wait_session(client, sid, headers, "waiting_approval")
+        asked = wait_session(client, sid, headers, "waiting_approval", "done", "failed")
+        assert asked["status"] == "waiting_approval", asked
         [approval] = client.get(f"/api/v1/sessions/{sid}/approvals", headers=headers).json()
-        assert approval["tool"] == "write_file" and approval["tool_call_id"].startswith("fake-approval-sheet-0-0-")
+        assert approval["tool"] == "read_file" and approval["args"] == {"path": "protected/settings.json"}
+        assert approval["tool_call_id"].startswith("fake-approval-sheet-0-0-")
         decided = client.post(f"/api/v1/sessions/{sid}/approvals/{approval['id']}", headers=headers,
                               json={"decision": "approve"})
         assert decided.status_code == 200, decided.text
         done = wait_session(client, sid, headers, "done", "failed")
         assert done["status"] == "done", done
-        workspace = Path(m.db.sessions.get_session(sid)["workspace"])
-        assert json.loads((workspace / "protected" / "settings.json").read_text(encoding="utf-8"))["theme"] == "system"
+        assert done["answer"] == "Finished. The tool row shows whether the read was approved or denied."
 
         made = client.post("/api/v1/sessions", headers=headers, json={
             "prompt": "Run a long task that triggers compaction.", "project": fake_instance.PROJECT})
@@ -497,6 +505,59 @@ def test_full_stack_approval_and_compaction(monkeypatch, fake_manager):
         tiers = [e["data"]["tier"] for e in m.db.sessions.events(sid) if e["type"] == "compaction"]
         assert "summary" in tiers
         assert m.db.sessions.get_session(sid)["answer"].startswith("Done.")
+
+
+def _protected_write(client, headers) -> str:
+    made = client.post("/api/v1/sessions", headers=headers,
+                       json={"prompt": "Try a protected write.", "project": fake_instance.PROJECT})
+    assert made.status_code == 201, made.text
+    return made.json()["id"]
+
+
+def test_a_protected_write_is_refused_without_asking_where_approved_file_changes_are_refused(monkeypatch,
+                                                                                              fake_manager):
+    """Where approved file changes can't be made safely (no dir_fd support, as on Windows), the fixture's write that
+    asks is refused before anyone is asked: no approval, nothing written, and the tool row says why."""
+    from harness import fileops, sandbox
+    monkeypatch.setattr(sandbox, "run_cmd", fail_on_docker)
+    monkeypatch.setattr(fileops, "_DIR_FD", False)
+    m = fake_manager
+    _, token = m.db.main.credentials.create_api_key("ui-testing", "admin", "owner")
+    headers = {"Authorization": f"Bearer {token}", **fake_instance.CLIENT}
+    with TestClient(create_app(m)) as client:
+        sid = _protected_write(client, headers)
+        done = wait_session(client, sid, headers, "waiting_approval", "done", "failed")
+        assert done["status"] == "done", done
+        assert client.get(f"/api/v1/sessions/{sid}/approvals", headers=headers).json() == []
+    assert m.db.sessions.pending_approvals(sid) == []
+    [result] = [e["data"] for e in m.db.sessions.events(sid) if e["type"] == "tool_result"]
+    assert result["name"] == "write_file" and not result["ok"]
+    assert fileops.UNPINNED_REFUSAL in result["output"]
+    workspace = Path(m.db.sessions.get_session(sid)["workspace"])
+    assert not (workspace / "protected").exists()
+    assert done["answer"] == "Finished. The tool row shows whether the write was approved, denied or refused."
+
+
+@needs_pinned_dirs
+def test_a_protected_write_asks_with_its_diff_where_approved_file_changes_can_be_made(monkeypatch, fake_manager):
+    """Elsewhere the same write asks with its whole diff, and once approved it is written."""
+    from harness import sandbox
+    monkeypatch.setattr(sandbox, "run_cmd", fail_on_docker)
+    m = fake_manager
+    _, token = m.db.main.credentials.create_api_key("ui-testing", "admin", "owner")
+    headers = {"Authorization": f"Bearer {token}", **fake_instance.CLIENT}
+    with TestClient(create_app(m)) as client:
+        sid = _protected_write(client, headers)
+        asked = wait_session(client, sid, headers, "waiting_approval", "done", "failed")
+        assert asked["status"] == "waiting_approval", asked
+        [approval] = client.get(f"/api/v1/sessions/{sid}/approvals", headers=headers).json()
+        assert approval["tool"] == "write_file" and '+  "theme": "system",' in approval["detail"]
+        decided = client.post(f"/api/v1/sessions/{sid}/approvals/{approval['id']}", headers=headers,
+                              json={"decision": "approve"})
+        assert decided.status_code == 200, decided.text
+        assert wait_session(client, sid, headers, "done", "failed")["status"] == "done"
+    workspace = Path(m.db.sessions.get_session(sid)["workspace"])
+    assert json.loads((workspace / "protected" / "settings.json").read_text(encoding="utf-8"))["theme"] == "system"
 
 
 def test_full_stack_stuck_loop_nudges_then_ends_the_run(monkeypatch, fake_manager):

@@ -237,11 +237,11 @@ def test_session_list_has_whole_chat_summary(tmp_path):
 
 
 def test_approval_notification_and_token_buttons(tmp_path):
-    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
-    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="all done")]
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
     with client:
-        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
         note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
         approval = m.db.sessions.pending_approvals(sid)[0]
         assert note["title"].startswith("Approve?")
@@ -270,8 +270,8 @@ def test_approval_notification_and_token_buttons(tmp_path):
 def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path):
     """#1077: whoever hears `approval_requested` (the ntfy notifier, an event stream) and reads the session at once
     finds it `waiting_approval`, with the approval in `pending_approvals`, and has already heard that status."""
-    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
-    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="done")]
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="done")]
     client, m, _ = make_client(tmp_path, steps, rules=rules)
     heard: list[str] = []
     seen: list[dict] = []
@@ -284,7 +284,7 @@ def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path):
                          "id": event["data"]["id"], "heard": list(heard)})
     m.bus.add_listener(probe)
     with client:
-        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
         wait_for(lambda: seen)
         approval = seen[0]
         assert approval["status"] == "waiting_approval"
