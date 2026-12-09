@@ -21,7 +21,7 @@ from harness_modules.runners.service import RemoteWorkspace
 from test_daemon import make_cfg, needs_pinned_dirs
 from test_phase4 import executor
 
-pytestmark = [pytest.mark.skipif(os.name == "nt", reason="the last-moment change needs POSIX file semantics"), needs_pinned_dirs]
+pytestmark = needs_pinned_dirs  # so never on Windows, where the last-moment change would also need other file semantics
 
 OLD = b"old\n"
 OUTSIDE = b"new owner data\n"
