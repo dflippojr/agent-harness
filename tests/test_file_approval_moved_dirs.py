@@ -4,8 +4,8 @@ The change reads and writes the file through directories opened one at a time fr
 following a link. An open directory stays open even after it is moved, so another writer could move the file's
 directory away (out of the workspace, or elsewhere inside it) and put another directory, or a link to the moved one, in
 its place. The change must not follow the moved directory. Each test moves the directory at one point: just before the
-file is read, just before the last look at it, or just before the rename. Nothing is written to the moved directory or
-to what took its place, and no staged file is left behind."""
+file is read, just before its new contents are staged, just before the last look at it, or just before the rename.
+Nothing is written to the moved directory or to what took its place, and no staged file is left behind."""
 from __future__ import annotations
 
 import asyncio
@@ -53,6 +53,13 @@ def _hook(monkeypatch, when: str, root, where: str) -> list:
             once()
             return real_read(dfd, name, shown, link)
         monkeypatch.setattr(fileops, "_read_at", read_at)
+    elif when == "before staging":
+        real_stage = fileops._Staged.stage
+
+        def stage(self, data):
+            once()
+            return real_stage(self, data)
+        monkeypatch.setattr(fileops._Staged, "stage", stage)
     else:
         attr = "unchanged" if when == "before the last look" else "commit"
         real = getattr(fileops._Staged, attr)
@@ -72,7 +79,7 @@ def _dispatch(m, sid, s, name, args, ws):
 
 @pytest.mark.parametrize("name", sorted(CALLS))
 @pytest.mark.parametrize("where", ["outside", "inside", "linked back"])
-@pytest.mark.parametrize("when", ["before the read", "before the last look", "before the rename"])
+@pytest.mark.parametrize("when", ["before the read", "before staging", "before the last look", "before the rename"])
 def test_a_directory_moved_during_an_approved_change_is_not_written_to(harness, monkeypatch, when, where, name):  # noqa: F811
     m, sid, ws = harness
     (ws.root / "docs").mkdir()
