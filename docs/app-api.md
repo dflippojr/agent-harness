@@ -921,12 +921,18 @@ diff on its card, and the change is made only while each file is still in the st
 the same bytes, the same permission bits, and still present or still missing. The session's host (the Server, or the
 runner that holds the workspace) checks and writes in one step:
 
-1. Under the lock every harness write to those files takes, each file is read again, without following a link, and
-   compared with the approved state. An edit is worked out again from the bytes this read returned.
+1. Under the lock every harness write to those files takes, each file is read again through directories opened one
+   at a time from the workspace root, without following a link, and compared with the approved state. An edit is
+   worked out again from the bytes this read returned.
 2. The new contents are written to a new file beside each target.
 3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
    then (or must still be missing), and each new file must hold exactly the bytes and mode that were written to it.
 4. Each new file is checked again and renamed over its target.
+
+A directory stays open even after it is moved, so each time a file is read, written, looked at or renamed through
+its directory, that directory must still be where the file's path names it: walked again from the workspace root
+without following a link, each directory on the way must be the one step 1 opened. A directory moved since then (out
+of the workspace or within it), replaced, or swapped for a link stops the change.
 
 Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
 changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
@@ -935,9 +941,10 @@ renamed in at step 4, the files already renamed are put back, and the tool resul
 **The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
 Another process with write access to the same workspace (a shell command the session started, or another tool
 outside the harness) is not excluded. A change it makes to a target between step 3's look at that target and the
-target's rename, or to a new file between that file's last check and its rename, is not seen. For a target that time
-covers reading the new file back and, in a change of several files, the renames before its own; each new file's last
-check comes immediately before its rename. A change made at any time before step 3's look is refused. Where the
+target's rename, or to a new file or a directory between that file's last check and its rename, is not seen. For a
+target that time covers reading the new file back and, in a change of several files, the renames before its own; each
+new file's last check, and the last look at its directories, come immediately before its rename. A change made at any
+time before step 3's look is refused. Where the
 platform can't open directories without following links (no `dir_fd` support, as on Windows), approved file changes
 are refused rather than made without these checks.
 

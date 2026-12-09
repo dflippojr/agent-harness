@@ -703,19 +703,56 @@ def _names(name: str, dfd: int | None, fd: int) -> bool:
     return stat.S_ISREG(named.st_mode) and (named.st_dev, named.st_ino) == (mine.st_dev, mine.st_ino)
 
 
-class _Staged:
-    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`), and the new
-    contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
+def _same_dirs(root: Path, names: tuple[str, ...], opened: list[os.stat_result]) -> bool:
+    """Whether `root`, then each of `names` in turn below it, opened again by name without following a link, are
+    still the directories `opened` recorded when they were first opened (root's first): the same st_dev and st_ino.
 
-    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None):
+    An open directory stays open when it is moved, so its descriptor alone can't say where it is now. A directory on
+    the path moved (out of `root` or within it), replaced, or swapped for a link fails this walk."""
+    try:
+        fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if not os.path.samestat(os.fstat(fd), opened[0]):
+            return False
+        for i, name in enumerate(names, 1):
+            fd, above = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd), fd
+            os.close(above)
+            if not os.path.samestat(os.fstat(fd), opened[i]):
+                return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+class _Staged:
+    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`, reached from
+    `root` through the directories `dirs`, whose stats `opened` recorded as they were opened, root's first), and the
+    new contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
+
+    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None,
+                 root: Path, dirs: tuple[str, ...], opened: list[os.stat_result]):
         self.rel, self.shown, self.path, self.data, self.st = rel, shown, path, data, st
+        self.root, self.dirs, self.opened = root, dirs, opened
         self.dfd: int | None = dfd
         self.tmp: str | None = None
         self.tmp_fd: int | None = None
         self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
 
+    def in_place(self) -> bool:
+        """Whether the directory the file is read and written through is, as of this look, still where the approved
+        path names it: walked again from the workspace root without following a link, each directory on the way is
+        the very one this step opened (_same_dirs)."""
+        return _same_dirs(self.root, self.dirs, self.opened)
+
     def stage(self, data: bytes) -> None:
-        """Write `data` to a new file beside the target, with the target's permission bits."""
+        """Write `data` to a new file beside the target, with the target's permission bits, once its directory is
+        shown to be still where the approved path names it (in_place)."""
+        if not self.in_place():
+            raise ToolError(FileOps._changed(self.shown))
         self.tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
         self.tmp_fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666,
                               dir_fd=self.dfd)
@@ -726,7 +763,10 @@ class _Staged:
         self.staged = (len(data), hashlib.sha256(data).hexdigest(), mode)
 
     def unchanged(self) -> bool:
-        """Whether the target is still the file that was read, as it was read (or is still missing)."""
+        """Whether the target is still the file that was read, as it was read (or is still missing), in a directory
+        still where the approved path names it (in_place)."""
+        if not self.in_place():
+            return False
         try:
             now = os.stat(self.path.name, dir_fd=self.dfd, follow_symlinks=False)
         except FileNotFoundError:
@@ -757,20 +797,25 @@ class _Staged:
 
     def commit(self) -> None:
         """Rename the staged file over the target, once it is shown intact and, immediately before the rename, its
-        temporary name still holds the very file the descriptor verified (_names). That last look narrows the window
-        in which another writer could put a different file under the name; it does not close it: the name is
-        looked at, then renamed, as two steps."""
+        directory is still where the approved path names it (in_place) and its temporary name still holds the very
+        file the descriptor verified (_names). Those last looks narrow the window in which another writer could move
+        the directory or put a different file under the name; they do not close it: the names are looked at, then
+        renamed, as separate steps."""
         if not self.intact():
             raise ToolError(FileOps._changed(self.shown))
         assert self.tmp is not None and self.tmp_fd is not None
-        if not _names(self.tmp, self.dfd, self.tmp_fd):
+        if not self.in_place() or not _names(self.tmp, self.dfd, self.tmp_fd):
             raise ToolError(FileOps._changed(self.shown))
         os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
         self.tmp = None
 
     def restore(self) -> None:
         """Put back what was read, after a later file of the same change failed to go in: staged and looked at as
-        commit does (the same narrowing, not a closing, of the window before the rename)."""
+        commit does (the same narrowing, not a closing, of the window before the rename). Nothing is put back through
+        a directory no longer where the approved path names it (in_place)."""
+        moved = f"{self.shown} could not be put back: its directory was moved"
+        if not self.in_place():
+            raise ToolError(moved)
         if self.data is None:
             os.unlink(self.path.name, dir_fd=self.dfd)
             return
@@ -780,6 +825,8 @@ class _Staged:
             if self.st is not None and _KEEP_MODE:
                 os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
             _write_all(fd, self.data)
+            if not self.in_place():
+                raise ToolError(moved)
             if not _names(tmp, self.dfd, fd):
                 raise ToolError(f"{self.shown} could not be put back: its copy was replaced by another writer")
             os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
@@ -1082,12 +1129,15 @@ class FileOps:
         none, only while each is in its `binding` state (file_state). One step: under every target's lock (which
         all harness writes take), each file is read through descriptors pinned from the root without following a
         link, compared with its binding, and its new bytes go to a new file beside it, created O_EXCL and kept open.
+        An open directory can be moved while it is open, so whenever a file is read, staged, looked at or renamed
+        through its directory, that directory must still be where the approved path names it: walked again from the
+        root without following a link, each directory on the way is the one first opened (_Staged.in_place).
         Before the first rename, every target must still be the very file that was read, unchanged (or still
         missing), and every staged file intact: the file this step created under its temporary name, holding exactly
         the staged bytes and mode, read back through that descriptor. Each staged file is shown intact again just
-        before its own rename. Any difference writes nothing. Another process that writes to a target or a staged
-        file in the moment between those last looks and the rename is not excluded: these locks bind only this
-        process's writers."""
+        before its own rename. Any difference writes nothing. Another process that moves a directory or writes to a
+        target or a staged file in the moment between those last looks and the rename is not excluded: these locks
+        bind only this process's writers."""
         require_bound_writes()
         if set(binding) != set(targets):
             raise ToolError(self._changed(", ".join(sorted(targets))))
@@ -1128,12 +1178,16 @@ class FileOps:
 
     def _read_pinned(self, rel: str, p: Path, shown: str, expected: dict) -> _Staged:
         """The file at `p` (from target), read through its directory pinned from the root, and checked against
-        `expected`. Missing directories are made only for a file the approval expects to be new."""
+        `expected`. Missing directories are made only for a file the approval expects to be new. Once the file is
+        read, its directory must still be where the approved path names it (_Staged.in_place), so the bytes checked
+        are the ones at that path."""
         link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
                 "made only to the file it names, so use the real path.")
         parts = p.relative_to(self.root).parts
         dfd = _open_dir(self.root, link)
+        opened: list[os.stat_result] = []
         try:
+            opened.append(os.fstat(dfd))
             for part in parts[:-1]:
                 if not expected.get("exists"):
                     with contextlib.suppress(FileExistsError):
@@ -1148,13 +1202,14 @@ class FileOps:
                     raise
                 os.close(dfd)
                 dfd = nfd
+                opened.append(os.fstat(dfd))
             data, st = _read_at(dfd, parts[-1], shown, link)
         except BaseException:
             os.close(dfd)
             raise
-        staged = _Staged(rel, shown, dfd, p, data, st)
+        staged = _Staged(rel, shown, dfd, p, data, st, self.root, parts[:-1], opened)
         state = file_state(rel, data, stat.S_IMODE(st.st_mode) if st is not None else None)
-        if state != expected:
+        if not staged.in_place() or state != expected:
             staged.close()
             raise ToolError(self._changed(shown))
         return staged
