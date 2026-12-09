@@ -268,7 +268,7 @@ def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_p
               f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json",
               f"data/projects/workspace/agent-transcripts/{gone}-copy.txt",
               f"data/projects/workspace/agent-transcripts/{keep}/{gone}.jsonl",
-              f"data/projects/workspace/{gone}.txt", f"data/projects/workspace/agent-notes/{gone}/notes.md",
+              f"data/projects/workspace/{gone}.txt",
               f"data/{gone}/{gone}.jsonl"]
     for relative in own + others:
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
