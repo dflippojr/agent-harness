@@ -936,7 +936,11 @@ of the workspace or within it), replaced, or swapped for a link stops the change
 
 Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
 changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
-renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be.
+renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be. Each
+is put back as it was changed: the bytes and mode step 1 read go to a new file beside it, which must still hold
+exactly those bytes and that mode, under no other name, before it is renamed in (a file that was missing is removed
+again only while it is still the file step 4 renamed in). A copy another writer changed is not renamed in, and that
+file is named as not put back.
 
 **The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
 Another process with write access to the same workspace (a shell command the session started, or another tool

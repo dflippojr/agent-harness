@@ -728,10 +728,58 @@ def _same_dirs(root: Path, names: tuple[str, ...], opened: list[os.stat_result])
         os.close(fd)
 
 
+def _copy_beside(dfd: int, beside: str, data: bytes, mode: int | None) -> tuple[str, int, tuple[int, str, int | None]]:
+    """`data` in a new file next to `beside`, in the directory open on `dfd`: created O_EXCL without following a link,
+    given permission bits `mode` (None: as created), and kept open read-write. Returns its temporary name, that
+    descriptor, and what was written (size, sha256, mode) for _intact."""
+    name = f".{beside[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"  # beside may be at the length limit
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=dfd)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        _write_all(fd, data)
+    except BaseException:
+        _discard(dfd, name, fd)
+        raise
+    return name, fd, (len(data), hashlib.sha256(data).hexdigest(), mode)
+
+
+def _intact(dfd: int, name: str, fd: int, written: tuple[int, str, int | None]) -> bool:
+    """Whether `name`, in the directory open on `dfd`, still holds the very file open on `fd` (_copy_beside's), a
+    regular file with no other name, holding exactly the bytes and mode `written` records: checked through `fd`
+    (fstat, then its bytes read back and hashed)."""
+    size, digest, mode = written
+    try:
+        mine = os.fstat(fd)
+        named = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
+            and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
+        return False
+    sha, offset = hashlib.sha256(), 0
+    while chunk := os.pread(fd, 1 << 20, offset):
+        sha.update(chunk)
+        offset += len(chunk)
+    return offset == size and sha.hexdigest() == digest
+
+
+def _discard(dfd: int, name: str | None, fd: int) -> None:
+    """Close `fd`, first removing `name` from the directory open on `dfd` while it still holds the file open on `fd`:
+    a file another writer put under the name is left alone. `name` None: nothing to remove (it was renamed in)."""
+    try:
+        if name is not None and _names(name, dfd, fd):
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dfd)
+    finally:
+        os.close(fd)
+
+
 class _Staged:
     """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`, reached from
     `root` through the directories `dirs`, whose stats `opened` recorded as they were opened, root's first), and the
-    new contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
+    new contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename
+    (_copy_beside). A file put back after a later file failed goes through a copy made and checked the same way."""
 
     def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None,
                  root: Path, dirs: tuple[str, ...], opened: list[os.stat_result]):
@@ -753,14 +801,12 @@ class _Staged:
         shown to be still where the approved path names it (in_place)."""
         if not self.in_place():
             raise ToolError(FileOps._changed(self.shown))
-        self.tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        self.tmp_fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666,
-                              dir_fd=self.dfd)
-        mode = stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
-        if mode is not None:
-            os.fchmod(self.tmp_fd, mode)
-        _write_all(self.tmp_fd, data)
-        self.staged = (len(data), hashlib.sha256(data).hexdigest(), mode)
+        assert self.dfd is not None
+        self.tmp, self.tmp_fd, self.staged = _copy_beside(self.dfd, self.path.name, data, self._mode())
+
+    def _mode(self) -> int | None:
+        """The permission bits a file put in the target's place keeps: those the target had when read."""
+        return stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
 
     def unchanged(self) -> bool:
         """Whether the target is still the file that was read, as it was read (or is still missing), in a directory
@@ -777,76 +823,59 @@ class _Staged:
 
     def intact(self) -> bool:
         """Whether the temporary name still holds the very file this step created, with exactly the bytes and mode
-        it staged: checked through the descriptor kept open on it (fstat, then its bytes read back and hashed)."""
-        if self.tmp is None or self.tmp_fd is None or self.staged is None:
+        it staged and no other name (_intact): checked through the descriptor kept open on it."""
+        if self.tmp is None or self.tmp_fd is None or self.staged is None or self.dfd is None:
             return False
-        size, digest, mode = self.staged
-        try:
-            mine = os.fstat(self.tmp_fd)
-            named = os.stat(self.tmp, dir_fd=self.dfd, follow_symlinks=False)
-        except FileNotFoundError:
+        return _intact(self.dfd, self.tmp, self.tmp_fd, self.staged)
+
+    def _rename_in(self, tmp: str, fd: int) -> bool:
+        """Rename `tmp` over the target if, immediately before, the directory is still where the approved path names it
+        (in_place) and `tmp` still holds the very file open on `fd` (_names); False, renaming nothing, otherwise.
+        Those last looks narrow the window in which another writer could move the directory or put a different file
+        under the name; they do not close it: the names are looked at, then renamed, as separate steps."""
+        if not self.in_place() or not _names(tmp, self.dfd, fd):
             return False
-        if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
-                and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
-            return False
-        sha, offset = hashlib.sha256(), 0
-        while chunk := os.pread(self.tmp_fd, 1 << 20, offset):
-            sha.update(chunk)
-            offset += len(chunk)
-        return offset == size and sha.hexdigest() == digest
+        os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        return True
 
     def commit(self) -> None:
-        """Rename the staged file over the target, once it is shown intact and, immediately before the rename, its
-        directory is still where the approved path names it (in_place) and its temporary name still holds the very
-        file the descriptor verified (_names). Those last looks narrow the window in which another writer could move
-        the directory or put a different file under the name; they do not close it: the names are looked at, then
-        renamed, as separate steps."""
+        """Rename the staged file over the target, once it is shown intact, through _rename_in's last looks."""
         if not self.intact():
             raise ToolError(FileOps._changed(self.shown))
         assert self.tmp is not None and self.tmp_fd is not None
-        if not self.in_place() or not _names(self.tmp, self.dfd, self.tmp_fd):
+        if not self._rename_in(self.tmp, self.tmp_fd):
             raise ToolError(FileOps._changed(self.shown))
-        os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
         self.tmp = None
 
     def restore(self) -> None:
-        """Put back what was read, after a later file of the same change failed to go in: staged and looked at as
-        commit does (the same narrowing, not a closing, of the window before the rename). Nothing is put back through
-        a directory no longer where the approved path names it (in_place)."""
-        moved = f"{self.shown} could not be put back: its directory was moved"
+        """Undo commit, after a later file of the same change failed to go in. The bytes and mode that were read go
+        to a new file beside the target, made and checked as the staged contents were (_copy_beside, then _intact:
+        read back through its own descriptor), then renamed in through _rename_in's last looks. A target that was
+        missing is removed again only while its name still holds the file commit renamed in. Nothing is put back
+        through a directory no longer where the approved path names it. ToolError, putting nothing back, when another
+        writer changed or replaced the copy or the file, or moved the directory."""
         if not self.in_place():
-            raise ToolError(moved)
+            raise ToolError(f"{self.shown} could not be put back: its directory was moved")
+        assert self.dfd is not None
         if self.data is None:
+            if self.tmp_fd is None or not _names(self.path.name, self.dfd, self.tmp_fd):
+                raise ToolError(f"{self.shown} could not be removed again: another writer replaced it")
             os.unlink(self.path.name, dir_fd=self.dfd)
             return
-        tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=self.dfd)
+        tmp, fd, written = _copy_beside(self.dfd, self.path.name, self.data, self._mode())
         try:
-            if self.st is not None and _KEEP_MODE:
-                os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
-            _write_all(fd, self.data)
-            if not self.in_place():
-                raise ToolError(moved)
-            if not _names(tmp, self.dfd, fd):
-                raise ToolError(f"{self.shown} could not be put back: its copy was replaced by another writer")
-            os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
-        except BaseException:
-            if _names(tmp, self.dfd, fd):  # clean up only a file this step created
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp, dir_fd=self.dfd)
-            raise
+            if not _intact(self.dfd, tmp, fd, written):
+                raise ToolError(f"{self.shown} could not be put back: another writer changed the copy of what was read")
+            if not self._rename_in(tmp, fd):
+                raise ToolError(f"{self.shown} could not be put back: its directory was moved or its copy replaced")
+            tmp = None  # renamed in: nothing is left under that name
         finally:
-            os.close(fd)
+            _discard(self.dfd, tmp, fd)
 
     def close(self) -> None:
-        if self.tmp is not None:
-            if self.tmp_fd is not None and _names(self.tmp, self.dfd, self.tmp_fd):  # only a file this step made
-                with contextlib.suppress(OSError):
-                    os.unlink(self.tmp, dir_fd=self.dfd)
-            self.tmp = None
-        if self.tmp_fd is not None:
-            os.close(self.tmp_fd)
-            self.tmp_fd = None
+        if self.tmp_fd is not None and self.dfd is not None:
+            _discard(self.dfd, self.tmp, self.tmp_fd)  # a staged file not renamed in: removed only while it is ours
+        self.tmp, self.tmp_fd = None, None
         if self.dfd is not None:
             os.close(self.dfd)
             self.dfd = None
