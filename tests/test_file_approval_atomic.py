@@ -283,7 +283,7 @@ def _link_elsewhere(staged) -> None:
     os.link(staged, staged.with_name("kept-copy"))  # a second name, through which the put-back file could be changed
 
 
-ROLLBACK_TAMPERING = {
+ROLLBACK_COPY_CHANGES = {
     "rewritten": lambda staged: _rewrite(staged, b"unapproved\n"),
     "rewritten at the same length": lambda staged: _rewrite(staged, b"bad\n"),  # caught only by its digest
     "mode changed": _toggle_mode,
@@ -291,7 +291,7 @@ ROLLBACK_TAMPERING = {
 }
 
 
-@pytest.mark.parametrize("how", sorted(ROLLBACK_TAMPERING))
+@pytest.mark.parametrize("how", sorted(ROLLBACK_COPY_CHANGES))
 def test_a_rollback_copy_changed_in_place_is_not_installed(harness, monkeypatch, how):
     """A delegated edit's second file is refused after its first was renamed in; while the first is being put back,
     another writer changes the rollback's copy in place, the same file under the same name: that copy is not renamed
@@ -321,7 +321,7 @@ def test_a_rollback_copy_changed_in_place_is_not_installed(harness, monkeypatch,
         if payload == OLD and not restoring:  # the rollback's copy of a.txt is staged
             restoring.append(True)
             [staged] = ws.root.glob(".a.txt.*.tmp")
-            ROLLBACK_TAMPERING[how](staged)
+            ROLLBACK_COPY_CHANGES[how](staged)
     monkeypatch.setattr(fileops._Staged, "commit", commit)
     monkeypatch.setattr(fileops, "_write_all", write_all)
     call = {"id": "c1", "type": "function", "function": {"name": delegate_edit.APPLY, "arguments": "{}"}}
