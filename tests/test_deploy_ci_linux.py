@@ -1357,9 +1357,12 @@ exit 0
 """
 
 
-def _login_network(internal: bool = True, options: tuple[str, ...] = ("isolated", "isolated"), gateway: str = "") -> str:
-    keys = ("com.docker.network.bridge.gateway_mode_ipv4", "com.docker.network.bridge.gateway_mode_ipv6")
-    return json.dumps([{"Name": "harness-cli-claude", "Driver": "bridge", "Internal": internal,
+LOGIN_OPTION_KEYS = ("com.docker.network.bridge.gateway_mode_ipv4", "com.docker.network.bridge.gateway_mode_ipv6")
+
+
+def _login_network(internal: object = True, options: tuple[str, ...] = ("isolated", "isolated"), gateway: str = "",
+                   driver: str = "bridge", keys: tuple[str, ...] = LOGIN_OPTION_KEYS) -> str:
+    return json.dumps([{"Name": "harness-cli-claude", "Driver": driver, "Internal": internal,
                         "Options": {k: v for k, v in zip(keys, options, strict=True) if v},
                         "IPAM": {"Config": [{"Subnet": "172.31.0.0/16", **({"Gateway": gateway} if gateway else {})}]}}])
 
@@ -1373,6 +1376,14 @@ LOGIN_PS1_CASES = {
     "not internal": ("29.7.1", _login_network(internal=False), "(not internal)"),
     "missing": ("29.7.1", "", "network harness-cli-claude does not exist"),
     "an engine older than 28": ("27.5.1", _login_network(), "Docker Engine 27.5.1 is too old"),
+    # Compared exactly, as the daemon and login.sh compare them: case counts, and Internal must be the boolean true.
+    "an option value in capitals": ("29.7.1", _login_network(options=("Isolated", "isolated")),
+                                    "(lacks com.docker.network.bridge.gateway_mode_ipv4=isolated)"),
+    "an option name in capitals": ("29.7.1", _login_network(keys=(LOGIN_OPTION_KEYS[0], LOGIN_OPTION_KEYS[1].upper())),
+                                   "(lacks com.docker.network.bridge.gateway_mode_ipv6=isolated)"),
+    "the driver in capitals": ("29.7.1", _login_network(driver="BRIDGE"), "(driver 'BRIDGE', not bridge)"),
+    "Internal as the number 1": ("29.7.1", _login_network(internal=1), "(not internal)"),
+    "Internal as the string true": ("29.7.1", _login_network(internal="true"), "(not internal)"),
 }
 
 

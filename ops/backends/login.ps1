@@ -98,11 +98,13 @@ function Get-NetworkProblem([string]$Name) {
     if ($info.Count -ne 1) { return "could not read the inspection of network $Name" }
     $net = $info[0]
     $problems = @()
-    if ($net.Driver -ne 'bridge') { $problems += "driver '$($net.Driver)', not bridge" }
-    if ($net.Internal -ne $true) { $problems += 'not internal' }
+    # Exact comparisons, as the daemon makes them: case counts, and Internal must be the JSON boolean true.
+    if ($net.Driver -cne 'bridge') { $problems += "driver '$($net.Driver)', not bridge" }
+    if ($net.Internal -isnot [bool] -or -not $net.Internal) { $problems += 'not internal' }
     foreach ($opt in @($v4, $v6)) {
         $key, $value = $opt -split '=', 2
-        if ($null -eq $net.Options -or $net.Options.$key -ne $value) { $problems += "lacks $opt" }
+        $found = @(if ($null -ne $net.Options) { $net.Options.PSObject.Properties | Where-Object { $_.Name -ceq $key } })
+        if ($found.Count -ne 1 -or $found[0].Value -cne $value) { $problems += "lacks $opt" }
     }
     $gateways = @($net.IPAM.Config | Where-Object { $_.Gateway } | ForEach-Object { $_.Gateway })
     if ($gateways.Count) { $problems += "has a gateway address ($($gateways -join ', '))" }
