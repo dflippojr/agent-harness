@@ -241,3 +241,18 @@ def test_utf16_without_a_byte_order_mark_is_shown_as_written(tmp_path):
     [d] = repo_diffs(repo, base, strict=True)
     assert "+a\x00l\x00p\x00h\x00a\x00" in d["diff"]
     assert "undecoded" not in d and "raw" not in d
+
+
+@needs_host_git
+def test_changed_binary_file_is_not_listed_as_undecoded(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    image = repo / "image.bin"
+    image.write_bytes(b"\x89PNG\x00\x00data\n\xff\xfe more\x00")
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "image")
+    base = sh(repo, "rev-parse", "HEAD")
+    image.write_bytes(b"\x89PNG\x00\x01data\n\xff\xfe more\x00")
+    sh(repo, "commit", "-qam", "change the image")
+    diffs = repo_diffs(repo, base, strict=True)
+    assert "undecoded" not in diffs[0] and all("undecoded" not in c for c in diffs[0]["commits"])
+    assert scan(gitleaks_tools, diffs)["undecoded"] == []
