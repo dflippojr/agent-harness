@@ -174,8 +174,9 @@ class Scanner:
         commits: [{sha, diff}]}].
 
         Optional repo and commit keys from `harness.changes.repo_diffs`: `raw` (scanned, never shown: the
-        as-written lines of files the diff shows decoded), `undecoded` (files that claim UTF-16 but don't decode,
-        scanned as written and listed in the result), and per repo `submodules_unavailable` (submodules that could
+        as-written lines of files the diff shows decoded, and a lenient decode of `undecoded` files), `undecoded`
+        (files that claim UTF-16 or UTF-32 but don't decode, scanned as written and listed in the result: Push and
+        Merge wait for them), and per repo `submodules_unavailable` (submodules that could
         not be read: the scan is `unavailable`, naming them).
 
         Returns {status: ok|unavailable|error, message, scanner, findings, undecoded, cached, elapsed_ms}. Each
@@ -195,8 +196,8 @@ class Scanner:
         commits = [(r, c) for r in repos for c in r.get("commits", ())]
         entries = [*repos,
                    *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]} for r, c in commits),
-                   *({"path": r["path"], "diff": r["raw"]} for r in repos if r.get("raw")),
-                   *({"path": r["path"], "diff": c["raw"], "commit": c["sha"][:SHORT_SHA]}
+                   *({"path": r["path"], "diff": r["raw"], "scan_only": True} for r in repos if r.get("raw")),
+                   *({"path": r["path"], "diff": c["raw"], "commit": c["sha"][:SHORT_SHA], "scan_only": True}
                      for r, c in commits if c.get("raw"))]
         text, where = scan_input(entries)
         if len(where) > 1:
@@ -352,7 +353,14 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
         finding = {"repo": repo, "file": file, "line": line, "rule": rule, "fingerprint": fingerprint[:20],
                    "preview": mask(value), "_spans": spans,
                    "_value": hashlib.sha256("\0".join((salt, repo, file, rule, value)).encode()).hexdigest()}
+        if repos[ri].get("scan_only"):
+            finding["_scan_only"] = True
         out.append({**finding, "commit": commit} if commit else finding)
+    # Scan-only text repeats a shown line when one side of a file was plain text: report that value once.
+    shown = {(f["repo"], f.get("commit", ""), f["file"], f["line"], f["fingerprint"]) for f in out
+             if "_scan_only" not in f}
+    out = [f for f in out if "_scan_only" not in f
+           or (f["repo"], f.get("commit", ""), f["file"], f["line"], f["fingerprint"]) not in shown]
     # A value still in the same file of the working diff is that finding; one only in commits is reported once,
     # at its first commit. Dismissals are per file, so a value in another file never stands in for this one.
     seen = {f["_value"] for f in out if "commit" not in f}
@@ -360,7 +368,7 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
     for f in out:  # repos, then commits oldest first
         if "commit" not in f or f["_value"] not in seen:
             seen.add(f["_value"])
-            kept.append({k: v for k, v in f.items() if k != "_value"})
+            kept.append({k: v for k, v in f.items() if k not in ("_value", "_scan_only")})
     kept.sort(key=lambda f: (f["repo"], "commit" in f, f["file"], f["line"], f["rule"]))
     return kept
 

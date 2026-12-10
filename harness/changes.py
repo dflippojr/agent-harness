@@ -3,8 +3,8 @@
 Git repositories in the workspace (the root or up to two levels down) are diffed against the commit the branch
 started from (its upstream), so both commits the agent made and uncommitted edits show, including untracked files. Files outside any repository are listed without a diff: there's nothing to compare against.
 
-Text stored as UTF-16 (with a byte order mark) is shown decoded, and the content changed inside each checked-out
-submodule is shown with its parent repository, under its path from there (see `_diff` and `_submodules`).
+Text stored as UTF-16 or UTF-32 (with a byte order mark) is shown decoded, and the content changed inside each
+checked-out submodule is shown with its parent repository, under its path from there (see `_diff` and `_submodules`).
 """
 
 from __future__ import annotations
@@ -28,7 +28,14 @@ GITLINK = "160000"
 DIFF_FLAGS = ("--text", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short",
               "--ignore-submodules=dirty")
 WHOLE_FILE = "-U2147483647"
-BOMS = ("\udcff\udcfe", "\udcfe\udcff")  # FF FE / FE FF, as lossless reads give them (surrogate escapes)
+# FF FE (UTF-16LE, and the start of UTF-32LE's FF FE 00 00), FE FF and 00 00 FE FF, as lossless reads give them
+# (surrogate escapes).
+BOMS = ("\udcff\udcfe", "\udcfe\udcff", "\x00\x00\udcfe\udcff")
+# Longest first: FF FE 00 00 also starts with the UTF-16LE mark.
+CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-be", 4),
+          (b"\xff\xfe", "utf-16-le", 2), (b"\xfe\xff", "utf-16-be", 2))
+# What `repo_diffs` reads beyond plain diffs. A runner's scan input lists it, so the tower can tell its build.
+SCAN_COVERS = ("submodules", "utf-16", "utf-32")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
@@ -37,7 +44,8 @@ EXACT_DIFF_LINES = 5_000
 @dataclass
 class Diff:
     """A diff for the viewer and the scan. `raw` holds, for the scan only, the as-written lines of each file shown
-    decoded in `text`; `undecoded` names files that claim UTF-16 but don't decode (shown and scanned raw)."""
+    decoded in `text`; `undecoded` names files that claim UTF-16 or UTF-32 but don't decode (shown raw; `raw` also
+    holds a lenient decode of them)."""
     text: str = ""
     raw: str = ""
     undecoded: list[str] = field(default_factory=list)
@@ -105,7 +113,7 @@ def _base_commit(repo: Path, workspace: Path, base_commit: str | None) -> str:
     return base or _git(repo, "rev-parse", "--verify", "-q", "HEAD").strip()
 
 
-# ---------------------------------------------------------------- reading a diff (UTF-16 text decoded)
+# ---------------------------------------------------------------- reading a diff (UTF-16 and UTF-32 text decoded)
 
 def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | None, *, whole: bool = False):
     extra = (f"--src-prefix=a/{prefix}", f"--dst-prefix=b/{prefix}") + ((WHOLE_FILE,) if whole else ())
@@ -114,7 +122,8 @@ def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | Non
 
 def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, strict: bool = False,
           ok: tuple[int, ...] = (0,), what: str = "") -> Diff:
-    """One `git diff`, with each UTF-16 file (byte order mark on either side) replaced by a diff of its decoded text.
+    """One `git diff`, with each UTF-16 or UTF-32 file (byte order mark on either side) replaced by a diff of its
+    decoded text.
 
     The output is read losslessly (surrogate escapes) so the files' bytes can be rebuilt, and turned into the usual
     text at the end (`_text`)."""
@@ -124,7 +133,7 @@ def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, 
             raise GitError(what or f"git diff {' '.join(args[:2])} failed for the secret scan")
         return Diff()
     sections = SECTION.split(result.out)
-    candidates = [i for i, s in enumerate(sections) if _maybe_utf16(s)]
+    candidates = [i for i, s in enumerate(sections) if _maybe_encoded(s)]
     if not candidates:
         return Diff(_text(result.out))
     whole: list[str] | None = None
@@ -142,8 +151,10 @@ def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, 
         decoded = _decoded(section, complete)
         if decoded is None:
             out.text += _text(section)
-            if complete is None or _claims_utf16(complete):
+            if complete is None or _claims_bom(complete):
                 out.undecoded.append(_name(section))
+                # Read as much of it as decodes too: the as-written lines of wide text hold NULs, not the text.
+                out.raw += _decoded(section, complete, lenient=True) or ""
         else:
             out.text += decoded
             out.raw += _text(section)
@@ -166,14 +177,14 @@ def _hunk_lines(section: str) -> list[str]:
     return lines[start:]
 
 
-def _maybe_utf16(section: str) -> bool:
-    # Text in UTF-16 has a NUL beside every ASCII character, and any second line starts with one; a one-line file
-    # without either shows its byte order mark, since its only hunk starts at line 1.
-    return any("\x00" in ln or ln[1:3] in BOMS for ln in _hunk_lines(section))
+def _maybe_encoded(section: str) -> bool:
+    # Text in UTF-16 or UTF-32 has a NUL beside every ASCII character, and any second line starts with one; a
+    # one-line file without either shows its byte order mark, since its only hunk starts at line 1.
+    return any("\x00" in ln or ln[1:].startswith(BOMS) for ln in _hunk_lines(section))
 
 
-def _claims_utf16(section: str) -> bool:
-    return any(ln[1:3] in BOMS for ln in _hunk_lines(section))
+def _claims_bom(section: str) -> bool:
+    return any(ln[1:].startswith(BOMS) for ln in _hunk_lines(section))
 
 
 def _one_side(section: str) -> bool:
@@ -221,23 +232,27 @@ def _sides(section: str) -> tuple[bytes | None, bytes | None] | None:
     return joined(old, old_eol, "--- /dev/null" in head), joined(new, new_eol, "+++ /dev/null" in head)
 
 
-def _decode(data: bytes | None) -> tuple[str | None, bool]:
-    """(text, whether it was UTF-16). Raises UnicodeDecodeError for UTF-16 that doesn't decode."""
+def _decode(data: bytes | None, lenient: bool = False) -> tuple[str | None, bool]:
+    """(text, whether it had a UTF-16 or UTF-32 byte order mark). Raises UnicodeDecodeError for such text that
+    doesn't decode, unless `lenient`: then a trailing partial character is dropped and bad ones are replaced."""
     if data is None:
         return None, False
-    for bom, codec in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+    for bom, codec, width in CODECS:
         if data.startswith(bom):
-            return data[len(bom):].decode(codec), True
+            body = data[len(bom):]
+            if lenient:
+                return body[:len(body) - len(body) % width].decode(codec, "replace"), True
+            return body.decode(codec), True
     return data.decode("utf-8", "replace"), False
 
 
-def _decoded(section: str, complete: str | None) -> str | None:
+def _decoded(section: str, complete: str | None, lenient: bool = False) -> str | None:
     """The section with its hunks replaced by a diff of the decoded text, or None to keep it as written."""
     sides = _sides(complete) if complete is not None else None
     if sides is None:
         return None
     try:
-        (old, old16), (new, new16) = _decode(sides[0]), _decode(sides[1])
+        (old, old16), (new, new16) = _decode(sides[0], lenient), _decode(sides[1], lenient)
     except UnicodeDecodeError:
         return None
     if not (old16 or new16):

@@ -850,13 +850,17 @@ is still in the commit a push sends, so it is reported with that commit's short 
 fingerprint). No workspace `.gitleaks.toml`, `.gitleaksignore`, baseline, or `gitleaks:allow`
 comment changes the result.
 
-UTF-16 text files are decoded before the scan. A file whose old or new content starts with a UTF-16 byte order mark
-(`FF FE` little-endian, `FE FF` big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
+UTF-16 and UTF-32 text files are decoded before the scan. A file whose old or new content starts with a byte order
+mark (`FF FE 00 00` UTF-32 little-endian, `00 00 FE FF` UTF-32 big-endian, checked first, then `FF FE` UTF-16
+little-endian and `FE FF` UTF-16 big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
 and the Changes diff shows that text, with flagged values masked as for any other file. Files without a byte order mark
-are not detected as UTF-16. The lines as written are scanned too, so decoding never hides a value the raw bytes held. A
-file that claims UTF-16 but does not decode (odd length, unpaired surrogate) is shown and scanned as written, and
-`secret_scan.undecoded` names it: `[{"repo", "file"}]`, plus `"commit"` for one found in a commit's own diff. Files
-stored with a `working-tree-encoding` attribute are already UTF-8 in the repository and are scanned once.
+are not detected as UTF-16 or UTF-32. The lines as written are scanned too, so decoding never hides a value the raw
+bytes held; a value found in both at the same line is reported once. A file that claims UTF-16 or UTF-32 but does not
+decode (a trailing partial character, an unpaired surrogate) is shown as written and scanned both as written and as
+far as it decodes, and `secret_scan.undecoded` names it: `[{"repo", "file"}]`, plus `"commit"` for one found in a
+commit's own diff. While `undecoded` lists a file, Merge and Push return 409 `secret_scan_undecoded` naming it; saving
+it in a valid encoding, or without the byte order mark, clears it. Files stored with a `working-tree-encoding`
+attribute are already UTF-8 in the repository and are scanned once.
 
 Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from
 there (`vendor/lib/config.py`), nested submodules too. The harness reads each submodule with its own isolated Git
@@ -867,7 +871,10 @@ the submodule's diff from the old commit to the new one. Workspace settings such
 checked out (never initialized, as in member clones) has no content in the workspace. Only its pointer line is read,
 with no error and no finding, and the repo in the Changes response lists it under `submodules_not_checked_out`. If
 a checked-out submodule is missing the old or new commit it needs, or its Git directory or path leads outside the
-repository or through a link, the scan returns `unavailable` and names it.
+repository or through a link, the scan returns `unavailable` and names it. Submodules are read up to eight levels
+deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pushing the parent repository sends only
+a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
+is not scanned with it.
 
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
 Merge and Push use the default snapshotting mode before applying the gate.
@@ -880,7 +887,9 @@ Merge and Push use the default snapshotting mode before applying the gate.
 
 `status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version, or a checked-out submodule could
 not be read), `error` (it failed to run), or
-`unsupported` (a runner older than protocol 3). Remote input is bounded to 400,000 UTF-8 bytes including metadata
+`unsupported` (a runner older than protocol 3, or one whose `scan_input` does not list `covers`: `submodules`,
+`utf-16` and `utf-32`, meaning a build from before submodules and these encodings were read; update it with
+`harness update`, and until then Merge and Push return 503 `secret_scan_unavailable`). Remote input is bounded to 400,000 UTF-8 bytes including metadata
 and commit diffs, and 1,000 commits. Exceeding either cap returns `unavailable`; partial input never passes.
 `preview` shows at most the first and last two characters. The value is never returned, logged, or stored, and the
 diff in the same response shows each flagged value as `[secret AK…7Q]`. A dismissed finding has

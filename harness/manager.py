@@ -17,7 +17,8 @@ from pathlib import Path
 
 from .bus import EventBus
 from . import cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
-from .changes import MAX_DIFF_CHARS, MAX_SCAN_COMMITS, changes_from_diffs, published, repo_diffs, workspace_changes
+from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
+                      workspace_changes)
 from .maintenance import Maintenance, remove_tree
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
@@ -147,6 +148,11 @@ class HarnessError(Exception):
                              429: "rate_limited"}.get(status, "server_error" if status >= 500 else "http_error")
         self.keys = keys or {}
         self.details = details or {}
+
+
+class _OlderRunnerScan(HarnessError):
+    """A runner whose scan input doesn't state that it reads everything `SCAN_COVERS` names: a build from before
+    then. Push and Merge are blocked as for any scan that could not run; Changes reports the scan unsupported."""
 
 
 class NoNotifier:
@@ -1391,11 +1397,7 @@ class Manager:
             return {"repos": [], "removed": True}
         sid = s["id"]
         if s["target"] != "tower" and not self._remote_scan_supported(s):
-            data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
-            return {**data, "secret_scan": {
-                "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
-                "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
-                           "are blocked; update the runner with harness update"}}
+            return await self._unsupported_changes(s)
 
         def scan(diffs: list[dict]) -> tuple[dict, list[str]]:
             result = self.secret_scanner.scan(diffs, sid)
@@ -1406,6 +1408,8 @@ class Manager:
         if s["target"] != "tower":
             try:
                 data = await self._remote_scan_input(s, snapshot=False)
+            except _OlderRunnerScan:
+                return await self._unsupported_changes(s)
             except HarnessError as e:
                 return {"repos": [], "secret_scan": {"status": "unavailable", "scanner": secret_scan.SCANNER,
                                                      "findings": [], "open": 0, "message": str(e)}}
@@ -1414,6 +1418,13 @@ class Manager:
             return await asyncio.to_thread(workspace_changes, Path(s["workspace"]), s["base_commit"] or None, scan)
         except projects.GitError as e:  # the Windows refusal among them (#973): an error, never an empty diff
             raise HarnessError(e.status, str(e)) from e
+
+    async def _unsupported_changes(self, s: dict) -> dict:
+        data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
+        return {**data, "secret_scan": {
+            "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
+            "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
+                       "are blocked; update the runner with harness update"}}
 
     def _remote_scan_supported(self, s: dict) -> bool:
         state = self.hub.state.get(s["target"])
@@ -1448,6 +1459,10 @@ class Manager:
             valid = False
         if not valid:
             raise HarnessError(503, message, code="secret_scan_unavailable")
+        covers = data.get("covers")
+        if not (isinstance(covers, list) and set(SCAN_COVERS) <= set(covers)):
+            raise _OlderRunnerScan(503, "the secret scan could not run on this runner's build; update the runner "
+                                        "with harness update and review again", code="secret_scan_unavailable")
         return data
 
     # secret scanning before push/merge (issue #263)
@@ -1505,6 +1520,13 @@ class Manager:
                    else "Fix the gitleaks install (python -m harness.doctor)")
             raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
                                     f"{fix} and retry.", code="secret_scan_unavailable")
+        if result.get("undecoded"):
+            names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in result["undecoded"]})
+            n = len(names)
+            raise HarnessError(409, f"{action} is blocked: {_plural(n, 'file')} with a UTF-16 or UTF-32 byte order "
+                                    f"mark did not decode as text ({', '.join(names)}). Save "
+                                    f"{'it' if n == 1 else 'them'} in a valid encoding, or without the byte order "
+                                    "mark, and retry.", code="secret_scan_undecoded", details={"files": names})
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
         blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:
