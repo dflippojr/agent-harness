@@ -1,0 +1,466 @@
+"""The CLI backends' internal networks and the sandbox proxy's network give their bridge no address on the Docker host
+(gateway mode `isolated`), as the session sandbox networks do.
+
+- ops/egress/compose.yaml and ops/cli-llm/compose.yaml make them with both gateway options; the opencode forwarder's
+  `harness-cli-opencode-host` network keeps its gateway, and is how the forwarder reaches the host's llama-server.
+- A backend container (a session, the MCP relay, a login probe, an end user's sign-in) is never started on a network
+  that lacks them, nor on an engine older than 28.0.
+- `harness sandbox migrate-network --cli-networks` gives them to networks an older release made, and `--check` and
+  `harness doctor` report one without them (fake Docker engine)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from sandbox_engine import full_id, install
+
+from harness import backend_state, cli, cli_backends, doctor, sandbox, sandbox_migrate
+from harness.backends.cursor import CursorSession
+from harness.backends.print_mode import PrintModeSession
+from harness.cli_backends import ClaudeSession, CliBackendError
+from harness.config import BackendConfig, SandboxConfig
+from harness.end_users import EndUserLogins, LoginError
+from harness.sandbox_migrate import COMPOSE_HASH, COMPOSE_NETWORK, COMPOSE_PROJECT, MigrationError
+
+ROOT = Path(__file__).resolve().parents[1]
+REAL_PROBLEM = sandbox.cli_network_problem   # conftest replaces these two for every other test
+REAL_PROBE = backend_state._probe_subscription
+ICC = "com.docker.network.bridge.enable_icc=false"
+IPV4, IPV6 = sandbox.NO_HOST_ADDRESS
+FIVE = ["harness-cli-claude", "harness-cli-codex", "harness-cli-cursor", "harness-sandbox-egress",
+        "harness-cli-opencode"]
+
+
+def opts(*options: str) -> dict[str, str]:
+    return dict(o.split("=", 1) for o in options)
+
+
+def compose(path: str) -> dict:
+    return yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
+
+
+# --- the compose files ------------------------------------------------------------------------------------------------
+
+def test_the_compose_files_make_each_cli_network_with_both_gateway_options():
+    files = {"harness-egress": compose("ops/egress/compose.yaml"), "harness-cli-llm": compose("ops/cli-llm/compose.yaml")}
+    assert sorted(sandbox.CLI_NETWORKS) == sorted(FIVE)
+    for net, (project, service, container) in sandbox.CLI_NETWORKS.items():
+        doc = files[project]
+        assert doc["name"] == project
+        spec = doc["networks"][net]
+        assert spec["name"] == net and spec["internal"] is True
+        driver_opts = {k: str(v) for k, v in spec["driver_opts"].items()}
+        assert driver_opts.items() >= opts(IPV4, IPV6).items(), net
+        assert (driver_opts.get("com.docker.network.bridge.enable_icc") == "false") is (net in sandbox.ICC_OFF_NETWORKS)
+        # The network's one compose container, which the migration puts back on it under its service name.
+        assert doc["services"][service]["container_name"] == container
+        assert net in doc["services"][service]["networks"]
+    # Every internal network the compose files make is one of them.
+    internal = {net for doc in files.values() for net, spec in doc["networks"].items() if (spec or {}).get("internal")}
+    assert internal == set(FIVE)
+
+
+def test_the_opencode_forwarder_keeps_its_route_to_the_host_port():
+    """The forwarder joins the isolated `harness-cli-opencode` and its own `harness-cli-opencode-host`, which keeps
+    the default gateway and host-gateway, and passes the llama-server port to host.docker.internal. Nothing here
+    treats `harness-cli-opencode-host` as a CLI network: no check refuses it and no migration touches it."""
+    doc = compose("ops/cli-llm/compose.yaml")
+    host = doc["networks"]["harness-cli-opencode-host"]
+    assert not host.get("internal") and "driver_opts" not in host and not host.get("external")
+    forwarder = doc["services"]["opencode"]
+    assert forwarder["networks"] == ["harness-cli-opencode", "harness-cli-opencode-host"]
+    assert forwarder["extra_hosts"] == ["host.docker.internal:host-gateway"]
+    listen, target = forwarder["command"]
+    assert listen.startswith("TCP-LISTEN:${LLAMA_PORT:-8090},")
+    assert target == "TCP:host.docker.internal:${LLAMA_PORT:-8090}"
+    assert "harness-cli-opencode-host" not in sandbox.CLI_NETWORKS
+    assert cli_backends.forwarder(BackendConfig(network="harness-cli-opencode")) == forwarder["container_name"]
+
+
+# --- the check every backend start makes ------------------------------------------------------------------------------
+
+def network(*options: str, internal: bool = True, gateway: str = "", driver: str = "bridge", net: str = "") -> dict:
+    return {"Name": net or "harness-cli-claude", "Id": full_id(net or "cli net"), "Driver": driver,
+            "Internal": internal, "Options": opts(*options), "Labels": {},
+            "IPAM": {"Config": [{"Subnet": "172.31.0.0/16", **({"Gateway": gateway} if gateway else {})}]}}
+
+
+@pytest.fixture
+def engine(monkeypatch):
+    """`docker version` and `docker network inspect` as `cli_network_problem` runs them."""
+    state = SimpleNamespace(version=(0, "29.7.1", ""), inspect=(0, json.dumps([network(IPV4, IPV6)]), ""), calls=[])
+
+    def docker(args, timeout=30):
+        state.calls.append(args)
+        if args[0] == "version":
+            return state.version
+        assert args[:2] == ["network", "inspect"], args
+        return state.inspect
+    monkeypatch.setattr(sandbox, "docker_sync", docker)
+    monkeypatch.setattr(sandbox, "_engine_checked", False)
+    monkeypatch.setattr(sandbox, "cli_network_problem", REAL_PROBLEM)
+    return state
+
+
+def test_an_isolated_network_passes(engine):
+    assert sandbox.cli_network_problem("harness-cli-claude") is None
+    assert engine.calls == [["version", "--format", "{{.Server.Version}}"], ["network", "inspect", "harness-cli-claude"]]
+
+
+REFUSALS = {
+    "an engine older than 28.0": (dict(version=(0, "27.5.1", "")), "Docker Engine 27.5.1 is too old"),
+    "an unreadable engine version": (dict(version=(0, "28.0.0-rc.1", "")), "could not read the Docker Engine version"),
+    "an unreachable engine": (dict(version=(1, "", "Cannot connect")), "could not read the Docker Engine version"),
+    "a network that is not internal": (dict(net=network(IPV4, IPV6, internal=False)), "not internal"),
+    "a network without the IPv4 option": (dict(net=network(IPV6, gateway="172.31.0.1")), f"lacks {IPV4}"),
+    "a network without the IPv6 option": (dict(net=network(IPV4)), f"lacks {IPV6}"),
+    "a network with a gateway address": (dict(net=network(IPV4, IPV6, gateway="172.31.0.1")), "has a gateway address"),
+    "a network that is not a bridge": (dict(net=network(IPV4, IPV6, driver="macvlan")), "not bridge"),
+    "a missing network": (dict(inspect=(1, "[]", "Error response from daemon: network harness-cli-claude not found")),
+                          "does not exist"),
+    "an inspection that fails": (dict(inspect=(1, "", "permission denied")), "could not inspect network"),
+    "an inspection that can't be read": (dict(inspect=(0, "[]", "")), "could not read the inspection"),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSALS))
+def test_the_check_refuses(engine, case):
+    change, expected = REFUSALS[case]
+    if "version" in change:
+        engine.version = change["version"]
+    if "net" in change:
+        engine.inspect = (0, json.dumps([change["net"]]), "")
+    if "inspect" in change:
+        engine.inspect = change["inspect"]
+    problem = sandbox.cli_network_problem("harness-cli-claude") or ""
+    assert expected in problem, problem
+    if "net" in change:
+        assert sandbox.CLI_MIGRATE_COMMAND in problem
+
+
+def test_the_sandbox_proxy_network_also_needs_icc_off(engine):
+    engine.inspect = (0, json.dumps([network(IPV4, IPV6, net="harness-sandbox-egress")]), "")
+    assert f"lacks {ICC}" in (sandbox.cli_network_problem("harness-sandbox-egress") or "")
+    engine.inspect = (0, json.dumps([network(IPV4, IPV6, ICC, net="harness-sandbox-egress")]), "")
+    assert sandbox.cli_network_problem("harness-sandbox-egress") is None
+
+
+def test_an_engine_that_passed_is_not_asked_again_but_the_network_is_every_time(engine):
+    for _ in range(3):
+        assert sandbox.cli_network_problem("harness-cli-claude") is None
+    assert [c[0] for c in engine.calls] == ["version", "network", "network", "network"]
+
+
+# --- every backend start refuses a network without them ---------------------------------------------------------------
+
+UNISOLATED = "network harness-cli-claude is not isolated (lacks the options)"
+
+
+@pytest.fixture
+def unisolated(monkeypatch):
+    checked = []
+
+    def problem(net):
+        checked.append(net)
+        return UNISOLATED
+    monkeypatch.setattr(sandbox, "cli_network_problem", problem)
+    return checked
+
+
+def _no_popen(*_args, **_kwargs):
+    raise AssertionError("a container was started on a network that is not isolated")
+
+
+async def _none(*_args, **_kwargs):
+    return None
+
+
+async def _docker_ok(*_args, **_kwargs):
+    return 0, "", ""
+
+
+def test_a_jsonl_session_refuses_before_its_relay_or_container_starts(tmp_path, monkeypatch, unisolated):
+    monkeypatch.setattr(cli_backends, "run_cmd", _docker_ok)
+    monkeypatch.setattr(cli_backends, "ready_domain", _none)
+    relay = SimpleNamespace(container="harness-s1-mcp", start=lambda: pytest.fail("the relay started"))
+    cli = ClaudeSession(session_id="s1", workspace=tmp_path, backend=BackendConfig(enabled=True),
+                        sandbox=SandboxConfig(), system_prompt="system", popen=_no_popen, mcp=relay)
+    with pytest.raises(CliBackendError) as refused:
+        asyncio.run(cli.start())
+    assert refused.value.code == "backend_unavailable" and UNISOLATED in str(refused.value)
+    assert unisolated == ["harness-cli-claude"] and cli.process is None
+
+
+def test_a_cursor_session_refuses(tmp_path, monkeypatch, unisolated):
+    monkeypatch.setattr(cli_backends, "run_cmd", _docker_ok)
+    monkeypatch.setattr(cli_backends, "ready_domain", _none)
+    cli = CursorSession(session_id="s1", workspace=tmp_path, backend=BackendConfig(enabled=True, network="harness-cli-cursor"),
+                        sandbox=SandboxConfig(), system_prompt="system", popen=_no_popen)
+    with pytest.raises(CliBackendError, match="not isolated"):
+        asyncio.run(cli.start())
+    assert unisolated == ["harness-cli-cursor"]
+
+
+def test_a_print_mode_session_refuses_and_its_route_is_down(tmp_path, monkeypatch, unisolated):
+    from test_cli_print_mode import opencode_backend
+    monkeypatch.setattr(cli_backends, "run_cmd", _docker_ok)
+    backend = opencode_backend()
+    cli = PrintModeSession(session_id="s1", workspace=tmp_path, backend=backend, sandbox=SandboxConfig(),
+                           system_prompt="system", popen=_no_popen, name="opencode")
+    with pytest.raises(CliBackendError, match="not isolated"):
+        asyncio.run(cli.start())
+    assert cli_backends.cli_route_ready(backend) is False
+    assert unisolated == ["harness-cli-opencode", "harness-cli-opencode"]
+
+
+def test_the_login_probe_runs_no_container_on_it(monkeypatch, unisolated):
+    monkeypatch.setattr(backend_state.subprocess, "run", _no_popen)
+    assert REAL_PROBE("claude", BackendConfig(enabled=True)) is False
+    assert unisolated == ["harness-cli-claude"]
+
+
+def test_an_end_users_sign_in_refuses(tmp_path, monkeypatch, unisolated):
+    from test_end_users import _cfg
+    monkeypatch.setattr("harness.cli_domains.prepare", _none)
+    logins = EndUserLogins(_cfg(tmp_path), popen=_no_popen)
+    with pytest.raises(LoginError) as refused:
+        asyncio.run(logins.start("app-1", "dana", "claude"))
+    assert refused.value.status == 503 and UNISOLATED in str(refused.value)
+
+
+# --- the migration ----------------------------------------------------------------------------------------------------
+
+OLD_HASH = "the hash of the definition without the options"
+
+
+def compose_labels(net: str) -> dict[str, str]:
+    return {COMPOSE_PROJECT: sandbox.CLI_NETWORKS[net][0], COMPOSE_NETWORK: net,
+            "com.docker.compose.version": "2.40.3", COMPOSE_HASH: OLD_HASH}
+
+
+def legacy_options(net: str) -> dict[str, str]:
+    return opts(ICC) if net in sandbox.ICC_OFF_NETWORKS else {}
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    """An install an older release made: each of the five networks without the gateway options, with its compose
+    container on it; `harness-cli-opencode-host` beside them."""
+    engine = install(monkeypatch)
+    engine.networks.pop(engine.net("harness-sandbox-egress"))
+    for net, (_project, _service, container) in sandbox.CLI_NETWORKS.items():
+        nid = engine.add_network(net, options=legacy_options(net), labels=compose_labels(net))
+        cid = engine.ctr(container)
+        if cid is None:
+            engine.add_container(container, net)
+        else:   # the sandbox proxy, already on harness-egress
+            engine.containers[cid]["nets"][net] = nid
+            engine.containers[cid]["endpoints"].add(nid)
+    engine.add_network("harness-cli-opencode-host", internal=False,
+                       labels={COMPOSE_PROJECT: "harness-cli-llm", COMPOSE_NETWORK: "harness-cli-opencode-host"})
+    return engine
+
+
+def migrate() -> list[str]:
+    return asyncio.run(sandbox_migrate.migrate_cli_networks())
+
+
+def changes(calls) -> list[list[str]]:
+    return [c for c in calls if c[1:3] in (["network", "disconnect"], ["network", "rm"], ["network", "create"],
+                                           ["network", "connect"]) or c[1] in ("rm", "stop", "kill")]
+
+
+def assert_verified(docker, net: str) -> dict:
+    info = docker.network_json(docker.net(net))
+    assert sandbox.cli_network_problems(net, info) == [], net
+    return info
+
+
+def test_each_network_without_the_options_is_replaced_and_its_container_put_back(docker):
+    old = {net: docker.net(net) for net in FIVE}
+    host = docker.net("harness-cli-opencode-host")
+    done = migrate()
+    for net, (_project, service, container) in sandbox.CLI_NETWORKS.items():
+        info = assert_verified(docker, net)
+        assert info["Id"] != old[net]
+        # Compose still finds it as its own; the hash of the old definition is not kept.
+        assert info["Labels"] == {k: v for k, v in compose_labels(net).items() if k != COMPOSE_HASH}
+        # Its container is back on it, under its service name, and was never removed or stopped.
+        cid = docker.ctr(container)
+        assert docker.net(net) in docker.containers[cid]["endpoints"]
+        assert ["docker", "network", "connect", "--alias", service, net, cid] in docker.calls
+        assert f"{net} replaced with" in "\n".join(done)
+    assert not [c for c in docker.calls if c[1] in ("rm", "stop", "kill")]
+    # The old networks are removed by the IDs inspected; the forwarder's host network is never touched.
+    assert sorted(c[-1] for c in docker.calls if c[1:3] == ["network", "rm"]) == sorted(old.values())
+    assert docker.net("harness-cli-opencode-host") == host
+    assert not [c for c in changes(docker.calls) if "harness-cli-opencode-host" in c or host in c]
+
+
+def test_a_rerun_changes_nothing(docker):
+    migrate()
+    docker.calls.clear()
+    done = migrate()
+    assert changes(docker.calls) == []
+    assert all("already has" in line for line in done)
+
+
+def test_a_backend_container_on_any_network_refuses_before_anything_changes(docker):
+    docker.add_container("harness-s1-codex", "harness-cli-codex", labels={"agent-harness.session": "s1"})
+    before = {net: docker.net(net) for net in FIVE}
+    with pytest.raises(MigrationError, match="harness-s1-codex still use harness-cli-codex.*Nothing was changed"):
+        migrate()
+    assert changes(docker.calls) == []
+    assert {net: docker.net(net) for net in FIVE} == before
+
+
+def test_a_stopped_backend_container_refuses_too(docker):
+    docker.add_container("harness-s1-mcp", "harness-cli-claude", state="exited")
+    with pytest.raises(MigrationError, match="harness-s1-mcp still use harness-cli-claude"):
+        migrate()
+    assert changes(docker.calls) == []
+
+
+def test_a_network_its_compose_file_did_not_make_is_left_alone(docker):
+    docker.networks[docker.net("harness-cli-cursor")]["labels"] = {}
+    with pytest.raises(MigrationError, match="harness-cli-cursor was not made by its compose file"):
+        migrate()
+    assert changes(docker.calls) == []
+
+
+def test_an_engine_older_than_28_refuses(docker):
+    docker.version = "27.5.1"
+    with pytest.raises(sandbox.SandboxUnavailable, match="too old"):
+        migrate()
+    assert changes(docker.calls) == []
+
+
+def test_a_missing_network_is_left_for_compose(docker):
+    container = docker.ctr("harness-egress-cursor")
+    docker.containers.pop(container)
+    docker.networks.pop(docker.net("harness-cli-cursor"))
+    done = migrate()
+    assert docker.net("harness-cli-cursor") is None
+    assert "harness-cli-cursor does not exist here" in "\n".join(done)
+
+
+@pytest.mark.parametrize("failure", ["create", "verify"])
+def test_a_failed_create_or_verify_restores_the_old_network_and_its_container(docker, failure):
+    """The create fails, or the engine makes the network without applying the options (it still has a gateway
+    address). What was made is removed, the old definition comes back with its container, and the command fails."""
+    def hook(args):
+        if args[1:3] == ["network", "create"] and args[-1] == "harness-cli-claude" and "--internal" in args \
+                and sandbox.NO_HOST_ADDRESS_OPTIONS[1] in args:
+            if failure == "create":
+                return 1, "", "Error response from daemon: an unexpected failure"
+            nid = docker.add_network(args[-1], options=opts(IPV4, IPV6), gateway="172.31.0.1")
+            return 0, nid + "\n", ""
+        return None
+    docker.hook = hook
+    with pytest.raises(MigrationError, match="the previous harness-cli-claude was restored, without the options"):
+        migrate()
+    restored = docker.network_json(docker.net("harness-cli-claude"))
+    assert restored["Labels"] == compose_labels("harness-cli-claude") and restored["Options"] == {}
+    assert len([n for n in docker.networks.values() if n["name"] == "harness-cli-claude"]) == 1
+    proxy = docker.ctr("harness-egress-claude")
+    assert docker.net("harness-cli-claude") in docker.containers[proxy]["endpoints"]
+    # The check then fails, so the deployment's rollback leaves the daemon stopped; a rerun gives it the options.
+    with pytest.raises(MigrationError, match=f"harness-cli-claude: lacks {IPV4}"):
+        asyncio.run(sandbox_migrate.check_cli_networks())
+    docker.hook = None
+    migrate()
+    assert_verified(docker, "harness-cli-claude")
+
+
+def test_a_rerun_puts_back_a_container_a_stopped_migration_left_off(docker):
+    docker.hook = lambda args: (1, "", "Error response from daemon: boom") \
+        if args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-codex" else None
+    with pytest.raises(MigrationError, match="putting harness-egress-codex back on harness-cli-codex failed"):
+        migrate()
+    assert_verified(docker, "harness-cli-codex")
+    docker.hook = None
+    done = migrate()
+    proxy = docker.ctr("harness-egress-codex")
+    assert docker.net("harness-cli-codex") in docker.containers[proxy]["endpoints"]
+    assert "harness-egress-codex put back on harness-cli-codex" in done
+
+
+# --- the checks: --check and harness doctor ---------------------------------------------------------------------------
+
+def _cfg(tmp_path):
+    return SimpleNamespace(sandbox=SandboxConfig(), data_dir=tmp_path, db_path=tmp_path / "harness.sqlite3")
+
+
+@pytest.mark.parametrize("args", [["--cli-networks", "--check"], ["--check"]])
+def test_check_reports_a_network_without_an_option(docker, tmp_path, monkeypatch, capsys, args):
+    monkeypatch.setattr("harness.config.load", lambda c, d: _cfg(tmp_path))
+    migrate()
+    nid = docker.net("harness-cli-opencode")
+    assert nid is not None
+    docker.networks[nid]["options"].pop(IPV6.split("=", 1)[0])
+    capsys.readouterr()
+    docker.calls.clear()
+    assert sandbox_migrate.main([*args, "--config-dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert f"harness-cli-opencode: lacks {IPV6}" in err and sandbox.CLI_MIGRATE_COMMAND in err
+    assert docker.calls and changes(docker.calls) == []
+
+
+def test_check_passes_once_every_network_has_them(docker, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("harness.config.load", lambda c, d: _cfg(tmp_path))
+    assert sandbox_migrate.main(["--cli-networks", "--check", "--config-dir", str(tmp_path)]) == 1
+    assert sandbox_migrate.main(["--cli-networks", "--config-dir", str(tmp_path)]) == 0
+    assert sandbox_migrate.main(["--cli-networks", "--check", "--config-dir", str(tmp_path)]) == 0
+    assert sandbox_migrate.main(["--check", "--config-dir", str(tmp_path)]) == 0
+
+
+def test_the_cli_passes_cli_networks(monkeypatch, tmp_path):
+    args = cli._build_parser().parse_args(["sandbox", "migrate-network", "--cli-networks", "--config-dir", str(tmp_path)])
+    seen = []
+    monkeypatch.setattr(sandbox_migrate, "run", lambda a: seen.append((a.cli_networks, a.check)) or 0)
+    assert args.local_handler(args) == 0 and seen == [(True, False)]
+
+
+def _doctor(docker, cfg):
+    def run(args, timeout=20):
+        code, out, err = asyncio.run(docker(args))
+        return code, (out if code == 0 else err)
+    report = doctor.Report()
+    original = doctor.run
+    doctor.run = run
+    try:
+        doctor.check_cli_networks(report, cfg)
+    finally:
+        doctor.run = original
+    return report
+
+
+def test_doctor_fails_a_network_without_an_option_and_passes_it_after_the_migration(docker, capsys):
+    cfg = SimpleNamespace(backends={"claude": BackendConfig(enabled=True)})
+    report = _doctor(docker, cfg)
+    out = capsys.readouterr().out
+    assert report.failed == len(FIVE)
+    assert f"harness-cli-claude: lacks {IPV4}; lacks {IPV6}" in out and sandbox.CLI_MIGRATE_COMMAND in out
+    migrate()
+    report = _doctor(docker, cfg)
+    out = capsys.readouterr().out
+    assert report.failed == 0 and out.count("internal, no host address") == len(FIVE)
+    assert "harness-cli-opencode-host" not in out
+
+
+def test_doctor_passes_a_network_that_does_not_exist_and_checks_an_enabled_backends_own(docker, capsys):
+    docker.networks.pop(docker.net("harness-cli-cursor"))
+    docker.add_network("my-claude-net", options=opts(IPV4))
+    cfg = SimpleNamespace(backends={"claude": BackendConfig(enabled=True, network="my-claude-net"),
+                                    "codex": BackendConfig(enabled=False, network="other-net")})
+    _doctor(docker, cfg)
+    out = capsys.readouterr().out
+    assert "harness-cli-cursor not created here" in out
+    assert f"my-claude-net: lacks {IPV6}" in out and "other-net" not in out
+
