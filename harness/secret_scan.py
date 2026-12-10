@@ -46,6 +46,7 @@ TIMEOUT = 120
 CACHE_SIZE = 128
 MASK = "…"
 SHORT_SHA = 12
+UNREADABLE = "could not read the checked-out submodule"
 CANCELLED = "the gitleaks install was cancelled (daemon stopping)"
 
 
@@ -172,24 +173,31 @@ class Scanner:
         """Scan the added lines of each repo's diff and of each of its commits: repos = [{path, head, diff,
         commits: [{sha, diff}]}].
 
-        Returns {status: ok|unavailable|error, message, scanner, findings, cached, elapsed_ms}. Each finding
-        carries a private `_spans` list [(diff line index, byte start, byte end)] for `redact`."""
+        Optional repo and commit keys from `harness.changes.repo_diffs`: `raw` (scanned, never shown: the
+        as-written lines of files the diff shows decoded), `undecoded` (files that claim UTF-16 but don't decode,
+        scanned as written and listed in the result), and per repo `submodules_unavailable` (submodules that could
+        not be read: the scan is `unavailable`, naming them).
+
+        Returns {status: ok|unavailable|error, message, scanner, findings, undecoded, cached, elapsed_ms}. Each
+        finding carries a private `_spans` list [(diff line index, byte start, byte end)] for `redact`."""
         started = time.perf_counter()
-        key = (salt, VERSION, PIN["rules"]["sha256"],
-               tuple((r["path"], r.get("head", ""), hashlib.sha256(r["diff"].encode()).hexdigest(),
-                      tuple(c["sha"] for c in r.get("commits", ()))) for r in repos))
+        key = (salt, VERSION, PIN["rules"]["sha256"], tuple(_input_key(r) for r in repos))
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
         if hit is not None:
             return {**hit, "cached": True, "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
-        result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": []}
-        if problem := self.problem():
+        result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": [], "undecoded": _undecoded(repos)}
+        if problem := self.problem() or _unreadable(repos):
             return {**result, "status": "unavailable", "message": problem, "cached": False, "elapsed_ms": 0}
-        # Commits come after the repos, so a commit finding's spans never match a repo index in `redact`.
-        entries = [*repos, *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]}
-                             for r in repos for c in r.get("commits", ()))]
+        # Commits and scan-only text come after the repos, so their spans never match a repo index in `redact`.
+        commits = [(r, c) for r in repos for c in r.get("commits", ())]
+        entries = [*repos,
+                   *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]} for r, c in commits),
+                   *({"path": r["path"], "diff": r["raw"]} for r in repos if r.get("raw")),
+                   *({"path": r["path"], "diff": c["raw"], "commit": c["sha"][:SHORT_SHA]}
+                     for r, c in commits if c.get("raw"))]
         text, where = scan_input(entries)
         if len(where) > 1:
             try:
@@ -226,6 +234,35 @@ class Scanner:
         if not isinstance(report, list):
             raise ScannerUnavailable("gitleaks wrote an unexpected report")
         return report
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _input_key(r: dict) -> tuple:
+    """Everything a repo entry feeds the scan: a commit's diff can change without its SHA (a submodule checked out
+    since), so diffs are hashed, not named."""
+    return (r["path"], r.get("head", ""), _digest(r["diff"]), _digest(r.get("raw", "")),
+            tuple(r.get("undecoded", ())), tuple(r.get("submodules_unavailable", ())),
+            tuple((c["sha"], _digest(c["diff"]), _digest(c.get("raw", "")), tuple(c.get("undecoded", ())))
+                  for c in r.get("commits", ())))
+
+
+def _undecoded(repos: list[dict]) -> list[dict]:
+    out = [{"repo": r["path"], "file": f} for r in repos for f in r.get("undecoded", ())]
+    out += [{"repo": r["path"], "file": f, "commit": c["sha"][:SHORT_SHA]}
+            for r in repos for c in r.get("commits", ()) for f in c.get("undecoded", ())]
+    return out
+
+
+def _unreadable(repos: list[dict]) -> str:
+    names = [name if r["path"] == "." else f"{r['path']}/{name}"
+             for r in repos for name in r.get("submodules_unavailable", ())]
+    if not names:
+        return ""
+    return (f"{UNREADABLE}{'' if len(names) == 1 else 's'} {', '.join(names)}: a commit "
+            "it records is missing or it could not be opened, so its content was not scanned")
 
 
 def scan_input(repos: list[dict]) -> tuple[str, list]:

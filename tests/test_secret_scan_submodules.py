@@ -179,3 +179,24 @@ def test_reading_a_submodule_runs_none_of_its_configured_commands(tmp_path):
         diffs = repo_diffs(ws, base, strict=strict)
         assert "+++ b/vendor/lib/app.py" in diffs[0]["diff"]
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("escape", ["gitdir pointer", "linked directory"])
+@needs_host_git
+def test_submodule_reaching_outside_the_workspace_makes_the_scan_unavailable(gitleaks_tools, tmp_path, escape):
+    ws, sub, base = workspace(tmp_path)
+    outside = make_repo(tmp_path / "outside")
+    (outside / "config.py").write_text(f"{SECRET_LINE}\n")
+    commit_all(outside, "settings outside")
+    if escape == "gitdir pointer":
+        (sub / ".git").write_text(f"gitdir: {outside / '.git'}\n")
+    else:
+        import shutil
+        shutil.rmtree(sub)
+        try:
+            sub.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("this host cannot make directory links")
+    for strict in (False, True):
+        result = scan(gitleaks_tools, repo_diffs(ws, base, strict=strict))
+        assert result["status"] == "unavailable" and "vendor/lib" in result["message"]

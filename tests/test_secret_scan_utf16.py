@@ -76,7 +76,7 @@ def test_changes_show_decoded_utf16_text_with_values_masked(gitleaks_tools, tmp_
     data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
     [r] = data["repos"]
     assert KEY not in r["diff"] and "\x00" not in r["diff"]
-    assert "-beta\r\n+beta changed\r\n" in r["diff"]
+    assert "\n alpha\n-beta\n+beta changed\n gamma\n" in r["diff"]  # CRLF shows as LF, as for UTF-8 files
     assert f"+aws = '[secret {KEY[:2]}…{KEY[-2:]}]'" in r["diff"]
     assert [ln["new"] for f in r["parsed"] for ln in f["lines"] if ln["kind"] == "add"] == [2, 4]
     assert [(f["file"], f["line"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", 4)]

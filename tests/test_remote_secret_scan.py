@@ -316,3 +316,33 @@ def test_remote_history_fix_respects_publication(tmp_path, monkeypatch, caplog, 
             assert "secret_published" in runner.seen_ops
             assert KEY not in json.dumps(fix) and _leaks(m, s["id"], caplog) == []
     asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_scan_reads_utf16_text_and_submodule_content_as_the_tower_does(tmp_path, gitleaks_tools):
+    from harness import secret_scan
+    from test_secret_scan_submodules import FILE_PROTOCOL, commit_all
+    from test_secret_scan_utf16 import utf16
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            sid = s["id"]
+            lib = make_repo(tmp_path / "lib")
+            sh(ws, *FILE_PROTOCOL, "submodule", "add", "-q", str(lib), "vendor/lib")
+            (ws / "vendor/lib/config.py").write_text(f"AWS_ACCESS_KEY_ID = '{KEY}'\n")
+            commit_all(ws / "vendor/lib", "settings")
+            (ws / "notes.txt").write_bytes(utf16(["alpha", f"aws = '{KEY}'"], "le"))
+            (ws / "bad.txt").write_bytes(b"\xff\xfe" + f"aws = '{KEY}'\n".encode() + b"\x00\xd8\n\x00")
+            data = await m.changes(sid)
+            assert KEY not in json.dumps(data)
+            remote = data["secret_scan"]
+            assert remote["status"] == "ok"
+            local = secret_scan.Scanner(gitleaks_tools).scan(changes.repo_diffs(ws, s["base_commit"]), sid)
+            where = [(f["file"], f["line"], f["rule"]) for f in local["findings"]]
+            assert where == [("bad.txt", 1, "aws-access-token"), ("notes.txt", 2, "aws-access-token"),
+                             ("vendor/lib/config.py", 1, "aws-access-token")]
+            assert [(f["file"], f["line"], f["rule"]) for f in remote["findings"]] == where
+            assert [f["fingerprint"] for f in remote["findings"]] == [f["fingerprint"] for f in local["findings"]]
+            assert remote["undecoded"] == local["undecoded"] == [{"repo": ".", "file": "bad.txt"}]
+            assert "+aws = '[secret " in data["repos"][0]["diff"]
+    asyncio.run(body())

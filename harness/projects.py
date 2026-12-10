@@ -150,13 +150,20 @@ def _safe_config_key(key: str) -> bool:
 
 
 def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: str | None = None,
-         env: dict | None = None, cwd: str | None = None) -> GitResult:
+         env: dict | None = None, cwd: str | None = None, lossless: bool = False) -> GitResult:
+    """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
+    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back."""
     proc = subprocess.run(
-        ["git", *git_args], input=input_, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
+        capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
+        errors=None if lossless else "replace",
         timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd,
     )
-    result = GitResult(proc.returncode, proc.stdout, proc.stderr)
+    out, err = proc.stdout, proc.stderr
+    if lossless:
+        out, err = out.decode("utf-8", "surrogateescape"), err.decode("utf-8", "replace")
+    result = GitResult(proc.returncode, out, err)
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(git_args[:6])} failed: {result.text[-1500:]}")
     return result
@@ -238,28 +245,39 @@ def _gitdir_line(text: str) -> str:
     raise GitError("invalid gitdir pointer")
 
 
-def _resolve_workspace_git(repo: Path) -> tuple[Path, Path, Path]:
+def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path, Path, Path]:
     """Return (git dir for index, metadata dir for objects/refs/config, work tree).
 
-    Follows `.git` files and `commondir` only when the target stays inside `repo`, through no link. Linked worktrees
-    store the index in the worktree git dir and objects/refs/config in the common dir. Pointer files are read, and
-    their targets walked, through held directory handles that never follow a link; pointer contents are never
-    resolved (see `_pointer_parts`).
+    Follows `.git` files and `commondir` only when the target stays inside `within` (default `repo`), through no
+    link. Linked worktrees store the index in the worktree git dir and objects/refs/config in the common dir; a
+    submodule (`repo` below an outer repository `within`) keeps its git dir under the outer `.git/modules`. Pointer
+    files are read, and their targets walked, through held directory handles that never follow a link; pointer
+    contents are never resolved (see `_pointer_parts`). With `within`, `repo` is workspace content too: it must lie
+    lexically inside `within` and is walked the same way.
     """
     require_host_git()
-    work_tree = _resolve(repo)  # the daemon's own workspace path, not workspace content
+    if within is None:
+        work_tree = bound = _resolve(repo)  # the daemon's own workspace path, not workspace content
+        top: tuple[str, ...] = ()
+    else:
+        bound = _resolve(within)
+        lexical = Path(os.path.normpath(str(bound / repo)))
+        if not _lexically_within(lexical, bound):
+            raise GitError("refusing git work tree outside the workspace")
+        top = lexical.relative_to(bound).parts
+        work_tree = bound.joinpath(*top)
     try:
-        root = _StateDir.open(work_tree)
+        root = _StateDir.open(bound)
     except OSError as e:
         raise GitError(f"{repo} is not a git repository") from e
-    with root:
-        kind = root.kind(".git")
+    with root, _open_parts(root, top, "work tree") as tree:
+        kind = tree.kind(".git")
         if kind == _MISSING:
             raise GitError(f"{repo} is not a git repository")
         if kind == _FILE:
-            git_parts = _pointer_parts(_gitdir_line(_read_pointer(root, ".git")), (), work_tree, "directory")
+            git_parts = _pointer_parts(_gitdir_line(_read_pointer(tree, ".git")), top, bound, "directory")
         elif kind == _DIR:
-            git_parts = (".git",)
+            git_parts = (*top, ".git")
         else:
             raise GitError("refusing git directory outside the workspace")
         meta_parts = git_parts
@@ -267,13 +285,13 @@ def _resolve_workspace_git(repo: Path) -> tuple[Path, Path, Path]:
             common = git_dir.kind("commondir")
             if common == _FILE:
                 target = _read_pointer(git_dir, "commondir").strip()
-                meta_parts = _pointer_parts(target, git_parts, work_tree, "commondir")
+                meta_parts = _pointer_parts(target, git_parts, bound, "commondir")
             elif common != _MISSING:
                 raise GitError("refusing git commondir outside the workspace")
         if meta_parts != git_parts:
             with _open_parts(root, meta_parts, "commondir"):
                 pass
-    return work_tree.joinpath(*git_parts), work_tree.joinpath(*meta_parts), work_tree
+    return bound.joinpath(*git_parts), bound.joinpath(*meta_parts), work_tree
 
 
 _isjunction = getattr(os.path, "isjunction", lambda _path: False)  # Python 3.12+; Windows junctions are links too
@@ -708,8 +726,12 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
 
 
 def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool = True,
-        input_: str | None = None, trusted: bool = False) -> GitResult:
+        input_: str | None = None, trusted: bool = False, within: Path | None = None,
+        lossless: bool = False) -> GitResult:
     """Run git. Workspace repositories are isolated unless `trusted=True` (owner source repos only).
+
+    `within` is the outer workspace repository when `repo` is a submodule checked out inside it (its git dir lives
+    under the outer `.git/modules`). `lossless=True` keeps the output's bytes recoverable (see `_run`).
 
     Isolation uses a throwaway GIT_DIR with an allowlisted config, shared objects/index, and copied refs, so
     workspace hooks, filters, fsmonitor, credential helpers, and gitdir escapes cannot run on the host.
@@ -721,12 +743,13 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         cmd = ["-c", "core.quotepath=off"]
         if repo is not None:
             cmd += ["-c", f"safe.directory={Path(repo).as_posix()}", "-C", str(repo)]
-        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_)
+        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
     try:
-        with isolated_git_dir(Path(repo), _isolate_env()) as (flags, env, _tmp):
-            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_, env=env)
+        with isolated_git_dir(Path(repo), _isolate_env(), within=within) as (flags, env, _tmp):
+            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_, env=env,
+                          lossless=lossless)
     except GitError as e:
         if check:
             raise
@@ -737,7 +760,7 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
 
 
 @contextmanager
-def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True):
+def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, within: Path | None = None):
     """Yield (git flags, env, temp git dir) that run git on workspace `repo` through a throwaway GIT_DIR.
 
     The temp git dir gets an allowlisted copy of the workspace config and an empty hooks dir; objects and the index
@@ -745,7 +768,8 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True):
     is the caller's environment: the owner's (global config kept for reviewed push credentials) or a member's (no
     owner config at all). Raises GitError for a workspace whose git dir escapes it.
     """
-    index_dir, metadata, work_tree = _resolve_workspace_git(repo)
+    index_dir, metadata, work_tree = _resolve_workspace_git(repo) if within is None else \
+        _resolve_workspace_git(repo, within)
     # Copy-in and copy-out are one transaction: concurrent readers also copy back
     # stale refs and can collide with open files on Windows. Keep other repos independent.
     with _git_state_lock(metadata), tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()) as raw_tmp:

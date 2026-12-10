@@ -107,6 +107,14 @@ def _secret_rewrite_message(findings: list[dict], bases: dict[str, str]) -> str:
             "still adds it.")
 
 
+def _scan_extras_valid(entry: dict) -> bool:
+    """A runner's optional scan fields (see `harness.changes.repo_diffs`) have the types the scanner reads."""
+    lists = ("undecoded", "submodules_unavailable", "submodules_not_checked_out")
+    return (isinstance(entry.get("raw", ""), str)
+            and all(isinstance(entry.get(k, []), list) and all(isinstance(v, str) for v in entry.get(k, []))
+                    for k in lists))
+
+
 def _secret_fix_summary(drafted: int, already: int, rewrite: int, pushed: int) -> str:
     """What Ask agent to fix did, for the toast and API clients."""
     parts = []
@@ -1433,9 +1441,9 @@ class Manager:
                      and len(json.dumps(data).encode("utf-8")) <= MAX_DIFF_CHARS
                      and sum(len(d["commits"]) for d in diffs) <= MAX_SCAN_COMMITS
                      and any(d["path"] == "." and d["head"] == data["head"] for d in diffs)
-                     and all(isinstance(d["diff"], str) and not d.get("truncated")
+                     and all(isinstance(d["diff"], str) and not d.get("truncated") and _scan_extras_valid(d)
                              and all(isinstance(c["diff"], str) and c["sha"] and not c.get("truncated")
-                                     for c in d["commits"]) for d in diffs))
+                                     and _scan_extras_valid(c) for c in d["commits"]) for d in diffs))
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
@@ -1492,9 +1500,11 @@ class Manager:
         await self._scanner_waited()
         result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
         if result["status"] != "ok":
+            fix = ("Fetch or check out the commits that submodule records"
+                   if result["message"].startswith(secret_scan.UNREADABLE)
+                   else "Fix the gitleaks install (python -m harness.doctor)")
             raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
-                                    "Fix the gitleaks install (python -m harness.doctor) and retry.",
-                               code="secret_scan_unavailable")
+                                    f"{fix} and retry.", code="secret_scan_unavailable")
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
         blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:

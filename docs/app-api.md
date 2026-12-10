@@ -850,6 +850,25 @@ is still in the commit a push sends, so it is reported with that commit's short 
 fingerprint). No workspace `.gitleaks.toml`, `.gitleaksignore`, baseline, or `gitleaks:allow`
 comment changes the result.
 
+UTF-16 text files are decoded before the scan. A file whose old or new content starts with a UTF-16 byte order mark
+(`FF FE` little-endian, `FE FF` big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
+and the Changes diff shows that text, with flagged values masked as for any other file. Files without a byte order mark
+are not detected as UTF-16. The lines as written are scanned too, so decoding never hides a value the raw bytes held. A
+file that claims UTF-16 but does not decode (odd length, unpaired surrogate) is shown and scanned as written, and
+`secret_scan.undecoded` names it: `[{"repo", "file"}]`, plus `"commit"` for one found in a commit's own diff. Files
+stored with a `working-tree-encoding` attribute are already UTF-8 in the repository and are scanned once.
+
+Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from
+there (`vendor/lib/config.py`), nested submodules too. The harness reads each submodule with its own isolated Git
+(`git diff` in the submodule, not `git diff --submodule=diff` in the parent). The working diff covers the commit the base records for the submodule (all of its files for a new one)
+up to the submodule's working tree, untracked files included. Each commit that moves a submodule's pointer also carries
+the submodule's diff from the old commit to the new one. Workspace settings such as `diff.ignoreSubmodules`,
+`submodule.<name>.ignore` or `ignore = all` in `.gitmodules` do not change what is scanned. A submodule that is not
+checked out (never initialized, as in member clones) has no content in the workspace. Only its pointer line is read,
+with no error and no finding, and the repo in the Changes response lists it under `submodules_not_checked_out`. If
+a checked-out submodule is missing the old or new commit it needs, or its Git directory or path leads outside the
+repository or through a link, the scan returns `unavailable` and names it.
+
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
 Merge and Push use the default snapshotting mode before applying the gate.
 
@@ -859,7 +878,8 @@ Merge and Push use the default snapshotting mode before applying the gate.
   "fingerprint": "64e5b1561387016aa53e", "preview": "AK…7Q", "dismissed": false}]}
 ```
 
-`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version), `error` (it failed to run), or
+`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version, or a checked-out submodule could
+not be read), `error` (it failed to run), or
 `unsupported` (a runner older than protocol 3). Remote input is bounded to 400,000 UTF-8 bytes including metadata
 and commit diffs, and 1,000 commits. Exceeding either cap returns `unavailable`; partial input never passes.
 `preview` shows at most the first and last two characters. The value is never returned, logged, or stored, and the
