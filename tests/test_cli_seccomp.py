@@ -286,8 +286,8 @@ def confinement_problem(backend: str, command: list[str]) -> str | None:
         return f"an unexpected seccomp option: {seccomp}"
     if apparmor and (backend not in APPARMOR_UNCONFINED or apparmor != ["apparmor=unconfined"]):
         return f"an unexpected AppArmor option: {apparmor}"
-    # An exact allowlist: any other security option (systempaths, label, ...), a missing no-new-privileges, an added
-    # capability or --privileged would loosen or bypass the profile.
+    # An exact list: each backend has only the security options expected_security_options names, no added capability
+    # and no --privileged, so its container runs under exactly the profiles listed above.
     if sorted(options) != sorted(expected_security_options(backend)):
         return f"unexpected security options: {options}"
     if privileged := [a for a in command if a == "--privileged" or a.startswith("--privileged=")]:
