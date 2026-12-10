@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -217,6 +218,54 @@ def test_a_print_mode_session_refuses_and_its_route_is_down(tmp_path, monkeypatc
         asyncio.run(cli.start())
     assert cli_backends.cli_route_ready(backend) is False
     assert unisolated == ["harness-cli-opencode", "harness-cli-opencode"]
+
+
+class _FinishedTurn:
+    """A turn's `docker run` that has already ended, with no output."""
+
+    def __init__(self):
+        self.stdout, self.stderr = io.StringIO(""), io.StringIO("")
+
+    def poll(self):
+        return 0
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def _turn_session(kind: str, tmp_path, popen):
+    if kind == "cursor":
+        return CursorSession(session_id="s1", workspace=tmp_path, sandbox=SandboxConfig(), system_prompt="system",
+                             backend=BackendConfig(enabled=True, network="harness-cli-cursor"), popen=popen)
+    from test_cli_print_mode import opencode_backend
+    return PrintModeSession(session_id="s1", workspace=tmp_path, backend=opencode_backend(), sandbox=SandboxConfig(),
+                            system_prompt="system", popen=popen, name="opencode")
+
+
+@pytest.mark.parametrize("kind", ["cursor", "print-mode"])
+def test_each_turn_checks_the_network_before_its_container_starts(tmp_path, monkeypatch, kind):
+    """A Cursor or print-mode session runs a new container every turn. The network was isolated when the session
+    and its first turn started; by the second turn it is not, so that turn refuses and starts no container."""
+    answers, checked, spawned = [None, None, UNISOLATED], [], []
+
+    def problem(net, *_args, **_kwargs):
+        checked.append(net)
+        return answers[min(len(checked), len(answers)) - 1]
+    monkeypatch.setattr(sandbox, "cli_network_problem", problem)
+    monkeypatch.setattr(cli_backends, "run_cmd", _docker_ok)
+    monkeypatch.setattr(cli_backends, "ready_domain", _none)
+    cli = _turn_session(kind, tmp_path, lambda argv, **_kwargs: spawned.append(argv) or _FinishedTurn())
+
+    async def two_turns():
+        await cli.start()
+        await cli.initialize("first")
+        await cli.send(cli.user_message("again"))
+        with pytest.raises(CliBackendError) as refused:
+            await cli.continue_followups()
+        return refused.value
+    refused = asyncio.run(two_turns())
+    assert refused.code == "backend_unavailable" and UNISOLATED in str(refused)
+    assert len(spawned) == 1 and len(checked) == 3 and len(set(checked)) == 1
 
 
 def test_the_login_probe_runs_no_container_on_it(monkeypatch, unisolated):

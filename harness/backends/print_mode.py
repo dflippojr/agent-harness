@@ -168,6 +168,8 @@ class PrintModeSession(TurnProcess):
             target.write_text(self.parser.config(self.model_config, self.base_url), encoding="utf-8")
 
     async def _turn(self, prompt: str) -> None:
+        if self._command_override is None:   # each turn is a new container: check its network every time
+            await shared.check_network(self.backend.network)
         if self._admit is not None:
             await self._admit()
         self._spawn(self.command(prompt), os.environ.copy())

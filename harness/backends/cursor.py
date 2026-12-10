@@ -189,7 +189,9 @@ class CursorSession(TurnProcess):
             await shared.ready_domain("cursor", self.backend, self.app_id, self.api_key)
             await shared.check_network(self.backend.network)
 
-    def _turn(self, prompt: str) -> None:
+    async def _turn(self, prompt: str) -> None:
+        if self._command_override is None:   # each turn is a new container: check its network every time
+            await shared.check_network(self.backend.network)
         child_env = os.environ.copy()
         if self.api_key:
             child_env["CURSOR_API_KEY"] = self.api_key
@@ -197,13 +199,13 @@ class CursorSession(TurnProcess):
 
     async def initialize(self, prompt: str) -> None:
         first_prompt = prompt if self.backend_session_id else f"{self.system_prompt}\n\nUser task:\n{prompt}"
-        self._turn(first_prompt)
+        await self._turn(first_prompt)
 
     def user_message(self, content: str) -> dict:
         return {"type": "cursor_followup", "content": content}
 
     async def continue_followups(self) -> None:
-        self._turn(await self._take_followups())
+        await self._turn(await self._take_followups())
 
     async def receive(self, timeout: float | None = None) -> dict | None:
         line = await self._next_line(timeout)
