@@ -858,8 +858,9 @@ are not detected as UTF-16 or UTF-32. The lines as written are scanned too, so d
 bytes held; a value found in both at the same line is reported once. A file that claims UTF-16 or UTF-32 but does not
 decode (a trailing partial character, an unpaired surrogate) is shown as written and scanned both as written and as
 far as it decodes, and `secret_scan.undecoded` names it: `[{"repo", "file"}]`, plus `"commit"` for one found in a
-commit's own diff. While `undecoded` lists a file, Merge and Push return 409 `secret_scan_undecoded` naming it; saving
-it in a valid encoding, or without the byte order mark, clears it. Files stored with a `working-tree-encoding`
+commit's own diff. A file counts when either version starts with the mark, not when the bytes appear later in it.
+While `undecoded` lists a file, Merge and Push return 409 `secret_scan_undecoded` naming it. Saving it in a valid
+encoding, or without the byte order mark, clears it; an entry with a `"commit"` stays until that commit is rewritten. Files stored with a `working-tree-encoding`
 attribute are already UTF-8 in the repository and are scanned once.
 
 Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from

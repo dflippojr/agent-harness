@@ -184,7 +184,10 @@ def _maybe_encoded(section: str) -> bool:
 
 
 def _claims_bom(section: str) -> bool:
-    return any(ln[1:].startswith(BOMS) for ln in _hunk_lines(section))
+    """Whether either side of a whole-file section starts with a UTF-16 or UTF-32 byte order mark (a mark after a
+    newline inside a binary file doesn't count). A section whose sides can't be rebuilt counts, so it is named."""
+    sides = _sides(section)
+    return sides is None or any(side is not None and side.startswith(tuple(c[0] for c in CODECS)) for side in sides)
 
 
 def _one_side(section: str) -> bool:

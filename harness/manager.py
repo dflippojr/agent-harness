@@ -1523,10 +1523,14 @@ class Manager:
         if result.get("undecoded"):
             names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in result["undecoded"]})
             n = len(names)
+            in_commit = any("commit" in u for u in result["undecoded"])
             raise HarnessError(409, f"{action} is blocked: {_plural(n, 'file')} with a UTF-16 or UTF-32 byte order "
                                     f"mark did not decode as text ({', '.join(names)}). Save "
                                     f"{'it' if n == 1 else 'them'} in a valid encoding, or without the byte order "
-                                    "mark, and retry.", code="secret_scan_undecoded", details={"files": names})
+                                    "mark, and retry"
+                                    + ("; one found in an earlier commit also needs that commit rewritten."
+                                       if in_commit else "."),
+                               code="secret_scan_undecoded", details={"files": names})
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
         blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:
