@@ -259,6 +259,9 @@ SANDBOX_LABEL = "agent-harness.sandbox"   # on each session container this modul
 INSTALL_LABEL = "agent-harness.install"   # with the install's identity (`install_identity`): whose container it is
 CLIENT_DRAIN = 30   # seconds a cancelled exec client gets to end before its container is marked for removal
 FULL_ID = re.compile(r"[0-9a-f]{64}")
+# The seccomp profile every session container runs under, named in its `docker create`. It is Docker's default
+# profile, unchanged; its source and hash are in harness/seccomp/pin.json.
+SECCOMP_PROFILE = Path(__file__).resolve().parent / "seccomp" / "sandbox.json"
 MIGRATE_COMMAND = "harness sandbox migrate-network"
 _networks_checked: dict[str, str] = {}   # sandbox network name -> the full ID this process verified
 _engine_checked = False                  # this process has seen a Docker Engine new enough for the gateway options
@@ -751,24 +754,8 @@ class Sandbox:
         self._attempts.append((name, ended))
         self._sweep = True      # whatever happens to this attempt, a container may now exist that the stop must find
         self._found = False     # until this attempt is settled, the next call also looks for what it left
-        code, out, err = await run_cmd([
-            "docker", "create", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
-            "--name", name,
-            "--label", f"{SESSION_LABEL}={self.session_id}",
-            "--label", f"{SANDBOX_LABEL}={self.session_id}",
-            "--label", f"{INSTALL_LABEL}={self.install}",
-            "--label", f"agent-harness.cache={self._cache_key()}",
-            "--network", net_id,
-            "--memory", self.cfg.memory,
-            "--cpus", str(self.cfg.cpus),
-            "--pids-limit", str(self.cfg.pids),
-            "--security-opt", "no-new-privileges",
-            "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD", "--cap-drop", "AUDIT_WRITE",
-            "--mount", f"type=bind,source={self.workspace},target=/workspace",
-            *self._cache_mounts(),
-            "-w", "/workspace",
-            self.cfg.image, "sleep", "infinity",
-        ], timeout=120, drain=CLIENT_DRAIN, finished=ended, late=True)
+        code, out, err = await run_cmd(["docker", "create", *self.create_options(name, net_id)], timeout=120,
+                                       drain=CLIENT_DRAIN, finished=ended, late=True)
         cid = out.strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
         if code != 0 or not FULL_ID.fullmatch(cid):
             try:
@@ -779,6 +766,28 @@ class Sandbox:
         self._attempts.remove((name, ended))
         self.container_id, self.name, self._found = cid, name, True
         await self._start(cid, net_id)
+
+    def create_options(self, name: str, net_id: str) -> list[str]:
+        """What follows `docker create` for this session's container, named `name`, on the network `net_id`."""
+        return [
+            "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
+            "--name", name,
+            "--label", f"{SESSION_LABEL}={self.session_id}",
+            "--label", f"{SANDBOX_LABEL}={self.session_id}",
+            "--label", f"{INSTALL_LABEL}={self.install}",
+            "--label", f"agent-harness.cache={self._cache_key()}",
+            "--network", net_id,
+            "--memory", self.cfg.memory,
+            "--cpus", str(self.cfg.cpus),
+            "--pids-limit", str(self.cfg.pids),
+            "--security-opt", "no-new-privileges",
+            "--security-opt", f"seccomp={SECCOMP_PROFILE}",
+            "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD", "--cap-drop", "AUDIT_WRITE",
+            "--mount", f"type=bind,source={self.workspace},target=/workspace",
+            *self._cache_mounts(),
+            "-w", "/workspace",
+            self.cfg.image, "sleep", "infinity",
+        ]
 
     def _cache_key(self) -> str:
         """Whose caches the container mounts: 'owner', or 'u' and a hash of the user id."""

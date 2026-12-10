@@ -720,44 +720,95 @@ def test_unconfirmed_candidate_restores_lkg(tmp_path):
     assert manager.settings.store.quarantine_path.is_file()
 
 
-def test_managed_store_lock_is_reentrant(tmp_path):
+class _StoreLockProbe:
+    """Wraps a ManagedStore's lock so a nested acquire that would deadlock fails at once (issue #1129).
+
+    It stands in for `_thread_lock` and records how deep the calling thread nests. A same-thread re-acquire
+    is tried without blocking, so a non-reentrant lock raises instead of hanging. It also wraps the module's
+    OS file-lock helpers and fails if this store's lock file is locked a second time before release, which is
+    what happens (and blocks on flock/msvcrt) if the depth counter stops guarding `_acquire`. No thread and no
+    wall-clock budget: a slow runner cannot fail it, only a real deadlock can.
+    """
+
+    def __init__(self, store, monkeypatch):
+        import harness.managed_config as managed_config
+
+        self._inner = store._thread_lock
+        self._owner = None
+        self._lock_path = str(store.lock_path)
+        self._os_held = False
+        self.depth = 0
+        self.max_depth = 0
+        store._thread_lock = self
+        real_acquire, real_release = managed_config._acquire, managed_config._release
+
+        def acquire(handle):
+            if str(handle.name) == self._lock_path:
+                if self._os_held:
+                    raise AssertionError(
+                        "deadlock: ManagedStore.lock took its OS file lock again while this thread already holds it")
+                self._os_held = True
+            real_acquire(handle)
+
+        def release(handle):
+            if str(handle.name) == self._lock_path:
+                self._os_held = False
+            real_release(handle)
+
+        monkeypatch.setattr(managed_config, "_acquire", acquire)
+        monkeypatch.setattr(managed_config, "_release", release)
+
+    def __enter__(self):
+        me = threading.get_ident()
+        if self._owner == me:
+            if not self._inner.acquire(blocking=False):
+                raise AssertionError(
+                    "deadlock: ManagedStore.lock re-acquired by the thread that holds it, and the lock is not reentrant")
+        else:
+            self._inner.acquire()
+            self._owner = me
+        self.depth += 1
+        self.max_depth = max(self.max_depth, self.depth)
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        if self.depth == 0:
+            self._owner = None
+        self._inner.release()
+        return False
+
+
+def test_managed_store_lock_is_reentrant(tmp_path, monkeypatch):
     store = ManagedStore(tmp_path / "data")
-    finished = threading.Event()
-
-    def nested():
+    probe = _StoreLockProbe(store, monkeypatch)
+    with store.lock():
         with store.lock():
-            with store.lock():
-                store.write_active(Envelope(revision=1, values={"sessions.max_turns": 11}))
-        finished.set()
-
-    thread = threading.Thread(target=nested, daemon=True)
-    thread.start()
-    thread.join(timeout=3)
-    assert not thread.is_alive(), "ManagedStore.lock deadlocked on nested acquire"
-    assert finished.is_set()
+            store.write_active(Envelope(revision=1, values={"sessions.max_turns": 11}))
+    assert probe.max_depth == 2
+    assert probe.depth == 0
     assert store.read_active().values["sessions.max_turns"] == 11
 
 
-def test_rollback_does_not_deadlock_on_nested_store_lock(tmp_path):
+def test_rollback_nests_store_lock_without_deadlock(tmp_path, monkeypatch):
+    """rollback holds ManagedStore.lock; its dry run calls _plan_admin, which takes the same lock again."""
     cfg = make_cfg(tmp_path)
     service = SettingsService(cfg)
     store = service.store
     store.write_lkg(Envelope(revision=1, confirmed=True, values={"sessions.max_turns": 40}))
     store.write_active(Envelope(revision=2, confirmed=True, values={"sessions.max_turns": 50}))
     cfg.max_turns = 50
-    result = {}
+    probe = _StoreLockProbe(store, monkeypatch)
 
-    def run():
-        try:
-            result["body"] = service.rollback(2, actor={"id": "owner", "kind": "owner"})
-        except Exception as exc:
-            result["error"] = exc
+    preview = service.rollback(2, dry_run=True, actor={"id": "owner", "kind": "owner"})
+    assert preview["dry_run"] is True
+    assert probe.max_depth >= 2, "rollback(dry_run=True) no longer re-enters ManagedStore.lock via _plan_admin"
+    assert probe.depth == 0
+    assert cfg.max_turns == 50
+    assert store.read_active().revision == 2
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(timeout=3)
-    assert not thread.is_alive(), "rollback deadlocked holding ManagedStore.lock across patch_admin"
-    assert "error" not in result, result.get("error")
+    service.rollback(2, actor={"id": "owner", "kind": "owner"})
+    assert probe.depth == 0
     assert cfg.max_turns == 40
 
 
