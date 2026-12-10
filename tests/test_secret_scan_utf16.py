@@ -346,3 +346,30 @@ def test_bom_before_plain_text_returns_no_recoverable_value(gitleaks_tools, tmp_
         for codec in ("utf-16-le", "utf-16-be"):
             assert KEY not in line.encode(codec, "surrogatepass").decode("latin-1")
     assert KEY not in r["diff"]
+
+
+def pem_block() -> list[str]:
+    """A synthetic PEM private key: random-looking base64 lines, not a real key."""
+    import random
+    rng = random.Random(1152)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    body = ["".join(rng.choice(alphabet) for _ in range(64)) for _ in range(5)]
+    return ["-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----"]
+
+
+@needs_host_git
+def test_multiline_value_on_unchanged_lines_of_a_utf16_file_rewritten_as_utf8_is_masked(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    pem = pem_block()
+    lines = ["key below", *pem, "one", "two"]
+    notes.write_bytes(utf16(lines, "le"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_text("".join(f"{line}\n" for line in [*lines, "three"]))
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert [(f["file"], f["rule"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", "private-key")]
+    assert [line for line in pem if line in r["diff"]] == []
+    assert r["diff"].count("\n+") == 1  # the appended line is still shown as the one added line

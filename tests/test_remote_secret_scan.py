@@ -394,3 +394,45 @@ def test_remote_merge_refuses_a_submodule_pointer_change(tmp_path):
             assert (error.value.status, error.value.code) == (409, "secret_scan_submodule_pointer")
             assert "merge" not in runner.seen_ops
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("url", [True, False], ids=["url project", "local project"])
+@needs_host_git
+def test_remote_merge_refusal_for_a_submodule_pointer_says_what_the_project_can_do(tmp_path, url):
+    from test_secret_scan_submodules import FILE_PROTOCOL, commit_all
+
+    async def body():
+        async with session(tmp_path, url=url) as (m, s, ws, src, ex, runner):
+            lib = make_repo(tmp_path / "lib")
+            sh(ws, *FILE_PROTOCOL, "submodule", "add", "-q", str(lib), "vendor/lib")
+            commit_all(ws, "add the library")
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_scan_submodule_pointer")
+            if url:
+                assert "push the submodule first, then push this branch" in str(error.value)
+            else:
+                assert f"merge the branch {s['branch']}" in str(error.value) and "push" not in str(error.value)
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("covers", [[["submodules"]], [{"utf-16": 1}]], ids=["list item", "dict item"])
+@needs_host_git
+def test_runner_coverage_with_an_item_that_is_not_text_is_unavailable(tmp_path, monkeypatch, covers):
+    async def body():
+        async with session(tmp_path, url=False) as (m, s, ws, src, ex, runner):
+            real_call = m.hub.call
+
+            async def call(name, op, params, **kwargs):
+                data = await real_call(name, op, params, **kwargs)
+                if op == "scan_input":
+                    data = {**data, "covers": [*data["covers"], *covers]}
+                return data
+
+            monkeypatch.setattr(m.hub, "call", call)
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (503, "secret_scan_unavailable")
+            assert "merge" not in runner.seen_ops
+            assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
+    asyncio.run(body())

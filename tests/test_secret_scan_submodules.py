@@ -327,7 +327,8 @@ def test_merge_refuses_a_submodule_pointer_change(tmp_path, shape):
         with pytest.raises(HarnessError) as e:
             await m.review(s["id"], "merge")
         assert (e.value.status, e.value.code) == (409, "secret_scan_submodule_pointer")
-        assert "vendor/lib" in str(e.value) and "push the submodule first" in str(e.value)
+        assert "vendor/lib" in str(e.value) and "merge the branch agent/" in str(e.value)
+        assert "push" not in str(e.value)  # Push is for URL projects; this one is local
         assert sh(src, "rev-parse", "HEAD") == before  # nothing merged
         await m.stop()
     asyncio.run(body())
