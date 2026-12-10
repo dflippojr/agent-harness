@@ -941,7 +941,7 @@
 					"s390x"
 				]
 			},
-			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex and Cursor CLI containers: their inner sandboxes start in new user, mount, PID, IPC and network namespaces. A UTS or cgroup namespace is still refused."
+			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex CLI container: bubblewrap, its inner sandbox, starts in new user, mount, PID, IPC and network namespaces. A UTS or cgroup namespace is still refused."
 		},
 		{
 			"names": [
@@ -961,7 +961,7 @@
 					"s390x"
 				]
 			},
-			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex and Cursor CLI containers: their inner sandboxes start in new user, mount, PID, IPC and network namespaces. s390 parameter ordering for clone is different."
+			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex CLI container: bubblewrap, its inner sandbox, starts in new user, mount, PID, IPC and network namespaces. s390 parameter ordering for clone is different."
 		},
 		{
 			"names": [
@@ -975,7 +975,7 @@
 					"op": "SCMP_CMP_MASKED_EQ"
 				}
 			],
-			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex and Cursor CLI containers: their inner sandboxes start in new user, mount, PID, IPC and network namespaces. A UTS, cgroup or time namespace is still refused."
+			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex CLI container: bubblewrap, its inner sandbox, starts in new user, mount, PID, IPC and network namespaces. A UTS, cgroup or time namespace is still refused."
 		},
 		{
 			"names": [
@@ -984,7 +984,7 @@
 				"umount2"
 			],
 			"action": "SCMP_ACT_ALLOW",
-			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex and Cursor CLI containers: their inner sandboxes start in new user, mount, PID, IPC and network namespaces. The sandbox builds its root file system inside its own mount namespace."
+			"comment": "Added to Docker's default profile (github.com/moby/profiles/seccomp v0.2.4) for the Codex CLI container: bubblewrap, its inner sandbox, starts in new user, mount, PID, IPC and network namespaces. The sandbox builds its root file system inside its own mount namespace."
 		}
 	]
 }

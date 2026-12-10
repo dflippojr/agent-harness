@@ -50,10 +50,10 @@ background and the promises made to app builders are in `docs/app-api.md` → "S
   because print mode has no live stdin protocol. Cancellation and daemon recovery retain the shared CLI lifecycle.
   Cursor has no host approval bridge in print mode, so the recorded user decision is enforced exactly: `--force`
   only inside its workspace-mounted container, with `--sandbox enabled`, provider-only egress and branch review.
-  Cursor's container runs under the same pinned seccomp profile (`harness/seccomp/cli.json`) and with AppArmor
-  unconfined, until a Cursor AppArmor profile is loaded on the Docker host (docs/INSTALL.md), so its inner
-  unprivileged user-namespace sandbox can start; `no-new-privileges`, dropped capabilities and resource limits
-  remain. Browser auth now persists by placing Cursor's home-relative state under its provider volume, and the
+  Cursor's container runs under its own pinned seccomp profile (`harness/seccomp/cursor.json`: Codex's plus a UTS
+  namespace for `unshare`) and with AppArmor unconfined, until a Cursor AppArmor profile is loaded on the Docker host
+  (docs/INSTALL.md), so its inner unprivileged user-namespace sandbox can start; `no-new-privileges`, dropped
+  capabilities and resource limits remain. Browser auth now persists by placing Cursor's home-relative state under its provider volume, and the
   Cursor allowlist accepts multi-level `*.cursor.sh` endpoints used by the current CLI. Fake-CLI tests cover events, usage, queued
   follow-ups, cancellation and restart recovery. Live session `941ad71f77` fixed invoice-tools on branch
   `agent/941ad71f77` (`a2a1cb9`), with the one-line diff independently reviewed and **4 passed** independently.

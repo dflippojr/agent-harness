@@ -25,7 +25,7 @@ from typing import Callable
 
 from .. import cli_domains
 from .. import cli_backends as shared  # run_cmd and ready_domain are looked up there at call time
-from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBackendError, TurnProcess,
+from ..cli_backends import (CURSOR_SANDBOX_SECCOMP, HARDENING, WORKSPACE, CliBackendError, TurnProcess,
                             container_limits, jsonl_record, provider_run)
 from ..config import BackendConfig, SandboxConfig
 from .events import (FAILED_SUBTYPES, Assistant, Delta, Event, Result, Session, ToolCall, ToolResult, obj,
@@ -159,13 +159,13 @@ class CursorSession(TurnProcess):
             "--mount", f"type=bind,source={self.workspace},target=/workspace",
             "-w", WORKSPACE,
             *container_limits(self.sandbox),
-            # Cursor's Linux sandbox creates its own unprivileged user
-            # namespace. Seccomp: the pinned profile, Docker's default plus
-            # only the namespace and mount syscalls that sandbox needs
-            # (harness/seccomp/cli.json). AppArmor stays unconfined until a
-            # Cursor AppArmor profile is loaded on the Docker host, a separate
-            # host install step (docs/INSTALL.md).
-            *INNER_SANDBOX_SECCOMP,
+            # Cursor's Linux sandbox starts in new user, mount, UTS, IPC and
+            # network namespaces. Seccomp: its pinned profile, Docker's
+            # default plus only the namespace and mount syscalls that sandbox
+            # needs (harness/seccomp/cursor.json). AppArmor stays unconfined
+            # until a Cursor AppArmor profile is loaded on the Docker host, a
+            # separate host install step (docs/INSTALL.md).
+            *CURSOR_SANDBOX_SECCOMP,
             "--security-opt", "apparmor=unconfined",
             *HARDENING,
             self.backend.image,
