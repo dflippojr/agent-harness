@@ -1360,7 +1360,7 @@ exit 0
 def _login_network(internal: bool = True, options: tuple[str, ...] = ("isolated", "isolated"), gateway: str = "") -> str:
     keys = ("com.docker.network.bridge.gateway_mode_ipv4", "com.docker.network.bridge.gateway_mode_ipv6")
     return json.dumps([{"Name": "harness-cli-claude", "Driver": "bridge", "Internal": internal,
-                        "Options": {k: v for k, v in zip(keys, options) if v},
+                        "Options": {k: v for k, v in zip(keys, options, strict=True) if v},
                         "IPAM": {"Config": [{"Subnet": "172.31.0.0/16", **({"Gateway": gateway} if gateway else {})}]}}])
 
 
