@@ -764,7 +764,11 @@ def _build_parser() -> argparse.ArgumentParser:
     migrate = sandbox_cmds.add_parser(
         "migrate-network", help="replace the sandbox network with one carrying the gateway options (daemon stopped)")
     migrate.add_argument("--check", action="store_true",
-                         help="change nothing; exit 1 unless the sandbox network is already a verified one")
+                         help="change nothing; exit 1 unless the sandbox network (not with --cli-networks) and the CLI "
+                         "networks are verified ones")
+    migrate.add_argument("--cli-networks", action="store_true",
+                         help="give the CLI backends' internal networks and the sandbox proxy's network the gateway "
+                              "options")
     migrate.add_argument("--adopt", metavar="NETWORK_ID",
                          help="replace the sandbox network even without the harness label: its full ID, after checking it")
     migrate.add_argument("--config-dir", help="the install's config directory (default: as the daemon resolves it)")
