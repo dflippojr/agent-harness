@@ -349,7 +349,7 @@ def _shown_spans(lines: list[tuple[int, str]], ri: int, value: str) -> list[tupl
 
 def _findings(report: list[dict], text: str, where: list, repos: list[dict], salt: str) -> list[dict]:
     text_lines = [ln.encode("utf-8") for ln in text.split("\n")]
-    shown: dict[int, dict] = {}
+    shown_files: dict[int, dict] = {}
     out = []
     for item in report:
         try:
@@ -383,7 +383,7 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
             finding["_scan_only"] = True
             if "shown" in repos[ri]:  # the value has no position in the shown diff: mask its lines there
                 si = repos[ri]["shown"]
-                files = shown.setdefault(si, _file_lines(repos[si]["diff"]))
+                files = shown_files.setdefault(si, _file_lines(repos[si]["diff"]))
                 finding["_spans"] = spans + _shown_spans(files.get(file, []), si, value)
         out.append({**finding, "commit": commit} if commit else finding)
     # Scan-only text repeats a shown line when one side of a file was plain text: report that value once.
