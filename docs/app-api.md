@@ -886,11 +886,14 @@ Merge refuses any submodule pointer change. When a submodule's pointer differs b
 would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
 `secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is
 checked out and whatever its `ignore` setting. A change inside a nested submodule reaches the branch as a pointer
-change of the submodule that holds it, so it is refused the same way. Push the submodule first, then push the branch.
-Push is not affected: it scans every commit, submodules included, as above. Each repo in the scan input lists these
+change of the submodule that holds it, so it is refused the same way. The message says what to do next: for a URL
+project, push the submodule first, then push the branch; for a local project, where Push is not offered, ask the agent
+to put the pointer back, or merge the session branch (already in the project's repository) yourself with git once the
+submodule commit is there. Push is not affected: it scans every commit, submodules included, as above. Each repo in the scan input lists these
 submodules in `submodule_pointers`. A value found only in the lines as written (for example on a line the decoded diff
 shows as unchanged) is masked in the Changes diff on each line that holds it, or on every added line of the file
-when no shown line does.
+when no shown line does. A value over several lines (a private key) is masked on each shown line that holds any of
+its lines, or on every shown line of the file, unchanged lines included, when none does.
 
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
 Merge and Push use the default snapshotting mode before applying the gate.

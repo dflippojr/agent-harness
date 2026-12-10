@@ -1459,8 +1459,9 @@ class Manager:
             valid = False
         if not valid:
             raise HarnessError(503, message, code="secret_scan_unavailable")
-        covers = data.get("covers")
-        if not (isinstance(covers, list) and set(SCAN_COVERS) <= set(covers)):
+        covers: object = data.get("covers")
+        if not (isinstance(covers, list) and all(isinstance(c, str) for c in covers)
+                and set(SCAN_COVERS) <= set(covers)):
             raise _OlderRunnerScan(503, "the secret scan could not run on this runner's build; update the runner "
                                         "with harness update and review again", code="secret_scan_unavailable")
         return data
@@ -1510,12 +1511,13 @@ class Manager:
         out["open"] = sum(not f["dismissed"] for f in out["findings"])
         return out
 
-    async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
+    async def _secret_gate(self, sid: str, diffs: list[dict], action: str, *, can_push: bool = True) -> None:
         """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed).
 
         Merge also refuses any submodule pointer change: it would carry the pointer to the base branch whether or
-        not the submodule's content could be read here, so the submodule goes first and the branch is pushed. It is
-        checked last, so a finding or a scan that could not run is reported first."""
+        not the submodule's content could be read here. It is checked last, so a finding or a scan that could not
+        run is reported first. Its advice depends on `can_push`: a project that can Push sends the submodule first
+        and pushes the branch; a local project, where Push is not offered, merges its branch itself."""
         await self._scanner_waited()
         result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
         if result["status"] != "ok":
@@ -1553,8 +1555,13 @@ class Manager:
             moved = sorted({p if d["path"] == "." else f"{d['path']}/{p}"
                             for d in diffs for p in d.get("submodule_pointers", ())})
             if moved:
-                raise HarnessError(409, f"merge is blocked: a submodule pointer changed ({', '.join(moved)}): push the "
-                                        "submodule first, then push this branch instead of merging it.",
+                if can_push:
+                    advice = "push the submodule first, then push this branch instead of merging it."
+                else:
+                    branch = (self.db.sessions.get_session(sid) or {}).get("branch") or projects.branch_name(sid)
+                    advice = (f"ask the agent to put the pointer back, or merge the branch {branch} in the project's "
+                              "repository yourself with git once the submodule commit is there.")
+                raise HarnessError(409, f"merge is blocked: a submodule pointer changed ({', '.join(moved)}): {advice}",
                                    code="secret_scan_submodule_pointer", details={"submodules": moved})
 
     async def _on_remote(self, s: dict, repos: list[dict], finding: dict) -> bool:
@@ -1878,7 +1885,9 @@ class Manager:
             # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
             await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
             diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
-            await self._secret_gate(sid, diffs, action)
+            can_push = project is not None and (projects.is_url(project.repo)
+                                                 or self._member_github_project(s, project) is not None)
+            await self._secret_gate(sid, diffs, action, can_push=can_push)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"])
@@ -1924,7 +1933,7 @@ class Manager:
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
         if action in ("merge", "push"):
             data = await self._remote_scan_input(s)
-            await self._secret_gate(sid, data["diffs"], action)
+            await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
             params["expect_head"] = data["head"]
         try:
             result = await self.remote(s, action, params, timeout=600)

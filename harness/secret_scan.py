@@ -341,10 +341,17 @@ def _file_lines(diff: str) -> dict[str, list[tuple[int, str]]]:
 
 def _shown_spans(lines: list[tuple[int, str]], ri: int, value: str) -> list[tuple]:
     """Whole-line spans in the shown diff for a value found only in the scan-only text: every line of the file that
-    holds the value, context lines included, or every added line of the file when none does."""
-    holding = [(di, raw) for di, raw in lines if value and value in raw[1:]]
-    return [(ri, di, 0, len(raw[1:].encode("utf-8")))
-            for di, raw in holding or [(di, raw) for di, raw in lines if raw.startswith("+")]]
+    holds the value, context lines included, or every added line of the file when none does.
+
+    A value over several lines (a private key) masks every shown line holding any of its lines, or every shown line
+    of the file, context included, when none does."""
+    if "\n" in value:
+        parts = [p.strip() for p in value.split("\n") if p.strip()]
+        holding = [(di, raw) for di, raw in lines if any(p in raw[1:] for p in parts)] or lines
+    else:
+        holding = ([(di, raw) for di, raw in lines if value and value in raw[1:]]
+                   or [(di, raw) for di, raw in lines if raw.startswith("+")])
+    return [(ri, di, 0, len(raw[1:].encode("utf-8"))) for di, raw in holding]
 
 
 def _findings(report: list[dict], text: str, where: list, repos: list[dict], salt: str) -> list[dict]:

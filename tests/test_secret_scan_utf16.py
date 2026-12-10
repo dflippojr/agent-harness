@@ -372,4 +372,4 @@ def test_multiline_value_on_unchanged_lines_of_a_utf16_file_rewritten_as_utf8_is
     [r] = data["repos"]
     assert [(f["file"], f["rule"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", "private-key")]
     assert [line for line in pem if line in r["diff"]] == []
-    assert r["diff"].count("\n+") == 1  # the appended line is still shown as the one added line
+    assert r["diff"].endswith("\n+three\n")  # the appended line is still shown
