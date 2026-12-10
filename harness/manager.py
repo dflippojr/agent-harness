@@ -110,7 +110,7 @@ def _secret_rewrite_message(findings: list[dict], bases: dict[str, str]) -> str:
 
 def _scan_extras_valid(entry: dict) -> bool:
     """A runner's optional scan fields (see `harness.changes.repo_diffs`) have the types the scanner reads."""
-    lists = ("undecoded", "submodules_unavailable", "submodules_not_checked_out")
+    lists = ("undecoded", "submodules_unavailable", "submodules_not_checked_out", "submodule_pointers")
     return (isinstance(entry.get("raw", ""), str)
             and all(isinstance(entry.get(k, []), list) and all(isinstance(v, str) for v in entry.get(k, []))
                     for k in lists))
@@ -1511,7 +1511,11 @@ class Manager:
         return out
 
     async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
-        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
+        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed).
+
+        Merge also refuses any submodule pointer change: it would carry the pointer to the base branch whether or
+        not the submodule's content could be read here, so the submodule goes first and the branch is pushed. It is
+        checked last, so a finding or a scan that could not run is reported first."""
         await self._scanner_waited()
         result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
         if result["status"] != "ok":
@@ -1545,6 +1549,13 @@ class Manager:
                                     f"{'' if n == 1 else 's'} ({counts}). On the Changes tab, ask the agent to "
                                     "fix them or dismiss each with a reason.",
                                code="secret_findings", details={"findings": n, "rules": rules})
+        if action == "merge":
+            moved = sorted({p if d["path"] == "." else f"{d['path']}/{p}"
+                            for d in diffs for p in d.get("submodule_pointers", ())})
+            if moved:
+                raise HarnessError(409, f"merge is blocked: a submodule pointer changed ({', '.join(moved)}): push the "
+                                        "submodule first, then push this branch instead of merging it.",
+                                   code="secret_scan_submodule_pointer", details={"submodules": moved})
 
     async def _on_remote(self, s: dict, repos: list[dict], finding: dict) -> bool:
         """Whether a commit-only finding's commit is at or before the remote branch's tip: its remote-tracking ref,

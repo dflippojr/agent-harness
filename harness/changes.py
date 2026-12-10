@@ -35,7 +35,7 @@ BOMS = ("\udcff\udcfe", "\udcfe\udcff", "\x00\x00\udcfe\udcff")
 CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-be", 4),
           (b"\xff\xfe", "utf-16-le", 2), (b"\xfe\xff", "utf-16-be", 2))
 # What `repo_diffs` reads beyond plain diffs. A runner's scan input lists it, so the tower can tell its build.
-SCAN_COVERS = ("submodules", "utf-16", "utf-32")
+SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
@@ -59,9 +59,12 @@ class Diff:
 
 @dataclass
 class Submodules:
-    """What reading a repository's submodules found: paths from the outer repository."""
+    """What reading a repository's submodules found: paths from the outer repository. `moved` holds the
+    repository's own submodules whose pointer differs between the base and its index, or changes in any commit
+    since the base, checked out or not (Merge refuses them)."""
     unavailable: list[str] = field(default_factory=list)
     not_checked_out: list[str] = field(default_factory=list)
+    moved: list[str] = field(default_factory=list)
 
     def note(self, names: list[str], path: str) -> None:
         if path not in names:
@@ -385,6 +388,10 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
     except GitError:
         walk.found.note(walk.found.unavailable, prefix.rstrip("/") or ".")
         return out
+    if not prefix:
+        for path in sorted(set(now) | set(then)):
+            if now.get(path, "") != then.get(path, ""):
+                walk.found.note(walk.found.moved, path)
     for path, recorded in sorted(now.items()):
         old = then.get(path, "")
         if not _checked_out(repo, path):
@@ -423,6 +430,8 @@ def _range_submodules(walk: _Walk, repo: Path, old: str, new: str, prefix: str, 
         walk.found.note(walk.found.unavailable, prefix.rstrip("/") or ".")
         return out
     for path, before, after in changes:
+        if not prefix:
+            walk.found.note(walk.found.moved, path)
         if not after:
             continue  # removed, or no longer a submodule: nothing added inside it
         sub = _submodule(walk, repo, path, prefix, depth, (before, after))
@@ -475,7 +484,8 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
 
     Checked-out submodules add their changed content under their paths (`files` too). Optional keys: `raw` (as
     written, for the scan, of files shown decoded), `undecoded`, `submodules_unavailable` (could not be read, so
-    the scan can't pass) and `submodules_not_checked_out` (only their pointer is known)."""
+    the scan can't pass), `submodules_not_checked_out` (only their pointer is known) and `submodule_pointers` (the
+    repository's submodules whose pointer changed since the base: Merge refuses them)."""
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
@@ -497,7 +507,8 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
                  if base else []}
         for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
                            ("submodules_unavailable", found.unavailable),
-                           ("submodules_not_checked_out", found.not_checked_out)):
+                           ("submodules_not_checked_out", found.not_checked_out),
+                           ("submodule_pointers", found.moved)):
             if value:
                 entry[key] = value
         out.append(entry)

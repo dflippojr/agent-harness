@@ -882,6 +882,16 @@ deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pu
 a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
 is not scanned with it.
 
+Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
+would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
+`secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is
+checked out and whatever its `ignore` setting. A change inside a nested submodule reaches the branch as a pointer
+change of the submodule that holds it, so it is refused the same way. Push the submodule first, then push the branch.
+Push is not affected: it scans every commit, submodules included, as above. Each repo in the scan input lists these
+submodules in `submodule_pointers`. A value found only in the lines as written (for example on a line the decoded diff
+shows as unchanged) is masked in the Changes diff on each line that holds it, or on every added line of the file
+when no shown line does.
+
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
 Merge and Push use the default snapshotting mode before applying the gate.
 
@@ -894,7 +904,7 @@ Merge and Push use the default snapshotting mode before applying the gate.
 `status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version, or a checked-out submodule could
 not be read), `error` (it failed to run), or
 `unsupported` (a runner older than protocol 3, or one whose `scan_input` does not list `covers`: `submodules`,
-`utf-16` and `utf-32`, meaning a build from before submodules and these encodings were read; update it with
+`utf-16`, `utf-32` and `submodule-pointers`, meaning a build from before submodules and these encodings were read; update it with
 `harness update`, and until then Merge and Push return 503 `secret_scan_unavailable`). Remote input is bounded to 400,000 UTF-8 bytes including metadata
 and commit diffs, and 1,000 commits. Exceeding either cap returns `unavailable`; partial input never passes.
 `preview` shows at most the first and last two characters. The value is never returned, logged, or stored, and the
@@ -908,7 +918,8 @@ Review `merge` and `push` on tower and Mac Runner sessions scan after committing
 finding; `merge` squashes, so it ignores findings with a `"commit"` (values no longer in the net diff). They return
 **409** `secret_findings` (`details: {findings, rules: {rule: count}}`) while any such finding is not dismissed, and
 **409** `secret_scan_undecoded` (`details: {files}`) while a file listed in `undecoded` counts for that action (see
-above), and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
+above), **409** `secret_scan_submodule_pointer` (`details: {submodules}`, Merge only) when a submodule pointer changed
+in the session, and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
 fixed (`python -m harness.doctor` reports it; the daemon fetches the pinned release at start).
 An offline, timed-out or older runner also returns **503** `secret_scan_unavailable`: update or reconnect it.
 The runner checks `expect_head` after its own snapshot and publishes that immutable scanned commit. A changed

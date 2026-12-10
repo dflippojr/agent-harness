@@ -196,7 +196,8 @@ class Scanner:
         commits = [(r, c) for r in repos for c in r.get("commits", ())]
         entries = [*repos,
                    *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]} for r, c in commits),
-                   *({"path": r["path"], "diff": r["raw"], "scan_only": True} for r in repos if r.get("raw")),
+                   *({"path": r["path"], "diff": r["raw"], "scan_only": True, "shown": i}
+                     for i, r in enumerate(repos) if r.get("raw")),
                    *({"path": r["path"], "diff": c["raw"], "commit": c["sha"][:SHORT_SHA], "scan_only": True}
                      for r, c in commits if c.get("raw"))]
         text, where = scan_input(entries)
@@ -322,8 +323,33 @@ def _secret_in(matched: str, redacted_match: str) -> tuple[str, int, int]:
     return matched, 0, 0
 
 
+def _file_lines(diff: str) -> dict[str, list[tuple[int, str]]]:
+    """{file: [(diff line index, line)]} for the hunk lines (added, removed and context) of each file in a diff."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    name, in_hunk = "", False
+    for di, raw in enumerate(diff.split("\n")):
+        if raw.startswith("diff --git "):
+            name, in_hunk = "", False
+        elif not in_hunk and raw.startswith("+++ "):
+            name = _path("+++ ", raw) or ""
+        elif raw.startswith("@@"):
+            in_hunk = bool(HUNK.match(raw))
+        elif in_hunk and raw[:1] in ("+", "-", " "):
+            out.setdefault(name, []).append((di, raw))
+    return out
+
+
+def _shown_spans(lines: list[tuple[int, str]], ri: int, value: str) -> list[tuple]:
+    """Whole-line spans in the shown diff for a value found only in the scan-only text: every line of the file that
+    holds the value, context lines included, or every added line of the file when none does."""
+    holding = [(di, raw) for di, raw in lines if value and value in raw[1:]]
+    return [(ri, di, 0, len(raw[1:].encode("utf-8")))
+            for di, raw in holding or [(di, raw) for di, raw in lines if raw.startswith("+")]]
+
+
 def _findings(report: list[dict], text: str, where: list, repos: list[dict], salt: str) -> list[dict]:
     text_lines = [ln.encode("utf-8") for ln in text.split("\n")]
+    shown: dict[int, dict] = {}
     out = []
     for item in report:
         try:
@@ -355,6 +381,10 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
                    "_value": hashlib.sha256("\0".join((salt, repo, file, rule, value)).encode()).hexdigest()}
         if repos[ri].get("scan_only"):
             finding["_scan_only"] = True
+            if "shown" in repos[ri]:  # the value has no position in the shown diff: mask its lines there
+                si = repos[ri]["shown"]
+                files = shown.setdefault(si, _file_lines(repos[si]["diff"]))
+                finding["_spans"] = spans + _shown_spans(files.get(file, []), si, value)
         out.append({**finding, "commit": commit} if commit else finding)
     # Scan-only text repeats a shown line when one side of a file was plain text: report that value once.
     shown = {(f["repo"], f.get("commit", ""), f["file"], f["line"], f["fingerprint"]) for f in out
@@ -405,7 +435,7 @@ def redact(diff: str, repo_index: int, findings: list[dict]) -> str:
                 merged.append([b0, b1, preview])
         for b0, b1, preview in reversed(merged):
             body = body[:b0] + f"[secret {preview}]".encode() + body[b1:]
-        lines[di] = "+" + body.decode("utf-8", "replace")
+        lines[di] = lines[di][:1] + body.decode("utf-8", "replace")
     return "\n".join(lines)
 
 
