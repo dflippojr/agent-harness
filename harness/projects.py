@@ -169,7 +169,7 @@ def _isolate_env() -> dict:
     env["GIT_PAGER"] = "cat"
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_ASKPASS"] = env.get("GIT_ASKPASS") or ""
-    # Read the objects a push sends: a replace ref in the workspace must not change what diff and rev-list see.
+    # Host-side git reads the repository's own objects, the ones a push sends.
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 

@@ -1861,7 +1861,12 @@ class Manager:
         await self._settled_thread(checked_out)
         # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
         await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
-        diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
+        try:
+            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True)
+        except projects.GitError:  # git's output may quote the diff; none of it belongs in events or logs
+            raise HarnessError(503, f"{action} is blocked: the secret scan could not read the workspace's git "
+                                    "history; ask the agent to repair the repository and retry",
+                               code="secret_scan_unavailable") from None
         root = next((d for d in diffs if d["path"] == "."), None)
         head = root["head"] if root else ""
         if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
