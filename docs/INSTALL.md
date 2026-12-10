@@ -650,8 +650,11 @@ The CLI backends' internal networks (`harness-cli-claude`, `harness-cli-codex`, 
 `harness-cli-opencode`) and the sandbox proxy's own network (`harness-sandbox-egress`) get the same gateway options:
 `ops/egress/compose.yaml` and `ops/cli-llm/compose.yaml` create them with both as driver options.
 `harness-cli-opencode-host`, the opencode forwarder's way to the host's llama-server, keeps its gateway. The daemon
-starts no backend container (a session, its MCP relay, a login probe, an end user's sign-in) on a network without the
-options, nor on an engine older than 28.0: the backend fails with `backend_unavailable` and says what to run. `harness
+starts no backend container (a session, its MCP relay, each later turn's container, a login probe, an end user's
+sign-in) on a network without the options, nor on an engine older than 28.0: the backend fails with
+`backend_unavailable` and says what to run. `ops/backends/login.sh` and `login.ps1` check the network the same way
+before they start the CLI. A backend `network` or `sandbox.proxy_network` naming a network other than these is refused,
+naming the setting, since nothing checks or migrates it. `harness
 doctor` reports each as `CLI network`, failing one without the options. A network an older release made lacks them;
 with the daemon stopped, run:
 
@@ -665,7 +668,8 @@ backend container on any of them makes it refuse before anything changes. It tak
 network by its ID, creates it again with the options and the old labels, verifies it and puts the container back
 under its service name; the containers themselves are never removed. If the new network can't be created or
 verified, it restores the old one with its container and fails. A network that does not exist is left for compose.
-The Linux deployment runs it while the daemon is stopped, before it compares the egress proxies, and a failure rolls
+`--check` also fails while a network's compose container exists but is not on it; a rerun puts it back. The Linux
+deployment runs it while the daemon is stopped, before it compares the egress proxies, and a failure rolls
 back: once that step has begun, the previous daemon starts again only if `--cli-networks --check` passes (plain
 `--check`, which checks both, once the sandbox network step has begun).
 

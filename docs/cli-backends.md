@@ -67,6 +67,12 @@ bridge keeps its gateway and `host-gateway`. While the network or the forwarder 
 gateway options, the backend shows as unavailable and sessions on it fail with `backend_unavailable`
 (docs/INSTALL.md, Sandbox network commands). Windows host only; the MacBook runner is out of scope.
 
+Only the Linux deployment migrates the CLI networks. On any other install (Windows or macOS), stop the daemon once
+after upgrading to this release and run `harness sandbox migrate-network --cli-networks`; until then a network an
+older release made lacks the gateway options, and each backend on it shows as unavailable. A backend's `network`
+must be the network its compose file makes (and `sandbox.proxy_network` must stay `harness-sandbox-egress`): the
+check and the migration know only those, so the daemon and `harness doctor` refuse another name, naming the setting.
+
 ## The local model
 
 `max_sessions: 1`, and llama-server's own queue shares the slot with native sessions and warmup. Before every turn
