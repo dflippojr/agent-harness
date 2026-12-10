@@ -149,15 +149,18 @@ def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, 
                 whole = SECTION.split(again.out) if again.code in ok else []
             complete = whole[i] if i < len(whole) and _header(whole[i]) == _header(section) else None
         decoded = _decoded(section, complete)
-        if decoded is None:
-            out.text += _text(section)
-            if complete is None or _claims_bom(complete):
-                out.undecoded.append(_name(section))
-                # Read as much of it as decodes too: the as-written lines of wide text hold NULs, not the text.
-                out.raw += _decoded(section, complete, lenient=True) or ""
-        else:
+        if decoded is not None:
             out.text += decoded
             out.raw += _text(section)
+        elif complete is None or _claims_bom(complete):
+            # Its new side doesn't decode: show as much of it as does (masked like any text), and scan the
+            # as-written lines too.
+            out.undecoded.append(_name(section))
+            shown = _decoded(section, complete, lenient=True)
+            out.text += _text(section) if shown is None else shown
+            out.raw += "" if shown is None else _text(section)
+        else:
+            out.text += _text(section)
     return out
 
 
@@ -184,10 +187,10 @@ def _maybe_encoded(section: str) -> bool:
 
 
 def _claims_bom(section: str) -> bool:
-    """Whether either side of a whole-file section starts with a UTF-16 or UTF-32 byte order mark (a mark after a
+    """Whether the new side of a whole-file section starts with a UTF-16 or UTF-32 byte order mark (a mark after a
     newline inside a binary file doesn't count). A section whose sides can't be rebuilt counts, so it is named."""
     sides = _sides(section)
-    return sides is None or any(side is not None and side.startswith(tuple(c[0] for c in CODECS)) for side in sides)
+    return sides is None or (sides[1] is not None and sides[1].startswith(tuple(c[0] for c in CODECS)))
 
 
 def _one_side(section: str) -> bool:
@@ -254,8 +257,8 @@ def _decoded(section: str, complete: str | None, lenient: bool = False) -> str |
     sides = _sides(complete) if complete is not None else None
     if sides is None:
         return None
-    try:
-        (old, old16), (new, new16) = _decode(sides[0], lenient), _decode(sides[1], lenient)
+    try:  # only the new side has to decode: the old one is read as far as it does
+        (old, old16), (new, new16) = _decode(sides[0], True), _decode(sides[1], lenient)
     except UnicodeDecodeError:
         return None
     if not (old16 or new16):
@@ -371,7 +374,9 @@ def _submodule(walk: _Walk, repo: Path, path: str, prefix: str, depth: int, need
 
 def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth: int) -> Diff:
     """Base-to-working-tree content of each checked-out submodule in `repo`: from the commit `base` records (all
-    of it for a new submodule) to the submodule's working tree, its untracked files included."""
+    of it for a new submodule) to the submodule's working tree, its untracked files included. When the commit the
+    parent records (its index) or the submodule's HEAD differs from that working tree, the content up to that commit
+    is scanned too (`raw`): it is what committing the parent would carry."""
     out = Diff()
     within = walk.outer if repo != walk.outer else None
     try:
@@ -386,7 +391,7 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
             if old != recorded:
                 walk.found.note(walk.found.not_checked_out, prefix + path)
             continue
-        sub = _submodule(walk, repo, path, prefix, depth, (old,))
+        sub = _submodule(walk, repo, path, prefix, depth, (old, recorded))
         if sub is None:
             continue
         here = f"{prefix}{path}/"
@@ -394,6 +399,11 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
             files = _status_files(sub, True, walk.outer)
             untracked = [f["path"] for f in files if f["status"] == "??" and "__pycache__/" not in f["path"]]
             diff = _repo_diff(sub, old or EMPTY_TREE, untracked, True, prefix=here, within=walk.outer)
+            head = _git(sub, "rev-parse", "--verify", "HEAD", strict=True, within=walk.outer).strip()
+            for commit in sorted({recorded, head} - {old, ""}):
+                upto = _diff(sub, old or EMPTY_TREE, commit, prefix=here, within=walk.outer, strict=True)
+                diff.raw += upto.text + upto.raw
+                diff.undecoded += [name for name in upto.undecoded if name not in diff.undecoded]
         except GitError:
             walk.found.note(walk.found.unavailable, prefix + path)
             continue

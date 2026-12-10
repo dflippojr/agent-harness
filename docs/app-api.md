@@ -854,19 +854,24 @@ UTF-16 and UTF-32 text files are decoded before the scan. A file whose old or ne
 mark (`FF FE 00 00` UTF-32 little-endian, `00 00 FE FF` UTF-32 big-endian, checked first, then `FF FE` UTF-16
 little-endian and `FE FF` UTF-16 big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
 and the Changes diff shows that text, with flagged values masked as for any other file. Files without a byte order mark
-are not detected as UTF-16 or UTF-32. The lines as written are scanned too, so decoding never hides a value the raw
-bytes held; a value found in both at the same line is reported once. A file that claims UTF-16 or UTF-32 but does not
-decode (a trailing partial character, an unpaired surrogate) is shown as written and scanned both as written and as
-far as it decodes, and `secret_scan.undecoded` names it: `[{"repo", "file"}]`, plus `"commit"` for one found in a
-commit's own diff. A file counts when either version starts with the mark, not when the bytes appear later in it.
-While `undecoded` lists a file, Merge and Push return 409 `secret_scan_undecoded` naming it. Saving it in a valid
-encoding, or without the byte order mark, clears it; an entry with a `"commit"` stays until that commit is rewritten. Files stored with a `working-tree-encoding`
-attribute are already UTF-8 in the repository and are scanned once.
+are not detected as UTF-16 or UTF-32, so a file whose new version drops its byte order mark stops being decoded and is
+read as written. The lines as written are scanned too, so decoding never hides a value the raw
+bytes held; a value found in both at the same line is reported once. An old version that does not decode is read as far
+as it decodes. A new version that claims UTF-16 or UTF-32 but does not decode (a trailing partial character, an
+unpaired surrogate) is shown as far as it decodes, with flagged values masked, and scanned both that way and as
+written, and `secret_scan.undecoded` names the file: `[{"repo", "file"}]`, plus `"commit"` for one found in a commit's
+own diff. A file counts when its new version starts with the mark, not when the bytes appear later in it. While
+`undecoded` lists a file without a `"commit"`, Merge and Push return 409 `secret_scan_undecoded` naming it; saving it
+in a valid encoding, or without the byte order mark, clears it. An entry with a `"commit"` blocks Push only, until that
+commit is rewritten: Merge squashes, so it ignores such entries, as it does findings with a `"commit"`. Files stored
+with a `working-tree-encoding` attribute are already UTF-8 in the repository and are scanned once.
 
 Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from
 there (`vendor/lib/config.py`), nested submodules too. The harness reads each submodule with its own isolated Git
 (`git diff` in the submodule, not `git diff --submodule=diff` in the parent). The working diff covers the commit the base records for the submodule (all of its files for a new one)
-up to the submodule's working tree, untracked files included. Each commit that moves a submodule's pointer also carries
+up to the submodule's working tree, untracked files included. When the commit the parent records for the submodule, or
+the submodule's checked-out commit, differs from that working tree, the content from the base's commit up to it is
+scanned too (a missing one makes the scan `unavailable`). Each commit that moves a submodule's pointer also carries
 the submodule's diff from the old commit to the new one. Workspace settings such as `diff.ignoreSubmodules`,
 `submodule.<name>.ignore` or `ignore = all` in `.gitmodules` do not change what is scanned. A submodule that is not
 checked out (never initialized, as in member clones) has no content in the workspace. Only its pointer line is read,
@@ -902,7 +907,8 @@ Review `merge` and `push` on tower and Mac Runner sessions scan after committing
 `push` sends every commit, so it counts every
 finding; `merge` squashes, so it ignores findings with a `"commit"` (values no longer in the net diff). They return
 **409** `secret_findings` (`details: {findings, rules: {rule: count}}`) while any such finding is not dismissed, and
-**503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
+**409** `secret_scan_undecoded` (`details: {files}`) while a file listed in `undecoded` counts for that action (see
+above), and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
 fixed (`python -m harness.doctor` reports it; the daemon fetches the pinned release at start).
 An offline, timed-out or older runner also returns **503** `secret_scan_unavailable`: update or reconnect it.
 The runner checks `expect_head` after its own snapshot and publishes that immutable scanned commit. A changed

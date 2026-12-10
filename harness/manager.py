@@ -1520,10 +1520,12 @@ class Manager:
                    else "Fix the gitleaks install (python -m harness.doctor)")
             raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
                                     f"{fix} and retry.", code="secret_scan_unavailable")
-        if result.get("undecoded"):
-            names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in result["undecoded"]})
+        # As for findings: a merge squashes, so a file only an earlier commit held doesn't reach the base branch.
+        undecoded = [u for u in result.get("undecoded", ()) if action == "push" or "commit" not in u]
+        if undecoded:
+            names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in undecoded})
             n = len(names)
-            in_commit = any("commit" in u for u in result["undecoded"])
+            in_commit = any("commit" in u for u in undecoded)
             raise HarnessError(409, f"{action} is blocked: {_plural(n, 'file')} with a UTF-16 or UTF-32 byte order "
                                     f"mark did not decode as text ({', '.join(names)}). Save "
                                     f"{'it' if n == 1 else 'them'} in a valid encoding, or without the byte order "
