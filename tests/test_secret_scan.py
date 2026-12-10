@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -689,7 +690,7 @@ def _replace_with_tree(ws: Path, commit: str, tree: str, parent: str | None) -> 
 
 @pytest.mark.parametrize("action,replaced", [
     ("merge", "base"), ("merge", "base-and-session"), ("push", "base-and-session"),
-    ("merge", "blob"), ("push", "blob"),
+    ("merge", "session"), ("push", "session"), ("merge", "blob"), ("push", "blob"),
 ])
 @needs_host_git
 def test_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
@@ -702,9 +703,11 @@ def test_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
             sh(ws, "replace", "-f", sh(ws, "rev-parse", "HEAD:app.py"), clean)
         else:
             tree = sh(ws, "rev-parse", "HEAD^{tree}")
-            _replace_with_tree(ws, base, tree, None)
-            if replaced == "base-and-session":
-                _replace_with_tree(ws, head, tree, base)
+            if replaced != "session":
+                _replace_with_tree(ws, base, tree, None)
+            if replaced != "base":
+                _replace_with_tree(ws, head, sh(ws, "rev-parse", f"{base}^{{tree}}") if replaced == "session" else tree,
+                                   base)
         with pytest.raises(HarnessError) as e:
             await m.review(s["id"], action)
         assert (e.value.status, e.value.code) == (409, "secret_findings")
@@ -723,6 +726,28 @@ def test_review_refuses_when_the_workspace_root_is_not_a_repository(tmp_path, ac
         with pytest.raises(HarnessError) as e:
             await m.review(s["id"], action)
         assert e.value.status == 409
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_when_the_scan_cannot_read_the_workspace(tmp_path, action):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        tree = sh(ws, "rev-parse", f"{s['base_commit']}^{{tree}}")
+        for pack in (ws / ".git" / "objects" / "pack").glob("*.pack"):  # loosen the clone's packs
+            moved = tmp_path / pack.name
+            pack.rename(moved)
+            pack.with_suffix(".idx").unlink()
+            subprocess.run(["git", "-C", str(ws), "unpack-objects", "-q"], stdin=moved.open("rb"), check=True)
+        (ws / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (503, "secret_scan_unavailable") and KEY not in str(e.value)
+        assert KEY not in json.dumps([ev for ev in m.db.sessions.events(s["id"]) if ev["type"] == "error"])
         _assert_nothing_published(src, action, s["branch"], base_tip)
         await m.stop()
     asyncio.run(body())

@@ -324,7 +324,7 @@ def test_remote_history_fix_respects_publication(tmp_path, monkeypatch, caplog, 
 def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
     async def body():
         async with session(tmp_path, url=action == "push") as (m, s, ws, src, ex, runner):
-            base_tip = sh(src, "rev-parse", "main")
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
             (ws / "settings.py").write_text(f"AWS_ACCESS_KEY_ID = '{KEY}'\n")
             sh(ws, "add", "settings.py")
             sh(ws, "commit", "-qm", "settings")
@@ -336,6 +336,5 @@ def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, repl
                 await m.review(s["id"], action)
             assert (error.value.status, error.value.code) == (409, "secret_findings")
             assert action not in runner.seen_ops
-            assert sh(src, "rev-parse", "main") == base_tip
-            assert sh(src, "branch", "--list", s["branch"]) == "" or KEY not in sh(src, "show", f"{s['branch']}:app.py")
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs  # nothing published
     asyncio.run(body())
