@@ -202,3 +202,26 @@ def test_submodule_reaching_outside_the_workspace_makes_the_scan_unavailable(git
     for strict in (False, True):
         result = scan(gitleaks_tools, repo_diffs(ws, base, strict=strict))
         assert result["status"] == "unavailable" and "vendor/lib" in result["message"]
+
+
+@pytest.mark.parametrize("levels", [8, 9])
+@needs_host_git
+def test_submodules_are_read_up_to_eight_levels_deep(gitleaks_tools, tmp_path, levels):
+    inner = make_repo(tmp_path / f"r{levels}")
+    for n in range(levels - 1, -1, -1):  # r0 is the workspace; r1..r<levels> are nested inside it
+        outer = make_repo(tmp_path / f"r{n}")
+        add_submodule(outer, inner, "s")
+        commit_all(outer, f"add r{n + 1}")
+        inner = outer
+    ws = inner
+    sh(ws, *FILE_PROTOCOL, "submodule", "update", "-q", "--init", "--recursive")
+    base = sh(ws, "rev-parse", "HEAD")
+    deepest = ws.joinpath(*["s"] * levels)
+    (deepest / "creds.py").write_text(f"{SECRET_LINE}\n")
+    path = "/".join(["s"] * levels)
+    for result in [scan(gitleaks_tools, repo_diffs(ws, base, strict=strict)) for strict in (False, True)]:
+        if levels == 8:
+            assert result["status"] == "ok"
+            assert found(result) == [(".", f"{path}/creds.py", 1, "aws-access-token", False)]
+        else:
+            assert result["status"] == "unavailable" and path in result["message"]

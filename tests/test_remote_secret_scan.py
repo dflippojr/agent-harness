@@ -346,3 +346,35 @@ def test_remote_scan_reads_utf16_text_and_submodule_content_as_the_tower_does(tm
             assert remote["undecoded"] == local["undecoded"] == [{"repo": ".", "file": "bad.txt"}]
             assert "+aws = '[secret " in data["repos"][0]["diff"]
     asyncio.run(body())
+
+
+@needs_host_git
+def test_runner_scan_input_states_what_it_reads(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    ws = make_repo(ex.workspace(sid))
+    data = ex.op_scan_input({"session": sid, "base_commit": projects.head(ws)})
+    assert set(changes.SCAN_COVERS) <= set(data["covers"])
+
+
+@needs_host_git
+def test_runner_scan_input_without_its_coverage_is_unsupported(tmp_path, monkeypatch):
+    async def body():
+        async with session(tmp_path, url=False) as (m, s, ws, src, ex, runner):
+            real_call = m.hub.call
+
+            async def call(name, op, params, **kwargs):
+                data = await real_call(name, op, params, **kwargs)
+                if op == "scan_input":
+                    data = {k: v for k, v in data.items() if k != "covers"}
+                return data
+
+            monkeypatch.setattr(m.hub, "call", call)
+            for action in ("merge", "push"):
+                with pytest.raises(HarnessError) as error:
+                    await m.review(s["id"], action)
+                assert (error.value.status, error.value.code) == (503, "secret_scan_unavailable")
+                assert "update" in str(error.value)
+            assert "push" not in runner.seen_ops and "merge" not in runner.seen_ops
+            assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
+    asyncio.run(body())

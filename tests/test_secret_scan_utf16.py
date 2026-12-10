@@ -1,19 +1,22 @@
-"""Changes and the secret scan read UTF-16 text files (with a byte order mark) as decoded text."""
+"""Changes and the secret scan read UTF-16 and UTF-32 text files (with a byte order mark) as decoded text."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from harness import secret_scan
 from harness.changes import repo_diffs, workspace_changes
+from harness.manager import HarnessError, Manager
 
-from test_phase3 import make_repo, sh
+from test_phase3 import edit_steps, finished, make_repo, project_cfg, sh
 from test_secret_scan import KEY
 from host_git import needs_host_git
 
-ENCODINGS = {"le": (b"\xff\xfe", "utf-16-le"), "be": (b"\xfe\xff", "utf-16-be")}
+ENCODINGS = {"le": (b"\xff\xfe", "utf-16-le"), "be": (b"\xfe\xff", "utf-16-be"),
+             "32le": (b"\xff\xfe\x00\x00", "utf-32-le"), "32be": (b"\x00\x00\xfe\xff", "utf-32-be")}
 SECRET_LINE = f"aws = '{KEY}'"
 
 
@@ -144,3 +147,97 @@ def test_working_tree_encoding_file_is_scanned_once(gitleaks_tools, tmp_path):
     result = scan(gitleaks_tools, diffs)
     assert found(result) == [("notes.txt", 2, "aws-access-token", False)]
     assert "undecoded" not in result or result["undecoded"] == []
+
+
+def broken(order: str, content: str) -> bytes:
+    """UTF-16 text holding SECRET_LINE that does not decode strictly: one stray byte at the end, or an unpaired
+    surrogate on a line of its own before it."""
+    codec = ENCODINGS[order][1]
+    if content == "odd length":
+        return utf16(["alpha", SECRET_LINE], order) + b"\x00"
+    lone = b"\x00\xd8" if order == "le" else b"\xd8\x00"
+    return utf16(["alpha"], order) + lone + "\n".encode(codec) + f"{SECRET_LINE}\n".encode(codec)
+
+
+@pytest.mark.parametrize("order", ["le", "be"])
+@pytest.mark.parametrize("content,line", [("odd length", 2), ("unpaired surrogate", 3)])
+@needs_host_git
+def test_utf16_file_that_does_not_decode_is_still_scanned_as_text(gitleaks_tools, tmp_path, order, content, line):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    (repo / "notes.txt").write_bytes(broken(order, content))
+    for strict in (False, True):
+        result = scan(gitleaks_tools, repo_diffs(repo, base, strict=strict))
+        assert found(result) == [("notes.txt", line, "aws-access-token", False)]
+        assert result["undecoded"] == [{"repo": ".", "file": "notes.txt"}]
+
+
+@needs_host_git
+def test_utf16_file_that_does_not_decode_blocks_push_and_merge(tmp_path):
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        (Path(s["workspace"]) / "notes.txt").write_bytes(utf16(["alpha", "beta"], "le") + b"\x00")
+        for action in ("merge", "push"):
+            with pytest.raises(HarnessError) as e:
+                await m.review(s["id"], action)
+            assert (e.value.status, e.value.code) == (409, "secret_scan_undecoded")
+            assert "notes.txt" in str(e.value)
+        assert not (src / "notes.txt").exists()  # nothing merged
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("order", ["32le", "32be"])
+@needs_host_git
+def test_utf32_file_is_shown_and_scanned_as_decoded_text(gitleaks_tools, tmp_path, order):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    notes.write_bytes(utf16(["alpha", "beta"], order))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_bytes(utf16(["alpha", "beta", SECRET_LINE], order))
+    [d] = repo_diffs(repo, base, strict=True)
+    assert "\n alpha\n beta\n+" in d["diff"] and "\x00" not in d["diff"]
+    result = scan(gitleaks_tools, [d])
+    assert found(result) == [("notes.txt", 3, "aws-access-token", False)]
+    assert result["undecoded"] == []
+
+
+@pytest.mark.parametrize("order", ["32le", "32be"])
+@needs_host_git
+def test_utf32_file_that_does_not_decode_is_scanned_and_named(gitleaks_tools, tmp_path, order):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    (repo / "notes.txt").write_bytes(utf16(["alpha", SECRET_LINE], order) + b"\x00\x00")
+    result = scan(gitleaks_tools, repo_diffs(repo, base, strict=True))
+    assert found(result) == [("notes.txt", 2, "aws-access-token", False)]
+    assert result["undecoded"] == [{"repo": ".", "file": "notes.txt"}]
+
+
+@needs_host_git
+def test_utf16_file_rewritten_as_utf8_reports_each_value_once(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    notes.write_bytes(utf16(["alpha"], "le"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_text(f"alpha\n{SECRET_LINE}\n")
+    result = scan(gitleaks_tools, repo_diffs(repo, base, strict=True))
+    assert found(result) == [("notes.txt", 2, "aws-access-token", False)]
+
+
+@needs_host_git
+def test_utf16_without_a_byte_order_mark_is_shown_as_written(tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    (repo / "notes.txt").write_bytes("alpha\nbeta\n".encode("utf-16-le"))
+    [d] = repo_diffs(repo, base, strict=True)
+    assert "+a\x00l\x00p\x00h\x00a\x00" in d["diff"]
+    assert "undecoded" not in d and "raw" not in d
