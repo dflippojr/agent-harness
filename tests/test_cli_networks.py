@@ -427,6 +427,48 @@ def test_a_failed_create_or_verify_restores_the_old_network_and_its_container(do
     assert_verified(docker, "harness-cli-claude")
 
 
+def test_an_unreadable_new_network_restores_the_old_one_and_its_container(docker):
+    """The new network is made, but inspecting it fails. It is removed, the old definition comes back with its
+    container, and the command fails; the check then fails too, so the deployment does not report a good rollback."""
+    made = []
+
+    def hook(args):
+        if args[1:3] == ["network", "create"] and args[-1] == "harness-cli-opencode" and "--internal" in args \
+                and sandbox.NO_HOST_ADDRESS_OPTIONS[1] in args:
+            nid = docker.add_network(args[-1], options=opts(IPV4, IPV6))
+            made.append(nid)
+            return 0, nid + "\n", ""
+        if args[1:3] == ["network", "inspect"] and made and args[-1] == made[0]:
+            return 1, "", "Error response from daemon: permission denied"
+        return None
+    docker.hook = hook
+    with pytest.raises(MigrationError, match="the previous harness-cli-opencode was restored, without the options"):
+        migrate()
+    assert made and made[0] not in docker.networks
+    assert len([n for n in docker.networks.values() if n["name"] == "harness-cli-opencode"]) == 1
+    restored = docker.network_json(docker.net("harness-cli-opencode"))
+    assert restored["Labels"] == compose_labels("harness-cli-opencode") and restored["Options"] == {}
+    forwarder = docker.ctr("harness-cli-opencode-llm")
+    assert docker.net("harness-cli-opencode") in docker.containers[forwarder]["endpoints"]
+    with pytest.raises(MigrationError, match=f"harness-cli-opencode: lacks {IPV4}"):
+        asyncio.run(sandbox_migrate.check_cli_networks())
+
+
+def test_the_check_fails_while_a_compose_container_is_off_its_network(docker):
+    """Putting the forwarder back on the last network fails, so that network has the options but its compose
+    container is not on it. The check fails, naming the container, until a rerun puts it back."""
+    docker.hook = lambda args: (1, "", "Error response from daemon: boom") \
+        if args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-opencode" else None
+    with pytest.raises(MigrationError, match="putting harness-cli-opencode-llm back on harness-cli-opencode failed"):
+        migrate()
+    assert_verified(docker, "harness-cli-opencode")
+    with pytest.raises(MigrationError, match="harness-cli-opencode: harness-cli-opencode-llm is not on it"):
+        asyncio.run(sandbox_migrate.check_cli_networks())
+    docker.hook = None
+    migrate()
+    assert asyncio.run(sandbox_migrate.check_cli_networks())
+
+
 def test_a_rerun_puts_back_a_container_a_stopped_migration_left_off(docker):
     docker.hook = lambda args: (1, "", "Error response from daemon: boom") \
         if args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-codex" else None

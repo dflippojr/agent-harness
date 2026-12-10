@@ -355,7 +355,11 @@ async def _create_cli_verified(net: str, info: dict) -> None:
     made = out.strip().splitlines()[-1].strip() if out.strip() else ""
     if not FULL_ID.fullmatch(made):
         raise _cli_stopped(f"verifying {net}", "Docker did not print the new network's ID")
-    new = await inspect_network(made)
+    try:
+        new = await inspect_network(made)
+    except SandboxUnavailable as e:
+        await _docker("network", "rm", made)
+        raise _cli_stopped(f"verifying {net}", str(e)) from e
     problems = ["it does not exist under that name after the create"] if new is None or new.get("Name") != net \
         else cli_network_problems(net, new) or (["it is still the network it replaces"] if new["Id"] == info["Id"] else [])
     if problems:
@@ -380,7 +384,7 @@ async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
         raise
     try:
         await _create_cli_verified(net, info)
-    except MigrationError as e:
+    except (MigrationError, SandboxUnavailable) as e:
         try:
             code, out, err = await _docker(*_restore_args(net, info))
             if code != 0:
@@ -394,15 +398,24 @@ async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
         (f"; {CLI_NETWORKS[net][2]} put back on it" if members else "")
 
 
+async def _off_network(net: str) -> dict | None:
+    """The inspection of the network's compose container when it exists but is not on `net` (a migration that
+    stopped before it was put back), else None. A container whose networks can't be read counts as not on it."""
+    found = await sandbox.inspect_container(CLI_NETWORKS[net][2])
+    if found is None:
+        return None
+    nets = attachments(found)
+    return None if nets is not None and net in nets else found
+
+
 async def _rejoin(net: str) -> str | None:
     """Put the network's compose container back on the verified `net` if it exists and is not on it (a rerun after
     a migration that stopped before it was put back)."""
-    container = CLI_NETWORKS[net][2]
-    found = await sandbox.inspect_container(container)
-    if found is None or net in (attachments(found) or {}):
+    found = await _off_network(net)
+    if found is None:
         return None
     await _connect(net, [str(found["Id"])])
-    return f"{container} put back on {net}"
+    return f"{CLI_NETWORKS[net][2]} put back on {net}"
 
 
 async def migrate_cli_networks() -> list[str]:
@@ -430,11 +443,14 @@ async def migrate_cli_networks() -> list[str]:
 
 async def check_cli_networks() -> list[str]:
     """Change nothing: raise MigrationError unless every CLI network that exists has the gateway options, is
-    internal and has no gateway address. Returns a line for each."""
+    internal and has no gateway address, and its compose container, if it exists, is on it. Returns a line for
+    each."""
     lines, bad = [], []
     for net in CLI_NETWORKS:
         info = await inspect_network(net)
         problems = cli_network_problems(net, info) if info is not None else []
+        if info is not None and await _off_network(net) is not None:
+            problems.append(f"{CLI_NETWORKS[net][2]} is not on it")
         if problems:
             bad.append(f"{net}: {'; '.join(problems)}")
         else:
