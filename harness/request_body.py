@@ -4,20 +4,49 @@
 convert), but a deeply nested body such as `[[[...]]]` exhausts the parser's recursion limit and raises
 `RecursionError` instead. A route that catches only `ValueError` turns that body into a 500. Every request-body parse
 catches `BODY_PARSE_ERRORS` (a module under harness_modules/, which imports only `harness.modules`, spells out the same
-tuple); tests/test_request_body_parse.py audits the source for it."""
+tuple); tests/test_request_body_parse.py audits the source for it.
+
+`read_limited` reads a body only up to a size: a declared Content-Length over it is refused before any byte is read,
+and a body sent without one (or with a Content-Length that undercounts it) is read event by event and refused at
+the first event that would take it past the limit, before that event is kept."""
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:   # the runner imports this through mcp_server and stays free of the web stack (test_tracing)
     from fastapi import Request
 
 BODY_PARSE_ERRORS: tuple[type[Exception], ...] = (ValueError, RecursionError)
+HAND_READ_BODY_BYTES = 64 * 1024  # the bodies read by hand hold a few short fields: a verifier, a code, a key
 
 
-async def json_body(request: Request) -> Any:
-    """The parsed JSON body, or None when the body is not JSON. A caller that needs an object checks the type."""
+class BodyTooLarge(Exception):
+    """The request body is, or says it is, longer than the limit."""
+
+
+async def read_limited(request: Request, limit: int) -> bytes:
+    """The raw body, at most `limit` bytes. BodyTooLarge past the limit; ValueError for a Content-Length that is not a
+    plain decimal number."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        declared = declared.strip()
+        if not (declared.isascii() and declared.isdigit()):
+            raise ValueError("Content-Length is not a number")
+        if int(declared) > limit:
+            raise BodyTooLarge
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > limit - len(body):  # checked before keeping it: an event past the limit is never copied
+            raise BodyTooLarge
+        body += chunk  # one growing buffer: many small events cost no more than one large one
+    return bytes(body)
+
+
+async def json_body(request: Request, limit: int = HAND_READ_BODY_BYTES) -> Any:
+    """The parsed JSON body, or None when the body is not JSON or is longer than `limit` (read no further than that).
+    A caller that needs an object checks the type."""
     try:
-        return await request.json()
-    except BODY_PARSE_ERRORS:
+        return json.loads(await read_limited(request, limit))
+    except (*BODY_PARSE_ERRORS, BodyTooLarge):
         return None
