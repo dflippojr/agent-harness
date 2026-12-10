@@ -61,9 +61,11 @@ Lines that aren't JSON objects are skipped. Usage is not reported.
 `docker compose -f ops/cli-llm/compose.yaml up -d` (the Windows installer runs it when the local model is installed)
 creates the internal `harness-cli-opencode` network and its only other member, `harness-cli-opencode-llm`, a socat
 forwarder that passes exactly one port (`LLAMA_PORT`, default 8090) to the host. The forwarder reaches the host
-through its own bridge, which no CLI container joins. It is never on `harness-egress`. While the network or the
-forwarder is missing, the backend shows as unavailable and sessions on it fail with `backend_unavailable`. Windows
-host only; the MacBook runner is out of scope.
+through its own bridge, which no CLI container joins. It is never on `harness-egress`. `harness-cli-opencode` gives
+its bridge no address on the Docker host (gateway mode `isolated`, Docker Engine 28.0 or newer); the forwarder's own
+bridge keeps its gateway and `host-gateway`. While the network or the forwarder is missing, or the network lacks the
+gateway options, the backend shows as unavailable and sessions on it fail with `backend_unavailable`
+(docs/INSTALL.md, Sandbox network commands). Windows host only; the MacBook runner is out of scope.
 
 ## The local model
 

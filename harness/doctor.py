@@ -183,6 +183,35 @@ def check_sandbox_network(r: Report, cfg) -> None:
         r.ok("Sandbox network", f"{net}: internal, no host address")
 
 
+def check_cli_networks(r: Report, cfg) -> None:
+    """The CLI backends' internal networks and the sandbox proxy's network (`sandbox.CLI_NETWORKS`, and any enabled
+    backend's own network) give containers no host address: internal, both gateway options, no gateway address. One
+    Docker positively reports as missing is OK (compose creates it with the options); any other failed inspection, or
+    a network without the options, fails the check."""
+    import json
+    from .sandbox import CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems, network_not_found
+    backends = getattr(cfg, "backends", None) or {}
+    nets = list(CLI_NETWORKS) + sorted({b.network for b in backends.values()
+                                        if b.enabled and b.network and b.network not in CLI_NETWORKS})
+    for net in nets:
+        code, out = run(["docker", "network", "inspect", net])
+        if code != 0:
+            if network_not_found(out, net):
+                r.ok("CLI network", f"{net} not created here")
+            else:
+                r.fail("CLI network", f"could not inspect {net}: {out.strip()[:300] or f'exit {code}'}")
+            continue
+        try:
+            problems = cli_network_problems(net, json.loads(out)[0])
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            r.fail("CLI network", f"could not read the inspection of {net}")
+            continue
+        if problems:
+            r.fail("CLI network", f"{net}: {'; '.join(problems)}. Stop the daemon and run: {CLI_MIGRATE_COMMAND}")
+        else:
+            r.ok("CLI network", f"{net}: internal, no host address")
+
+
 def check_docker(r: Report, cfg) -> None:
     code, out = run(["docker", "version", "--format", "{{.Server.Version}}"])
     if code != 0:
@@ -207,6 +236,7 @@ def check_docker(r: Report, cfg) -> None:
     else:
         r.ok("Chat snippet runner", ", ".join(lang.tag for lang in LANGUAGES.values()))
     check_sandbox_network(r, cfg)
+    check_cli_networks(r, cfg)
     check_sandbox_proxy(r, cfg)
     if cfg.profile == "service":
         check_provider_containers(r, cfg)

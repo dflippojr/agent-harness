@@ -79,6 +79,9 @@ def _probe_subscription(name: str, cfg, app_id: str = "", end_user: str = "") ->
         return False
     if not end_user and app_id and cli_domains.needs_app_login(name) and not _volume_exists(cli_domains.login_volume(name, cfg, app_id)):
         return False
+    from .sandbox import cli_network_problem
+    if cli_network_problem(cfg.network) is not None:   # no probe container on a network that is not isolated
+        return False
     command = ["docker", "run", "--rm", "--network", cfg.network,
                "-e", f"HTTPS_PROXY={cfg.proxy}", "-e", "NODE_USE_ENV_PROXY=1",
                *cli_domains.probe_args(name, cfg, app_id, end_user), cfg.image, *commands[name]]

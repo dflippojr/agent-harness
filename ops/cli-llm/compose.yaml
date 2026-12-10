@@ -4,6 +4,9 @@
 # forwarder, which passes exactly one TCP port (the llama-server port in the session model's base_url, 8090 by
 # default; set LLAMA_PORT to change it) to the host and nothing else. The forwarder reaches the host through its own
 # `harness-cli-opencode-host` bridge, which no CLI container joins. It is never on `harness-egress`.
+# `harness-cli-opencode` gives its bridge no address on the Docker host (gateway mode `isolated`, Docker Engine 28.0 or
+# newer), so the forwarder is the CLI container's only way out. `harness-cli-opencode-host` keeps the default gateway:
+# it is how the forwarder reaches host.docker.internal.
 # The harness finds it as `<network>-llm`; while the network or the forwarder is missing the backend is unavailable.
 name: harness-cli-llm
 
@@ -24,5 +27,8 @@ networks:
   harness-cli-opencode:
     name: harness-cli-opencode
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   harness-cli-opencode-host:
     name: harness-cli-opencode-host

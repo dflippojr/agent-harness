@@ -187,6 +187,7 @@ class CursorSession(TurnProcess):
         if self._command_override is None:
             await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             await shared.ready_domain("cursor", self.backend, self.app_id, self.api_key)
+            await shared.check_network(self.backend.network)
 
     def _turn(self, prompt: str) -> None:
         child_env = os.environ.copy()

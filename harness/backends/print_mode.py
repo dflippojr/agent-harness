@@ -161,6 +161,7 @@ class PrintModeSession(TurnProcess):
                 await cli_domains.prepare(self.name, self.backend, self.app_id)
             except RuntimeError as e:
                 raise CliBackendError(str(e)) from e
+            await shared.check_network(self.backend.network)
         target = self.config_file
         if target is not None and self.model_config is not None:
             target.parent.mkdir(parents=True, exist_ok=True)

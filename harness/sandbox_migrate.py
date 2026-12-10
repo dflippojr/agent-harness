@@ -1,4 +1,4 @@
-"""Give the sandbox network the gateway options: harness sandbox migrate-network [--check] [--adopt NETWORK_ID] [--config-dir DIR]
+"""Give the sandbox network the gateway options: harness sandbox migrate-network [--check] [--cli-networks] [--adopt NETWORK_ID] [--config-dir DIR]
 
 Docker can't change a network's options in place, so the network is replaced. Session containers are disposable:
 everything a session keeps lives on its mounts (the workspace bind mount and the pip/npm cache volumes), and the
@@ -24,8 +24,19 @@ another install's, or that nothing proves is this install's, makes it refuse, na
 changes; a per-command proxy network holding one is left alone.
 
 Anything else is refused with a message saying what to do. Docker's own networks, `harness-app-api`, the CLI
-networks and the proxy networks are never replaced. Per-command proxy networks (`<proxy_network>-<session id>`) made
-before the options are removed after their members are taken off; each command makes a new one.
+networks and the proxy networks are never replaced as the sandbox network. Per-command proxy networks
+(`<proxy_network>-<session id>`) made before the options are removed after their members are taken off; each command
+makes a new one.
+
+`--cli-networks` gives the same options to the internal networks the compose files make (`sandbox.CLI_NETWORKS`: each
+CLI backend's network and the sandbox proxy's own network). Each one that exists without them is replaced, but only
+one its compose file made (its compose project and network labels), and only when its one compose container (the
+backend's egress proxy, the sandbox proxy, or the opencode forwarder) is its only member: a backend container still on
+any of them makes it refuse before anything changes. That container is taken off, the network is removed by the ID
+inspected and created again with the options and the old labels (without compose's hash of the old definition), it is
+verified, and the container is put back with its service name as its alias. If the new network can't be created or
+verified, the old definition is restored and the container put back, and the command fails. `--check` checks these
+networks too; one that does not exist passes (compose creates it with the options).
 """
 
 from __future__ import annotations
@@ -40,8 +51,9 @@ from typing import Callable
 
 from . import sandbox
 from .config import SandboxConfig
-from .sandbox import (EGRESS_ROLE, FULL_ID, ICC_OFF, NO_HOST_ADDRESS, OWNER_LABEL, SANDBOX_NETWORK_OPTIONS,
-                      SANDBOX_ROLE, SESSION_LABEL, SandboxUnavailable, container_not_found, inspect_network,
+from .sandbox import (CLI_NETWORKS, EGRESS_ROLE, FULL_ID, ICC_OFF, ICC_OFF_NETWORKS, NO_HOST_ADDRESS,
+                      NO_HOST_ADDRESS_OPTIONS, OWNER_LABEL, SANDBOX_NETWORK_OPTIONS, SANDBOX_ROLE, SESSION_LABEL,
+                      SandboxUnavailable, attachments, cli_network_problems, container_not_found, inspect_network,
                       network_problems)
 
 # Never replaced, whatever their members: Docker's own networks and the ones other parts of the install own.
@@ -59,9 +71,9 @@ class MigrationError(Exception):
     """The migration refused, or stopped part way (the message says which)."""
 
 
-def _stopped(step: str, detail: str) -> MigrationError:
+def _stopped(step: str, detail: str, command: str = "") -> MigrationError:
     return MigrationError(f"incomplete migration: {step} failed: {detail.strip()[:300]}. Fix the cause and run "
-                          f"`{sandbox.MIGRATE_COMMAND}` again; it starts over from what Docker shows")
+                          f"`{command or sandbox.MIGRATE_COMMAND}` again; it starts over from what Docker shows")
 
 
 async def _docker(*args: str) -> tuple[int, str, str]:
@@ -271,9 +283,173 @@ async def check(cfg: SandboxConfig) -> str:
     return f"{net} is a verified sandbox network ({info['Id']})"
 
 
+# --- the CLI networks ------------------------------------------------------------------------------------------------
+
+COMPOSE_PROJECT = "com.docker.compose.project"
+COMPOSE_NETWORK = "com.docker.compose.network"
+COMPOSE_HASH = "com.docker.compose.config-hash"   # compose's hash of the definition it made the network from
+
+
+def _cli_stopped(step: str, detail: str) -> MigrationError:
+    return _stopped(step, detail, sandbox.CLI_MIGRATE_COMMAND)
+
+
+def check_cli_owned(net: str, info: dict) -> None:
+    """The network was made by its compose file: a bridge carrying that file's compose project and network labels."""
+    project = CLI_NETWORKS[net][0]
+    labels = info.get("Labels") or {}
+    if labels.get(COMPOSE_PROJECT) != project or labels.get(COMPOSE_NETWORK) != net or info.get("Driver") != "bridge":
+        raise MigrationError(f"{net} was not made by its compose file (a bridge of compose project {project}), so it "
+                             "is left alone; nothing was changed")
+
+
+async def _cli_members(net: str, info: dict) -> list[str]:
+    """The full IDs of the network's members, all of which must be its compose container; anything else refuses."""
+    container = CLI_NETWORKS[net][2]
+    keep, others = [], []
+    for member in await members_of(info["Id"]):
+        found = await sandbox.inspect_container(member)
+        if found is None:
+            continue
+        name = str(found.get("Name") or member).lstrip("/")
+        if name == container:
+            keep.append(member)
+        else:
+            others.append(name)
+    if others:
+        raise MigrationError(f"{', '.join(others)} still use {net}: stop the daemon, wait for the backend's containers "
+                             "to end and run the command again. Nothing was changed")
+    return keep
+
+
+def _cli_create_args(net: str, labels: dict) -> list[str]:
+    icc = ["-o", ICC_OFF] if net in ICC_OFF_NETWORKS else []
+    return ["network", "create", "--driver", "bridge", "--internal", *icc, *NO_HOST_ADDRESS_OPTIONS,
+            *[arg for key, value in sorted(labels.items()) if key != COMPOSE_HASH for arg in ("--label", f"{key}={value}")],
+            net]
+
+
+def _restore_args(net: str, info: dict) -> list[str]:
+    """`docker network create` arguments for the network as it was inspected: its driver, options and labels."""
+    return ["network", "create", "--driver", str(info.get("Driver") or "bridge"),
+            *(["--internal"] if info.get("Internal") is True else []),
+            *[arg for key, value in sorted((info.get("Options") or {}).items()) for arg in ("-o", f"{key}={value}")],
+            *[arg for key, value in sorted((info.get("Labels") or {}).items()) for arg in ("--label", f"{key}={value}")],
+            net]
+
+
+async def _connect(net: str, members: list[str]) -> None:
+    """Put each member back on `net` with its compose service name as its alias, as compose does."""
+    service = CLI_NETWORKS[net][1]
+    for member in members:
+        code, out, err = await _docker("network", "connect", "--alias", service, net, member)
+        if code != 0:
+            raise _cli_stopped(f"putting {CLI_NETWORKS[net][2]} back on {net}", err or out)
+
+
+async def _create_cli_verified(net: str, info: dict) -> None:
+    """Create `net` with the options and verify it, or remove what was made and raise."""
+    code, out, err = await _docker(*_cli_create_args(net, info.get("Labels") or {}))
+    if code != 0:
+        raise _cli_stopped(f"creating {net} with {' and '.join(NO_HOST_ADDRESS)}", err or out)
+    made = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not FULL_ID.fullmatch(made):
+        raise _cli_stopped(f"verifying {net}", "Docker did not print the new network's ID")
+    new = await inspect_network(made)
+    problems = ["it does not exist under that name after the create"] if new is None or new.get("Name") != net \
+        else cli_network_problems(net, new) or (["it is still the network it replaces"] if new["Id"] == info["Id"] else [])
+    if problems:
+        await _docker("network", "rm", made)
+        raise _cli_stopped(f"verifying {net}", "; ".join(problems))
+
+
+async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
+    old = info["Id"]
+    taken_off: list[str] = []
+    try:
+        for member in members:
+            code, out, err = await _docker("network", "disconnect", "-f", old, member)
+            if code != 0:
+                raise _cli_stopped(f"taking {CLI_NETWORKS[net][2]} off {net}", err or out)
+            taken_off.append(member)
+        code, out, err = await _docker("network", "rm", old)
+        if code != 0:
+            raise _cli_stopped(f"removing {net} ({old})", err or out)
+    except MigrationError:
+        await _connect(net, taken_off)   # the old network is still there: put back what was taken off it
+        raise
+    try:
+        await _create_cli_verified(net, info)
+    except MigrationError as e:
+        try:
+            code, out, err = await _docker(*_restore_args(net, info))
+            if code != 0:
+                raise _cli_stopped(f"restoring the previous {net}", err or out) from e
+            await _connect(net, members)
+        except MigrationError as restore:
+            raise MigrationError(f"{e}; {restore}") from e
+        raise MigrationError(f"{e}; the previous {net} was restored, without the options") from e
+    await _connect(net, members)
+    return f"{net} replaced with {' and '.join(NO_HOST_ADDRESS)}" + \
+        (f"; {CLI_NETWORKS[net][2]} put back on it" if members else "")
+
+
+async def _rejoin(net: str) -> str | None:
+    """Put the network's compose container back on the verified `net` if it exists and is not on it (a rerun after
+    a migration that stopped before it was put back)."""
+    container = CLI_NETWORKS[net][2]
+    found = await sandbox.inspect_container(container)
+    if found is None or net in (attachments(found) or {}):
+        return None
+    await _connect(net, [str(found["Id"])])
+    return f"{container} put back on {net}"
+
+
+async def migrate_cli_networks() -> list[str]:
+    """Give each CLI network (`CLI_NETWORKS`) that exists without the gateway options the options, as the module
+    docstring says. Every network is inspected and its members checked before anything changes. Returns what was
+    done, one line each. Raises MigrationError or SandboxUnavailable."""
+    await sandbox.ensure_engine()
+    plan, done = [], []
+    for net in CLI_NETWORKS:
+        info = await inspect_network(net)
+        if info is None:
+            done.append(f"{net} does not exist here; compose creates it with {' and '.join(NO_HOST_ADDRESS)}")
+        elif not cli_network_problems(net, info):
+            done.append(f"{net} already has {' and '.join(NO_HOST_ADDRESS)}")
+            plan.append((net, None, []))
+        else:
+            check_cli_owned(net, info)
+            plan.append((net, info, await _cli_members(net, info)))
+    for net, info, members in plan:
+        line = await (_replace_cli(net, info, members) if info is not None else _rejoin(net))
+        if line:
+            done.append(line)
+    return done
+
+
+async def check_cli_networks() -> list[str]:
+    """Change nothing: raise MigrationError unless every CLI network that exists has the gateway options, is
+    internal and has no gateway address. Returns a line for each."""
+    lines, bad = [], []
+    for net in CLI_NETWORKS:
+        info = await inspect_network(net)
+        problems = cli_network_problems(net, info) if info is not None else []
+        if problems:
+            bad.append(f"{net}: {'; '.join(problems)}")
+        else:
+            lines.append(f"{net} {'does not exist' if info is None else 'is internal with no host address'}")
+    if bad:
+        raise MigrationError(f"{' / '.join(bad)}. Stop the daemon and run `{sandbox.CLI_MIGRATE_COMMAND}`")
+    return lines
+
+
 def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--check", action="store_true",
-                    help="change nothing; exit 1 unless the sandbox network is already a verified one")
+                    help="change nothing; exit 1 unless the sandbox network (not with --cli-networks) and the CLI "
+                    "networks are verified ones")
+    ap.add_argument("--cli-networks", action="store_true",
+                    help="give the CLI backends' internal networks and the sandbox proxy's network the gateway options")
     ap.add_argument("--adopt", metavar="NETWORK_ID",
                     help="replace the sandbox network even without the harness label: its full ID, after checking it")
     ap.add_argument("--config-dir", help="the install's config directory (default: as the daemon resolves it)")
@@ -290,9 +466,11 @@ def main(argv: list[str] | None = None) -> int:
 def run(args) -> int:
     from . import config as config_mod
     cfg = config_mod.load(args.config_dir, args.data_dir)
+    if getattr(args, "check", False):
+        return _run_check(cfg, cli_only=getattr(args, "cli_networks", False))
     try:
-        if getattr(args, "check", False):
-            lines = [asyncio.run(check(cfg.sandbox))]
+        if getattr(args, "cli_networks", False):
+            lines = asyncio.run(migrate_cli_networks())
         else:
             owns = sandbox.install_owner(sandbox.install_identity(cfg.data_dir), workspace_reader(Path(cfg.db_path)))
             lines = asyncio.run(migrate(cfg.sandbox, getattr(args, "adopt", None), owns=owns))
@@ -302,6 +480,25 @@ def run(args) -> int:
     for line in lines:
         print(line)
     return 0
+
+
+def _run_check(cfg, cli_only: bool = False) -> int:
+    """`--check`: the sandbox network (unless `cli_only`), then the CLI networks; each failure is reported, and any
+    fails the command."""
+    failed = False
+    checks = [lambda: asyncio.run(check_cli_networks())]
+    if not cli_only:
+        checks.insert(0, lambda: [asyncio.run(check(cfg.sandbox))])
+    for checking in checks:
+        try:
+            lines = checking()
+        except (MigrationError, SandboxUnavailable) as e:
+            print(f"error: {e}", file=sys.stderr)
+            failed = True
+            continue
+        for line in lines:
+            print(line)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
