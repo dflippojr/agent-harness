@@ -651,6 +651,7 @@ class Sandbox:
         self.legacy_name = f"harness-{session_id}"   # the one name containers had before they were named per creation
         self.name = ""              # the current container's name, never given to another container
         self.container_id = ""      # the current container's full ID; every Docker call after its creation uses it
+        self.stop_failed = False    # the last `docker stop` of the current container failed: it may still be running
         self._found = False         # this process has looked for containers an earlier one left
         self._sweep = False         # the stop looks for leftovers: this object tried a creation, or the run is recovered
         self._retire = False        # the current container must be removed before anything else uses it
@@ -1172,7 +1173,11 @@ class Sandbox:
         a run that never touched the sandbox makes no Docker call (#1122)."""
         self._cancel_idle_timer()
         if self.container_id:
-            await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
+            code, _, err = await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
+            self.stop_failed = code != 0
+            if self.stop_failed:
+                log.warning("sandbox %s: docker stop failed (exit %s): %s", self.name or self.legacy_name, code,
+                            err.strip()[-300:])
             return
         if not self._sweep:
             return

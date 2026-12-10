@@ -861,7 +861,11 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
     not upload-pack inside the agent-writable clone.
     """
     src = source_path(project)
-    if src is None or not (workspace / ".git").exists():
+    if src is None:
+        return False
+    if not (workspace / ".git").exists():
+        if source_ref is not None:  # the scanned commit is what must be published, and it can't be
+            raise GitError(f"{workspace} is not a git repository; nothing to publish")
         return False
     git(workspace, "push", "--quiet", "--no-verify", str(src), f"+{source_ref or branch}:refs/heads/{branch}")
     return True
@@ -903,8 +907,7 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     # A runner has already snapshotted and checked its scanned head; publish that immutable commit.
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
-    if not publish_local(project, workspace, branch, source_ref) and source_ref is not None:
-        raise GitError(f"{workspace} is not a git repository; nothing to merge")
+    publish_local(project, workspace, branch, source_ref)
     subjects = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}",
                    check=False, trusted=True).out.strip()
     if not subjects:

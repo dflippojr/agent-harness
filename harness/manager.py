@@ -1821,11 +1821,10 @@ class Manager:
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
         try:
-            state, detail = await self._review_local(sid, s, project, ws, action)
+            state, detail, head = await self._review_local(sid, s, project, ws, action)
         except projects.GitError as e:
             await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
             raise HarnessError(e.status, str(e)) from e
-        head = "" if action == "discard" else await self._settled_thread(projects.head, ws)
 
         def record_review() -> None:
             self.db.sessions.update_session(sid, review=state, review_detail=detail)
@@ -1834,26 +1833,27 @@ class Manager:
         await self.db.for_session(sid).awrite(record_review)
         return self.db.sessions.get_session(sid)
 
-    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str]:
-        """Run a review action on the tower; returns the resulting review state and detail."""
+    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str, str]:
+        """Run a review action on the tower; returns the resulting review state, detail and the published head."""
         scanned = ""
         if action in ("merge", "push"):
             scanned = await self._scanned_head(sid, s, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"], source_ref=scanned)
-            return ("merged" if result["merged"] else ""), result["message"]
+            return ("merged" if result["merged"] else ""), result["message"], scanned
         if action == "push":
             github = self._member_github_project(s, project)
             if github is not None:
-                return "pushed", await self._push_member_github(s, project, ws, github, scanned)
-            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned)
+                return "pushed", await self._push_member_github(s, project, ws, github, scanned), scanned
+            return ("pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned),
+                    scanned)
         if action == "discard":
             await self._settled_thread(projects.discard, project, s["branch"])
             await self.runner.sandbox(s).remove()
             if not s["workspace_removed"]:
                 await self._settled_thread(self.maintenance.remove_workspace, sid)
-            return "discarded", "branch deleted and workspace removed"
+            return "discarded", "branch deleted and workspace removed", ""
         raise HarnessError(404, f"unknown review action {action!r}")
 
     async def _scanned_head(self, sid: str, s: dict, ws: Path, action: str) -> str:
@@ -1862,6 +1862,10 @@ class Manager:
         Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
         the branch that gets published.
         """
+        sandbox = self.runner._sandboxes.get(sid)
+        if sandbox is not None and sandbox.stop_failed:
+            raise HarnessError(409, f"{action} refused: the session's container is still running; stop the session "
+                                    "first", code="session_container_running")
         def checked_out() -> None:
             if not (ws / ".git").exists():
                 raise projects.GitError(f"{action} refused: the workspace is not a git repository")
@@ -1903,7 +1907,7 @@ class Manager:
         await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref)
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
-                                           storage.repos_dir(self.cfg, uid), s["branch"])
+                                           storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
         except GitHubAuthError as e:
             raise projects.GitError(str(e), e.status) from None
 
