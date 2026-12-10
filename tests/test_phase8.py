@@ -13,7 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
-from harness.cli_backends import CLI_SECCOMP_PROFILE, ClaudeSession, CodexSession, CursorSession
+from harness.cli_backends import (CLI_SECCOMP_PROFILE, CURSOR_SECCOMP_PROFILE, ClaudeSession, CodexSession,
+                                  CursorSession)
 from harness.config import BackendConfig, SandboxConfig, WebConfig
 from harness.grounding import quote_hrefs, ungrounded_quotes
 from harness.llm import Completion
@@ -1438,7 +1439,7 @@ def test_cursor_docker_command_is_sandboxed_forced_and_resumable(tmp_path):
                  ["--pids-limit", "321"], ["--sandbox", "enabled"], ["--workspace", "/workspace"],
                  ["--model", "cursor-grok-4.6-high"], ["--resume", "resume-me"]):
         assert any(command[at:at + 2] == pair for at in range(len(command) - 1))
-    seccomp = f"seccomp={CLI_SECCOMP_PROFILE}"   # Cursor's sandbox namespaces, under the pinned profile
+    seccomp = f"seccomp={CURSOR_SECCOMP_PROFILE}"   # Cursor's sandbox namespaces, under its pinned profile
     assert ["--security-opt", seccomp] == command[command.index(seccomp) - 1:command.index(seccomp) + 1]
     assert not any("seccomp=unconfined" in arg for arg in command)
     assert ["--security-opt", "apparmor=unconfined"] == command[

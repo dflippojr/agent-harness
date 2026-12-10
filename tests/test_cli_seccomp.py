@@ -1,17 +1,19 @@
-"""The seccomp profile of the CLI backend containers (harness/seccomp/cli.json).
+"""The seccomp profiles of the CLI backend containers (harness/seccomp/cli.json and cursor.json).
 
-Codex runs its commands in bubblewrap, and Cursor's Linux sandbox creates its own user namespace. Docker's default
-profile refuses both without CAP_SYS_ADMIN, which these containers never get. Their `docker run` therefore names
-`cli.json`: Docker's default profile (`sandbox.json`, pinned in `pin.json`) plus only the entries below, so every
-other syscall the default profile refuses stays refused.
+Codex runs its commands in bubblewrap, and Cursor's Linux sandbox creates its own namespaces. Docker's default profile
+refuses both without CAP_SYS_ADMIN, which these containers never get. Their `docker run` therefore names a profile
+that is Docker's default profile (`sandbox.json`, pinned in `pin.json`) plus only the entries below, so every other
+syscall the default profile refuses stays refused: `cli.json` for Codex, `cursor.json` for Cursor.
 
-1. `cli.json` is `sandbox.json` with exactly the added entries `ADDED` lists, in Docker's own file layout, and each
+1. Each profile is `sandbox.json` with exactly the entries `added` lists for it, in Docker's own file layout, and each
    added entry names the upstream profile version it extends.
 2. The added `clone` and `unshare` entries allow user, mount, PID, IPC and network namespaces (what bubblewrap asks
-   for) and refuse UTS, cgroup and time namespaces. `clone3` stays refused, since seccomp cannot read its flags.
-3. The Codex and Cursor containers run under `cli.json`. No backend container runs with seccomp unconfined, and only
-   Cursor's runs with AppArmor unconfined (`APPARMOR_UNCONFINED`). Every CLI session class in harness/backends must
-   have a container listed here.
+   for) and refuse UTS, cgroup and time namespaces. Cursor's sandbox also unshares a UTS namespace, so its `unshare`
+   entry allows one; its `clone` entries are Codex's. `clone3` stays refused, since seccomp cannot read its flags.
+3. Codex's container runs under `cli.json` and Cursor's under `cursor.json`. No backend container runs with seccomp
+   unconfined, only Cursor's runs with AppArmor unconfined (`APPARMOR_UNCONFINED`), and no container has any other
+   security option, an added capability or `--privileged`. Every CLI session class in harness/backends must have a
+   container listed here.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from test_cli_print_mode import opencode_backend
 
 SECCOMP_DIR = Path(__file__).resolve().parent.parent / "harness" / "seccomp"
 PROFILE = SECCOMP_DIR / "cli.json"
+CURSOR_PROFILE = SECCOMP_DIR / "cursor.json"
 
 # Namespace flags (linux/sched.h).
 CLONE_NEWTIME = 0x00000080
@@ -45,19 +48,30 @@ CLONE_NEWPID = 0x20000000
 CLONE_NEWNET = 0x40000000
 NAMESPACES = {"user": CLONE_NEWUSER, "mount": CLONE_NEWNS, "pid": CLONE_NEWPID, "ipc": CLONE_NEWIPC,
               "net": CLONE_NEWNET, "uts": CLONE_NEWUTS, "cgroup": CLONE_NEWCGROUP, "time": CLONE_NEWTIME}
-# What the inner sandboxes start in: bubblewrap's clone(NEWUSER|NEWNS|NEWPID|NEWIPC[|NEWNET]) and unshare(NEWUSER).
-ALLOWED = {"user", "mount", "pid", "ipc", "net"}
+# What bubblewrap starts in: clone(NEWUSER|NEWNS|NEWPID|NEWIPC[|NEWNET]) and unshare(NEWUSER). Cursor's sandbox
+# helper also calls unshare(NEWUSER|NEWNS|NEWUTS|NEWIPC|NEWNET), and its bubblewrap backend clone(NEWNS).
+CLONE_ALLOWED = {"user", "mount", "pid", "ipc", "net"}
+UNSHARE_ALLOWED = {"cli.json": CLONE_ALLOWED, "cursor.json": CLONE_ALLOWED | {"uts"}}
 CLONE_REFUSED = CLONE_NEWUTS | CLONE_NEWCGROUP          # a time namespace cannot be asked for through clone
-UNSHARE_REFUSED = CLONE_NEWUTS | CLONE_NEWCGROUP | CLONE_NEWTIME
+UNSHARE_REFUSED = {"cli.json": CLONE_NEWUTS | CLONE_NEWCGROUP | CLONE_NEWTIME,
+                   "cursor.json": CLONE_NEWCGROUP | CLONE_NEWTIME}
 
 S390 = ["s390", "s390x"]
-WHY = ("Added to Docker's default profile ({upstream}) for the Codex and Cursor CLI containers: their inner sandboxes "
-       "start in new user, mount, PID, IPC and network namespaces.")
+WHY = {
+    "cli.json": ("Added to Docker's default profile ({upstream}) for the Codex CLI container: bubblewrap, its inner "
+                 "sandbox, starts in new user, mount, PID, IPC and network namespaces."),
+    "cursor.json": ("Added to Docker's default profile ({upstream}) for the Cursor CLI container: its inner sandbox "
+                    "starts in new user, mount, UTS, IPC and network namespaces, and its bubblewrap backend in a new "
+                    "mount namespace."),
+}
+UNSHARE_NOTE = {"cli.json": " A UTS, cgroup or time namespace is still refused.",
+                "cursor.json": " A cgroup or time namespace is still refused."}
+PROFILES = sorted(WHY)
 
 
-def added(upstream: str) -> list[dict]:
-    """The entries `cli.json` adds to Docker's default profile, in order."""
-    why = WHY.format(upstream=upstream)
+def added(upstream: str, profile: str = "cli.json") -> list[dict]:
+    """The entries `profile` adds to Docker's default profile, in order."""
+    why = WHY[profile].format(upstream=upstream)
     return [
         {"names": ["clone"], "action": "SCMP_ACT_ALLOW",
          "args": [{"index": 0, "value": CLONE_REFUSED, "op": "SCMP_CMP_MASKED_EQ"}],
@@ -68,8 +82,8 @@ def added(upstream: str) -> list[dict]:
          "includes": {"arches": S390},
          "comment": why + " s390 parameter ordering for clone is different."},
         {"names": ["unshare"], "action": "SCMP_ACT_ALLOW",
-         "args": [{"index": 0, "value": UNSHARE_REFUSED, "op": "SCMP_CMP_MASKED_EQ"}],
-         "comment": why + " A UTS, cgroup or time namespace is still refused."},
+         "args": [{"index": 0, "value": UNSHARE_REFUSED[profile], "op": "SCMP_CMP_MASKED_EQ"}],
+         "comment": why + UNSHARE_NOTE[profile]},
         {"names": ["mount", "pivot_root", "umount2"], "action": "SCMP_ACT_ALLOW",
          "comment": why + " The sandbox builds its root file system inside its own mount namespace."},
     ]
@@ -87,8 +101,12 @@ def base() -> dict:
     return json.loads((SECCOMP_DIR / pin()["profile"]).read_bytes())
 
 
-def cli_profile() -> dict:
-    return json.loads(PROFILE.read_bytes())
+def cli_profile(profile: str = "cli.json") -> dict:
+    return json.loads((SECCOMP_DIR / profile).read_bytes())
+
+
+def added_entries(profile: str) -> list[dict]:
+    return cli_profile(profile)["syscalls"][len(base()["syscalls"]):]
 
 
 def masked_allows(mask: int, flags: int) -> bool:
@@ -96,67 +114,94 @@ def masked_allows(mask: int, flags: int) -> bool:
     return flags & mask == 0
 
 
-# 1. The file: Docker's default profile plus exactly the added entries.
+# 1. The files: Docker's default profile plus exactly the added entries.
 
-def test_the_cli_profile_is_the_pinned_default_plus_only_the_added_entries():
+@pytest.mark.parametrize("profile", PROFILES)
+def test_the_cli_profile_is_the_pinned_default_plus_only_the_added_entries(profile):
     expected = base()
-    expected["syscalls"] += added(upstream())
-    assert PROFILE.read_bytes() == json.dumps(expected, indent="\t").encode("utf-8")
+    expected["syscalls"] += added(upstream(), profile)
+    assert (SECCOMP_DIR / profile).read_bytes() == json.dumps(expected, indent="\t").encode("utf-8")
 
 
-def test_each_added_entry_names_the_upstream_default_it_extends():
+@pytest.mark.parametrize("profile", PROFILES)
+def test_each_added_entry_names_the_upstream_default_it_extends(profile):
     assert upstream() == "github.com/moby/profiles/seccomp v0.2.4"
-    entries = cli_profile()["syscalls"][len(base()["syscalls"]):]
+    entries = added_entries(profile)
     assert entries and all(f"({upstream()})" in rule["comment"] for rule in entries), entries
 
 
-def test_the_profile_path_is_the_packaged_file():
+def test_the_cursor_profile_differs_from_the_codex_one_only_in_its_unshare_mask_and_comments():
+    def shape(profile: str) -> list[dict]:
+        return [{k: v for k, v in rule.items() if k != "comment"} for rule in added_entries(profile)]
+    codex_rules, cursor_rules = shape("cli.json"), shape("cursor.json")
+    differ = [i for i, (a, b) in enumerate(zip(codex_rules, cursor_rules, strict=True)) if a != b]
+    assert [codex_rules[i]["names"] for i in differ] == [["unshare"]]
+    assert cursor_rules[differ[0]]["args"][0]["value"] == CLONE_NEWCGROUP | CLONE_NEWTIME
+
+
+def test_the_profile_paths_are_the_packaged_files():
     assert cli_backends.CLI_SECCOMP_PROFILE == PROFILE
     assert cli_backends.INNER_SANDBOX_SECCOMP == ("--security-opt", f"seccomp={PROFILE}")
+    assert cli_backends.CURSOR_SECCOMP_PROFILE == CURSOR_PROFILE
+    assert cli_backends.CURSOR_SANDBOX_SECCOMP == ("--security-opt", f"seccomp={CURSOR_PROFILE}")
 
 
 # 2. What the added entries let through.
 
-def test_the_added_namespace_entries_check_their_flags():
+@pytest.mark.parametrize("profile", PROFILES)
+def test_the_added_namespace_entries_check_their_flags(profile):
     """Every added entry for a namespace syscall carries its argument check: no unconditional allow."""
-    entries = cli_profile()["syscalls"][len(base()["syscalls"]):]
-    for rule in entries:
+    for rule in added_entries(profile):
         if {"clone", "unshare"} & set(rule["names"]):
             assert rule["args"] and all(a["op"] == "SCMP_CMP_MASKED_EQ" for a in rule["args"]), rule
         assert not {"clone3", "setns", "sethostname", "open_tree", "move_mount", "fsopen", "mount_setattr"} & set(
             rule["names"]), rule
 
 
+@pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("namespace", sorted(NAMESPACES))
-def test_unshare_allows_only_the_sandbox_namespaces(namespace):
-    rule = next(r for r in cli_profile()["syscalls"] if r["names"] == ["unshare"] and "args" in r)
+def test_unshare_allows_only_the_sandbox_namespaces(profile, namespace):
+    (rule,) = [r for r in added_entries(profile) if r["names"] == ["unshare"]]
     (check,) = rule["args"]
     assert check["index"] == 0 and check.get("valueTwo", 0) == 0
-    assert masked_allows(check["value"], NAMESPACES[namespace]) is (namespace in ALLOWED)
-    assert masked_allows(check["value"], NAMESPACES[namespace] | CLONE_NEWUSER) is (namespace in ALLOWED)
+    allowed = UNSHARE_ALLOWED[profile]
+    assert masked_allows(check["value"], NAMESPACES[namespace]) is (namespace in allowed)
+    assert masked_allows(check["value"], NAMESPACES[namespace] | CLONE_NEWUSER) is (namespace in allowed)
 
 
+@pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("namespace", sorted(set(NAMESPACES) - {"time"}))
-def test_clone_allows_only_the_sandbox_namespaces(namespace):
-    rules = [r for r in cli_profile()["syscalls"][len(base()["syscalls"]):] if r["names"] == ["clone"]]
+def test_clone_allows_only_the_sandbox_namespaces(profile, namespace):
+    rules = [r for r in added_entries(profile) if r["names"] == ["clone"]]
     assert [r["args"][0]["index"] for r in rules] == [0, 1]
     for rule in rules:
-        assert masked_allows(rule["args"][0]["value"], NAMESPACES[namespace] | 17) is (namespace in ALLOWED)
+        assert masked_allows(rule["args"][0]["value"], NAMESPACES[namespace] | 17) is (namespace in CLONE_ALLOWED)
 
 
 def test_bubblewraps_own_calls_pass_and_others_do_not():
     clone = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | 17   # 17: SIGCHLD
     assert masked_allows(CLONE_REFUSED, clone)
     assert masked_allows(CLONE_REFUSED, clone & ~CLONE_NEWNET)
-    assert masked_allows(UNSHARE_REFUSED, CLONE_NEWUSER)
+    assert masked_allows(CLONE_REFUSED, CLONE_NEWNS | 17)   # Cursor's bubblewrap backend
+    assert masked_allows(UNSHARE_REFUSED["cli.json"], CLONE_NEWUSER)
     assert not masked_allows(CLONE_REFUSED, clone | CLONE_NEWUTS)
-    assert not masked_allows(UNSHARE_REFUSED, CLONE_NEWUSER | CLONE_NEWCGROUP)
+    assert not masked_allows(UNSHARE_REFUSED["cli.json"], CLONE_NEWUSER | CLONE_NEWCGROUP)
 
 
-def test_clone3_stays_refused():
+def test_cursors_sandbox_calls_pass_under_its_profile_only():
+    helper = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET
+    assert masked_allows(UNSHARE_REFUSED["cursor.json"], helper)
+    assert masked_allows(UNSHARE_REFUSED["cursor.json"], CLONE_NEWUSER)
+    assert not masked_allows(UNSHARE_REFUSED["cli.json"], helper)
+    assert not masked_allows(UNSHARE_REFUSED["cursor.json"], helper | CLONE_NEWCGROUP)
+    assert not masked_allows(UNSHARE_REFUSED["cursor.json"], helper | CLONE_NEWTIME)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_clone3_stays_refused(profile):
     """The default profile answers clone3 with ENOSYS (so callers fall back to clone, whose flags it checks), and the
-    CLI profile adds no clone3 entry."""
-    rules = [r for r in cli_profile()["syscalls"] if "clone3" in r["names"]]
+    CLI profiles add no clone3 entry."""
+    rules = [r for r in cli_profile(profile)["syscalls"] if "clone3" in r["names"]]
     assert rules == [r for r in base()["syscalls"] if "clone3" in r["names"]]
     plain = [r for r in rules if "CAP_SYS_ADMIN" not in r.get("includes", {}).get("caps", [])]
     assert [(r["action"], r["errnoRet"]) for r in plain] == [("SCMP_ACT_ERRNO", 38)]
@@ -208,10 +253,17 @@ CONTAINERS = {
     "claude": ("claude", claude),
     "opencode": ("opencode", opencode),
 }
-# The backends whose inner sandbox needs the CLI profile.
-INNER_SANDBOX = {"codex", "cursor"}
+# The backends whose inner sandbox needs a CLI profile, and which.
+INNER_SANDBOX = {"codex": PROFILE, "cursor": CURSOR_PROFILE}
 # The one container that runs with AppArmor unconfined until a Cursor AppArmor profile is loaded on the Docker host.
 APPARMOR_UNCONFINED = {"cursor"}
+
+
+def expected_security_options(backend: str) -> list[str]:
+    """Every `--security-opt` value a backend's `docker run` has, in order: nothing else is allowed."""
+    options = [f"seccomp={INNER_SANDBOX[backend]}"] if backend in INNER_SANDBOX else []
+    options += ["apparmor=unconfined"] if backend in APPARMOR_UNCONFINED else []
+    return [*options, "no-new-privileges"]
 
 
 def security_options(command: list[str]) -> list[str]:
@@ -228,7 +280,7 @@ def confinement_problem(backend: str, command: list[str]) -> str | None:
     if any(o.split("=", 1)[-1].split(":", 1)[-1] == "unconfined" for o in seccomp) or any(
             "seccomp=unconfined" in a or "seccomp:unconfined" in a for a in command):
         return f"seccomp unconfined: {seccomp}"
-    if backend in INNER_SANDBOX and seccomp != [f"seccomp={PROFILE}"]:
+    if backend in INNER_SANDBOX and seccomp != [f"seccomp={INNER_SANDBOX[backend]}"]:
         return f"not the CLI profile: {seccomp}"
     if backend not in INNER_SANDBOX and seccomp:
         return f"an unexpected seccomp option: {seccomp}"
@@ -292,15 +344,36 @@ def _insert(command: list[str], *args: str) -> list[str]:
     ("codex", lambda c: _swap(c, f"seccomp={PROFILE}", f"seccomp={SECCOMP_DIR / 'sandbox.json'}")),
     ("codex", lambda c: _drop(c, f"seccomp={PROFILE}")),
     ("codex", lambda c: _insert(c, "--security-opt", "apparmor=unconfined")),
-    ("cursor", lambda c: _swap(c, f"seccomp={PROFILE}", "seccomp=unconfined")),
-    ("cursor", lambda c: _insert(c, "--security-opt", f"seccomp={PROFILE}")),
+    ("codex", lambda c: _swap(c, f"seccomp={PROFILE}", f"seccomp={CURSOR_PROFILE}")),
+    ("codex", lambda c: _insert(c, "--privileged")),
+    ("codex", lambda c: _insert(c, "--privileged=true")),
+    ("codex", lambda c: _insert(c, "--cap-add", "SYS_ADMIN")),
+    ("codex", lambda c: _insert(c, "--cap-add=SYS_ADMIN")),
+    ("codex", lambda c: _insert(c, "--security-opt", "systempaths=unconfined")),
+    ("codex", lambda c: _insert(c, "--security-opt", "label=disable")),
+    ("codex", lambda c: _drop(c, "no-new-privileges")),
+    ("cursor", lambda c: _swap(c, f"seccomp={CURSOR_PROFILE}", "seccomp=unconfined")),
+    ("cursor", lambda c: _insert(c, "--security-opt", f"seccomp={CURSOR_PROFILE}")),
+    ("cursor", lambda c: _swap(c, f"seccomp={CURSOR_PROFILE}", f"seccomp={PROFILE}")),
     ("cursor", lambda c: _swap(c, "apparmor=unconfined", "apparmor=other")),
+    ("cursor", lambda c: _insert(c, "--privileged")),
+    ("cursor", lambda c: _insert(c, "--cap-add", "SYS_ADMIN")),
+    ("cursor", lambda c: _insert(c, "--cap-add=ALL")),
+    ("cursor", lambda c: _insert(c, "--security-opt", "systempaths=unconfined")),
+    ("cursor", lambda c: _insert(c, "--security-opt=label=disable")),
     ("claude", lambda c: _insert(c, "--security-opt", "seccomp=unconfined")),
     ("claude", lambda c: _insert(c, "--security-opt", "apparmor=unconfined")),
+    ("claude", lambda c: _insert(c, "--privileged")),
+    ("claude", lambda c: _insert(c, "--cap-add", "SYS_ADMIN")),
     ("opencode", lambda c: _insert(c, "--security-opt", f"seccomp={PROFILE}")),
+    ("opencode", lambda c: _insert(c, "--security-opt", "systempaths=unconfined")),
 ], ids=["codex-unconfined", "codex-colon-form", "codex-joined-second", "codex-second", "codex-default-profile",
-        "codex-missing", "codex-apparmor", "cursor-unconfined", "cursor-second", "cursor-other-apparmor",
-        "claude-unconfined", "claude-apparmor", "opencode-cli-profile"])
+        "codex-missing", "codex-apparmor", "codex-cursor-profile", "codex-privileged", "codex-privileged-true",
+        "codex-cap-add", "codex-cap-add-joined", "codex-systempaths", "codex-label", "codex-no-nnp",
+        "cursor-unconfined", "cursor-second", "cursor-codex-profile", "cursor-other-apparmor", "cursor-privileged",
+        "cursor-cap-add", "cursor-cap-add-joined", "cursor-systempaths", "cursor-label-joined",
+        "claude-unconfined", "claude-apparmor", "claude-privileged", "claude-cap-add",
+        "opencode-cli-profile", "opencode-systempaths"])
 def test_the_confinement_check_fails_for_anything_else(tmp_path, backend, change):
     command = CONTAINERS[backend][1](tmp_path)
     assert confinement_problem(backend, command) is None
