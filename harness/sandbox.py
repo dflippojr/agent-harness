@@ -275,6 +275,9 @@ CLI_NETWORKS = {
     "harness-sandbox-egress": ("harness-egress", "sandbox", "harness-egress-sandbox"),
     "harness-cli-opencode": ("harness-cli-llm", "opencode", "harness-cli-opencode-llm"),
 }
+# The compose file of each compose project above, from the checkout's root: `docker compose -f <file> up -d` makes a
+# missing network again and puts its container on it.
+CLI_COMPOSE_FILES = {"harness-egress": "ops/egress/compose.yaml", "harness-cli-llm": "ops/cli-llm/compose.yaml"}
 ICC_OFF_NETWORKS = frozenset({"harness-sandbox-egress"})   # compose turns inter-container traffic off on these too
 SANDBOX_PROXY_NETWORK = "harness-sandbox-egress"           # the only `sandbox.proxy_network` the checks know
 _networks_checked: dict[str, str] = {}   # sandbox network name -> the full ID this process verified

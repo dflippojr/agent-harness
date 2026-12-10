@@ -667,8 +667,12 @@ file's one container on it (the backend's egress proxy, the sandbox proxy or the
 backend container on any of them makes it refuse before anything changes. It takes that container off, removes the
 network by its ID, creates it again with the options and the old labels, verifies it and puts the container back
 under its service name; the containers themselves are never removed. If the new network can't be created or
-verified, it restores the old one with its container and fails. A network that does not exist is left for compose.
-`--check` also fails while a network's compose container exists but is not on it; a rerun puts it back. The Linux
+verified, it restores the old one with its container and fails. A network that does not exist is left for compose
+while its compose container does not exist either. When the container exists without its network (a run that
+stopped between removing the network and making it again), `--check`, `harness doctor` and the command itself fail,
+naming `docker compose -f <its compose file> up -d`, which makes the network again; the command changes nothing.
+`--check` also fails while a network's compose container exists but is not on it; a rerun replaces the network if it
+still lacks the options and puts the container back on it. The Linux
 deployment runs it while the daemon is stopped, before it compares the egress proxies, and a failure rolls
 back: once that step has begun, the previous daemon starts again only if `--cli-networks --check` passes (plain
 `--check`, which checks both, once the sandbox network step has begun).

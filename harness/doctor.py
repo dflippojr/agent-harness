@@ -186,12 +186,13 @@ def check_sandbox_network(r: Report, cfg) -> None:
 def check_cli_networks(r: Report, cfg) -> None:
     """The CLI backends' internal networks and the sandbox proxy's network (`sandbox.CLI_NETWORKS`) give containers
     no host address: internal, both gateway options, no gateway address. One Docker positively reports as missing is
-    OK (compose creates it with the options); any other failed inspection, or a network without the options, fails
+    OK (compose creates it with the options) while its compose container does not exist either; any other failed
+    inspection, or a network without the options, fails
     the check. An enabled backend's `network`, or `sandbox.proxy_network`, that names another network fails it too:
     nothing checks or migrates that one, and the daemon refuses it."""
     import json
-    from .sandbox import (CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems, network_not_found,
-                          proxy_network_problem, unknown_network)
+    from .sandbox import (CLI_COMPOSE_FILES, CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems,
+                          container_not_found, network_not_found, proxy_network_problem, unknown_network)
     backends = getattr(cfg, "backends", None) or {}
     for name, backend in sorted(backends.items()):
         unknown = unknown_network(f"backends.{name}.network", backend.network, CLI_NETWORKS) if backend.enabled \
@@ -206,7 +207,15 @@ def check_cli_networks(r: Report, cfg) -> None:
         code, out = run(["docker", "network", "inspect", net])
         if code != 0:
             if network_not_found(out, net):
-                r.ok("CLI network", f"{net} not created here")
+                project, _service, container = CLI_NETWORKS[net]
+                code, out = run(["docker", "container", "inspect", container])
+                if code == 0:
+                    r.fail("CLI network", f"{net} does not exist, but {container} does: run docker compose -f "
+                                          f"{CLI_COMPOSE_FILES[project]} up -d to make it again")
+                elif container_not_found(out, container):
+                    r.ok("CLI network", f"{net} not created here")
+                else:
+                    r.fail("CLI network", f"could not inspect {container}: {out.strip()[:300] or f'exit {code}'}")
             else:
                 r.fail("CLI network", f"could not inspect {net}: {out.strip()[:300] or f'exit {code}'}")
             continue

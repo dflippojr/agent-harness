@@ -61,6 +61,8 @@ def test_the_compose_files_make_each_cli_network_with_both_gateway_options():
         assert (driver_opts.get("com.docker.network.bridge.enable_icc") == "false") is (net in sandbox.ICC_OFF_NETWORKS)
         # The network's one compose container, which the migration puts back on it under its service name.
         assert doc["services"][service]["container_name"] == container
+        assert sandbox.CLI_COMPOSE_FILES[project] in ("ops/egress/compose.yaml", "ops/cli-llm/compose.yaml")
+        assert compose(sandbox.CLI_COMPOSE_FILES[project])["name"] == project
         assert net in doc["services"][service]["networks"]
     # Every internal network the compose files make is one of them.
     internal = {net for doc in files.values() for net, spec in doc["networks"].items() if (spec or {}).get("internal")}
@@ -500,6 +502,66 @@ def test_a_rerun_puts_back_a_container_a_stopped_migration_left_off(docker):
     assert "harness-egress-codex put back on harness-cli-codex" in done
 
 
+def test_a_rerun_replaces_a_restored_network_and_puts_back_a_container_the_restore_left_off(docker):
+    """The create fails and the restore makes the old network again, but putting the proxy back on it fails: the
+    network lacks the options and its compose container is off it. The rerun replaces the network and puts the
+    container back on the new one, and the check then passes."""
+    def hook(args):
+        if args[1:3] == ["network", "create"] and args[-1] == "harness-cli-claude" and "--internal" in args \
+                and sandbox.NO_HOST_ADDRESS_OPTIONS[1] in args:
+            return 1, "", "Error response from daemon: an unexpected failure"
+        if args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-claude":
+            return 1, "", "Error response from daemon: boom"
+        return None
+    docker.hook = hook
+    with pytest.raises(MigrationError, match="putting harness-egress-claude back on harness-cli-claude failed"):
+        migrate()
+    proxy = docker.ctr("harness-egress-claude")
+    assert docker.containers[proxy]["endpoints"].isdisjoint(
+        {nid for nid, n in docker.networks.items() if n["name"] == "harness-cli-claude"})
+    docker.hook = None
+    done = migrate()
+    assert_verified(docker, "harness-cli-claude")
+    assert docker.net("harness-cli-claude") in docker.containers[proxy]["endpoints"]
+    assert "harness-egress-claude put back on harness-cli-claude" in "\n".join(done)
+    assert asyncio.run(sandbox_migrate.check_cli_networks())
+
+
+def _drop_network(docker, net: str) -> None:
+    """The network is gone; its compose container, if any, is still there without it."""
+    nid = docker.net(net)
+    docker.networks.pop(nid)
+    for container in docker.containers.values():
+        container["endpoints"].discard(nid)
+        container["nets"].pop(net, None)
+
+
+@pytest.mark.parametrize("net, compose_file", [("harness-cli-claude", "ops/egress/compose.yaml"),
+                                               ("harness-cli-opencode", "ops/cli-llm/compose.yaml")])
+def test_a_missing_network_whose_compose_container_remains_fails_the_check_and_the_migration(docker, net, compose_file):
+    """A migration stopped after the old network was removed and before a new one was made. The check and a rerun
+    fail, naming the compose command that makes the network again; the rerun changes nothing."""
+    migrate()
+    _drop_network(docker, net)
+    up = f"docker compose -f {compose_file} up -d"
+    with pytest.raises(MigrationError, match=f"{net}: it does not exist, but {sandbox.CLI_NETWORKS[net][2]} does") as checked:
+        asyncio.run(sandbox_migrate.check_cli_networks())
+    assert up in str(checked.value)
+    docker.calls.clear()
+    with pytest.raises(MigrationError, match=f"{net} does not exist, but {sandbox.CLI_NETWORKS[net][2]} does") as rerun:
+        migrate()
+    assert up in str(rerun.value) and "Nothing was changed" in str(rerun.value)
+    assert changes(docker.calls) == []
+
+
+def test_a_missing_network_without_its_compose_container_passes_the_check_and_the_migration(docker):
+    migrate()
+    _drop_network(docker, "harness-cli-cursor")
+    docker.containers.pop(docker.ctr("harness-egress-cursor"))
+    assert "harness-cli-cursor does not exist" in asyncio.run(sandbox_migrate.check_cli_networks())
+    assert "harness-cli-cursor does not exist here" in "\n".join(migrate())
+
+
 # --- the checks: --check and harness doctor ---------------------------------------------------------------------------
 
 def _cfg(tmp_path):
@@ -564,10 +626,32 @@ def test_doctor_fails_a_network_without_an_option_and_passes_it_after_the_migrat
 
 
 def test_doctor_passes_a_network_that_does_not_exist(docker, capsys):
-    docker.networks.pop(docker.net("harness-cli-cursor"))
+    _drop_network(docker, "harness-cli-cursor")
+    docker.containers.pop(docker.ctr("harness-egress-cursor"))   # nor does its compose container
     report = _doctor(docker, SimpleNamespace(backends={"cursor": BackendConfig(enabled=True, network="harness-cli-cursor")}))
     assert "harness-cli-cursor not created here" in capsys.readouterr().out
     assert report.failed == len(FIVE) - 1   # the others still lack the options
+
+
+def test_doctor_fails_a_missing_network_whose_compose_container_remains(docker, capsys):
+    migrate()
+    _drop_network(docker, "harness-cli-opencode")
+    report = _doctor(docker, SimpleNamespace(backends={}))
+    out = capsys.readouterr().out
+    assert report.failed == 1
+    assert "harness-cli-opencode does not exist, but harness-cli-opencode-llm does" in out
+    assert "docker compose -f ops/cli-llm/compose.yaml up -d" in out
+
+
+def test_doctor_fails_a_missing_network_whose_compose_container_it_cannot_inspect(docker, capsys):
+    migrate()
+    _drop_network(docker, "harness-cli-codex")
+    docker.hook = lambda args: (1, "", "Error response from daemon: permission denied") \
+        if args[1:3] == ["container", "inspect"] and args[-1] == "harness-egress-codex" else None
+    report = _doctor(docker, SimpleNamespace(backends={}))
+    assert report.failed == 1
+    assert "could not inspect harness-egress-codex: Error response from daemon: permission denied" in \
+        capsys.readouterr().out
 
 
 def test_doctor_fails_a_configured_network_the_checks_do_not_know(docker, capsys):

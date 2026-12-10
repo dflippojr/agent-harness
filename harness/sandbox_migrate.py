@@ -418,15 +418,27 @@ async def _rejoin(net: str) -> str | None:
     return f"{CLI_NETWORKS[net][2]} put back on {net}"
 
 
+async def _missing_with_container(net: str) -> str | None:
+    """For a network that does not exist: what to run when its compose container still does (a migration that
+    stopped after removing the old network and before a new one was made), else None."""
+    project, _service, container = CLI_NETWORKS[net]
+    if await sandbox.inspect_container(container) is None:
+        return None
+    return f"{container} does; run `docker compose -f {sandbox.CLI_COMPOSE_FILES[project]} up -d` to make it again"
+
+
 async def migrate_cli_networks() -> list[str]:
     """Give each CLI network (`CLI_NETWORKS`) that exists without the gateway options the options, as the module
     docstring says. Every network is inspected and its members checked before anything changes. Returns what was
     done, one line each. Raises MigrationError or SandboxUnavailable."""
     await sandbox.ensure_engine()
-    plan, done = [], []
+    plan, done, missing = [], [], []
     for net in CLI_NETWORKS:
         info = await inspect_network(net)
         if info is None:
+            orphan = await _missing_with_container(net)
+            if orphan:
+                missing.append(f"{net} does not exist, but {orphan}")
             done.append(f"{net} does not exist here; compose creates it with {' and '.join(NO_HOST_ADDRESS)}")
         elif not cli_network_problems(net, info):
             done.append(f"{net} already has {' and '.join(NO_HOST_ADDRESS)}")
@@ -434,8 +446,14 @@ async def migrate_cli_networks() -> list[str]:
         else:
             check_cli_owned(net, info)
             plan.append((net, info, await _cli_members(net, info)))
+    if missing:
+        raise MigrationError(f"{'; '.join(missing)}, then run the command again. Nothing was changed")
     for net, info, members in plan:
-        line = await (_replace_cli(net, info, members) if info is not None else _rejoin(net))
+        if info is not None:
+            done.append(await _replace_cli(net, info, members))
+        # A compose container that was already off the network (a migration that stopped before it was put back,
+        # or a restore that could not put it back) goes on the verified one.
+        line = await _rejoin(net)
         if line:
             done.append(line)
     return done
@@ -443,14 +461,17 @@ async def migrate_cli_networks() -> list[str]:
 
 async def check_cli_networks() -> list[str]:
     """Change nothing: raise MigrationError unless every CLI network that exists has the gateway options, is
-    internal and has no gateway address, and its compose container, if it exists, is on it. Returns a line for
-    each."""
+    internal and has no gateway address, and its compose container, if it exists, is on it. A network that does not
+    exist passes only while its compose container does not exist either. Returns a line for each."""
     lines, bad = [], []
     for net in CLI_NETWORKS:
         info = await inspect_network(net)
         problems = cli_network_problems(net, info) if info is not None else []
         if info is not None and await _off_network(net) is not None:
             problems.append(f"{CLI_NETWORKS[net][2]} is not on it")
+        orphan = await _missing_with_container(net) if info is None else None
+        if orphan:
+            problems.append(f"it does not exist, but {orphan}")
         if problems:
             bad.append(f"{net}: {'; '.join(problems)}")
         else:
