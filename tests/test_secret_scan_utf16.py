@@ -256,3 +256,59 @@ def test_changed_binary_file_is_not_listed_as_undecoded(gitleaks_tools, tmp_path
     diffs = repo_diffs(repo, base, strict=True)
     assert "undecoded" not in diffs[0] and all("undecoded" not in c for c in diffs[0]["commits"])
     assert scan(gitleaks_tools, diffs)["undecoded"] == []
+
+
+@needs_host_git
+def test_changes_show_a_file_that_does_not_decode_as_text_with_values_masked(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    (repo / "notes.txt").write_bytes(broken("le", "odd length"))
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert "\x00" not in r["diff"] and "+alpha\n" in r["diff"]
+    assert f"+aws = '[secret {KEY[:2]}…{KEY[-2:]}]'" in r["diff"]
+    assert data["secret_scan"]["undecoded"] == [{"repo": ".", "file": "notes.txt"}]
+
+
+@needs_host_git
+def test_file_that_does_not_decode_in_the_base_and_is_fixed_in_the_session_does_not_block_merge(tmp_path):
+    src = make_repo(tmp_path / "src")
+    (src / "notes.txt").write_bytes(utf16(["alpha", "beta"], "le") + b"\x00")
+    sh(src, "add", ".")
+    sh(src, "commit", "-qm", "notes")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        (Path(s["workspace"]) / "notes.txt").write_bytes(utf16(["alpha", "beta", "gamma"], "le"))
+        assert (await m.changes(s["id"]))["secret_scan"]["undecoded"] == []
+        assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        assert (src / "notes.txt").read_bytes() == utf16(["alpha", "beta", "gamma"], "le")
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_file_fixed_after_a_blocked_merge_no_longer_blocks_merge_but_still_blocks_push(tmp_path):
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        notes = Path(s["workspace"]) / "notes.txt"
+        notes.write_bytes(utf16(["alpha", "beta"], "le") + b"\x00")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_scan_undecoded")
+        notes.write_bytes(utf16(["alpha", "beta"], "le"))
+        with pytest.raises(HarnessError) as e:  # the commit made for the first attempt still holds the file
+            await m.review(s["id"], "push")
+        assert (e.value.status, e.value.code) == (409, "secret_scan_undecoded")
+        assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        assert (src / "notes.txt").read_bytes() == utf16(["alpha", "beta"], "le")
+        await m.stop()
+    asyncio.run(body())

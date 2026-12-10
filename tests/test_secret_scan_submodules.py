@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 from pathlib import Path
 
@@ -9,8 +10,9 @@ import pytest
 
 from harness import secret_scan
 from harness.changes import repo_diffs, workspace_changes
+from harness.manager import HarnessError, Manager
 
-from test_phase3 import make_repo, sh
+from test_phase3 import edit_steps, finished, make_repo, project_cfg, sh
 from test_secret_scan import KEY
 from host_git import needs_host_git
 
@@ -225,3 +227,35 @@ def test_submodules_are_read_up_to_eight_levels_deep(gitleaks_tools, tmp_path, l
             assert found(result) == [(".", f"{path}/creds.py", 1, "aws-access-token", False)]
         else:
             assert result["status"] == "unavailable" and path in result["message"]
+
+
+@pytest.mark.parametrize("ignore", ["dirty", "all"])
+@needs_host_git
+def test_submodule_commit_the_parent_records_is_scanned_when_its_working_tree_differs(tmp_path, ignore):
+    src = make_repo(tmp_path / "src")
+    lib = make_repo(tmp_path / "lib")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        ws = Path(s["workspace"])
+        sub = add_submodule(ws, lib, "vendor/lib")
+        first = sh(sub, "rev-parse", "HEAD")
+        sh(ws, "config", "-f", ".gitmodules", "submodule.vendor/lib.ignore", ignore)
+        (sub / "config.py").write_text(f"{SECRET_LINE}\n")
+        recorded = commit_all(sub, "settings")
+        if ignore == "dirty":  # the submodule's working tree drops the line; its HEAD still holds it
+            (sub / "config.py").write_text("VALUE = 2\n")
+        else:  # the parent records the commit; the submodule is checked out at the one before it
+            sh(ws, "update-index", "--cacheinfo", f"160000,{recorded},vendor/lib")
+            sh(sub, "checkout", "-q", first)
+        scan = (await m.changes(s["id"]))["secret_scan"]
+        assert [(f["file"], "commit" in f) for f in scan["findings"]] == [("vendor/lib/config.py", False)]
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_findings")
+        assert not (src / ".gitmodules").exists()  # nothing merged
+        await m.stop()
+    asyncio.run(body())
