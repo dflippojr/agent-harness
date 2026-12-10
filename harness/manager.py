@@ -1433,7 +1433,8 @@ class Manager:
                      and len(json.dumps(data).encode("utf-8")) <= MAX_DIFF_CHARS
                      and sum(len(d["commits"]) for d in diffs) <= MAX_SCAN_COMMITS
                      and any(d["path"] == "." and d["head"] == data["head"] for d in diffs)
-                     and all(isinstance(d["diff"], str) and not d.get("truncated")
+                     and all(isinstance(d["diff"], str) and isinstance(d.get("net", ""), str)
+                             and not d.get("truncated")
                              and all(isinstance(c["diff"], str) and c["sha"] and not c.get("truncated")
                                      for c in d["commits"]) for d in diffs))
         except (KeyError, TypeError, ValueError):
@@ -1490,13 +1491,23 @@ class Manager:
     async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
         """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
         await self._scanner_waited()
-        result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
-        if result["status"] != "ok":
-            raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
-                                    "Fix the gitleaks install (python -m harness.doctor) and retry.",
-                               code="secret_scan_unavailable")
+        inputs = [diffs]
+        if action == "merge":  # a merge squashes the head commit: scan its tree where it differs from the working tree
+            squashed = [{"path": d["path"], "head": d["head"], "diff": d["net"], "commits": []}
+                        for d in diffs if d.get("net")]
+            inputs += [squashed] if squashed else []
+        findings: dict[str, dict] = {}
+        for repos in inputs:
+            result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, repos, sid))
+            if result["status"] != "ok":
+                raise HarnessError(503, f"{action} is blocked: the secret scan could not run "
+                                        f"({result['message']}). Fix the gitleaks install (python -m harness.doctor) "
+                                        "and retry.", code="secret_scan_unavailable")
+            for f in result["findings"]:
+                findings.setdefault(f["fingerprint"], f)
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
-        blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
+        blocking = [f for f in findings.values()
+                    if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:
             rules: dict[str, int] = {}
             for f in blocking:
