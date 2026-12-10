@@ -248,8 +248,10 @@ def test_submodule_commit_the_parent_records_is_scanned_when_its_working_tree_di
         recorded = commit_all(sub, "settings")
         if ignore == "dirty":  # the submodule's working tree drops the line; its HEAD still holds it
             (sub / "config.py").write_text("VALUE = 2\n")
-        else:  # the parent records the commit; the submodule is checked out at the one before it
+        else:  # the parent commits the pointer; the submodule is checked out at the commit before it
             sh(ws, "update-index", "--cacheinfo", f"160000,{recorded},vendor/lib")
+            sh(ws, "add", ".gitmodules")
+            sh(ws, "commit", "-qm", "add the library")
             sh(sub, "checkout", "-q", first)
         scan = (await m.changes(s["id"]))["secret_scan"]
         assert [(f["file"], "commit" in f) for f in scan["findings"]] == [("vendor/lib/config.py", False)]
