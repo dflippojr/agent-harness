@@ -14,13 +14,16 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "ops" / "review"))
-from review_runner import _dotnet, budgets, config, markers, verdict  # noqa: E402
-from review_runner.errors import ReviewConfigError  # noqa: E402
+from review_runner import _dotnet, budgets, config, markers, verdict
+from review_runner.errors import ReviewConfigError
 
 SHA_A = "0123456789abcdef0123456789abcdef01234567"
 SHA_B = "89abcdef0123456789abcdef0123456789abcdef"
 # Characters ICU collation ignores, so PowerShell's -eq and -contains call "co<c>dex" equal to "codex".
 IGNORABLE = ("\x1c", "\x1f", "\u00ad", "\u200b", "\u200d", "\ufeff")
+# More characters collation ignores, outside the control and format categories: a variation selector and the combining
+# grapheme joiner (both Mn). PowerShell calls a head SHA with one of these appended equal to the last one.
+IGNORABLE_MARKS = ("\ufe0f", "\u034f")
 
 
 # ------------------------------------------------------------------- where PowerShell's collation answers
@@ -60,6 +63,19 @@ def test_facts_that_differ_by_an_ignorable_character_force_a_full_review(char):
     # PowerShell calls these equal too, and so does Python: both review the full diff.
     assert markers.resolve_mode(**{**base, "head_sha": SHA_A + char}) == ("full", "empty compare range")
     assert markers.resolve_mode(**{**base, "compare_status": f"identi{char}cal"}) == ("full", "empty compare range")
+
+
+@pytest.mark.parametrize("char", IGNORABLE + IGNORABLE_MARKS + ("-", " ", "\u0300"))
+def test_an_empty_range_check_calls_equal_whatever_differs_only_outside_ascii_letters_and_digits(char):
+    # "Equal" forces a full review here, so Python calls equal at least what PowerShell's collation does.
+    assert markers.resolve_mode("auto", SHA_A, True, SHA_A, SHA_A + char, False, "ahead", "main", "main") == (
+        "full", "empty compare range"
+    )
+    assert markers.resolve_mode("auto", SHA_A, True, SHA_A, SHA_B, False, char + "Identical", "main", "main") == (
+        "full", "empty compare range"
+    )
+    assert _dotnet.loosely_equals_ignore_case("\u0130DENT\u0131CAL", "identical")
+    assert not _dotnet.loosely_equals_ignore_case(SHA_A, SHA_B)
 
 
 def test_culture_dependent_letters_follow_the_invariant_culture():

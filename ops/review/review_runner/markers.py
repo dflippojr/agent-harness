@@ -74,8 +74,8 @@ def resolve_mode(
     """Resolve-ReviewMode: an incremental review only when every fact says the range since the last one is safe.
 
     PowerShell's -eq and -ne ignore case, so the SHA, status and branch comparisons do too. They also compare with
-    the culture's collation, which ignores control and format characters; Python leans to a full review instead:
-    "different" (full) is decided by code point, and "the same" (also full) ignores those characters.
+    the culture's collation, which ignores control, format and other characters; Python leans to a full review
+    instead: "different" (full) is decided by code point, and "the same" (also full) by ASCII letters and digits.
     """
     requested_mode = requested_mode or ""
     last_sha = last_sha or ""

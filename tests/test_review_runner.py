@@ -21,10 +21,10 @@ ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "ops" / "review" / "run-review.ps1"
 # The Python port (#993) lives beside the script as the review_runner package.
 sys.path.insert(0, str(SCRIPT.parent))
-from review_runner import budgets as review_budgets  # noqa: E402
-from review_runner import config as review_config  # noqa: E402
-from review_runner import markers as review_markers  # noqa: E402
-from review_runner import verdict as review_verdict  # noqa: E402
+from review_runner import budgets as review_budgets
+from review_runner import config as review_config
+from review_runner import markers as review_markers
+from review_runner import verdict as review_verdict
 WORKFLOW = ROOT / ".github" / "workflows" / "review.yml"
 CI_DOCS = ROOT / "docs" / "CI-CD.md"
 # The workflow runs every step in PowerShell 7 (pwsh) on Linux and Windows runners, so the tests use it too.
@@ -3247,8 +3247,8 @@ def test_namespace_path_starts_the_command_through_unshare_with_the_namespace_fl
 #
 # ops/review/review_runner ports run-review.ps1's pure functions. Each table below sends the same rows through the
 # dot-sourced PowerShell function and through its Python port, in one pwsh launch for every table, and the answers
-# must be equal: values, None for $null, and the message of each refusal. PowerShell runs in the invariant culture,
-# as review.yml's Linux runners do (LANG=C.UTF-8); in en-US, -match also takes U+0130 for i.
+# must be equal: values, None for $null, and the message of each refusal. PowerShell runs in the invariant culture
+# (LANG=C.UTF-8), which the port follows; in en-US, -match also takes U+0130 for i, which the port refuses.
 #
 # Rows PowerShell answers through ICU collation (a control character, soft hyphen or zero-width space inside a
 # backend, effort, spec or mode, which -eq and -contains ignore) are not here: tests/test_review_runner_python.py pins Python's fail-closed answer.

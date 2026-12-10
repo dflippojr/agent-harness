@@ -1,13 +1,13 @@
 """.NET string semantics that run-review.ps1's answers depend on, so the port gives the same answers.
 
-The review workflow runs PowerShell 7 on Linux runners, whose culture is the invariant one (LANG=C.UTF-8), so the
-case-insensitive rules here are the invariant culture's.
+The review workflow runs PowerShell 7 on self-hosted Linux runners, in whatever culture the runner service has. The
+case-insensitive rules here are the invariant culture's (LANG=C.UTF-8). In en-US, -match also takes U+0130 for i, so
+following the invariant culture refuses a little more, never less.
 """
 
 from __future__ import annotations
 
 import re
-import unicodedata
 
 # Char.IsWhiteSpace, which String.Trim and String.IsNullOrWhiteSpace use, and the same set as .NET's regex \s:
 # [\f\n\r\t\v\x85\p{Z}]. Python's own \s and str.strip() also take \x1c-\x1f, which .NET does not.
@@ -52,16 +52,22 @@ def equals_ignore_case(left: str, right: str) -> bool:
 
 
 def loosely_equals_ignore_case(left: str, right: str) -> bool:
-    """equals_ignore_case once control and format characters are dropped from both, as collation drops them.
+    """Whether two strings could be equal to PowerShell's culture-aware -eq, compared by ASCII letters and digits.
 
-    For a check where "equal" is the cautious answer, such as an empty range forcing a full review: this calls equal
-    at least what PowerShell's culture-aware -eq calls equal for those characters.
+    For a check where "equal" is the cautious answer, such as an empty range forcing a full review. Collation ignores
+    many characters (controls, format characters, variation selectors), so this keeps only ASCII letters and digits,
+    case-insensitively, with the Kelvin sign and U+0130/U+0131 read as k and i. It calls equal at least everything
+    PowerShell does for the ASCII values it compares here (a SHA, a compare status).
     """
-    return equals_ignore_case(_without_ignorables(left), _without_ignorables(right))
+    return _ascii_key(left) == _ascii_key(right)
 
 
-def _without_ignorables(text: str) -> str:
-    return "".join(char for char in text if unicodedata.category(char) not in ("Cc", "Cf"))
+def _ascii_key(text: str) -> str:
+    lowered = lower_invariant(text).translate(_DOTTED_I)
+    return "".join(char for char in lowered if char.isascii() and char.isalnum())
+
+
+_DOTTED_I = str.maketrans({"\u0130": "i", "\u0131": "i"})
 
 
 def utf16_length(text: str) -> int:
