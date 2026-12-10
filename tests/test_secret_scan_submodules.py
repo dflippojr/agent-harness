@@ -335,6 +335,27 @@ def test_merge_refuses_a_submodule_pointer_change(tmp_path, shape):
 
 
 @needs_host_git
+def test_merge_refusal_for_a_submodule_pointer_on_a_url_project_advises_pushing(tmp_path):
+    src = library_source(tmp_path)
+    before = sh(src, "rev-parse", "HEAD")
+    cfg = project_cfg(tmp_path, src.as_uri())
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        move_pointer(Path(s["workspace"]), "committed")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_scan_submodule_pointer")
+        assert str(e.value) == ("merge is blocked: a submodule pointer changed (vendor/lib): push the submodule "
+                                "first, then push this branch instead of merging it.")
+        assert sh(src, "rev-parse", "HEAD") == before
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
 def test_merge_without_a_submodule_pointer_change_is_not_refused(tmp_path):
     src = library_source(tmp_path)
     cfg = project_cfg(tmp_path, str(src))

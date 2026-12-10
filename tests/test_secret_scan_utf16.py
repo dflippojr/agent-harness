@@ -348,10 +348,10 @@ def test_bom_before_plain_text_returns_no_recoverable_value(gitleaks_tools, tmp_
     assert KEY not in r["diff"]
 
 
-def pem_block() -> list[str]:
+def pem_block(seed: int = 7) -> list[str]:
     """A synthetic PEM private key: random-looking base64 lines, not a real key."""
     import random
-    rng = random.Random(1152)
+    rng = random.Random(seed)
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     body = ["".join(rng.choice(alphabet) for _ in range(64)) for _ in range(5)]
     return ["-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----"]
@@ -373,3 +373,38 @@ def test_multiline_value_on_unchanged_lines_of_a_utf16_file_rewritten_as_utf8_is
     assert [(f["file"], f["rule"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", "private-key")]
     assert [line for line in pem if line in r["diff"]] == []
     assert r["diff"].endswith("\n+three\n")  # the appended line is still shown
+
+
+def shown_lines(diff: str) -> list[str]:
+    return [ln[1:] for ln in diff.split("\n") if ln[:1] in ("+", " ", "-") and not ln.startswith(("+++", "---"))]
+
+
+def assert_no_key_line(diff: str, key: list[str]) -> None:
+    """No line of the key is in the diff, as returned or with a shown line encoded back to UTF-16."""
+    body = key[1:-1]
+    assert [line for line in body if line in diff] == []
+    for line in shown_lines(diff):
+        for codec in ("utf-16-le", "utf-16-be"):
+            back = line.encode(codec, "surrogatepass").decode("latin-1")
+            assert [k for k in body if k in back] == []
+
+
+@pytest.mark.parametrize("old", ["utf16 key", "plain marker line"])
+@needs_host_git
+def test_bom_before_a_plain_text_key_replacing_an_older_file_is_masked(gitleaks_tools, tmp_path, old):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    if old == "utf16 key":
+        notes.write_bytes(utf16(pem_block(1), "le"))
+    else:
+        notes.write_text("the key goes after -----BEGIN RSA PRIVATE KEY----- here\n")
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    key = pem_block(2)
+    raw = b"\xff\xfe" + "".join(f"{line}\n" for line in key).encode()
+    notes.write_bytes(raw + (b"\n" if len(raw) % 2 else b""))
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert "private-key" in [f["rule"] for f in data["secret_scan"]["findings"]]
+    assert_no_key_line(r["diff"], key)
