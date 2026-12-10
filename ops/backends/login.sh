@@ -83,6 +83,47 @@ docker image inspect "$image" >/dev/null 2>&1 || {
     echo "proxy harness-egress-$backend is not running" >&2
     exit 1
 }
+
+# The daemon starts no CLI container on a network that isn't isolated (harness/sandbox.py cli_network_problem), and
+# neither does this script: Docker Engine 28.0 or newer, and the network internal with both gateway options and no
+# gateway address.
+network="harness-cli-$backend"
+gateway_v4=com.docker.network.bridge.gateway_mode_ipv4=isolated
+gateway_v6=com.docker.network.bridge.gateway_mode_ipv6=isolated
+network_problem() {
+    local version shown driver internal v4 v6 ipam found=""
+    local version_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z][0-9A-Za-z.~-]*)?$'
+    local gateway_re='"Gateway":"[^"]+"'
+    version=$(docker version --format '{{.Server.Version}}' 2>/dev/null) || version=
+    if [[ ! $version =~ $version_re ]]; then
+        echo "could not read the Docker Engine version: the CLI backend networks need 28.0 or newer for $gateway_v4 and $gateway_v6"
+        return 0
+    fi
+    if (( BASH_REMATCH[1] < 28 )); then
+        echo "Docker Engine $version is too old: the CLI backend networks need 28.0 or newer for $gateway_v4 and $gateway_v6"
+        return 0
+    fi
+    if ! shown=$(docker network inspect --format "{{.Driver}}|{{.Internal}}|{{index .Options \"${gateway_v4%=*}\"}}|{{index .Options \"${gateway_v6%=*}\"}}|{{json .IPAM.Config}}" "$network" 2>&1); then
+        if [[ $shown == *"not found"* ]]; then echo "network $network does not exist"; else echo "could not inspect network $network: $shown"; fi
+        return 0
+    fi
+    IFS='|' read -r driver internal v4 v6 ipam <<<"$shown"
+    [[ $driver == bridge ]] || found="$found; driver '$driver', not bridge"
+    [[ $internal == true ]] || found="$found; not internal"
+    [[ $v4 == isolated ]] || found="$found; lacks $gateway_v4"
+    [[ $v6 == isolated ]] || found="$found; lacks $gateway_v6"
+    if [[ $ipam =~ $gateway_re ]]; then found="$found; has a gateway address"; fi
+    if [[ -n $found ]]; then
+        echo "network $network is not isolated (${found#; }): it must be internal with $gateway_v4 and $gateway_v6 (Docker Engine 28.0 or newer). Stop the daemon and run: harness sandbox migrate-network --cli-networks"
+    fi
+    return 0
+}
+problem=$(network_problem)
+if [[ -n $problem ]]; then
+    echo "the login can't start: $problem" >&2
+    exit 1
+fi
+
 show_token_status() {
     if [[ ! -s $token_file ]]; then echo "token: not set (run login.sh claude --token)"; return; fi
     if [[ -r $token_file.expires ]]; then
@@ -112,7 +153,7 @@ if [[ $mode != token ]]; then
 fi
 
 run_in_sandbox() {
-    docker run --rm "${tty_args[@]}" --network "harness-cli-$backend"         -e "HTTPS_PROXY=http://harness-egress-$backend:8888"         -e "HTTP_PROXY=http://harness-egress-$backend:8888" -e NO_PROXY=localhost,127.0.0.1         "${env_args[@]}" "${mount_args[@]}" "$image" "${command[@]}"
+    docker run --rm "${tty_args[@]}" --network "$network"         -e "HTTPS_PROXY=http://harness-egress-$backend:8888"         -e "HTTP_PROXY=http://harness-egress-$backend:8888" -e NO_PROXY=localhost,127.0.0.1         "${env_args[@]}" "${mount_args[@]}" "$image" "${command[@]}"
 }
 
 if [[ $mode == token ]]; then

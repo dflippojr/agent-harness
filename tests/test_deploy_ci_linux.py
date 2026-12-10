@@ -1338,3 +1338,68 @@ def test_supervisor_refuses_relative_pointers(tmp_path, venv, stables, message):
     assert result.returncode != 0
     assert message in result.stderr
     assert seen == {}
+
+
+# A docker that answers ops/backends/login.ps1: the image exists, the proxy runs, `version` prints $FAKE_VERSION and
+# `network inspect` prints $FAKE_NETWORK (its JSON) or, when that is empty, Docker's "not found". Every call is
+# appended to $FAKE_CALLS.
+LOGIN_FAKE_DOCKER = r"""#!/usr/bin/env bash
+echo "$*" >>"$FAKE_CALLS"
+case "$1 $2" in
+    "image inspect") echo '[{}]' ;;
+    "inspect -f") echo true ;;
+    "version --format") echo "$FAKE_VERSION" ;;
+    "network inspect")
+        [[ -n $FAKE_NETWORK ]] || { echo "Error response from daemon: network $3 not found" >&2; exit 1; }
+        echo "$FAKE_NETWORK" ;;
+esac
+exit 0
+"""
+
+
+def _login_network(internal: bool = True, options: tuple[str, ...] = ("isolated", "isolated"), gateway: str = "") -> str:
+    keys = ("com.docker.network.bridge.gateway_mode_ipv4", "com.docker.network.bridge.gateway_mode_ipv6")
+    return json.dumps([{"Name": "harness-cli-claude", "Driver": "bridge", "Internal": internal,
+                        "Options": {k: v for k, v in zip(keys, options) if v},
+                        "IPAM": {"Config": [{"Subnet": "172.31.0.0/16", **({"Gateway": gateway} if gateway else {})}]}}])
+
+
+LOGIN_PS1_CASES = {
+    "isolated": ("29.7.1", _login_network(), ""),
+    "without the options": ("29.7.1", _login_network(options=("", ""), gateway="172.31.0.1"),
+                            "network harness-cli-claude is not isolated (lacks com.docker.network.bridge.gateway_mode_ipv4"
+                            "=isolated; lacks com.docker.network.bridge.gateway_mode_ipv6=isolated; has a gateway address"
+                            " (172.31.0.1))"),
+    "not internal": ("29.7.1", _login_network(internal=False), "(not internal)"),
+    "missing": ("29.7.1", "", "network harness-cli-claude does not exist"),
+    "an engine older than 28": ("27.5.1", _login_network(), "Docker Engine 27.5.1 is too old"),
+}
+
+
+# -Token on an isolated network would then wait for a pasted token, so only its refusals run.
+@pytest.mark.parametrize("case, mode", [(case, "-Status") for case in LOGIN_PS1_CASES] +
+                         [(case, "-Token") for case in LOGIN_PS1_CASES if LOGIN_PS1_CASES[case][2]])
+def test_login_ps1_runs_no_container_on_a_network_that_is_not_isolated(tmp_path, case, mode):
+    """login.ps1 checks the backend's network as the daemon does, before either `docker run` on it (the login and
+    -Token) and before any volume change."""
+    version, network, refusal = LOGIN_PS1_CASES[case]
+    stubs, calls = tmp_path / "stubs", tmp_path / "calls"
+    stubs.mkdir()
+    (stubs / "docker").write_text(LOGIN_FAKE_DOCKER)
+    (stubs / "docker").chmod(0o755)
+    env = {"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(tmp_path), "FAKE_CALLS": str(calls),
+           "FAKE_VERSION": version, "FAKE_NETWORK": network}
+    result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(ROOT / "ops/backends/login.ps1"),
+                             "claude", mode, "-TokenFile", str(tmp_path / "token")],
+                            env=env, capture_output=True, text=True, timeout=120, check=False)
+    ran = [line for line in calls.read_text().splitlines() if line.startswith(("run ", "volume "))]
+    # pwsh colours an error and wraps it on `|` lines; read it as one line of plain text.
+    output = re.sub(r"\s+(\|\s+)?", " ", re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr))
+    if not refusal:
+        assert result.returncode == 0, output
+        assert any("--network harness-cli-claude" in line for line in ran), ran
+        return
+    assert result.returncode != 0 and ran == [], (output, ran)
+    assert "the login can't start: " in output and refusal in output, output
+    if "not isolated" in output:
+        assert "Stop the daemon and run: harness sandbox migrate-network --cli-networks" in output
