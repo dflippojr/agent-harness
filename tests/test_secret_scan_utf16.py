@@ -312,3 +312,37 @@ def test_file_fixed_after_a_blocked_merge_no_longer_blocks_merge_but_still_block
         assert (src / "notes.txt").read_bytes() == utf16(["alpha", "beta"], "le")
         await m.stop()
     asyncio.run(body())
+
+
+@needs_host_git
+def test_value_on_an_unchanged_line_of_a_utf16_file_rewritten_as_utf8_is_masked(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    lines = ["alpha", "beta", SECRET_LINE, "gamma", "delta"]
+    notes.write_bytes(utf16(lines, "le"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_text("".join(f"{line}\n" for line in [*lines, "epsilon"]))
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert KEY not in r["diff"] and "+epsilon\n" in r["diff"]
+    assert [(f["file"], f["line"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", 3)]
+
+
+@pytest.mark.parametrize("length", ["even", "odd"])
+@needs_host_git
+def test_bom_before_plain_text_returns_no_recoverable_value(gitleaks_tools, tmp_path, length):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    raw = b"\xff\xfe" + f"{SECRET_LINE}\n".encode()
+    raw += b"" if (len(raw) % 2 == 0) == (length == "even") else b"\n"
+    (repo / "odd.txt").write_bytes(raw)
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert [f["file"] for f in data["secret_scan"]["findings"]] == ["odd.txt"]
+    shown = [ln[1:] for ln in r["diff"].split("\n") if ln.startswith(("+", " ", "-")) and not ln.startswith("+++")]
+    for line in shown:
+        for codec in ("utf-16-le", "utf-16-be"):
+            assert KEY not in line.encode(codec, "surrogatepass").decode("latin-1")
+    assert KEY not in r["diff"]

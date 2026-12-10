@@ -261,3 +261,107 @@ def test_submodule_commit_the_parent_records_is_scanned_when_its_working_tree_di
         assert not (src / ".gitmodules").exists()  # nothing merged
         await m.stop()
     asyncio.run(body())
+
+
+def library_source(tmp_path: Path) -> Path:
+    """A source repository whose base records vendor/lib, which records deep."""
+    deep = make_repo(tmp_path / "deep")
+    lib = make_repo(tmp_path / "lib")
+    add_submodule(lib, deep, "deep")
+    commit_all(lib, "add deep")
+    src = make_repo(tmp_path / "src")
+    add_submodule(src, lib, "vendor/lib")
+    commit_all(src, "add the library")
+    return src
+
+
+def move_pointer(ws: Path, shape: str) -> None:
+    """Change what the workspace records for vendor/lib in one of several ways."""
+    sub = ws / "vendor/lib"
+    if shape == "not checked out":
+        sh(ws, "update-index", "--cacheinfo", f"160000,{'ab' * 20},vendor/lib")
+        sh(ws, "commit", "-qm", "point the library elsewhere")
+        return
+    sh(ws, *FILE_PROTOCOL, "submodule", "update", "-q", "--init", "--recursive")
+    first = sh(sub, "rev-parse", "HEAD")
+    if shape == "nested":
+        deep = sub / "deep"
+        deep_first = sh(deep, "rev-parse", "HEAD")
+        (deep / "notes.txt").write_text("deeper\n")
+        commit_all(deep, "deep notes")
+        sh(sub, "add", "deep")
+        sh(sub, "commit", "-qm", "bump deep")
+    else:
+        (sub / "notes.txt").write_text("notes\n")
+    moved = commit_all(sub, "library notes") if shape != "nested" else sh(sub, "rev-parse", "HEAD")
+    if shape == "working tree":
+        return
+    if shape in ("ignore all", "nested"):
+        sh(ws, "config", "-f", ".gitmodules", "submodule.vendor/lib.ignore", "all")
+        sh(ws, "update-index", "--cacheinfo", f"160000,{moved},vendor/lib")
+        sh(ws, "add", ".gitmodules")
+        sh(ws, "commit", "-qm", "bump the library")
+        sh(sub, "checkout", "-q", first)
+        if shape == "nested":
+            sh(sub / "deep", "checkout", "-q", deep_first)
+        return
+    commit_all(ws, "bump the library")
+    if shape == "reverted":
+        sh(sub, "checkout", "-q", first)
+        commit_all(ws, "put the library back")
+
+
+@pytest.mark.parametrize("shape", ["working tree", "committed", "reverted", "ignore all", "nested",
+                                   "not checked out"])
+@needs_host_git
+def test_merge_refuses_a_submodule_pointer_change(tmp_path, shape):
+    src = library_source(tmp_path)
+    before = sh(src, "rev-parse", "HEAD")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        move_pointer(Path(s["workspace"]), shape)
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_scan_submodule_pointer")
+        assert "vendor/lib" in str(e.value) and "push the submodule first" in str(e.value)
+        assert sh(src, "rev-parse", "HEAD") == before  # nothing merged
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_merge_without_a_submodule_pointer_change_is_not_refused(tmp_path):
+    src = library_source(tmp_path)
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        assert (src / "app.py").read_text() == "VALUE = 2\n"
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_push_is_not_held_up_by_a_submodule_pointer_change(tmp_path):
+    remote = make_repo(tmp_path / "remote.git", bare=True)
+    lib = make_repo(tmp_path / "lib")
+    cfg = project_cfg(tmp_path, remote.as_uri())
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        ws = Path(s["workspace"])
+        add_submodule(ws, lib, "vendor/lib")
+        commit_all(ws, "add the library")
+        assert (await m.review(s["id"], "push"))["review"] == "pushed"
+        assert sh(remote, "ls-tree", s["branch"], "vendor/lib").startswith("160000 commit ")
+        await m.stop()
+    asyncio.run(body())

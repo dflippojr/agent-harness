@@ -378,3 +378,19 @@ def test_runner_scan_input_without_its_coverage_is_unsupported(tmp_path, monkeyp
             assert "push" not in runner.seen_ops and "merge" not in runner.seen_ops
             assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
     asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_merge_refuses_a_submodule_pointer_change(tmp_path):
+    from test_secret_scan_submodules import FILE_PROTOCOL, commit_all
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            lib = make_repo(tmp_path / "lib")
+            sh(ws, *FILE_PROTOCOL, "submodule", "add", "-q", str(lib), "vendor/lib")
+            commit_all(ws, "add the library")
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_scan_submodule_pointer")
+            assert "merge" not in runner.seen_ops
+    asyncio.run(body())
