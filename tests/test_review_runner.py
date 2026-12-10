@@ -19,6 +19,12 @@ import pytest
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "ops" / "review" / "run-review.ps1"
+# The Python port (#993) lives beside the script as the review_runner package.
+sys.path.insert(0, str(SCRIPT.parent))
+from review_runner import budgets as review_budgets  # noqa: E402
+from review_runner import config as review_config  # noqa: E402
+from review_runner import markers as review_markers  # noqa: E402
+from review_runner import verdict as review_verdict  # noqa: E402
 WORKFLOW = ROOT / ".github" / "workflows" / "review.yml"
 CI_DOCS = ROOT / "docs" / "CI-CD.md"
 # The workflow runs every step in PowerShell 7 (pwsh) on Linux and Windows runners, so the tests use it too.
@@ -43,12 +49,16 @@ def require_powershell() -> None:
     pytest.skip("PowerShell 7 (pwsh) is not installed")
 
 
-def run_powershell(tmp_path: Path, body: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def run_powershell(
+    tmp_path: Path, body: str, timeout: int = 30, invariant_culture: bool = False
+) -> subprocess.CompletedProcess[str]:
     require_powershell()
     wrapper = tmp_path / "review-test.ps1"
     script_path = str(SCRIPT).replace("'", "''")
+    # The invariant culture, as on review.yml's Linux runners, set before the script so every regex it builds sees it.
+    culture = "[cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture\n" if invariant_culture else ""
     wrapper.write_text(
-        f"{PLAIN_ERRORS}\n. '{script_path}'\n{RENDER_STUB}\n{body}\n",
+        f"{PLAIN_ERRORS}\n{culture}. '{script_path}'\n{RENDER_STUB}\n{body}\n",
         encoding="utf-8",
     )
     return subprocess.run(
@@ -3231,3 +3241,377 @@ def test_namespace_path_starts_the_command_through_unshare_with_the_namespace_fl
     flags = "--user --pid --fork --kill-child --map-current-user --"
     calls = (stub / "calls").read_text(encoding="utf-8").splitlines()
     assert calls == [f"{flags} /bin/sh -c test $$ -eq 1", f"{flags} /bin/sh {backend}"], calls
+
+
+# --------------------------------------------------------------------- Python port parity (#993, stage 1)
+#
+# ops/review/review_runner ports run-review.ps1's pure functions. Each table below sends the same rows through the
+# dot-sourced PowerShell function and through its Python port, in one pwsh launch for every table, and the answers
+# must be equal: values, None for $null, and the message of each refusal. PowerShell runs in the invariant culture,
+# as review.yml's Linux runners do (LANG=C.UTF-8); in en-US, -match also takes U+0130 for i.
+#
+# Rows PowerShell answers through ICU collation (a control character, soft hyphen or zero-width space inside a
+# backend, effort, spec or mode, which -eq and -contains ignore) are not here: tests/test_review_runner_python.py pins Python's fail-closed answer.
+
+PARITY_ENVIRONMENT = (
+    "REVIEW_MODEL_CURSOR", "REVIEW_MODEL_CODEX", "REVIEW_MODEL_CLAUDE", "REVIEW_EFFORT_CODEX", "REVIEW_EFFORT_CLAUDE",
+    "REVIEW_MAX_DIFF_BYTES", "REVIEW_MAX_SPEC_BYTES",
+)
+SHA_A = "0123456789abcdef0123456789abcdef01234567"
+SHA_B = "89abcdef0123456789abcdef0123456789abcdef"
+KELVIN = "\u212a"
+DOTTED_I = "\u0130"
+DOTLESS_I = "\u0131"
+LONG_S = "\u017f"
+ASTRAL = "\U0001f600"
+
+
+def _marker(sha: str, mode: str = "full", base: str | None = None) -> str:
+    return f"<!-- agent-review: sha={sha} mode={mode}" + (f" base={base}" if base is not None else "") + " -->"
+
+
+def _criteria_review(rows: str, met: int, total: int, verdict_line: str) -> str:
+    return f"Summary.\n\n## Acceptance criteria\n{rows}\n## Findings\nNone.\nREVIEW_CRITERIA: {met}/{total}\n{verdict_line}"
+
+
+def _mode_row(**overrides) -> dict:
+    row = {
+        "requested": "auto", "last": SHA_A, "compare": True, "merge_base": SHA_A, "head": SHA_B, "merge": False,
+        "status": "ahead", "last_base": "main", "current_base": "main",
+    }
+    row.update(overrides)
+    return row
+
+
+def _verdict_dict(value):
+    return None if value is None else {
+        "verdict": value.verdict, "finding_count": value.finding_count, "criteria_met": value.criteria_met,
+        "criteria_total": value.criteria_total, "review": value.review,
+    }
+
+
+PARITY_TABLES = {
+    "backends": (
+        ",@(Resolve-ReviewBackends -RequestedBackend $row.requested -ConfiguredBackends $row.configured)",
+        lambda row: review_config.resolve_backends(row["requested"], row["configured"]),
+        [{"requested": requested, "configured": configured} for requested, configured in [
+            (None, None), ("", ""), ("  ", "\t"), ("auto", ""), ("AUTO", " cursor, codex,CLAUDE,codex "),
+            ("claude", "cursor,codex"), (" Codex ", ""), ("CURSOR", "claude"), ("gemini", ""), ("Gemini ", "codex"),
+            ("auto", "codex,unknown"), ("auto", " , ,"), ("auto", ",,codex,,"), ("auto", "Codex,codex,CODEX"),
+            ("auto", f"co{KELVIN}dex"), ("codex\xa0", ""), ("auto", "\u3000claude\u2028"),
+            (f"c{DOTTED_I}aude", ""), ("auto", f"curs{LONG_S}r"), ("\x85", "claude"),
+        ]],
+    ),
+    "model": (
+        "Resolve-ReviewModel -Backend $row.backend -RequestedModel $row.model",
+        lambda row: review_config.resolve_model(row["backend"], row["model"]),
+        [{"backend": "codex", "model": model} for model in [
+            None, "", "   ", "gpt-5.5", " claude-opus-5-5 ", "org/model:tag+1", "a", "9x", "-bad", ".bad", "has space",
+            "semi;colon", "UPPER_lower.1", f"{KELVIN}elvin", f"x{KELVIN}", f"{DOTTED_I}x", f"{DOTLESS_I}x",
+            f"{LONG_S}x", "model\n", "model\nnext", "\xa0model\u3000", "\x1cmodel", ASTRAL, "m" * 300, "a/b\\c",
+        ]],
+    ),
+    "model_env": (
+        "Get-ReviewModelFromEnvironment -Backend $row.backend",
+        lambda row: review_config.model_from_environment(row["backend"], row["env"]),
+        [
+            {"backend": "codex", "env": {}},
+            {"backend": "codex", "env": {"REVIEW_MODEL_CODEX": " gpt-5.5 "}},
+            {"backend": " CLAUDE ", "env": {"REVIEW_MODEL_CLAUDE": "claude-opus-5-5"}},
+            {"backend": "cursor", "env": {"REVIEW_MODEL_CURSOR": "auto"}},
+            {"backend": "cursor", "env": {"REVIEW_MODEL_CODEX": "gpt"}},
+            {"backend": "gemini", "env": {"REVIEW_MODEL_CODEX": "bad model"}},
+            {"backend": "codex", "env": {"REVIEW_MODEL_CODEX": "bad model"}},
+            {"backend": "claude", "env": {"REVIEW_MODEL_CLAUDE": "  "}},
+        ],
+    ),
+    "effort_env": (
+        "Get-ReviewEffortFromEnvironment -Backend $row.backend",
+        lambda row: review_config.effort_from_environment(row["backend"], row["env"]),
+        [{"backend": backend, "env": env} for backend, env in [
+            ("codex", {}), ("codex", {"REVIEW_EFFORT_CODEX": "high"}), ("Codex", {"REVIEW_EFFORT_CODEX": " XHIGH "}),
+            ("claude", {"REVIEW_EFFORT_CLAUDE": "max"}), ("claude", {"REVIEW_EFFORT_CLAUDE": "Medium"}),
+            ("claude", {"REVIEW_EFFORT_CLAUDE": "extreme"}), ("cursor", {"REVIEW_EFFORT_CODEX": "high"}),
+            ("codex", {"REVIEW_EFFORT_CLAUDE": "extreme"}), ("codex", {"REVIEW_EFFORT_CODEX": "\u3000low\xa0"}),
+            ("codex", {"REVIEW_EFFORT_CODEX": f"h{DOTTED_I}gh"}),
+            ("codex", {"REVIEW_EFFORT_CODEX": "  "}), ("claude", {"REVIEW_EFFORT_CLAUDE": "lo w"}),
+        ]],
+    ),
+    "assert_config": (
+        "Assert-ReviewModelConfiguration; 'ok'",
+        lambda row: review_config.assert_model_configuration(row["env"]) or "ok",
+        [{"env": env} for env in [
+            {}, {"REVIEW_MODEL_CODEX": "gpt-5.5", "REVIEW_EFFORT_CLAUDE": "high", "REVIEW_MAX_DIFF_BYTES": "30000"},
+            {"REVIEW_MODEL_CURSOR": "bad model", "REVIEW_EFFORT_CODEX": "extreme"},
+            {"REVIEW_EFFORT_CODEX": "extreme", "REVIEW_MODEL_CLAUDE": "bad model"},
+            {"REVIEW_MAX_DIFF_BYTES": "1", "REVIEW_MAX_SPEC_BYTES": "1"}, {"REVIEW_MAX_SPEC_BYTES": "999999999"},
+        ]],
+    ),
+    "spec_mode": (
+        "Resolve-ReviewSpecMode -Spec $row.spec",
+        lambda row: review_config.resolve_spec_mode(row["spec"]),
+        [{"spec": spec} for spec in [None, "", " ", "on", "OFF", " On ", "yes", "true", "on\u3000", "o n"]],
+    ),
+    "max_diff": (
+        "Get-ReviewMaxDiffBytesFromEnvironment",
+        lambda row: review_budgets.max_diff_bytes_from_environment(row["env"]),
+        [{"env": {} if value is None else {"REVIEW_MAX_DIFF_BYTES": value}} for value in [
+            None, "  ", "20480", "20479", "2097152", "2097153", " 65536 ", "00020480", "000020480", "1e5", "-20480",
+            "+20480", "20480.0", "0x5000", "99999999", "123456789", "\u0663\u0660\u0660\u0660\u0660",
+            "\xa030000\u3000", "\x1c30000", "30000\n",
+        ]],
+    ),
+    "max_spec": (
+        "Get-ReviewMaxSpecBytesFromEnvironment",
+        lambda row: review_budgets.max_spec_bytes_from_environment(row["env"]),
+        [{"env": {} if value is None else {"REVIEW_MAX_SPEC_BYTES": value}} for value in [
+            None, "4096", "4095", "262144", "262145", "abc", " 8192 ", "8192x",
+        ]],
+    ),
+    "risk_tier": (
+        "Get-ReviewFileRiskTier -Path $row.path",
+        lambda row: review_budgets.file_risk_tier(row["path"]),
+        [{"path": path} for path in [
+            "harness/app.py", "package-lock.json", "web/Package-Lock.json", "Cargo.lock", "a/Gemfile.lock",
+            "x.lock", "dist/app.js", "app.min.js", "style.MIN.CSS", "img.svg", "x.snap", "src/vendor/lib.py",
+            "a/__snapshots__/b.py", "README.md", "docs/guide.html", "notes.TXT", "tests/test_x.py",
+            "pkg/test/thing.go", "test_y.py", "pkg/test_y.py", "a.test.ts", "a_tests.rb", "a.tests.js", "atest.py",
+            "README.md\n", "testing/x.py", "my-docs/x.py", "Docs/x.py", "src/Build/x.py", f"Loc{KELVIN}.lock",
+            f"{DOTTED_I}ndex.md", "tests\\windows.py", f"a/{ASTRAL}.md", "a.mdx", "map", "x.map.py",
+        ]],
+    ),
+    "quoted_bytes": (
+        "Get-ReviewQuotedByteCount -Text $row.text",
+        lambda row: review_budgets.quoted_byte_count(row["text"]),
+        [{"text": text} for text in ["", "a", "a\nb", "a\r\nb\n", "\n\n\n", "\xe9", ASTRAL, "\u20ac\n" * 3]],
+    ),
+    "utf8_prefix": (
+        "Get-ReviewUtf8Prefix -Text $row.text -MaxBytes $row.max -Quoted:([bool]$row.quoted)",
+        lambda row: review_budgets.utf8_prefix(row["text"], row["max"], quoted=row["quoted"]),
+        [{"text": text, "max": limit, "quoted": quoted} for text, limit, quoted in [
+            ("", 0, False), ("", 0, True), ("", 2, True), ("abc", 3, False), ("abc", 2, False), ("abc", 0, False),
+            ("abc", -1, False), ("abc", 5, True), ("abc", 4, True), (f"a{ASTRAL}b", 1, False),
+            (f"a{ASTRAL}b", 2, False), (f"a{ASTRAL}b", 4, False), (f"a{ASTRAL}b", 5, False),
+            (f"a{ASTRAL}b", 6, False), (f"{ASTRAL}{ASTRAL}", 7, False), (f"{ASTRAL}{ASTRAL}", 8, False),
+            ("\xe9\xe9\xe9", 3, False), ("\xe9\xe9\xe9", 4, False), ("\u20ac\u20ac", 5, False),
+            ("a\nb\nc\nd", 6, True), ("a\nb\nc\nd", 9, True), ("a\nb\nc\nd", 13, True), ("\n" * 20, 10, True),
+            (f"x\n{ASTRAL}\ny", 9, True), (f"x\n{ASTRAL}\ny", 10, True), ("long line " * 50, 100, False),
+            ("long line " * 50, 100, True),
+        ]],
+    ),
+    "object_id": (
+        "Test-GitObjectId -Sha $row.value",
+        lambda row: review_markers.is_git_object_id(row["value"]),
+        [{"value": value} for value in [
+            None, "", " ", SHA_A, SHA_A.upper(), SHA_A[:39], SHA_A + "0", SHA_A + "\n", SHA_A + "\n\n",
+            " " + SHA_A, SHA_A[:39] + "g", SHA_A[:39] + KELVIN, "\u0660" * 40, SHA_A + "\r\n",
+        ]],
+    ),
+    "base_ref": (
+        "Test-ReviewBaseRef -BaseRef $row.value",
+        lambda row: review_markers.is_review_base_ref(row["value"]),
+        [{"value": value} for value in [
+            None, "", "  ", "main", "release/1.2_x-y", "Main", "feat branch", "main\n", "main\n\n", "a;b",
+            f"ma{KELVIN}n", f"ma{DOTTED_I}n", f"ma{DOTLESS_I}n", f"ma{LONG_S}n", "\xe9", "-x", "..", "main\r",
+        ]],
+    ),
+    "marker_sha": (
+        "Get-ReviewMarkerShaFromBody -Body $row.body",
+        lambda row: review_markers.marker_sha_from_body(row["body"]),
+        [{"body": body} for body in [
+            None, "", "  ", "no marker", _marker(SHA_A), "text\n" + _marker(SHA_A.upper(), "incremental", "main"),
+            _marker(SHA_A) + "\n" + _marker(SHA_B, "incremental"), _marker(SHA_B) + _marker(SHA_A[:39] + "g"),
+            _marker(SHA_A).upper(), _marker(SHA_A).replace("review", f"rev{DOTTED_I}ew"),
+            _marker(SHA_A).replace("review", f"rev{DOTLESS_I}ew"), _marker(SHA_A, "partial"),
+            _marker(SHA_A).replace(" -->", "-->"), _marker(SHA_A, "full", "bad ref"),
+            "<!--  agent-review: sha=" + SHA_A + " mode=full -->", _marker(SHA_A).replace("-->", " -->"),
+            _marker(SHA_A).replace("agent", f"agent{KELVIN}"), _marker(SHA_A).replace("mode", "MODE"),
+        ]],
+    ),
+    "marker_base": (
+        "Get-ReviewMarkerBaseRefFromBody -Body $row.body",
+        lambda row: review_markers.marker_base_ref_from_body(row["body"]),
+        [{"body": body} for body in [
+            None, "", "x", _marker(SHA_A), _marker(SHA_A, "incremental", "main"),
+            _marker(SHA_A, base="release/2.0") + _marker(SHA_B, base="main"),
+            _marker(SHA_A, base="main") + _marker(SHA_B), _marker(SHA_A, base=f"ma{KELVIN}n"),
+            _marker(SHA_A, base=f"ma{DOTTED_I}n"), _marker(SHA_A, base="a" * 300), _marker(SHA_A, base="m;n"),
+            _marker(SHA_A, base="Main").upper(),
+        ]],
+    ),
+    "mode": (
+        "$d = Resolve-ReviewMode -RequestedMode $row.requested -LastSha $row.last -CompareSucceeded $row.compare "
+        "-MergeBaseSha $row.merge_base -HeadSha $row.head -HasMergeCommit $row.merge -CompareStatus $row.status "
+        "-LastBaseRef $row.last_base -CurrentBaseRef $row.current_base; [ordered]@{ mode = $d.Mode; reason = $d.Reason }",
+        lambda row: review_markers.resolve_mode(
+            row["requested"], row["last"], row["compare"], row["merge_base"], row["head"], row["merge"],
+            row["status"], row["last_base"], row["current_base"],
+        )._asdict(),
+        [
+            _mode_row(), _mode_row(requested=None), _mode_row(requested=" AUTO "), _mode_row(requested="Full"),
+            _mode_row(requested="incremental"), _mode_row(last=None),
+            _mode_row(last=""), _mode_row(last=SHA_A[:39]), _mode_row(last=SHA_A + "\n"), _mode_row(compare=False),
+            _mode_row(merge_base=SHA_B), _mode_row(merge_base=SHA_A.upper()), _mode_row(merge_base=None),
+            _mode_row(merge=True), _mode_row(status="identical"), _mode_row(status="IDENTICAL"),
+            _mode_row(head=SHA_A), _mode_row(head=SHA_A.upper()), _mode_row(last_base=None),
+            _mode_row(current_base="bad ref"), _mode_row(current_base="release"), _mode_row(current_base="MAIN"),
+            _mode_row(last=SHA_A.upper(), merge_base=SHA_A), _mode_row(last_base=f"ma{KELVIN}n", current_base="maKn"),
+            _mode_row(status="behind", last_base="main\n", current_base="main"),
+        ],
+    ),
+    "completed": (
+        "Get-CompletedReviewText -Text $row.text",
+        lambda row: review_verdict.completed_review_text(row["text"]),
+        [{"text": text} for text in [
+            None, "", "  ", "REVIEW_STATUS: COMPLETE", "review\nREVIEW_STATUS: COMPLETE",
+            "review\r\nREVIEW_STATUS: COMPLETE\r\n", "  review  \n\nREVIEW_STATUS: COMPLETE  \n ",
+            "review\nREVIEW_STATUS: COMPLETE\nmore", "review REVIEW_STATUS: COMPLETE", "review\nreview_status: complete",
+            "\nREVIEW_STATUS: COMPLETE", "a\nREVIEW_STATUS: COMPLETE\nb\nREVIEW_STATUS: COMPLETE",
+            "review\nREVIEW_STATUS: COMPLETE\x1c", "review\nREVIEW_STATUS: COMPLETE\u3000\xa0",
+            "\x1c\nREVIEW_STATUS: COMPLETE", f"{ASTRAL} review\nREVIEW_STATUS: COMPLETE",
+            "review\n\nREVIEW_STATUS:  COMPLETE",
+        ]],
+    ),
+    "split_last": (
+        "$p = Split-ReviewLastLine -Text $row.text; [ordered]@{ rest = $p.Rest; last = $p.Last }",
+        lambda row: review_verdict.split_last_line(row["text"])._asdict(),
+        [{"text": text} for text in [
+            "", "one", " one \n", "a\nb", "a\r\nb\r\nc", "a\n\n  b  ", "a \n b \n", "\x1ca\nb\x1c", "a\u2028b",
+            "a\rb", f"{ASTRAL}\n{ASTRAL}",
+        ]],
+    ),
+    "criteria_rows": (
+        "$c = Get-ReviewCriteriaRowCount -Text $row.text; [ordered]@{ met = $c.Met; not_met = $c.NotMet }",
+        lambda row: review_verdict.criteria_row_count(row["text"])._asdict(),
+        [{"text": text} for text in [
+            "",
+            "## Acceptance criteria\n**Met** a\n**Not met** b\n- **Met:** c\n1. **Not met:** d\n**Not applicable** e",
+            "**Met** before\n## Acceptance criteria\n**Met** in\n## Next\n**Met** after",
+            "## ACCEPTANCE CRITERIA\n**Met** a",
+            f"## Acceptance cr{DOTTED_I}teria\n**Met** a",
+            f"## Acceptance cr{DOTLESS_I}teria\n**Met** a",
+            "##  Acceptance criteria  \r\n**Met** a\r\n* **Met** b\r\n+ **Not met** c\r\n12) **Met** d",
+            "## Acceptance criteria\n```\n**Met** fenced\n## heading in fence\n```\n**Met** real",
+            "## Acceptance criteria\n````\n```\n**Met** still fenced\n````\n**Met** out",
+            "## Acceptance criteria\n~~~\n**Met** fenced\n```\n**Met** still\n~~~\n**Met** out",
+            "```\n## Acceptance criteria\n```\n## Acceptance criteria\n**Met** a",
+            "## Acceptance criteria\n**met** lower\n**MET** upper\n** Met** spaced\n1234. **Met** long number",
+            "## Acceptance criteria\n  - **Met**\n\t**Not met**:\n**Metric** no\n**Not met**",
+            "### Acceptance criteria\n**Met** a", "## Acceptance criteria extra\n**Met** a",
+            "##Acceptance criteria\n**Met** a", "## Acceptance criteria\n## Acceptance criteria\n**Met** a",
+            "## Acceptance criteria\x1c\n**Met** a", "## Acceptance criteria\u3000\n\u3000**Met** a",
+            "## Acceptance criteria\n\x1c**Met** a", "## Acceptance criteria\n**Met** a\n#### deeper\n**Met** b",
+            "## Acceptance criteria\n**Met** a\n ## Next\n**Met** b",
+        ]],
+    ),
+    "verdict": (
+        "$v = Get-ReviewVerdict -Text $row.text -RequireCriteria:([bool]$row.criteria); "
+        "if ($null -eq $v) { $null } else { [ordered]@{ verdict = $v.Verdict; finding_count = $v.FindingCount; "
+        "criteria_met = $v.CriteriaMet; criteria_total = $v.CriteriaTotal; review = $v.Review } }",
+        lambda row: _verdict_dict(review_verdict.review_verdict(row["text"], require_criteria=row["criteria"])),
+        [{"text": text, "criteria": criteria} for text, criteria in [
+            (None, False), ("", False), ("REVIEW_VERDICT: CLEAN", False), ("Fine.\nREVIEW_VERDICT: CLEAN", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 3", False), ("Bad.\n`REVIEW_VERDICT: FINDINGS 12`", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 0", False), ("Bad.\nREVIEW_VERDICT: FINDINGS 10000", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 9999", False), ("Bad.\nreview_verdict: clean", False),
+            ("Bad.\nREVIEW_VERDICT:CLEAN", False), ("Bad.\nREVIEW_VERDICT: FINDINGS3", False),
+            ("Bad.\nREVIEW_VERDICT: CLEAN\nmore", False), ("REVIEW_VERDICT: CLEAN\nBad.", False),
+            ("Fine.\r\nREVIEW_VERDICT: CLEAN\r\n", False), ("Fine.\nREVIEW_VERDICT:\u3000CLEAN\xa0", False),
+            ("Fine.\nREVIEW_VERDICT:\x1cCLEAN", False), ("Fine.\n``REVIEW_VERDICT: CLEAN``", False),
+            ("Fine.\n REVIEW_VERDICT: CLEAN ", False), ("Fine.\nREVIEW_VERDICT: FINDINGS \u0663", False),
+            ("Fine.\nREVIEW_VERDICT: CLEAN", True),
+            (_criteria_review("**Met** a\n**Met** b", 2, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 1, 2, "REVIEW_VERDICT: FINDINGS 1"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 1, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 2, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a", 2, 1, "REVIEW_VERDICT: FINDINGS 1"), True),
+            (_criteria_review("**Met** a\n**Met** b", 1, 2, "REVIEW_VERDICT: FINDINGS 2"), True),
+            (_criteria_review("**Met** a", 1, 1, "REVIEW_VERDICT: FINDINGS 4"), True),
+            (_criteria_review("**Met** a", 1, 1, "REVIEW_VERDICT: FINDINGS 4"), False),
+            (_criteria_review("", 0, 0, "REVIEW_VERDICT: CLEAN"), True),
+            ("REVIEW_CRITERIA: 0/0\nREVIEW_VERDICT: CLEAN", True),
+            ("x\n`REVIEW_CRITERIA: 1 / 1`\nREVIEW_VERDICT: CLEAN", True),
+            ("## Acceptance criteria\n**Met** a\nREVIEW_CRITERIA: 1/1\nREVIEW_VERDICT: CLEAN", True),
+            ("## Acceptance criteria\n**Met** a\nREVIEW_CRITERIA: 1/1\r\nREVIEW_VERDICT: CLEAN", True),
+            ("x\nREVIEW_CRITERIA: 1000/1000\nREVIEW_VERDICT: CLEAN", True),
+            (f"{ASTRAL}\nREVIEW_VERDICT: CLEAN", False),
+        ]],
+    ),
+    "rate_limit": (
+        "Test-ReviewRateLimit -Text $row.text",
+        lambda row: review_verdict.is_rate_limit(row["text"]),
+        [{"text": text} for text in [
+            None, "", "  ", "fine", "Rate limit reached", "RATE_LIMITED", "ratelimit", "rate-limited", "rate  limit",
+            "RESOURCE_EXHAUSTED", "resource exhausted", "Quota exceeded", "quota has been exceeded", "quota",
+            "Too   many\nrequests", "usage limit", "Credit balance is too low", "credit\tbalance", "too many request",
+            f"rate l{DOTTED_I}mit", f"rate l{DOTLESS_I}mit", f"too many reque{LONG_S}ts", f"credit balance{KELVIN}",
+            "too\x1cmany requests", "too\u3000many\xa0requests", "usage\u2028limit", "RaTe LiMiT",
+        ]],
+    ),
+    "attempt_rate_limit": (
+        "Test-ReviewAttemptRateLimit -Stdout $row.stdout -Stderr $row.stderr",
+        lambda row: review_verdict.is_attempt_rate_limit(row["stdout"], row["stderr"]),
+        [{"stdout": stdout, "stderr": stderr} for stdout, stderr in [
+            ("", ""), ("", "rate limit"), ("rate limit", ""), ("x" * 589 + "rate limit", ""),
+            ("x" * 590 + "rate limit", ""), ("x" * 1000 + "rate limit", "rate limit"),
+            (ASTRAL * 294 + "rate limit", ""), (ASTRAL * 295 + "rate limit", ""), ("review text", "warning"),
+        ]],
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def powershell_parity(tmp_path_factory):
+    """Every parity table's rows through the dot-sourced functions, in one pwsh launch."""
+    tables = {name: rows for name, (_, _, rows) in PARITY_TABLES.items()}
+    rows_path = write_rows(tmp_path_factory, {"tables": tables})
+    cases = "\n".join(
+        f"                '{name}' {{ {expression} }}" for name, (expression, _, _) in PARITY_TABLES.items()
+    )
+    names = ", ".join(f"'{name}'" for name in PARITY_ENVIRONMENT)
+    body = f"""
+$data = ConvertFrom-ReviewJson -Json (Get-Content -Raw -Encoding utf8 -LiteralPath '{_ps(rows_path)}')
+$results = [ordered]@{{}}
+foreach ($table in $data.tables.PSObject.Properties) {{
+    $results[$table.Name] = @(foreach ($row in @($table.Value)) {{
+        foreach ($name in @({names})) {{ Remove-Item -LiteralPath "env:$name" -ErrorAction SilentlyContinue }}
+        if ($row.PSObject.Properties.Name -contains 'env') {{
+            foreach ($variable in $row.env.PSObject.Properties) {{
+                Set-Item -LiteralPath "env:$($variable.Name)" -Value $variable.Value
+            }}
+        }}
+        try {{
+            $value = switch -Exact -CaseSensitive ($table.Name) {{
+{cases}
+            }}
+            [ordered]@{{ value = $value }}
+        }} catch {{
+            [ordered]@{{ error = $_.Exception.Message }}
+        }}
+    }})
+}}
+ConvertTo-Json -InputObject $results -Compress -Depth 10 -EscapeHandling EscapeNonAscii
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-parity"), body, timeout=120, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def _python_answer(function, row) -> dict:
+    try:
+        return {"value": function(row)}
+    except review_config.ReviewConfigError as error:
+        return {"error": str(error)}
+
+
+@pytest.mark.parametrize("table", list(PARITY_TABLES))
+def test_python_port_matches_powershell(table, powershell_parity):
+    _, function, rows = PARITY_TABLES[table]
+    expected = powershell_parity[table]
+    assert len(expected) == len(rows)
+    mismatches = [
+        {"row": row, "powershell": want, "python": got}
+        for row, want in zip(rows, expected, strict=True)
+        if (got := _python_answer(function, row)) != want
+    ]
+    assert mismatches == []
