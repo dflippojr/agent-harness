@@ -365,3 +365,21 @@ def test_remote_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkey
             assert "merge" not in runner.seen_ops
             assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
     asyncio.run(body())
+
+
+@needs_host_git
+def test_changes_scan_input_carries_no_merge_tree_diff(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    project = harness_runner.Project(str(src))
+    ws = ex.workspace(sid)
+    branch = projects.prepare(project, ws, sid)
+    (ws / "app.py").write_text("VALUE = 2\n")
+    projects.snapshot(ws, "work")
+    (ws / "app.py").write_text("VALUE = 3\n")  # an uncommitted edit: the working tree differs from the head
+    base = branch["base_commit"]
+    view = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False})
+    assert all("net" not in d for d in view["diffs"])
+    gate = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False, "net": True})
+    assert any("net" in d for d in gate["diffs"] if d["path"] == ".")

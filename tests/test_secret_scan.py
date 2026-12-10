@@ -863,3 +863,51 @@ def test_review_event_names_the_published_commit(tmp_path, monkeypatch):
         assert event["data"]["head"] == scanned[:12]
         await m.stop()
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("docker", ["running", "unreachable", "other-install", "none"])
+@needs_host_git
+def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypatch, docker):
+    from harness import sandbox as sandbox_mod
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:  # the suite's stub answers "none running"; this test drives the real query
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        await m.stop()
+        install = sandbox_mod.install_identity(cfg.data_dir)
+        cid = "a" * 64
+        listed = {"running": f"{cid} {install}\n", "other-install": f"{cid} iother\n", "none": ""}
+        asked = []
+
+        async def run_cmd(args, *a, **k):
+            if args[:2] == ["docker", "ps"]:
+                asked.append(args)
+                if docker == "unreachable":
+                    return 1, "", "Cannot connect to the Docker daemon"
+                return 0, listed[docker], ""
+            return 0, "", ""
+
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        m = Manager(cfg, chat=edit_steps())  # a new process: it holds no sandbox object for the session
+        await m.start(maintenance=False)
+        base_tip = sh(src, "rev-parse", "main")
+        if docker in ("running", "unreachable"):
+            for action in ("merge", "push"):
+                with pytest.raises(HarnessError) as e:
+                    await m.review(s["id"], action)
+                expected = (409, "session_container_running") if docker == "running" else \
+                    (503, "session_container_unknown")
+                assert (e.value.status, e.value.code) == expected
+            assert sh(src, "rev-parse", "main") == base_tip
+            assert any(f"label=agent-harness.session={s['id']}" in a for a in asked)
+            assert any("status=running" in a for a in asked)
+        else:
+            assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        await m.stop()
+    asyncio.run(body())
