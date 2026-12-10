@@ -344,10 +344,13 @@ def _shown_spans(lines: list[tuple[int, str]], ri: int, value: str) -> list[tupl
     holds the value, context lines included, or every added line of the file when none does.
 
     A value over several lines (a private key) masks every shown line holding any of its lines, or every shown line
-    of the file, context included, when none does."""
+    of the file, context included, when no added or context line does: a removed line holding one is masked, but
+    is not where the value is."""
     if "\n" in value:
         parts = [p.strip() for p in value.split("\n") if p.strip()]
-        holding = [(di, raw) for di, raw in lines if any(p in raw[1:] for p in parts)] or lines
+        holding = [(di, raw) for di, raw in lines if any(p in raw[1:] for p in parts)]
+        if not any(not raw.startswith("-") for _, raw in holding):
+            holding = lines
     else:
         holding = ([(di, raw) for di, raw in lines if value and value in raw[1:]]
                    or [(di, raw) for di, raw in lines if raw.startswith("+")])
