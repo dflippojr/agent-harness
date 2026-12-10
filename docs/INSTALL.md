@@ -104,6 +104,15 @@ all platforms. Codex needs one more login per App that uses it (`login.ps1 codex
 `login.sh codex --app <app id>`): its credential can't be kept apart from its session history, which stays separate
 per App (docs/phase8a-design.md, "Per-domain CLI state").
 
+**Codex and Cursor container profiles.** Codex runs its commands in bubblewrap and Cursor runs its own Linux sandbox,
+and both start in new namespaces inside their container. Their containers run under the seccomp profile
+`harness/seccomp/cli.json`: Docker's default profile (`harness/seccomp/sandbox.json`, pinned in
+`harness/seccomp/pin.json`) plus only the user, mount, PID, IPC and network namespace calls Codex's bubblewrap
+makes, which Cursor's sandbox is expected to fit; a UTS, cgroup or time namespace is still refused. Cursor's
+container also runs with AppArmor unconfined (Codex's keeps Docker's default AppArmor profile). A Cursor AppArmor
+profile has to be loaded on each Docker host by its owner, a separate host install step that is not part of this
+installer yet.
+
 **Letting an App's end users use their own Claude plan (owner step, #365).** Hosting Claude Code for other people
 "requires agreeing to our Commercial Terms of Service" (Anthropic's legal and compliance page). Before an App starts
 Claude sign-ins for its end users, confirm: *I have accepted Anthropic's Commercial Terms of Service for hosting

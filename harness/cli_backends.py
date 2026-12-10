@@ -72,6 +72,12 @@ def container_limits(sandbox: SandboxConfig) -> list[str]:
 HARDENING = ("--security-opt", "no-new-privileges", "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD",
              "--cap-drop", "AUDIT_WRITE")
 
+# The seccomp profile of the CLI containers whose inner sandbox starts in its own namespaces (Codex's bubblewrap and
+# Cursor's sandbox): Docker's default profile (harness/seccomp/sandbox.json) plus only the namespace and mount syscalls
+# that sandbox needs. Each added entry says so in its comment.
+CLI_SECCOMP_PROFILE = Path(__file__).resolve().parent / "seccomp" / "cli.json"
+INNER_SANDBOX_SECCOMP = ("--security-opt", f"seccomp={CLI_SECCOMP_PROFILE}")
+
 
 def jsonl_record(line: str, label: str) -> dict:
     """One stdout line of a JSONL CLI as its record. Anything but a JSON object fails the run."""

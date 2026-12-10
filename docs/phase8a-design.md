@@ -37,9 +37,10 @@ background and the promises made to app builders are in `docs/app-api.md` → "S
   command/file approval messages. `CodexSession` runs that JSON-RPC stream in the Codex-only container, resumes by
   thread ID, maps approvals through harness policy and durable approval cards, and preserves the same branch-review
   lifecycle as Claude. Fake-server coverage includes allow/deny, inbox steering, cancellation and approval recovery.
-  The CLI image now installs the documented Linux `bubblewrap` prerequisite; Codex containers relax only Docker's
-  seccomp filter so the inner user-namespace sandbox can start, while retaining `no-new-privileges`, dropped
-  capabilities, the workspace-only bind mount and provider-only network. The backend uses the supported
+  The CLI image now installs the documented Linux `bubblewrap` prerequisite; Codex containers run under the pinned
+  seccomp profile `harness/seccomp/cli.json` (Docker's default plus only the namespace and mount calls bubblewrap
+  makes) so the inner user-namespace sandbox can start, while retaining `no-new-privileges`, dropped capabilities,
+  the workspace-only bind mount and provider-only network. The backend uses the supported
   `workspace-write` + `on-request` policy. Live session `1569974567` fixed invoice-tools on branch
   `agent/1569974567` (`28e4c75`), reported **4 passed**, saved the branch for review, and surfaced 7-day usage. Full
   suite: **149 passed, 1 skipped**.
@@ -49,10 +50,11 @@ background and the promises made to app builders are in `docs/app-api.md` → "S
   because print mode has no live stdin protocol. Cancellation and daemon recovery retain the shared CLI lifecycle.
   Cursor has no host approval bridge in print mode, so the recorded user decision is enforced exactly: `--force`
   only inside its workspace-mounted container, with `--sandbox enabled`, provider-only egress and branch review.
-  Docker's default AppArmor and seccomp profiles are relaxed only for Cursor's container so its inner unprivileged
-  user-namespace sandbox can start; `no-new-privileges`, dropped capabilities and resource limits remain. Browser
-  auth now persists by placing Cursor's home-relative state under its provider volume, and the Cursor allowlist
-  accepts multi-level `*.cursor.sh` endpoints used by the current CLI. Fake-CLI tests cover events, usage, queued
+  Cursor's container runs under the same pinned seccomp profile (`harness/seccomp/cli.json`) and with AppArmor
+  unconfined, until a Cursor AppArmor profile is loaded on the Docker host (docs/INSTALL.md), so its inner
+  unprivileged user-namespace sandbox can start; `no-new-privileges`, dropped capabilities and resource limits
+  remain. Browser auth now persists by placing Cursor's home-relative state under its provider volume, and the
+  Cursor allowlist accepts multi-level `*.cursor.sh` endpoints used by the current CLI. Fake-CLI tests cover events, usage, queued
   follow-ups, cancellation and restart recovery. Live session `941ad71f77` fixed invoice-tools on branch
   `agent/941ad71f77` (`a2a1cb9`), with the one-line diff independently reviewed and **4 passed** independently.
   Full suite: **153 passed, 1 skipped**. Phase 8a is complete; Phase 8 still needs only the separate 8b native
