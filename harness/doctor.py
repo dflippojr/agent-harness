@@ -184,16 +184,25 @@ def check_sandbox_network(r: Report, cfg) -> None:
 
 
 def check_cli_networks(r: Report, cfg) -> None:
-    """The CLI backends' internal networks and the sandbox proxy's network (`sandbox.CLI_NETWORKS`, and any enabled
-    backend's own network) give containers no host address: internal, both gateway options, no gateway address. One
-    Docker positively reports as missing is OK (compose creates it with the options); any other failed inspection, or
-    a network without the options, fails the check."""
+    """The CLI backends' internal networks and the sandbox proxy's network (`sandbox.CLI_NETWORKS`) give containers
+    no host address: internal, both gateway options, no gateway address. One Docker positively reports as missing is
+    OK (compose creates it with the options); any other failed inspection, or a network without the options, fails
+    the check. An enabled backend's `network`, or `sandbox.proxy_network`, that names another network fails it too:
+    nothing checks or migrates that one, and the daemon refuses it."""
     import json
-    from .sandbox import CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems, network_not_found
+    from .sandbox import (CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems, network_not_found,
+                          proxy_network_problem, unknown_network)
     backends = getattr(cfg, "backends", None) or {}
-    nets = list(CLI_NETWORKS) + sorted({b.network for b in backends.values()
-                                        if b.enabled and b.network and b.network not in CLI_NETWORKS})
-    for net in nets:
+    for name, backend in sorted(backends.items()):
+        unknown = unknown_network(f"backends.{name}.network", backend.network, CLI_NETWORKS) if backend.enabled \
+            else None
+        if unknown:
+            r.fail("CLI network", unknown)
+    sandbox_cfg = getattr(cfg, "sandbox", None)
+    unknown = proxy_network_problem(sandbox_cfg) if sandbox_cfg is not None else None
+    if unknown:
+        r.fail("CLI network", unknown)
+    for net in CLI_NETWORKS:
         code, out = run(["docker", "network", "inspect", net])
         if code != 0:
             if network_not_found(out, net):

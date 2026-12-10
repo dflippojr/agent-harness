@@ -276,6 +276,7 @@ CLI_NETWORKS = {
     "harness-cli-opencode": ("harness-cli-llm", "opencode", "harness-cli-opencode-llm"),
 }
 ICC_OFF_NETWORKS = frozenset({"harness-sandbox-egress"})   # compose turns inter-container traffic off on these too
+SANDBOX_PROXY_NETWORK = "harness-sandbox-egress"           # the only `sandbox.proxy_network` the checks know
 _networks_checked: dict[str, str] = {}   # sandbox network name -> the full ID this process verified
 _engine_checked = False                  # this process has seen a Docker Engine new enough for the gateway options
 # A Docker server version: MAJOR.MINOR.PATCH, decimal without sign or leading zeros, optionally followed by a vendor
@@ -440,12 +441,31 @@ def docker_sync(args: list[str], timeout: float = 30) -> tuple[int, str, str]:
     return result.returncode, result.stdout or "", result.stderr or ""
 
 
-def cli_network_problem(net: str) -> str | None:
-    """Why no CLI backend container may run on the network `net`, or None when one may: the Docker Engine is 28.0 or
-    newer, and the network is internal with both gateway options and no gateway address (`cli_network_problems`).
-    A network that is missing, or whose inspection fails or can't be read, is refused too. Synchronous (it runs
-    `docker` itself), so the backends' threads and their async starts (through a thread) share it."""
+def unknown_network(setting: str, net: str, known) -> str | None:
+    """Why the network `net` that the setting `setting` names can't be used, or None when it is one of `known`: the
+    CLI network check and `CLI_MIGRATE_COMMAND` know the compose files' network names only, and nothing checks or
+    migrates another."""
+    if net in known:
+        return None
+    return (f"{setting} is {net!r}, which is not a network the CLI network check and `{CLI_MIGRATE_COMMAND}` know "
+            f"({', '.join(sorted(known))}): set {setting} back to one of them")
+
+
+def proxy_network_problem(cfg: SandboxConfig) -> str | None:
+    """Why network commands can't run with this `sandbox.proxy_network`, or None (`unknown_network`)."""
+    return unknown_network("sandbox.proxy_network", cfg.proxy_network, {SANDBOX_PROXY_NETWORK})
+
+
+def cli_network_problem(net: str, setting: str = "") -> str | None:
+    """Why no CLI backend container may run on the network `net`, or None when one may: `net` is one of
+    `CLI_NETWORKS` (`unknown_network`; `setting` names the setting it came from), the Docker Engine is 28.0 or newer,
+    and the network is internal with both gateway options and no gateway address (`cli_network_problems`). A network
+    that is missing, or whose inspection fails or can't be read, is refused too. Synchronous (it runs `docker`
+    itself), so the backends' threads and their async starts (through a thread) share it."""
     global _engine_checked
+    unknown = unknown_network(setting or "the backend's network setting", net, CLI_NETWORKS)
+    if unknown:
+        return unknown
     if not _engine_checked:
         code, out, err = docker_sync(["version", "--format", "{{.Server.Version}}"])
         problem = engine_problem(out) if code == 0 else \
@@ -902,6 +922,9 @@ class Sandbox:
                 f"network commands go out only through the sandbox egress proxy, and its container {proxy} is not "
                 f"running. Start it from the agent-harness checkout with: {PROXY_START}")
         proxy_id = info["Id"]
+        unknown = proxy_network_problem(self.cfg)
+        if unknown:
+            raise SandboxUnavailable(f"the network command did not run: {unknown}")
         await ensure_engine()
         net = egress_network(self.cfg, self.session_id)
         create = ["docker", "network", "create", *EGRESS_NETWORK_OPTIONS,

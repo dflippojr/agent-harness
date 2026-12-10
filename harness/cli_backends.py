@@ -101,10 +101,10 @@ class CliBackendError(Exception):
         self.code = code
 
 
-async def check_network(network: str) -> None:
-    """Refuse to start a CLI container on `network` unless it is internal and gives its containers no address on the
-    Docker host (`sandbox.cli_network_problem`), checked on every start."""
-    problem = await asyncio.to_thread(docker_sandbox.cli_network_problem, network)
+async def check_network(network: str, backend: str) -> None:
+    """Refuse to start a CLI container of `backend` on `network` unless it is one of the CLI networks, internal and
+    gives its containers no address on the Docker host (`sandbox.cli_network_problem`), checked on every start."""
+    problem = await asyncio.to_thread(docker_sandbox.cli_network_problem, network, f"backends.{backend}.network")
     if problem:
         raise CliBackendError(f"the backend can't start: {problem}", "backend_unavailable")
 
@@ -191,7 +191,7 @@ class JsonlProcess:
             # Remove only this session's deterministic container before reuse.
             await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             await ready_domain(self.name, self.backend, self.app_id, self.api_key, self.end_user)
-            await check_network(self.backend.network)   # before the MCP relay, which joins it too
+            await check_network(self.backend.network, self.name)   # before the MCP relay, which joins it too
             if self.mcp is not None:
                 try:
                     await self.mcp.start()

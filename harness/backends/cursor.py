@@ -187,11 +187,11 @@ class CursorSession(TurnProcess):
         if self._command_override is None:
             await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             await shared.ready_domain("cursor", self.backend, self.app_id, self.api_key)
-            await shared.check_network(self.backend.network)
+            await shared.check_network(self.backend.network, "cursor")
 
     async def _turn(self, prompt: str) -> None:
         if self._command_override is None:   # each turn is a new container: check its network every time
-            await shared.check_network(self.backend.network)
+            await shared.check_network(self.backend.network, "cursor")
         child_env = os.environ.copy()
         if self.api_key:
             child_env["CURSOR_API_KEY"] = self.api_key

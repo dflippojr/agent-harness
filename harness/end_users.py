@@ -163,7 +163,7 @@ class EndUserLogins:
                 await cli_domains.prepare(backend, cfg, app_id, end_user)
             except RuntimeError as e:
                 raise LoginError(503, "end_user_unavailable", str(e)) from e
-            problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network)
+            problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network, f"backends.{backend}.network")
             if problem:
                 raise LoginError(503, "end_user_unavailable", f"the sign-in can't start: {problem}")
         attempt = await asyncio.to_thread(self._begin, app_id, end_user, backend, on_finish, attempt_id)
@@ -364,7 +364,8 @@ class EndUserLogins:
         cfg = self.cfg.backends[backend]
         volume = cli_domains.end_user_volume(backend, app_id, end_user)
         exists = await asyncio.to_thread(backend_state._volume_exists, volume)
-        problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network) if exists else None
+        problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network,
+                                        f"backends.{backend}.network") if exists else None
         if problem:
             log.warning("an end user's CLI logout was skipped (%s); their volume is deleted regardless", problem)
         elif exists:

@@ -161,7 +161,7 @@ class PrintModeSession(TurnProcess):
                 await cli_domains.prepare(self.name, self.backend, self.app_id)
             except RuntimeError as e:
                 raise CliBackendError(str(e)) from e
-            await shared.check_network(self.backend.network)
+            await shared.check_network(self.backend.network, self.name)
         target = self.config_file
         if target is not None and self.model_config is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -169,7 +169,7 @@ class PrintModeSession(TurnProcess):
 
     async def _turn(self, prompt: str) -> None:
         if self._command_override is None:   # each turn is a new container: check its network every time
-            await shared.check_network(self.backend.network)
+            await shared.check_network(self.backend.network, self.name)
         if self._admit is not None:
             await self._admit()
         self._spawn(self.command(prompt), os.environ.copy())

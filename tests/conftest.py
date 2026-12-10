@@ -275,7 +275,7 @@ def block_real_cli_volumes(monkeypatch):
     monkeypatch.setattr(backend_state, "_probe_subscription", lambda *_args, **_kwargs: False)
     # Nor the server's CLI networks: a backend start finds its network isolated. tests/test_cli_networks.py checks
     # the real check against a fake engine.
-    monkeypatch.setattr(sandbox, "cli_network_problem", lambda _network: None)
+    monkeypatch.setattr(sandbox, "cli_network_problem", lambda _network, _setting="": None)
 
 
 @pytest.fixture(autouse=True)

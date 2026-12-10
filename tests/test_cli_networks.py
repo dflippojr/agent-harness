@@ -167,7 +167,7 @@ UNISOLATED = "network harness-cli-claude is not isolated (lacks the options)"
 def unisolated(monkeypatch):
     checked = []
 
-    def problem(net):
+    def problem(net, _setting=""):
         checked.append(net)
         return UNISOLATED
     monkeypatch.setattr(sandbox, "cli_network_problem", problem)
@@ -545,13 +545,50 @@ def test_doctor_fails_a_network_without_an_option_and_passes_it_after_the_migrat
     assert "harness-cli-opencode-host" not in out
 
 
-def test_doctor_passes_a_network_that_does_not_exist_and_checks_an_enabled_backends_own(docker, capsys):
+def test_doctor_passes_a_network_that_does_not_exist(docker, capsys):
     docker.networks.pop(docker.net("harness-cli-cursor"))
-    docker.add_network("my-claude-net", options=opts(IPV4))
-    cfg = SimpleNamespace(backends={"claude": BackendConfig(enabled=True, network="my-claude-net"),
-                                    "codex": BackendConfig(enabled=False, network="other-net")})
-    _doctor(docker, cfg)
-    out = capsys.readouterr().out
-    assert "harness-cli-cursor not created here" in out
-    assert f"my-claude-net: lacks {IPV6}" in out and "other-net" not in out
+    report = _doctor(docker, SimpleNamespace(backends={"cursor": BackendConfig(enabled=True, network="harness-cli-cursor")}))
+    assert "harness-cli-cursor not created here" in capsys.readouterr().out
+    assert report.failed == len(FIVE) - 1   # the others still lack the options
 
+
+def test_doctor_fails_a_configured_network_the_checks_do_not_know(docker, capsys):
+    """An enabled backend's own `network`, or a renamed `sandbox.proxy_network`, names a network nothing checks or
+    migrates: doctor fails it, naming the setting. A disabled backend's is not reported."""
+    migrate()
+    docker.add_network("my-claude-net", options=opts(IPV4, IPV6))
+    cfg = SimpleNamespace(backends={"claude": BackendConfig(enabled=True, network="my-claude-net"),
+                                    "codex": BackendConfig(enabled=False, network="other-net")},
+                          sandbox=SandboxConfig(proxy_network="my-proxy-net"))
+    report = _doctor(docker, cfg)
+    out = capsys.readouterr().out
+    assert report.failed == 2
+    assert "backends.claude.network is 'my-claude-net', which is not a network" in out
+    assert "sandbox.proxy_network is 'my-proxy-net', which is not a network" in out
+    assert "other-net" not in out and out.count("internal, no host address") == len(FIVE)
+
+
+def test_a_backend_start_refuses_a_network_the_checks_do_not_know(engine, tmp_path, monkeypatch):
+    """The setting is named, no Docker command runs, and the session starts no relay or container."""
+    assert "backends.claude.network is 'my-claude-net'" in (
+        sandbox.cli_network_problem("my-claude-net", "backends.claude.network") or "")
+    assert engine.calls == []
+    monkeypatch.setattr(cli_backends, "run_cmd", _docker_ok)
+    monkeypatch.setattr(cli_backends, "ready_domain", _none)
+    relay = SimpleNamespace(container="harness-s1-mcp", start=lambda: pytest.fail("the relay started"))
+    cli = ClaudeSession(session_id="s1", workspace=tmp_path, backend=BackendConfig(enabled=True, network="my-claude-net"),
+                        sandbox=SandboxConfig(), system_prompt="system", popen=_no_popen, mcp=relay)
+    with pytest.raises(CliBackendError) as refused:
+        asyncio.run(cli.start())
+    assert refused.value.code == "backend_unavailable"
+    assert "backends.claude.network is 'my-claude-net'" in str(refused.value)
+    assert sandbox.CLI_MIGRATE_COMMAND + "`" in str(refused.value) and "set backends.claude.network back" in str(refused.value)
+
+
+def test_a_network_command_refuses_a_renamed_proxy_network(monkeypatch):
+    engine = install(monkeypatch)
+    box = sandbox.Sandbox("s1", Path("."), SandboxConfig(proxy_network="my-proxy-net"))
+    box.container_id = engine.add_container("harness-s1-0c0c0c0c0c0c", "harness-sandbox")
+    with pytest.raises(sandbox.SandboxUnavailable, match="sandbox.proxy_network is 'my-proxy-net'"):
+        asyncio.run(box._attach_egress([]))
+    assert not [c for c in engine.calls if c[1:3] == ["network", "create"]]
