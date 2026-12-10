@@ -751,3 +751,45 @@ def test_review_refuses_when_the_scan_cannot_read_the_workspace(tmp_path, action
         _assert_nothing_published(src, action, s["branch"], base_tip)
         await m.stop()
     asyncio.run(body())
+
+
+def _commit_key_without_checkout(ws: Path, branch: str, *, index: bool = False) -> str:
+    """Point `branch` at a new commit that adds a key file, leaving the working tree as it is (and the index too,
+    unless `index`)."""
+    blob = subprocess.run(["git", "-C", str(ws), "hash-object", "-w", "--stdin"], input=f"KEY = '{KEY}'\n",
+                          check=True, capture_output=True, text=True).stdout.strip()
+    env = {**os.environ, "GIT_INDEX_FILE": str(ws.parent / f"{ws.name}-scratch-index")}
+    git = ["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"100644,{blob},keys.py"], env=env, check=True)
+    tree = subprocess.run([*git, "write-tree"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+    commit = sh(ws, "commit-tree", tree, "-p", "HEAD", "-m", "keys")
+    sh(ws, "update-ref", f"refs/heads/{branch}", commit)
+    if index:
+        sh(ws, "read-tree", commit)
+    return commit
+
+
+@needs_host_git
+def test_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
+    from harness import projects
+
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, "merge")
+        (ws / "app.py").write_text("VALUE = 2\n")  # a clean working tree
+        real = projects.snapshot
+
+        def snapshot(workspace, message):
+            done = real(workspace, message)
+            _commit_key_without_checkout(ws, s["branch"])  # the branch moves between the snapshot and the scan
+            return done
+
+        monkeypatch.setattr(projects, "snapshot", snapshot)
+        base_tip = sh(src, "rev-parse", "main")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_findings")
+        _assert_nothing_published(src, "merge", s["branch"], base_tip)
+        assert "keys.py" not in sh(src, "ls-tree", "--name-only", "main")
+        await m.stop()
+    asyncio.run(body())

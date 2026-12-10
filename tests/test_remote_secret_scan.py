@@ -338,3 +338,30 @@ def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, repl
             assert action not in runner.seen_ops
             assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs  # nothing published
     asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
+    from test_secret_scan import _commit_key_without_checkout
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real, calls = projects.snapshot, []
+
+            def snapshot(workspace, message):
+                calls.append(message)
+                if len(calls) == 1:  # the scan's snapshot: the branch moves, the working tree stays clean
+                    done = real(workspace, message)
+                    _commit_key_without_checkout(ws, s["branch"], index=True)
+                    return done
+                (ws / "keys.py").write_text(f"KEY = '{KEY}'\n")  # the tree matches the head before publishing
+                return real(workspace, message)
+
+            monkeypatch.setattr(projects, "snapshot", snapshot)
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
