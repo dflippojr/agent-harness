@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -636,3 +637,92 @@ def test_api_fix_drafts_and_owner_only_dismiss(tmp_path):
         assert done.status_code == 200 and done.json()["dismissed"]
         assert client.post(f"/sessions/{sid}/review/merge").status_code == 200
         assert KEY not in client.get(f"/sessions/{sid}/transcript").text
+
+
+# Merge and Push publish exactly the commit that was scanned
+async def _published_key_session(tmp_path: Path, action: str):
+    """A finished session whose run committed a key, on a local source (merge) or a URL source (push)."""
+    if action == "merge":
+        src = make_repo(tmp_path / "src")
+        cfg = project_cfg(tmp_path, str(src))
+    else:
+        src = make_repo(tmp_path / "remote.git", bare=True)
+        cfg = project_cfg(tmp_path, src.as_uri())
+    m = Manager(cfg, chat=edit_steps(f"VALUE = 2\nKEY = '{KEY}'\n"))
+    await m.start(maintenance=False)
+    s = await finished(m, m.create("bump", project="proj")["id"])
+    return m, s, Path(s["workspace"]), src
+
+
+def _assert_nothing_published(src: Path, action: str, branch: str, base_tip: str) -> None:
+    assert sh(src, "rev-parse", "main") == base_tip
+    if action == "merge":
+        assert KEY not in sh(src, "show", "main:app.py")
+    else:
+        assert sh(src, "branch", "--list", branch) == ""
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@pytest.mark.parametrize("checkout", ["detached", "other-branch"])
+@needs_host_git
+def test_review_refuses_unless_the_session_branch_is_checked_out(tmp_path, action, checkout):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        if checkout == "detached":
+            sh(ws, "checkout", "-q", "--detach", s["base_commit"])
+        else:
+            sh(ws, "checkout", "-q", "-b", "elsewhere", s["base_commit"])
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert e.value.status == 409
+        assert m.db.sessions.get_session(s["id"])["review"] == ""
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+def _replace_with_tree(ws: Path, commit: str, tree: str, parent: str | None) -> None:
+    args = ["commit-tree", tree, "-m", "replacement"] + (["-p", parent] if parent else [])
+    sh(ws, "replace", "-f", commit, sh(ws, *args))
+
+
+@pytest.mark.parametrize("action,replaced", [
+    ("merge", "base"), ("merge", "base-and-session"), ("push", "base-and-session"),
+    ("merge", "blob"), ("push", "blob"),
+])
+@needs_host_git
+def test_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        head, base = sh(ws, "rev-parse", "HEAD"), s["base_commit"]
+        if replaced == "blob":
+            clean = sh(ws, "hash-object", "-w", "--stdin")  # an empty blob
+            sh(ws, "replace", "-f", sh(ws, "rev-parse", "HEAD:app.py"), clean)
+        else:
+            tree = sh(ws, "rev-parse", "HEAD^{tree}")
+            _replace_with_tree(ws, base, tree, None)
+            if replaced == "base-and-session":
+                _replace_with_tree(ws, head, tree, base)
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (409, "secret_findings")
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_when_the_workspace_root_is_not_a_repository(tmp_path, action):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        shutil.rmtree(ws / ".git")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert e.value.status == 409
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
