@@ -169,6 +169,8 @@ def _isolate_env() -> dict:
     env["GIT_PAGER"] = "cat"
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_ASKPASS"] = env.get("GIT_ASKPASS") or ""
+    # Read the objects a push sends: a replace ref in the workspace must not change what diff and rev-list see.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -901,7 +903,8 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     # A runner has already snapshotted and checked its scanned head; publish that immutable commit.
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
-    publish_local(project, workspace, branch, source_ref)
+    if not publish_local(project, workspace, branch, source_ref) and source_ref is not None:
+        raise GitError(f"{workspace} is not a git repository; nothing to merge")
     subjects = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}",
                    check=False, trusted=True).out.strip()
     if not subjects:

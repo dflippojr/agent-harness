@@ -316,3 +316,26 @@ def test_remote_history_fix_respects_publication(tmp_path, monkeypatch, caplog, 
             assert "secret_published" in runner.seen_ops
             assert KEY not in json.dumps(fix) and _leaks(m, s["id"], caplog) == []
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("action,replaced", [("merge", "base"), ("merge", "base-and-session"),
+                                             ("push", "base-and-session")])
+@needs_host_git
+def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
+    async def body():
+        async with session(tmp_path, url=action == "push") as (m, s, ws, src, ex, runner):
+            base_tip = sh(src, "rev-parse", "main")
+            (ws / "settings.py").write_text(f"AWS_ACCESS_KEY_ID = '{KEY}'\n")
+            sh(ws, "add", "settings.py")
+            sh(ws, "commit", "-qm", "settings")
+            head, tree = sh(ws, "rev-parse", "HEAD"), sh(ws, "rev-parse", "HEAD^{tree}")
+            sh(ws, "replace", "-f", s["base_commit"], sh(ws, "commit-tree", tree, "-m", "replacement"))
+            if replaced == "base-and-session":
+                sh(ws, "replace", "-f", head, sh(ws, "commit-tree", tree, "-p", s["base_commit"], "-m", "replacement"))
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], action)
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert action not in runner.seen_ops
+            assert sh(src, "rev-parse", "main") == base_tip
+            assert sh(src, "branch", "--list", s["branch"]) == "" or KEY not in sh(src, "show", f"{s['branch']}:app.py")
+    asyncio.run(body())

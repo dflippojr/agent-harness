@@ -1825,20 +1825,18 @@ class Manager:
 
     async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str]:
         """Run a review action on the tower; returns the resulting review state and detail."""
+        scanned = ""
         if action in ("merge", "push"):
-            # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
-            await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
-            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
-            await self._secret_gate(sid, diffs, action)
+            scanned = await self._scanned_head(sid, s, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
-                                             s["title"])
+                                             s["title"], source_ref=scanned)
             return ("merged" if result["merged"] else ""), result["message"]
         if action == "push":
             github = self._member_github_project(s, project)
             if github is not None:
-                return "pushed", await self._push_member_github(s, project, ws, github)
-            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"])
+                return "pushed", await self._push_member_github(s, project, ws, github, scanned)
+            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned)
         if action == "discard":
             await self._settled_thread(projects.discard, project, s["branch"])
             await self.runner.sandbox(s).remove()
@@ -1846,6 +1844,30 @@ class Manager:
                 await self._settled_thread(self.maintenance.remove_workspace, sid)
             return "discarded", "branch deleted and workspace removed"
         raise HarnessError(404, f"unknown review action {action!r}")
+
+    async def _scanned_head(self, sid: str, s: dict, ws: Path, action: str) -> str:
+        """Snapshot and gate the session branch; return the commit that was scanned, the one Merge and Push publish.
+
+        Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
+        the branch that gets published.
+        """
+        def checked_out() -> None:
+            if not (ws / ".git").exists():
+                raise projects.GitError(f"{action} refused: the workspace is not a git repository")
+            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False).out.strip()
+            if ref != f"refs/heads/{s['branch']}":
+                raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
+                                        f"ask the agent to switch back to it")
+        await self._settled_thread(checked_out)
+        # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
+        await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
+        diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
+        root = next((d for d in diffs if d["path"] == "."), None)
+        head = root["head"] if root else ""
+        if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
+            raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
+        await self._secret_gate(sid, diffs, action)
+        return head
 
     def _member_github_project(self, s: dict, project) -> dict | None:
         """The member project row when this session's project uses the member's GitHub connection."""
@@ -1855,14 +1877,14 @@ class Manager:
         row = self.db.accounts.get_member_project(uid, project.name)
         return row if row and row.get("source_auth") == "github" else None
 
-    async def _push_member_github(self, s: dict, project, ws: Path, row: dict) -> str:
+    async def _push_member_github(self, s: dict, project, ws: Path, row: dict, source_ref: str | None = None) -> str:
         """Issue #63: copy the session branch into the daemon-owned managed repository, then push exactly that
         branch to the stored canonical origin host-side. The agent-writable workspace's remotes, config, and
         hooks are never used for the credentialed push."""
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        await self._settled_thread(projects.publish_local, project, ws, s["branch"])
+        await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref)
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
                                            storage.repos_dir(self.cfg, uid), s["branch"])
