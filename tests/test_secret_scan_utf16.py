@@ -1,0 +1,146 @@
+"""Changes and the secret scan read UTF-16 text files (with a byte order mark) as decoded text."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from harness import secret_scan
+from harness.changes import repo_diffs, workspace_changes
+
+from test_phase3 import make_repo, sh
+from test_secret_scan import KEY
+from host_git import needs_host_git
+
+ENCODINGS = {"le": (b"\xff\xfe", "utf-16-le"), "be": (b"\xfe\xff", "utf-16-be")}
+SECRET_LINE = f"aws = '{KEY}'"
+
+
+def utf16(lines: list[str], order: str, newline: str = "\n") -> bytes:
+    bom, codec = ENCODINGS[order]
+    return bom + "".join(line + newline for line in lines).encode(codec)
+
+
+def scan(tools: Path, diffs: list[dict], salt: str = "utf16") -> dict:
+    return secret_scan.Scanner(tools).scan(diffs, salt)
+
+
+def masking_scan(tools: Path, salt: str = "utf16"):
+    scanner = secret_scan.Scanner(tools)
+
+    def run(diffs: list[dict]) -> tuple[dict, list[str]]:
+        result = scanner.scan(diffs, salt)
+        masked = [secret_scan.redact(d["diff"], i, result["findings"]) for i, d in enumerate(diffs)]
+        return secret_scan.public(result), masked
+    return run
+
+
+def found(result: dict) -> list[tuple]:
+    return [(f["file"], f["line"], f["rule"], "commit" in f) for f in result["findings"]]
+
+
+@pytest.mark.parametrize("order", ["le", "be"])
+@pytest.mark.parametrize("source", ["worktree", "untracked", "commit"])
+@needs_host_git
+def test_utf16_file_is_scanned_at_its_decoded_line(gitleaks_tools, tmp_path, order, source):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    if source != "untracked":
+        notes.write_bytes(utf16(["alpha", "beta"], order))
+        sh(repo, "add", ".")
+        sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_bytes(utf16(["alpha", "beta", SECRET_LINE], order))
+    if source == "commit":
+        sh(repo, "commit", "-qam", "add a line")
+        notes.write_bytes(utf16(["alpha", "beta"], order))
+        sh(repo, "commit", "-qam", "take it out again")
+    for strict in (False, True):
+        diffs = repo_diffs(repo, base, strict=strict)
+        result = scan(gitleaks_tools, diffs)
+        assert result["status"] == "ok"
+        assert found(result) == [("notes.txt", 3, "aws-access-token", source == "commit")]
+
+
+@pytest.mark.parametrize("order", ["le", "be"])
+@needs_host_git
+def test_changes_show_decoded_utf16_text_with_values_masked(gitleaks_tools, tmp_path, order):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    notes.write_bytes(utf16(["alpha", "beta", "gamma"], order, "\r\n"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_bytes(utf16(["alpha", "beta changed", "gamma", SECRET_LINE], order, "\r\n"))
+    data = workspace_changes(repo, base, masking_scan(gitleaks_tools))
+    [r] = data["repos"]
+    assert KEY not in r["diff"] and "\x00" not in r["diff"]
+    assert "-beta\r\n+beta changed\r\n" in r["diff"]
+    assert f"+aws = '[secret {KEY[:2]}…{KEY[-2:]}]'" in r["diff"]
+    assert [ln["new"] for f in r["parsed"] for ln in f["lines"] if ln["kind"] == "add"] == [2, 4]
+    assert [(f["file"], f["line"]) for f in data["secret_scan"]["findings"]] == [("notes.txt", 4)]
+
+
+@needs_host_git
+def test_clean_utf16_change_reports_only_its_changed_lines(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    notes = repo / "notes.txt"
+    lines = [f"line {n}" for n in range(1, 21)]
+    notes.write_bytes(utf16(lines, "le"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_bytes(utf16([*lines[:10], "inserted", *lines[10:]], "le"))
+    [d] = repo_diffs(repo, base, strict=True)
+    assert "+inserted\n" in d["diff"]
+    assert [ln for ln in d["diff"].split("\n") if ln.startswith("+") and not ln.startswith("+++")] == ["+inserted"]
+    assert "@@ -8,6 +8,7 @@" in d["diff"]  # decoded line numbers
+    result = scan(gitleaks_tools, [d])
+    assert result["status"] == "ok" and result["findings"] == []
+
+
+@pytest.mark.parametrize("content", ["odd length", "unpaired surrogate"])
+@needs_host_git
+def test_undecodable_utf16_file_is_scanned_raw_and_named(gitleaks_tools, tmp_path, content):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    raw = b"\xff\xfe" + f"{SECRET_LINE}\n".encode()
+    raw = raw + (b"" if len(raw) % 2 else b"x") if content == "odd length" else raw + b"\x00\xd8\n\x00"
+    (repo / "bad.txt").write_bytes(raw)
+    diffs = repo_diffs(repo, base, strict=True)
+    result = scan(gitleaks_tools, diffs)
+    assert result["status"] == "ok"
+    assert found(result) == [("bad.txt", 1, "aws-access-token", False)]
+    assert result["undecoded"] == [{"repo": ".", "file": "bad.txt"}]
+
+
+@needs_host_git
+def test_bom_before_plain_text_is_still_scanned_as_written(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    base = sh(repo, "rev-parse", "HEAD")
+    raw = b"\xff\xfe" + f"{SECRET_LINE}\n".encode()
+    raw += b"" if len(raw) % 2 == 0 else b"\n"  # decodes as UTF-16, to other characters
+    (repo / "odd.txt").write_bytes(raw)
+    diffs = repo_diffs(repo, base, strict=True)
+    result = scan(gitleaks_tools, diffs)
+    assert [(f["file"], f["rule"]) for f in result["findings"]] == [("odd.txt", "aws-access-token")]
+
+
+@needs_host_git
+def test_working_tree_encoding_file_is_scanned_once(gitleaks_tools, tmp_path):
+    repo = make_repo(tmp_path / "ws")
+    (repo / ".gitattributes").write_text("*.txt text working-tree-encoding=UTF-16LE eol=lf\n")
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "attributes")
+    notes = repo / "notes.txt"
+    notes.write_bytes("alpha\n".encode("utf-16-le"))
+    sh(repo, "add", ".")
+    sh(repo, "commit", "-qm", "notes")
+    base = sh(repo, "rev-parse", "HEAD")
+    notes.write_bytes(f"alpha\n{SECRET_LINE}\n".encode("utf-16-le"))
+    sh(repo, "commit", "-qam", "add a line")
+    diffs = repo_diffs(repo, base, strict=True)
+    result = scan(gitleaks_tools, diffs)
+    assert found(result) == [("notes.txt", 2, "aws-access-token", False)]
+    assert "undecoded" not in result or result["undecoded"] == []
