@@ -153,7 +153,7 @@ if [[ $mode != token ]]; then
 fi
 
 run_in_sandbox() {
-    docker run --rm "${tty_args[@]}" --network "$network"         -e "HTTPS_PROXY=http://harness-egress-$backend:8888"         -e "HTTP_PROXY=http://harness-egress-$backend:8888" -e NO_PROXY=localhost,127.0.0.1         "${env_args[@]}" "${mount_args[@]}" "$image" "${command[@]}"
+    docker run --rm "${tty_args[@]}" --network "harness-cli-$backend"         -e "HTTPS_PROXY=http://harness-egress-$backend:8888"         -e "HTTP_PROXY=http://harness-egress-$backend:8888" -e NO_PROXY=localhost,127.0.0.1         "${env_args[@]}" "${mount_args[@]}" "$image" "${command[@]}"
 }
 
 if [[ $mode == token ]]; then
