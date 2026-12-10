@@ -865,7 +865,7 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
         return False
     if not (workspace / ".git").exists():
         if source_ref is not None:  # the scanned commit is what must be published, and it can't be
-            raise GitError(f"{workspace} is not a git repository; nothing to publish")
+            raise GitError("the workspace is not a git repository; nothing to publish")
         return False
     git(workspace, "push", "--quiet", "--no-verify", str(src), f"+{source_ref or branch}:refs/heads/{branch}")
     return True

@@ -825,7 +825,7 @@ def test_review_refuses_while_the_session_container_is_still_running(tmp_path, m
         with pytest.raises(HarnessError) as e:
             await m.review(s["id"], action)
         assert (e.value.status, e.value.code) == (409, "session_container_running")
-        assert "stop the session first" in str(e.value)
+        assert "send the session a message" in str(e.value)  # its run ends with a stop that clears this
         _assert_nothing_published(src, action, s["branch"], base_tip)
 
         stop_code[0] = 0
@@ -910,4 +910,23 @@ def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypat
         else:
             assert (await m.review(s["id"], "merge"))["review"] == "merged"
         await m.stop()
+    asyncio.run(body())
+
+
+def test_removing_the_container_clears_a_failed_stop(tmp_path, monkeypatch):
+    from harness import sandbox as sandbox_mod
+    from harness.sandbox import Sandbox
+    from harness.config import SandboxConfig
+
+    async def run_cmd(args, *a, **k):
+        return (1, "", "the daemon did not answer") if args[:2] == ["docker", "stop"] else (0, "", "")
+
+    async def body():
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        sb = Sandbox("0123456789", tmp_path, SandboxConfig(), install="itest")
+        sb.container_id = "b" * 64
+        await sb.stop()
+        assert sb.stop_failed
+        await sb._discard()
+        assert not sb.stop_failed and sb.container_id == ""
     asyncio.run(body())

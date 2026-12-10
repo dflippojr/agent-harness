@@ -279,6 +279,15 @@ def block_real_cli_volumes(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_running_session_containers(monkeypatch):
+    """Review asks Docker whether a session container still runs; tests answer "none" without an engine.
+    tests/test_secret_scan.py drives the real query (`sandbox._running_session_containers`) against a fake one."""
+    async def none_running(_session_id, _install):
+        return []
+    monkeypatch.setattr(sandbox, "running_session_containers", none_running)
+
+
+@pytest.fixture(autouse=True)
 def no_real_cli_volumes(monkeypatch):
     block_real_cli_volumes(monkeypatch)
 

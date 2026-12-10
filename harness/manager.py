@@ -31,6 +31,8 @@ from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
 from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import sandbox as sandbox_mod
+from .sandbox import install_identity
 
 log = logging.getLogger("harness.manager")
 
@@ -1411,14 +1413,14 @@ class Manager:
         state = self.hub.state.get(s["target"])
         return bool(state and state.info.get("protocol") == 3)
 
-    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True) -> dict:
+    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True, net: bool = False) -> dict:
         """Never pass incomplete or older-runner input to the scanner."""
         message = "the secret scan could not run; update or reconnect the runner and review again"
         if not self._remote_scan_supported(s):
             raise HarnessError(503, message, code="secret_scan_unavailable")
         try:
             data = await asyncio.wait_for(self.remote(s, "scan_input", {"base_commit": s["base_commit"],
-                                                                       "snapshot": snapshot},
+                                                                       "snapshot": snapshot, "net": net},
                                                       timeout=120), timeout=120)
         except HarnessError as e:
             if e.code == "secret_scan_head_changed":
@@ -1862,10 +1864,8 @@ class Manager:
         Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
         the branch that gets published.
         """
-        sandbox = self.runner._sandboxes.get(sid)
-        if sandbox is not None and sandbox.stop_failed:
-            raise HarnessError(409, f"{action} refused: the session's container is still running; stop the session "
-                                    "first", code="session_container_running")
+        await self._container_stopped(sid, action)
+
         def checked_out() -> None:
             if not (ws / ".git").exists():
                 raise projects.GitError(f"{action} refused: the workspace is not a git repository")
@@ -1877,7 +1877,8 @@ class Manager:
         # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
         await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
         try:
-            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True)
+            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True,
+                                               net=action == "merge")
         except projects.GitError:  # git's output may quote the diff; none of it belongs in events or logs
             raise HarnessError(503, f"{action} is blocked: the secret scan could not read the workspace's git "
                                     "history; ask the agent to repair the repository and retry",
@@ -1888,6 +1889,25 @@ class Manager:
             raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
         await self._secret_gate(sid, diffs, action)
         return head
+
+    async def _container_stopped(self, sid: str, action: str) -> None:
+        """Refuse while a container of the session may still be running (409), or when Docker can't say (503)."""
+        running = HarnessError(409, f"{action} refused: a container of this session is still running; send the "
+                                    "session a message (its next run replaces the container) or retry once it has "
+                                    "stopped", code="session_container_running")
+        sandbox = self.runner._sandboxes.get(sid)
+        if sandbox is not None and sandbox.stop_failed:
+            raise running
+        if self.cfg.fake_model is not None:  # fake-model sessions never touch the Docker engine
+            return
+        try:
+            found = await sandbox_mod.running_session_containers(sid, install_identity(self.cfg.data_dir))
+        except (sandbox_mod.SandboxUnavailable, OSError):
+            raise HarnessError(503, f"{action} is blocked: could not ask Docker whether a container of this session "
+                                    "is still running; retry when Docker answers",
+                               code="session_container_unknown") from None
+        if found:
+            raise running
 
     def _member_github_project(self, s: dict, project) -> dict | None:
         """The member project row when this session's project uses the member's GitHub connection."""
@@ -1916,7 +1936,7 @@ class Manager:
             raise HarnessError(404, f"unknown review action {action!r}")
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
         if action in ("merge", "push"):
-            data = await self._remote_scan_input(s)
+            data = await self._remote_scan_input(s, net=action == "merge")
             await self._secret_gate(sid, data["diffs"], action)
             params["expect_head"] = data["head"]
         try:

@@ -96,9 +96,11 @@ def published(repo: Path, commit: str, tips: list[str]) -> bool:
     return False
 
 
-def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False) -> list[dict]:
+def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False,
+               net: bool = False) -> list[dict]:
     """Each repository's full (untruncated) diff from its base to the working tree, untracked files included,
-    and each commit since the base with its own diff (`commits`)."""
+    and each commit since the base with its own diff (`commits`). With `net` (a Merge's gate), also the diff from
+    the base to the head commit (`net`) where it differs from the working-tree diff."""
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
@@ -117,9 +119,9 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
                  "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
                  "subjects": _git(repo, "log", "--oneline", "--no-color", f"{base}..{head or 'HEAD'}").splitlines()
                  if base else []}
-        net = _net_diff(repo, base, head, strict)
-        if net != diff:  # the head's tree differs from the working tree: Merge scans what it squashes too
-            entry["net"] = net
+        squashed = _net_diff(repo, base, head, strict) if net else diff
+        if squashed != diff:  # the head's tree differs from the working tree: Merge scans what it squashes too
+            entry["net"] = squashed
         out.append(entry)
     return out
 

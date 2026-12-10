@@ -338,6 +338,31 @@ def network_not_found(text: str, net: str) -> bool:
                                  [f"Error: No such network: {net}"])
 
 
+async def _running_session_containers(session_id: str, install: str) -> list[str]:
+    """Full IDs of the running containers labelled for `session_id`: its sandbox containers and its provider CLI
+    containers. One that carries another install's label is left out. Raises SandboxUnavailable when Docker can't
+    be asked. Tests replace `running_session_containers`; this is the query itself."""
+    code, out, err = await run_cmd(["docker", "ps", "--no-trunc", "--filter", f"label={SESSION_LABEL}={session_id}",
+                                    "--filter", "status=running",
+                                    "--format", f'{{{{.ID}}}} {{{{.Label "{INSTALL_LABEL}"}}}}'], timeout=30)
+    if code != 0:
+        raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
+    running: list[str] = []
+    for line in out.splitlines():
+        cid, _, owner = line.strip().partition(" ")
+        if not cid:
+            continue
+        if not FULL_ID.fullmatch(cid):
+            raise SandboxUnavailable("could not read the list of session containers")
+        if owner.strip() and owner.strip() != install:
+            continue
+        running.append(cid)
+    return running
+
+
+running_session_containers = _running_session_containers
+
+
 def container_not_found(text: str, container: str) -> bool:
     """True only for Docker's own answer that the container `container` does not exist, alone."""
     return _diagnostic(text) in ([f"Error response from daemon: No such container: {container}"],
@@ -676,6 +701,7 @@ class Sandbox:
             raise SandboxUnavailable(f"could not remove sandbox container {cid[:12]}: {(err or out).strip()[:300]}")
         if cid == self.container_id:
             self.container_id, self.name, self._retire = "", "", False
+            self.stop_failed = False
 
     async def _inspect_held(self, cid: str, ref: str = "") -> dict | None:
         """`inspect_container` of `ref` (default: `cid`, a container this object made) while `cid` is in use
