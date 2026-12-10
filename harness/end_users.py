@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import backend_state, cli_domains, credential_sources, member_keys
+from . import backend_state, cli_domains, credential_sources, member_keys, sandbox
 from .credential_sources import CredentialRefused
 from .sandbox import run_cmd
 
@@ -163,6 +163,9 @@ class EndUserLogins:
                 await cli_domains.prepare(backend, cfg, app_id, end_user)
             except RuntimeError as e:
                 raise LoginError(503, "end_user_unavailable", str(e)) from e
+            problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network, f"backends.{backend}.network")
+            if problem:
+                raise LoginError(503, "end_user_unavailable", f"the sign-in can't start: {problem}")
         attempt = await asyncio.to_thread(self._begin, app_id, end_user, backend, on_finish, attempt_id)
         if not await asyncio.to_thread(attempt.seen.wait, URL_WAIT_SECONDS) or not attempt.url:
             await asyncio.to_thread(self._end, attempt, "failed")
@@ -360,7 +363,12 @@ class EndUserLogins:
                     self._end(a, "cancelled")
         cfg = self.cfg.backends[backend]
         volume = cli_domains.end_user_volume(backend, app_id, end_user)
-        if await asyncio.to_thread(backend_state._volume_exists, volume):
+        exists = await asyncio.to_thread(backend_state._volume_exists, volume)
+        problem = await asyncio.to_thread(sandbox.cli_network_problem, cfg.network,
+                                        f"backends.{backend}.network") if exists else None
+        if problem:
+            log.warning("an end user's CLI logout was skipped (%s); their volume is deleted regardless", problem)
+        elif exists:
             code, _out, _err = await run_cmd(
                 ["docker", "run", "--rm", "--network", cfg.network, "-e", f"HTTPS_PROXY={cfg.proxy}",
                  "-e", "NODE_USE_ENV_PROXY=1", *cli_domains.probe_args(backend, cfg, app_id, end_user),

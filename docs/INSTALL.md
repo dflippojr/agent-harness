@@ -646,6 +646,37 @@ unit is left stopped and the deployment fails with a message naming the fix: dep
 run `harness sandbox migrate-network` from the new release, then start the unit. So adopt an older release's network
 once, by hand, before deploying this change.
 
+The CLI backends' internal networks (`harness-cli-claude`, `harness-cli-codex`, `harness-cli-cursor`,
+`harness-cli-opencode`) and the sandbox proxy's own network (`harness-sandbox-egress`) get the same gateway options:
+`ops/egress/compose.yaml` and `ops/cli-llm/compose.yaml` create them with both as driver options.
+`harness-cli-opencode-host`, the opencode forwarder's way to the host's llama-server, keeps its gateway. The daemon
+starts no backend container (a session, its MCP relay, each later turn's container, a login probe, an end user's
+sign-in) on a network without the options, nor on an engine older than 28.0: the backend fails with
+`backend_unavailable` and says what to run. `ops/backends/login.sh` and `login.ps1` check the network the same way
+before they start the CLI. A backend `network` or `sandbox.proxy_network` naming a network other than these is refused,
+naming the setting, since nothing checks or migrates it. `harness
+doctor` reports each as `CLI network`, failing one without the options. A network an older release made lacks them;
+with the daemon stopped, run:
+
+```
+harness sandbox migrate-network --cli-networks           # --check changes nothing and reports one without them
+```
+
+It replaces only a network its compose file made (the compose project and network labels), and only while that
+file's one container on it (the backend's egress proxy, the sandbox proxy or the forwarder) is its only member: a
+backend container on any of them makes it refuse before anything changes. It takes that container off, removes the
+network by its ID, creates it again with the options and the old labels, verifies it and puts the container back
+under its service name; the containers themselves are never removed. If the new network can't be created or
+verified, it restores the old one with its container and fails. A network that does not exist is left for compose
+while its compose container does not exist either. When the container exists without its network (a run that
+stopped between removing the network and making it again), `--check`, `harness doctor` and the command itself fail,
+naming `docker compose -f <its compose file> up -d`, which makes the network again; the command changes nothing.
+`--check` also fails while a network's compose container exists but is not on it; a rerun replaces the network if it
+still lacks the options and puts the container back on it. The Linux
+deployment runs it while the daemon is stopped, before it compares the egress proxies, and a failure rolls
+back: once that step has begun, the previous daemon starts again only if `--cli-networks --check` passes (plain
+`--check`, which checks both, once the sandbox network step has begun).
+
 The proxy (`harness/egress_proxy.py`, policy in `ops/egress/sandbox-proxy.conf`) allows `CONNECT` to port 443 and
 plain `http://` to port 80. It resolves the destination once and refuses it with 403, opening no connection, if any
 address it resolves to is not public: loopback, RFC 1918, the tailnet's 100.64.0.0/10 and `fc00::/7`, link-local,

@@ -25,6 +25,7 @@ from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from . import claude_token, cli_domains, credential_sources, end_users, member_keys  # noqa: F401 - these register their sources
+from . import sandbox as docker_sandbox
 from .config import BackendConfig, SandboxConfig
 from .mcp_server import McpRelay, McpRelayError
 from .sandbox import run_cmd
@@ -98,6 +99,14 @@ class CliBackendError(Exception):
     def __init__(self, message: str = "", code: str = ""):
         super().__init__(message)
         self.code = code
+
+
+async def check_network(network: str, backend: str) -> None:
+    """Refuse to start a CLI container of `backend` on `network` unless it is one of the CLI networks, internal and
+    gives its containers no address on the Docker host (`sandbox.cli_network_problem`), checked on every start."""
+    problem = await asyncio.to_thread(docker_sandbox.cli_network_problem, network, f"backends.{backend}.network")
+    if problem:
+        raise CliBackendError(f"the backend can't start: {problem}", "backend_unavailable")
 
 
 def session_key(end_user: str, api_key: str) -> str:
@@ -182,6 +191,7 @@ class JsonlProcess:
             # Remove only this session's deterministic container before reuse.
             await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             await ready_domain(self.name, self.backend, self.app_id, self.api_key, self.end_user)
+            await check_network(self.backend.network, self.name)   # before the MCP relay, which joins it too
             if self.mcp is not None:
                 try:
                     await self.mcp.start()
@@ -350,7 +360,8 @@ def forwarder_url(backend: BackendConfig, model_base_url: str) -> str:
 
 
 def cli_route_ready(backend: BackendConfig) -> bool:
-    """Whether the backend's internal network exists and its forwarder runs (Q9: otherwise it is unavailable)."""
+    """Whether the backend's network exists, internal with no address on the Docker host
+    (`sandbox.cli_network_problem`), and its forwarder runs (Q9: otherwise it is unavailable)."""
     def ok(args: list[str], expect: str = "") -> bool:
         try:
             result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=15,
@@ -358,7 +369,7 @@ def cli_route_ready(backend: BackendConfig) -> bool:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0 and (not expect or result.stdout.strip() == expect)
-    return (ok(["network", "inspect", "--format", "{{.Internal}}", backend.network], "true")
+    return (docker_sandbox.cli_network_problem(backend.network) is None
             and ok(["inspect", "--format", "{{.State.Running}}", forwarder(backend)], "true"))
 
 
