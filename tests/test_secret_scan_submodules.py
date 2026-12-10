@@ -157,8 +157,10 @@ def test_submodule_ignore_settings_do_not_hide_its_content(gitleaks_tools, tmp_p
                     "[submodule]\n\trecurse = false\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(user))
     (sub / "config.py").write_text(f"{SECRET_LINE}\n")
-    commit_all(sub, "add settings")
-    commit_all(ws, "bump the library")
+    moved = commit_all(sub, "add settings")
+    # Some git versions leave a submodule set to ignore = all out of "add -A", so stage its pointer directly.
+    sh(ws, "update-index", "--cacheinfo", f"160000,{moved},vendor/lib")
+    sh(ws, "commit", "-qm", "bump the library")
     (sub / "app.py").write_text(f"VALUE = 1\n{SECRET_LINE}\n")
     for result in both_modes(gitleaks_tools, ws, base):
         assert found(result) == [(".", "vendor/lib/app.py", 2, "aws-access-token", False),
