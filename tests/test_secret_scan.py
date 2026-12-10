@@ -689,7 +689,7 @@ def _replace_with_tree(ws: Path, commit: str, tree: str, parent: str | None) -> 
 
 
 @pytest.mark.parametrize("action,replaced", [
-    ("merge", "base"), ("merge", "base-and-session"), ("push", "base-and-session"),
+    ("merge", "base"), ("push", "base"), ("merge", "base-and-session"), ("push", "base-and-session"),
     ("merge", "session"), ("push", "session"), ("merge", "blob"), ("push", "blob"),
 ])
 @needs_host_git
@@ -791,5 +791,75 @@ def test_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
         assert (e.value.status, e.value.code) == (409, "secret_findings")
         _assert_nothing_published(src, "merge", s["branch"], base_tip)
         assert "keys.py" not in sh(src, "ls-tree", "--name-only", "main")
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_while_the_session_container_is_still_running(tmp_path, monkeypatch, action):
+    from harness import sandbox as sandbox_mod
+
+    async def body():
+        if action == "merge":
+            src = make_repo(tmp_path / "src")
+            cfg = project_cfg(tmp_path, str(src))
+        else:
+            src = make_repo(tmp_path / "remote.git", bare=True)
+            cfg = project_cfg(tmp_path, src.as_uri())
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        base_tip = sh(src, "rev-parse", "main")
+        sb = m.runner.sandbox(s)
+        sb.container_id = "c" * 64
+        stop_code = [1]
+
+        async def run_cmd(args, *a, **k):
+            assert args[:2] == ["docker", "stop"]
+            return stop_code[0], "", "the daemon did not answer"
+
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        await sb.stop()
+        assert sb.stop_failed
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (409, "session_container_running")
+        assert "stop the session first" in str(e.value)
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+
+        stop_code[0] = 0
+        await sb.stop()
+        assert not sb.stop_failed
+        assert (await m.review(s["id"], action))["review"] == ("merged" if action == "merge" else "pushed")
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_review_event_names_the_published_commit(tmp_path, monkeypatch):
+    from harness import projects
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        ws = Path(s["workspace"])
+        scanned = sh(ws, "rev-parse", "HEAD")
+        real = projects.merge
+
+        def merge(*args, **kwargs):
+            result = real(*args, **kwargs)
+            (ws / "later.txt").write_text("later\n")  # the workspace moves on after the publish
+            sh(ws, "add", "later.txt")
+            sh(ws, "commit", "-qm", "later")
+            return result
+
+        monkeypatch.setattr(projects, "merge", merge)
+        assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        [event] = [e for e in m.db.sessions.events(s["id"]) if e["type"] == "review"]
+        assert event["data"]["head"] == scanned[:12]
         await m.stop()
     asyncio.run(body())
