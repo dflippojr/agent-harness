@@ -116,7 +116,7 @@ def test_an_isolated_network_passes(engine):
 REFUSALS = {
     "an engine older than 28.0": (dict(version=(0, "27.5.1", "")), "Docker Engine 27.5.1 is too old"),
     "an unreadable engine version": (dict(version=(0, "28.0.0-rc.1", "")), "could not read the Docker Engine version"),
-    "an unreachable engine": (dict(version=(1, "", "Cannot connect")), "could not read the Docker Engine version"),
+    "an engine that does not answer": (dict(version=(1, "", "Cannot connect")), "could not read the Docker Engine version"),
     "a network that is not internal": (dict(net=network(IPV4, IPV6, internal=False)), "not internal"),
     "a network without the IPv4 option": (dict(net=network(IPV6, gateway="172.31.0.1")), f"lacks {IPV4}"),
     "a network without the IPv6 option": (dict(net=network(IPV4)), f"lacks {IPV6}"),
