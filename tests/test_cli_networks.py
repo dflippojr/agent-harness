@@ -21,7 +21,7 @@ import yaml
 
 from sandbox_engine import full_id, install
 
-from harness import backend_state, cli, cli_backends, doctor, sandbox, sandbox_migrate
+from harness import backend_state, cli, cli_backends, cli_domains, doctor, sandbox, sandbox_migrate
 from harness.backends.cursor import CursorSession
 from harness.backends.print_mode import PrintModeSession
 from harness.cli_backends import ClaudeSession, CliBackendError
@@ -281,6 +281,24 @@ def test_an_end_users_sign_in_refuses(tmp_path, monkeypatch, unisolated):
     with pytest.raises(LoginError) as refused:
         asyncio.run(logins.start("app-1", "dana", "claude"))
     assert refused.value.status == 503 and UNISOLATED in str(refused.value)
+
+
+def test_an_end_users_unlink_skips_the_logout_container_but_deletes_their_volume(tmp_path, monkeypatch, unisolated,
+                                                                                  caplog):
+    from test_end_users import _cfg
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        return 0, "", ""
+    monkeypatch.setattr("harness.end_users.run_cmd", run_cmd)
+    monkeypatch.setattr("harness.cli_domains.run_cmd", run_cmd)
+    monkeypatch.setattr(backend_state, "_volume_exists", lambda _volume: True)
+    caplog.set_level("WARNING", logger="harness.end_users")
+    asyncio.run(EndUserLogins(_cfg(tmp_path)).unlink("app-1", "dana", "claude"))
+    assert not [c for c in calls if c[1:2] == ["run"]]
+    assert calls == [["docker", "volume", "rm", "-f", cli_domains.end_user_volume("claude", "app-1", "dana")]]
+    assert "logout was skipped" in caplog.text and unisolated == ["harness-cli-claude"]
 
 
 # --- the migration ----------------------------------------------------------------------------------------------------
