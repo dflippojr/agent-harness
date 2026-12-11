@@ -39,7 +39,8 @@ case $3 in
     merge-base) [[ $FAKE_NOT_ANCESTOR == 1 ]] && exit 1 ;;
     merge) [[ $FAKE_FAIL_MERGE == 1 ]] && { echo "fatal: Not possible to fast-forward, aborting." >&2; exit 128; }
         echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
-    reset) echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
+    reset) [[ $FAKE_FAIL_RESET == 1 ]] && { echo "fatal: Could not reset index file to revision." >&2; exit 128; }
+        echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
     *) exit 91 ;;
 esac
 exit 0
@@ -161,7 +162,8 @@ exit 0
 # its arguments. A sandbox network migration leaves the network as $FAKE_MIGRATE_LEAVES says ("verified", or "missing"
 # when its create failed after the removal, or "legacy" when it changed nothing) in $FAKE_NETWORK_STATE and exits with
 # $FAKE_MIGRATE_EXIT. With `--cli-networks` it leaves the CLI networks as $FAKE_CLI_MIGRATE_LEAVES says in
-# $FAKE_CLI_NETWORK_STATE and exits with $FAKE_CLI_MIGRATE_EXIT. `--check` exits 0 only when both are verified, and
+# $FAKE_CLI_NETWORK_STATE and exits with $FAKE_CLI_MIGRATE_EXIT. A migration that fails says why on stderr, as the real
+# one does ($FAKE_MIGRATE_MESSAGE or $FAKE_CLI_MIGRATE_MESSAGE). `--check` exits 0 only when both are verified, and
 # `--cli-networks --check` when the CLI networks are.
 FAKE_MIGRATE = """import json, os, sys
 with open(os.environ["FAKE_MIGRATE_LOG"], "a", encoding="utf-8") as f:
@@ -179,7 +181,10 @@ cli = "--cli-networks" in sys.argv
 prefix = "FAKE_CLI_MIGRATE" if cli else "FAKE_MIGRATE"
 with open(cli_state if cli else state, "w", encoding="utf-8") as f:
     f.write(os.environ.get(f"{prefix}_LEAVES", "verified"))
-sys.exit(int(os.environ.get(f"{prefix}_EXIT", "0")))
+code = int(os.environ.get(f"{prefix}_EXIT", "0"))
+if code:
+    print(f"error: {os.environ.get(f'{prefix}_MESSAGE', 'the fake migration failed')}", file=sys.stderr)
+sys.exit(code)
 """
 
 # systemd's D-Bus API as `busctl --user --json=short` answers: the unit's object path, and its ExecStart as the
@@ -318,6 +323,7 @@ def _layout(
         "FAKE_UNIT_MISSING": "0",
         "FAKE_NOT_ANCESTOR": "0",
         "FAKE_FAIL_MERGE": "0",
+        "FAKE_FAIL_RESET": "0",
         "FAKE_FAIL_STOP_CALLS": "",
         "FAKE_FAIL_RESTART": "0",
         "FAKE_MIGRATE_LOG": str(state["migrate"]),
@@ -603,7 +609,7 @@ def test_linux_real_deploy_switches_environment_stables_and_supervisor(tmp_path,
     result, status, layout = real_deploy(tmp_path, deploy_venv, "None")
 
     assert result.returncode == 0, output(result)
-    assert status["systemctl"] == ["stop", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "start"]
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert "daemon up after 2 s" in output(result)
@@ -635,9 +641,9 @@ def test_linux_real_rollback_restores_previous_deployment(tmp_path, deploy_venv,
     assert result.returncode != 0
     assert "simulated" in output(result)
     assert "deployment failed after daemon stop; previous deployment restored" in output(result)
-    # The rollback always stops the unit first (a no-op when it is already inactive) and confirms it is inactive, then
-    # starts the old daemon.
-    deployed = ["stop", "start"] if failure == "AfterStart" else ["stop"]
+    # The deployment reads the unit's state before it stops it. The rollback always stops the unit first (a no-op when
+    # it is already inactive) and confirms it is inactive, then starts the old daemon.
+    deployed = ["is-active", "stop", "start"] if failure == "AfterStart" else ["is-active", "stop"]
     assert status["systemctl"] == [*deployed, "stop", "is-active", "start"]
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == "installer"
@@ -665,7 +671,7 @@ def test_linux_failed_sandbox_network_migration_rolls_back(tmp_path, deploy_venv
     assert "failed with exit code 1" in status["error"], status["error"]
     assert "[deploy] sandbox network checked" not in output(result)
     assert "[deploy] daemon started and healthy" not in output(result)
-    assert status["systemctl"][0] == "stop" and status["systemctl"][-1] in ("start", "restart")
+    assert status["systemctl"][:2] == ["is-active", "stop"] and status["systemctl"][-1] in ("start", "restart")
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == "installer"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
@@ -687,7 +693,7 @@ def test_linux_rollback_leaves_the_daemon_stopped_without_a_verified_sandbox_net
     assert "rollback also failed" in status["error"], status["error"]
     assert "left stopped" in status["error"] and "harness sandbox migrate-network --config-dir" in status["error"]
     assert "[rollback] previous daemon started and healthy" not in output(result)
-    assert status["systemctl"][0] == "stop"
+    assert status["systemctl"][:2] == ["is-active", "stop"]
     assert not {"start", "restart"} & set(status["systemctl"][1:]), status["systemctl"]
     assert status["unit_state"] == "inactive"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
@@ -710,7 +716,7 @@ def test_linux_failed_cli_network_migration_rolls_back_before_the_proxies(tmp_pa
     assert "[deploy] CLI networks checked" not in output(result)
     assert egress_calls(layout) == []
     assert "[deploy] daemon started and healthy" not in output(result)
-    assert status["systemctl"][0] == "stop" and status["systemctl"][-1] in ("start", "restart")
+    assert status["systemctl"][:2] == ["is-active", "stop"] and status["systemctl"][-1] in ("start", "restart")
     assert status["unit_state"] == "active"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
     # Only the CLI networks are checked: the sandbox network's maintenance never began.
@@ -736,6 +742,112 @@ def test_linux_rollback_leaves_the_daemon_stopped_without_verified_cli_networks(
     assert status["unit_state"] == "inactive"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
     assert migrations(layout)[-1] == ["--cli-networks", "--check", "--config-dir", str(layout["config"])]
+
+
+def test_linux_rollback_starts_the_previous_daemon_when_the_cli_network_migration_changed_nothing(tmp_path, deploy_venv):
+    """The CLI network migration refused before changing anything (exit 3): the CLI networks are the ones the previous
+    daemon ran on a minute earlier, still without the gateway options. The previous release is restored and started
+    on them without the check that would fail on them, and the deployment fails with the migration's own message.
+    The new release never starts, and no later step began."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    refusal = "harness-s1-codex still use harness-cli-codex: stop the daemon. Nothing was changed"
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES="legacy", FAKE_CLI_MIGRATE_MESSAGE=refusal)
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert status["error"].startswith("deployment failed after daemon stop; previous deployment restored: "), \
+        status["error"]
+    assert "failed with exit code 3" in status["error"] and refusal in status["error"], status["error"]
+    assert "rollback also failed" not in status["error"]
+    out = output(result)
+    assert "[deploy] CLI networks checked" not in out and "[deploy] daemon started and healthy" not in out
+    assert "[rollback] the CLI network migration changed nothing" in out
+    assert "[rollback] previous daemon started and healthy" in out
+    assert status["systemctl"][:2] == ["is-active", "stop"] and status["systemctl"][-1] == "start", status["systemctl"]
+    assert status["unit_state"] == "active"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert status["supervisor_venv"] == "installer"
+    assert layout["state"]["cli"].read_text(encoding="utf-8").strip() == "sha256:old-cli"
+    assert egress_calls(layout) == []
+    # The migration ran once; no check ran after it, and the sandbox network's migration never began.
+    assert migrations(layout) == [["--cli-networks", "--config-dir", str(layout["config"])]]
+
+
+@pytest.mark.parametrize("step", ["egress", "sandbox-network"])
+def test_linux_a_later_step_failure_after_the_cli_networks_keeps_the_check(tmp_path, deploy_venv, step):
+    """The CLI network migration completed, and a later step failed: the rollback checks the networks before it
+    starts the previous daemon, as before, and leaves it stopped when they are not verified."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    # The check finds a CLI network that is not verified, whatever the later step was.
+    layout["env"]["FAKE_CLI_MIGRATE_LEAVES"] = "legacy"
+    if step == "egress":
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+        layout["env"]["FAKE_EGRESS_FAIL"] = "build"
+    else:
+        layout["env"]["FAKE_MIGRATE_EXIT"] = "1"
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "rollback also failed" in status["error"] and "left stopped" in status["error"], status["error"]
+    assert "[rollback] the CLI network migration changed nothing" not in output(result)
+    assert "[rollback] previous daemon started and healthy" not in output(result)
+    assert status["unit_state"] == "inactive"
+    assert migrations(layout)[-1][-3:-2] == ["--check"]
+
+
+@pytest.mark.parametrize("unit_before", ["inactive", "failed", "activating", ""],
+                         ids=["inactive", "failed", "activating", "no-state"])
+@pytest.mark.parametrize("leaves", ["missing", "legacy"])
+def test_linux_a_rerun_after_a_failed_cli_network_migration_keeps_a_stopped_unit_stopped(tmp_path, deploy_venv, leaves,
+                                                                                       unit_before):
+    """An earlier deployment's CLI network migration failed and left the unit stopped (or failed, still starting, or
+    showing no state), with a network missing or with some networks replaced and one restored without the options.
+    This deployment's migration then changes nothing (exit 3), but the networks are not the ones a running daemon
+    used before the stop: only a unit that was active ran on them. The rollback checks them as before, and the unit
+    stays stopped."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["state"]["unit"].write_text(unit_before, encoding="utf-8")
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES=leaves,
+                         FAKE_CLI_MIGRATE_MESSAGE="incomplete migration: creating harness-cli-opencode failed")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "previous deployment restored" not in status["error"], status["error"]
+    assert "rollback also failed" in status["error"] and "left stopped" in status["error"], status["error"]
+    assert "harness sandbox migrate-network --cli-networks --config-dir" in status["error"]
+    out = output(result)
+    assert f"{UNIT} was {unit_before or 'unknown'} before the deployment stopped it" in out
+    assert "[rollback] the CLI network migration changed nothing" not in out
+    assert "[rollback] previous daemon started and healthy" not in out
+    assert not {"start", "restart"} & set(status["systemctl"]), status["systemctl"]
+    assert status["unit_state"] == "inactive"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert migrations(layout) == [["--cli-networks", "--config-dir", str(layout["config"])],
+                                  ["--cli-networks", "--check", "--config-dir", str(layout["config"])]]
+
+
+def test_linux_a_cli_network_migration_that_changed_nothing_starts_nothing_after_a_failed_restore(tmp_path,
+                                                                                                    deploy_venv):
+    """The CLI network migration changed nothing (exit 3) and the unit was running before the stop, but restoring
+    the previous checkout fails. The previous daemon starts on the networks without the gateway options only as the
+    previous release, so it is not started: the unit stays stopped and the error says why."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES="legacy", FAKE_FAIL_RESET="1",
+                         FAKE_CLI_MIGRATE_MESSAGE="harness-s1-codex still use harness-cli-codex. Nothing was changed")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "rollback also failed" in status["error"], status["error"]
+    assert "checkout: git failed with exit code 128" in status["error"]
+    assert "left stopped" in status["error"] and f"systemctl --user start {UNIT}" in status["error"]
+    assert "[rollback] previous daemon started and healthy" not in output(result)
+    assert not {"start", "restart"} & set(status["systemctl"]), status["systemctl"]
+    assert status["unit_state"] == "inactive"
+    assert egress_calls(layout) == []
 
 
 def migrations(layout: dict[str, object]) -> list[list[str]]:
@@ -796,7 +908,7 @@ def test_linux_failed_fast_forward_restarts_the_previous_daemon(tmp_path, deploy
     assert result.returncode != 0
     assert "deployment failed after daemon stop; previous deployment restored: git failed" in output(result)
     # The new release never starts: the rollback starts the previous daemon once, so the unit is not left stopped.
-    assert status["systemctl"] == ["stop", "stop", "is-active", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "stop", "is-active", "start"]
     assert status["unit_state"] == "active"
     assert not (layout["deploy"] / ".venv-path").exists()
     assert layout["supervisor"].read_text(encoding="utf-8") == OLD_SUPERVISOR
@@ -822,7 +934,7 @@ def test_linux_rollback_retries_a_failed_stop_before_restoring(tmp_path, deploy_
     assert "daemon did not come back within 60 s" in output(result)
     assert "deployment failed after daemon stop; previous deployment restored" in output(result)
     assert "stop attempt 1 failed" in output(result)
-    assert status["systemctl"] == ["stop", "start", "stop", "is-active", "stop", "is-active", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "stop", "is-active", "stop", "is-active", "start"]
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == "installer"
     assert_previous_files_restored(layout)
@@ -836,7 +948,7 @@ def test_linux_rollback_restarts_a_unit_it_cannot_stop(tmp_path, deploy_venv):
     assert f"{UNIT} is still active after 3 attempts" in output(result)
     assert "[rollback] restarted the unit on the restored pointers" in output(result)
     assert "deployment failed after daemon stop; previous deployment restored" in output(result)
-    assert status["systemctl"] == ["stop", "start", *["stop", "is-active"] * 3, "restart"]
+    assert status["systemctl"] == ["is-active", "stop", "start", *["stop", "is-active"] * 3, "restart"]
     # A fresh supervisor reads the restored pointers, so the new environment and Stables are no longer anyone's.
     assert status["supervisor_venv"] == "installer"
     assert status["supervisor_stables"] == str(layout["old_stables"])
@@ -856,7 +968,7 @@ def test_linux_rollback_keeps_the_new_environment_for_a_supervisor_it_cannot_rep
     kept = f"{layout['staged_venv']} and {layout['staged_stables']}"
     assert f"staged environment cleanup: kept {kept} because {UNIT} is still active" in text
     assert f"run systemctl --user restart {UNIT}, then remove {kept}" in text
-    assert status["systemctl"] == ["stop", "start", *["stop", "is-active"] * 3, "restart"]
+    assert status["systemctl"] == ["is-active", "stop", "start", *["stop", "is-active"] * 3, "restart"]
     # The new release's supervisor still runs, on the environment and Stables the rollback kept for it.
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == str(layout["staged_venv"])
@@ -874,7 +986,7 @@ def test_linux_rerun_of_the_deployed_commit_is_a_verified_no_op(tmp_path, deploy
     assert rerun.returncode == 0, output(rerun)
     assert f"{COMMIT} is already deployed and the daemon is healthy; nothing to do" in output(rerun)
     assert "staged" not in output(rerun)
-    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "is-active"]
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert (layout["staged_venv"] / "bin" / "python").exists()
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
@@ -900,7 +1012,7 @@ def test_linux_rerun_verifies_each_egress_proxy_without_redeploying(
     assert status["error"].endswith("refusing to redeploy over the active environment")
     assert "nothing to do" not in output(rerun)
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
-    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "is-active"]
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert (layout["staged_venv"] / "bin" / "python").exists()
@@ -923,7 +1035,7 @@ def test_linux_rerun_requires_expected_egress_image_and_definition(tmp_path, dep
     assert "sandbox" in status["error"]
     assert "nothing to do" not in output(rerun)
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
-    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "is-active"]
     assert status["unit_state"] == "active"
     assert (layout["staged_venv"] / "bin" / "python").exists()
 
@@ -938,7 +1050,7 @@ def test_linux_rerun_of_an_unhealthy_deployed_commit_fails_without_touching_it(t
     assert status["error"].startswith(f"live checkout is already at {COMMIT}, but its deployment is incomplete")
     assert f"{UNIT} is failed" in status["error"]
     assert status["error"].endswith("refusing to redeploy over the active environment")
-    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "is-active"]
     assert (layout["deploy"] / ".venv-path").read_text(encoding="utf-8") == str(layout["staged_venv"])
     assert (layout["staged_venv"] / "bin" / "python").exists()
 
@@ -963,7 +1075,7 @@ def test_linux_rerun_with_a_missing_pointer_target_fails_without_touching_it(tmp
     assert "nothing to do" not in output(rerun)
     assert "staged" not in output(rerun)
     # The failed check never stops the unit or removes, restages or repoints what the running daemon uses.
-    assert status["systemctl"] == ["stop", "start", "is-active"]
+    assert status["systemctl"] == ["is-active", "stop", "start", "is-active"]
     assert status["unit_state"] == "active"
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert (layout["deploy"] / ".venv-path").read_text(encoding="utf-8") == str(layout["staged_venv"])
@@ -1110,7 +1222,7 @@ def test_linux_deploy_recreates_egress_proxies_only_while_the_daemon_is_stopped(
 
     result, status, layout = egress_deploy(tmp_path, deploy_venv, prepare)
     assert result.returncode == 0, output(result)
-    assert status["systemctl"] == ["stop", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "start"]
     assert [call[1] for call in egress_calls(layout)] == ["inactive", "inactive"]
     out = output(result)
     assert out.index("[deploy] daemon stopped") < out.index("[deploy] checkout fast-forwarded") < \
@@ -1145,7 +1257,7 @@ def test_linux_failed_egress_rebuild_fails_the_deployment_and_keeps_the_proxies(
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
     assert {service: egress_state(layout, service) for service in INSTALLED_EGRESS} == before
     # The previous release is restored and its daemon started again.
-    assert status["systemctl"] == ["stop", "stop", "is-active", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "stop", "is-active", "start"]
     assert status["unit_state"] == "active"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
     # The CLI networks were migrated before the proxies and are checked before the previous daemon starts; the
@@ -1175,7 +1287,7 @@ def test_linux_failed_egress_recreation_fails_the_deployment_naming_the_proxy(tm
             f"checkout with docker compose -f {compose} up -d --build sandbox") in error
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"], ["up", "inactive", "sandbox"]]
     assert "[deploy] daemon started and healthy" not in output(result)
-    assert status["systemctl"] == ["stop", "stop", "is-active", "start"]
+    assert status["systemctl"] == ["is-active", "stop", "stop", "is-active", "start"]
     assert status["unit_state"] == "active"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
 
