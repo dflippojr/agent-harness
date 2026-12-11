@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -636,3 +638,422 @@ def test_api_fix_drafts_and_owner_only_dismiss(tmp_path):
         assert done.status_code == 200 and done.json()["dismissed"]
         assert client.post(f"/sessions/{sid}/review/merge").status_code == 200
         assert KEY not in client.get(f"/sessions/{sid}/transcript").text
+
+
+# Merge and Push publish exactly the commit that was scanned
+async def _published_key_session(tmp_path: Path, action: str):
+    """A finished session whose run committed a key, on a local source (merge) or a URL source (push)."""
+    if action == "merge":
+        src = make_repo(tmp_path / "src")
+        cfg = project_cfg(tmp_path, str(src))
+    else:
+        src = make_repo(tmp_path / "remote.git", bare=True)
+        cfg = project_cfg(tmp_path, src.as_uri())
+    m = Manager(cfg, chat=edit_steps(f"VALUE = 2\nKEY = '{KEY}'\n"))
+    await m.start(maintenance=False)
+    s = await finished(m, m.create("bump", project="proj")["id"])
+    return m, s, Path(s["workspace"]), src
+
+
+def _assert_nothing_published(src: Path, action: str, branch: str, base_tip: str) -> None:
+    assert sh(src, "rev-parse", "main") == base_tip
+    if action == "merge":
+        assert KEY not in sh(src, "show", "main:app.py")
+    else:
+        assert sh(src, "branch", "--list", branch) == ""
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@pytest.mark.parametrize("checkout", ["detached", "other-branch"])
+@needs_host_git
+def test_review_refuses_unless_the_session_branch_is_checked_out(tmp_path, action, checkout):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        if checkout == "detached":
+            sh(ws, "checkout", "-q", "--detach", s["base_commit"])
+        else:
+            sh(ws, "checkout", "-q", "-b", "elsewhere", s["base_commit"])
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert e.value.status == 409
+        assert m.db.sessions.get_session(s["id"])["review"] == ""
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+def _replace_with_tree(ws: Path, commit: str, tree: str, parent: str | None) -> None:
+    args = ["commit-tree", tree, "-m", "replacement"] + (["-p", parent] if parent else [])
+    sh(ws, "replace", "-f", commit, sh(ws, *args))
+
+
+@pytest.mark.parametrize("action,replaced", [
+    ("merge", "base"), ("push", "base"), ("merge", "base-and-session"), ("push", "base-and-session"),
+    ("merge", "session"), ("push", "session"), ("merge", "blob"), ("push", "blob"),
+])
+@needs_host_git
+def test_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        head, base = sh(ws, "rev-parse", "HEAD"), s["base_commit"]
+        if replaced == "blob":
+            clean = sh(ws, "hash-object", "-w", "--stdin")  # an empty blob
+            sh(ws, "replace", "-f", sh(ws, "rev-parse", "HEAD:app.py"), clean)
+        else:
+            tree = sh(ws, "rev-parse", "HEAD^{tree}")
+            if replaced != "session":
+                _replace_with_tree(ws, base, tree, None)
+            if replaced != "base":
+                _replace_with_tree(ws, head, sh(ws, "rev-parse", f"{base}^{{tree}}") if replaced == "session" else tree,
+                                   base)
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (409, "secret_findings")
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_when_the_workspace_root_is_not_a_repository(tmp_path, action):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        shutil.rmtree(ws / ".git")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert e.value.status == 409
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_when_the_scan_cannot_read_the_workspace(tmp_path, action):
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, action)
+        base_tip = sh(src, "rev-parse", "main")
+        tree = sh(ws, "rev-parse", f"{s['base_commit']}^{{tree}}")
+        for pack in (ws / ".git" / "objects" / "pack").glob("*.pack"):  # loosen the clone's packs
+            moved = tmp_path / pack.name
+            pack.rename(moved)
+            pack.with_suffix(".idx").unlink()
+            subprocess.run(["git", "-C", str(ws), "unpack-objects", "-q"], stdin=moved.open("rb"), check=True)
+        (ws / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (503, "secret_scan_unavailable") and KEY not in str(e.value)
+        assert KEY not in json.dumps([ev for ev in m.db.sessions.events(s["id"]) if ev["type"] == "error"])
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+        await m.stop()
+    asyncio.run(body())
+
+
+def _commit_key_without_checkout(ws: Path, branch: str, *, index: bool = False) -> str:
+    """Point `branch` at a new commit that adds a key file, leaving the working tree as it is (and the index too,
+    unless `index`)."""
+    blob = subprocess.run(["git", "-C", str(ws), "hash-object", "-w", "--stdin"], input=f"KEY = '{KEY}'\n",
+                          check=True, capture_output=True, text=True).stdout.strip()
+    env = {**os.environ, "GIT_INDEX_FILE": str(ws.parent / f"{ws.name}-scratch-index")}
+    git = ["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"100644,{blob},keys.py"], env=env, check=True)
+    tree = subprocess.run([*git, "write-tree"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+    commit = sh(ws, "commit-tree", tree, "-p", "HEAD", "-m", "keys")
+    sh(ws, "update-ref", f"refs/heads/{branch}", commit)
+    if index:
+        sh(ws, "read-tree", commit)
+    return commit
+
+
+@needs_host_git
+def test_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
+    from harness import projects
+
+    async def body():
+        m, s, ws, src = await _published_key_session(tmp_path, "merge")
+        (ws / "app.py").write_text("VALUE = 2\n")  # a clean working tree
+        real = projects.snapshot
+
+        def snapshot(workspace, message):
+            done = real(workspace, message)
+            _commit_key_without_checkout(ws, s["branch"])  # the branch moves between the snapshot and the scan
+            return done
+
+        monkeypatch.setattr(projects, "snapshot", snapshot)
+        base_tip = sh(src, "rev-parse", "main")
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], "merge")
+        assert (e.value.status, e.value.code) == (409, "secret_findings")
+        _assert_nothing_published(src, "merge", s["branch"], base_tip)
+        assert "keys.py" not in sh(src, "ls-tree", "--name-only", "main")
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("action", ["merge", "push"])
+@needs_host_git
+def test_review_refuses_while_the_session_container_is_still_running(tmp_path, monkeypatch, action):
+    from harness import sandbox as sandbox_mod
+
+    async def body():
+        if action == "merge":
+            src = make_repo(tmp_path / "src")
+            cfg = project_cfg(tmp_path, str(src))
+        else:
+            src = make_repo(tmp_path / "remote.git", bare=True)
+            cfg = project_cfg(tmp_path, src.as_uri())
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        base_tip = sh(src, "rev-parse", "main")
+        sb = m.runner.sandbox(s)
+        sb.container_id = "c" * 64
+        stop_code = [1]
+
+        async def run_cmd(args, *a, **k):
+            assert args[:2] == ["docker", "stop"]
+            return stop_code[0], "", "the daemon did not answer"
+
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        await sb.stop()
+        assert sb.stop_failed
+        with pytest.raises(HarnessError) as e:
+            await m.review(s["id"], action)
+        assert (e.value.status, e.value.code) == (409, "session_container_running")
+        assert "send the session a message" in str(e.value)  # its run ends with a stop that clears this
+        _assert_nothing_published(src, action, s["branch"], base_tip)
+
+        stop_code[0] = 0
+        await sb.stop()
+        assert not sb.stop_failed
+        assert (await m.review(s["id"], action))["review"] == ("merged" if action == "merge" else "pushed")
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_review_event_names_the_published_commit(tmp_path, monkeypatch):
+    from harness import projects
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        ws = Path(s["workspace"])
+        scanned = sh(ws, "rev-parse", "HEAD")
+        real = projects.merge
+
+        def merge(*args, **kwargs):
+            result = real(*args, **kwargs)
+            (ws / "later.txt").write_text("later\n")  # the workspace moves on after the publish
+            sh(ws, "add", "later.txt")
+            sh(ws, "commit", "-qm", "later")
+            return result
+
+        monkeypatch.setattr(projects, "merge", merge)
+        assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        [event] = [e for e in m.db.sessions.events(s["id"]) if e["type"] == "review"]
+        assert event["data"]["head"] == scanned[:12]
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("docker", ["running", "no-install-label", "unreachable", "other-install", "none"])
+@needs_host_git
+def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypatch, docker):
+    from harness import sandbox as sandbox_mod
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:  # the suite's stub answers "none running"; this test drives the real query
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        await m.stop()
+        install = sandbox_mod.install_identity(cfg.data_dir)
+        cid = "a" * 64
+        listed = {"running": f"{cid} {install}\n", "no-install-label": f"{cid} \n",
+                  "other-install": f"{cid} iother\n", "none": ""}
+        asked = []
+
+        async def run_cmd(args, *a, **k):
+            if args[:2] == ["docker", "ps"]:
+                asked.append(args)
+                if docker == "unreachable":
+                    return 1, "", "Cannot connect to the Docker daemon"
+                return 0, listed[docker], ""
+            return 0, "", ""
+
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        m = Manager(cfg, chat=edit_steps())  # a new process: it holds no sandbox object for the session
+        await m.start(maintenance=False)
+        base_tip = sh(src, "rev-parse", "main")
+        if docker in ("running", "no-install-label", "unreachable"):
+            for action in ("merge", "push"):
+                with pytest.raises(HarnessError) as e:
+                    await m.review(s["id"], action)
+                expected = (409, "session_container_running") if docker != "unreachable" else \
+                    (503, "session_container_unknown")
+                assert (e.value.status, e.value.code) == expected
+            assert sh(src, "rev-parse", "main") == base_tip
+            assert any(f"label=agent-harness.session={s['id']}" in a for a in asked)
+            assert any("status=running" in a for a in asked)
+            assert any("status=paused" in a and "status=restarting" in a for a in asked)
+        else:
+            assert (await m.review(s["id"], "merge"))["review"] == "merged"
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_removing_the_container_clears_a_failed_stop(tmp_path, monkeypatch):
+    from harness import sandbox as sandbox_mod
+    from harness.sandbox import Sandbox
+    from harness.config import SandboxConfig
+
+    async def run_cmd(args, *a, **k):
+        return (1, "", "the daemon did not answer") if args[:2] == ["docker", "stop"] else (0, "", "")
+
+    async def body():
+        monkeypatch.setattr(sandbox_mod, "run_cmd", run_cmd)
+        sb = Sandbox("0123456789", tmp_path, SandboxConfig(), install="itest")
+        sb.container_id = "b" * 64
+        await sb.stop()
+        assert sb.stop_failed
+        await sb._discard()
+        assert not sb.stop_failed and sb.container_id == ""
+    asyncio.run(body())
+
+
+class _Engine:
+    """A Docker engine for one session's containers: `ps` honours label and status filters, `rm -f` removes, and
+    `stop`, `rm` and `kill` fail while it is `broken`. `calls` records every docker argv."""
+
+    def __init__(self):
+        self.containers: dict[str, dict] = {}
+        self.broken = False
+        self.calls: list[list[str]] = []
+
+    async def run_cmd(self, args, *a, **k):
+        self.calls.append(list(args))
+        verb = args[1] if len(args) > 1 else ""
+        if verb == "ps":
+            filters = [args[i + 1] for i, x in enumerate(args) if x == "--filter"]
+            labels = [f[len("label="):].split("=", 1) for f in filters if f.startswith("label=")]
+            statuses = {f[len("status="):] for f in filters if f.startswith("status=")}
+            if not statuses and "-a" not in args:
+                statuses = {"running"}
+            lines = []
+            for cid, c in self.containers.items():
+                if any(c["labels"].get(key) != value for key, value in labels):
+                    continue
+                if statuses and c["status"] not in statuses:
+                    continue
+                with_owner = "agent-harness.install" in args[-1]
+                lines.append(f"{cid} {c['labels'].get('agent-harness.install', '')}" if with_owner else cid)
+            return 0, "".join(f"{line}\n" for line in lines), ""
+        if verb == "container" and args[2] == "inspect":
+            c = self.containers.get(args[3])
+            if c is None:
+                return 1, "", f"Error response from daemon: No such container: {args[3]}"
+            return 0, json.dumps([{"Id": args[3], "Config": {"Labels": c["labels"]}, "Mounts": [],
+                                   "State": {"Status": c["status"]}}]), ""
+        if verb in ("stop", "rm", "kill") and self.broken:
+            return 1, "", "the daemon did not answer"
+        if verb == "stop":
+            self.containers[args[-1]]["status"] = "exited"
+        if verb == "rm":
+            self.containers.pop(args[-1], None)
+        return 0, "", ""
+
+
+@pytest.mark.parametrize("left", ["sandbox", "no-install-label", "paused", "restarting", "after-a-run"])
+@needs_host_git
+def test_a_text_only_run_removes_the_container_a_refused_merge_found(tmp_path, monkeypatch, left):
+    from harness import sandbox as sandbox_mod
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:  # the suite's stub answers "none running"; this test drives the real query
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+    engine = _Engine()
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        sid = s["id"]
+        install = sandbox_mod.install_identity(cfg.data_dir)
+        cid = "d" * 64
+        labels = {"agent-harness.session": sid}  # a provider CLI container carries only the session label
+        if left != "no-install-label":
+            labels.update({"agent-harness.sandbox": sid, "agent-harness.install": install})
+        status = left if left in ("paused", "restarting") else "running"
+        engine.containers[cid] = {"labels": labels, "status": status}
+        monkeypatch.setattr(sandbox_mod, "run_cmd", engine.run_cmd)
+
+        sb = m.runner.sandbox(s)  # the run's stop fails, and the daemon restarts with the container still there
+        sb.container_id = cid
+        engine.broken = True
+        await sb.stop()
+        assert sb.stop_failed
+        await m.stop()
+        engine.broken = False
+        engine.containers[cid]["status"] = status
+
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        if left == "after-a-run":  # a run after the restart leaves the server holding a sandbox object
+            await m.send(sid, "anything else?")
+            await finished(m, sid)
+            assert cid in engine.containers
+        base_tip = sh(src, "rev-parse", "main")
+        with pytest.raises(HarnessError) as e:
+            await m.review(sid, "merge")
+        assert (e.value.status, e.value.code) == (409, "session_container_running")
+        assert sh(src, "rev-parse", "main") == base_tip
+
+        engine.calls.clear()
+        await m.send(sid, "thanks")  # the model answers with text only: nothing touches the sandbox
+        await finished(m, sid)
+        assert not any(c[1] in ("create", "run", "exec", "start") for c in engine.calls)
+        assert ["docker", "rm", "-f", cid] in engine.calls
+        assert cid not in engine.containers
+        assert (await m.review(sid, "merge"))["review"] == "merged"
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_an_idle_stop_leaves_the_running_containers_of_the_session(tmp_path, monkeypatch):
+    from harness import sandbox as sandbox_mod
+    from harness.config import SandboxConfig
+    from harness.sandbox import Sandbox
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    engine = _Engine()
+    sid, current, cli = "0123456789", "e" * 64, "f" * 64
+    engine.containers[current] = {"status": "running", "labels": {
+        "agent-harness.session": sid, "agent-harness.sandbox": sid, "agent-harness.install": "itest"}}
+    engine.containers[cli] = {"status": "running", "labels": {"agent-harness.session": sid}}
+
+    async def body():
+        monkeypatch.setattr(sandbox_mod, "run_cmd", engine.run_cmd)
+        sb = Sandbox(sid, tmp_path, SandboxConfig(), install="itest")
+        sb.container_id = current
+        sb.mark_left_running()  # a refused Merge found a container; then a run started its provider CLI
+        assert await sb.stop_if_idle()  # the idle stop in the middle of that run
+        assert engine.containers[current]["status"] == "exited"
+        assert cli in engine.containers
+        await sb.stop()  # the run's end
+        assert cli not in engine.containers
+    asyncio.run(body())

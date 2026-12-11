@@ -32,6 +32,8 @@ from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
 from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import sandbox as sandbox_mod
+from .sandbox import install_identity
 
 log = logging.getLogger("harness.manager")
 
@@ -1437,14 +1439,14 @@ class Manager:
         state = self.hub.state.get(s["target"])
         return bool(state and state.info.get("protocol") == 3)
 
-    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True) -> dict:
+    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True, net: bool = False) -> dict:
         """Never pass incomplete or older-runner input to the scanner."""
         message = "the secret scan could not run; update or reconnect the runner and review again"
         if not self._remote_scan_supported(s):
             raise HarnessError(503, message, code="secret_scan_unavailable")
         try:
             data = await asyncio.wait_for(self.remote(s, "scan_input", {"base_commit": s["base_commit"],
-                                                                       "snapshot": snapshot},
+                                                                       "snapshot": snapshot, "net": net},
                                                       timeout=120), timeout=120)
         except HarnessError as e:
             if e.code == "secret_scan_head_changed":
@@ -1459,7 +1461,8 @@ class Manager:
                      and len(json.dumps(data).encode("utf-8")) <= MAX_DIFF_CHARS
                      and sum(len(d["commits"]) for d in diffs) <= MAX_SCAN_COMMITS
                      and any(d["path"] == "." and d["head"] == data["head"] for d in diffs)
-                     and all(isinstance(d["diff"], str) and not d.get("truncated")
+                     and all(isinstance(d["diff"], str) and isinstance(d.get("net", ""), str)
+                             and not d.get("truncated")
                              and all(isinstance(c["diff"], str) and c["sha"] and not c.get("truncated")
                                      for c in d["commits"]) for d in diffs))
         except (KeyError, TypeError, ValueError):
@@ -1516,13 +1519,23 @@ class Manager:
     async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
         """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
         await self._scanner_waited()
-        result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
-        if result["status"] != "ok":
-            raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
-                                    "Fix the gitleaks install (python -m harness.doctor) and retry.",
-                               code="secret_scan_unavailable")
+        inputs = [diffs]
+        if action == "merge":  # a merge squashes the head commit: scan its tree where it differs from the working tree
+            squashed = [{"path": d["path"], "head": d["head"], "diff": d["net"], "commits": []}
+                        for d in diffs if d.get("net")]
+            inputs += [squashed] if squashed else []
+        findings: dict[str, dict] = {}
+        for repos in inputs:
+            result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, repos, sid))
+            if result["status"] != "ok":
+                raise HarnessError(503, f"{action} is blocked: the secret scan could not run "
+                                        f"({result['message']}). Fix the gitleaks install (python -m harness.doctor) "
+                                        "and retry.", code="secret_scan_unavailable")
+            for f in result["findings"]:
+                findings.setdefault(f["fingerprint"], f)
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
-        blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
+        blocking = [f for f in findings.values()
+                    if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:
             rules: dict[str, int] = {}
             for f in blocking:
@@ -1836,11 +1849,10 @@ class Manager:
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
         try:
-            state, detail = await self._review_local(sid, s, project, ws, action)
+            state, detail, head = await self._review_local(sid, s, project, ws, action)
         except projects.GitError as e:
             await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
             raise HarnessError(e.status, str(e)) from e
-        head = "" if action == "discard" else await self._settled_thread(projects.head, ws)
 
         def record_review() -> None:
             self.db.sessions.update_session(sid, review=state, review_detail=detail)
@@ -1849,29 +1861,81 @@ class Manager:
         await self.db.for_session(sid).awrite(record_review)
         return self.db.sessions.get_session(sid)
 
-    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str]:
-        """Run a review action on the tower; returns the resulting review state and detail."""
+    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str, str]:
+        """Run a review action on the tower; returns the resulting review state, detail and the published head."""
+        scanned = ""
         if action in ("merge", "push"):
-            # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
-            await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
-            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
-            await self._secret_gate(sid, diffs, action)
+            scanned = await self._scanned_head(sid, s, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
-                                             s["title"])
-            return ("merged" if result["merged"] else ""), result["message"]
+                                             s["title"], source_ref=scanned)
+            return ("merged" if result["merged"] else ""), result["message"], scanned
         if action == "push":
             github = self._member_github_project(s, project)
             if github is not None:
-                return "pushed", await self._push_member_github(s, project, ws, github)
-            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"])
+                return "pushed", await self._push_member_github(s, project, ws, github, scanned), scanned
+            return ("pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned),
+                    scanned)
         if action == "discard":
             await self._settled_thread(projects.discard, project, s["branch"])
             await self.runner.sandbox(s).remove()
             if not s["workspace_removed"]:
                 await self._settled_thread(self.maintenance.remove_workspace, sid)
-            return "discarded", "branch deleted and workspace removed"
+            return "discarded", "branch deleted and workspace removed", ""
         raise HarnessError(404, f"unknown review action {action!r}")
+
+    async def _scanned_head(self, sid: str, s: dict, ws: Path, action: str) -> str:
+        """Snapshot and gate the session branch; return the commit that was scanned, the one Merge and Push publish.
+
+        Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
+        the branch that gets published.
+        """
+        await self._container_stopped(sid, s, action)
+
+        def checked_out() -> None:
+            if not (ws / ".git").exists():
+                raise projects.GitError(f"{action} refused: the workspace is not a git repository")
+            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False).out.strip()
+            if ref != f"refs/heads/{s['branch']}":
+                raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
+                                        f"ask the agent to switch back to it")
+        await self._settled_thread(checked_out)
+        # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
+        await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
+        try:
+            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True,
+                                               net=action == "merge")
+        except projects.GitError:  # git's output may quote the diff; none of it belongs in events or logs
+            raise HarnessError(503, f"{action} is blocked: the secret scan could not read the workspace's git "
+                                    "history; ask the agent to repair the repository and retry",
+                               code="secret_scan_unavailable") from None
+        root = next((d for d in diffs if d["path"] == "."), None)
+        head = root["head"] if root else ""
+        if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
+            raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
+        await self._secret_gate(sid, diffs, action)
+        return head
+
+    async def _container_stopped(self, sid: str, s: dict, action: str) -> None:
+        """Refuse while a container of the session may still be running (409), or when Docker can't say (503). One
+        that Docker lists is removed by the session's next run, even a run that never touches the sandbox."""
+        running = HarnessError(409, f"{action} refused: a container of this session is still running; send the "
+                                    "session a message (its next run stops or removes the container) or retry once "
+                                    "it has stopped", code="session_container_running")
+        sandbox = self.runner._sandboxes.get(sid)
+        if sandbox is not None and sandbox.stop_failed:
+            raise running
+        if self.cfg.fake_model is not None:  # fake-model sessions never touch the Docker engine
+            return
+        try:
+            found = await sandbox_mod.running_session_containers(sid, install_identity(self.cfg.data_dir))
+        except (sandbox_mod.SandboxUnavailable, OSError):
+            raise HarnessError(503, f"{action} is blocked: could not ask Docker whether a container of this session "
+                                    "is still running; retry when Docker answers",
+                               code="session_container_unknown") from None
+        if found:
+            self.runner.sandbox(s).mark_left_running()
+            raise running
 
     def _member_github_project(self, s: dict, project) -> dict | None:
         """The member project row when this session's project uses the member's GitHub connection."""
@@ -1881,17 +1945,17 @@ class Manager:
         row = self.db.accounts.get_member_project(uid, project.name)
         return row if row and row.get("source_auth") == "github" else None
 
-    async def _push_member_github(self, s: dict, project, ws: Path, row: dict) -> str:
+    async def _push_member_github(self, s: dict, project, ws: Path, row: dict, source_ref: str | None = None) -> str:
         """Issue #63: copy the session branch into the daemon-owned managed repository, then push exactly that
         branch to the stored canonical origin host-side. The agent-writable workspace's remotes, config, and
         hooks are never used for the credentialed push."""
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        await self._settled_thread(projects.publish_local, project, ws, s["branch"])
+        await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref)
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
-                                           storage.repos_dir(self.cfg, uid), s["branch"])
+                                           storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
         except GitHubAuthError as e:
             raise projects.GitError(str(e), e.status) from None
 
@@ -1900,7 +1964,7 @@ class Manager:
             raise HarnessError(404, f"unknown review action {action!r}")
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
         if action in ("merge", "push"):
-            data = await self._remote_scan_input(s)
+            data = await self._remote_scan_input(s, net=action == "merge")
             await self._secret_gate(sid, data["diffs"], action)
             params["expect_head"] = data["head"]
         try:
