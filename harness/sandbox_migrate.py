@@ -42,9 +42,11 @@ A `--cli-networks` run that fails and leaves every CLI network as it was before 
 not 1: a refusal before any change, an engine or inspection failure, or a failed step after which Docker shows the
 old network as it was inspected (its driver, options, labels and members), with no other network changed before it.
 A disconnect, removal or create the Docker client timed out on exits 1, even once the old network is back: the
-engine may still complete it. A network that is missing while its compose container exists, the trace of a migration that stopped part way, exits
-1 although the run changed nothing. The code speaks only for this run: the Linux deployment starts the previous
-daemon again after it only if that daemon was running before the deployment stopped it. Any other failure exits 1.
+engine may still complete it. A network that is missing while its compose container exists, the trace of a migration
+that stopped part way, exits 1 although the run changed nothing, and so does one whose compose container can't be
+read, whatever other failure comes with it (another network that can't be inspected, an engine too old). The code
+speaks only for this run: the Linux deployment starts the previous daemon again after it only if that daemon was
+running before the deployment stopped it. Any other failure exits 1.
 """
 
 from __future__ import annotations
@@ -514,19 +516,43 @@ async def migrate_cli_networks() -> list[str]:
     return done + await _apply_cli_networks(plan)
 
 
+async def _missing_trace(net: str) -> str | None:
+    """For a network that does not exist: why that is the trace of a migration that stopped part way, or may be,
+    unless its compose container was read and does not exist (None)."""
+    try:
+        orphan = await _missing_with_container(net)
+    except SandboxUnavailable as e:
+        project, _service, container = CLI_NETWORKS[net]
+        return (f"{net} does not exist, and whether {container} does could not be read ({e}); if it does, run "
+                f"`docker compose -f {sandbox.CLI_COMPOSE_FILES[project]} up -d` to make it again")
+    return f"{net} does not exist, but {orphan}" if orphan else None
+
+
 async def _plan_cli_networks() -> tuple[list[tuple[str, dict | None, list[str]]], list[str]]:
     """Inspect every CLI network and check its members, changing nothing: what to replace, and a line for each that
     needs nothing. Raises MigrationError or SandboxUnavailable, all of which leave the networks as they were. Only
-    the refusal on a missing network whose compose container exists, which comes before any other, says it changed
-    (see the module docstring)."""
-    await sandbox.ensure_engine()
-    found = {net: await inspect_network(net) for net in CLI_NETWORKS}
-    missing = [f"{net} does not exist, but {orphan}" for net, info in found.items()
-               if info is None and (orphan := await _missing_with_container(net))]
+    the refusal on a missing network whose compose container exists or can't be read says it changed (see the module
+    docstring): it comes before any other, even an engine too old or a network that can't be inspected."""
+    try:
+        await sandbox.ensure_engine()
+        engine_error = None
+    except SandboxUnavailable as e:
+        engine_error = e
+    found: dict[str, dict | None] = {}
+    unread: SandboxUnavailable | None = None
+    for net in CLI_NETWORKS:
+        try:
+            found[net] = await inspect_network(net)
+        except SandboxUnavailable as e:
+            unread = unread or e
+    missing = [trace for net, info in found.items() if info is None and (trace := await _missing_trace(net))]
     if missing:
         # This run changed nothing, but the networks are the ones a migration that stopped part way left, not the
         # ones a daemon ran on.
         raise MigrationError(f"{'; '.join(missing)}, then run the command again. Nothing was changed", changed=True)
+    for error in (engine_error, unread):
+        if error is not None:
+            raise error
     plan, done = [], []
     try:
         for net, info in found.items():
