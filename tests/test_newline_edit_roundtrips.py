@@ -10,9 +10,10 @@ from harness import delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
 from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary
+from test_daemon import needs_pinned_dirs
 
 
-@pytest.fixture(params=["direct", "delegated", "memory"])
+@pytest.fixture(params=["direct", "delegated", pytest.param("memory", marks=needs_pinned_dirs)])
 def editor(tmp_path, request, monkeypatch):
     files = FileOps(tmp_path, 8000)
     if request.param == "memory":
@@ -40,8 +41,8 @@ def editor(tmp_path, request, monkeypatch):
             args = {"path": path, "old_text": old, "new_text": new, "summary": "edit"}
 
             async def apply():
-                detail, _ = await library.preview("memory_edit", args)
-                approval.update(status="approved", detail=detail)
+                detail, _, binding = await library.preview_bound("memory_edit", args)
+                approval.update(status="approved", detail=detail, binding=binding)
                 await library.apply("memory_edit", args, "session", "call")
 
             asyncio.run(apply())
