@@ -1091,7 +1091,7 @@ class Sandbox:
             if info is None or (info.get("State") or {}).get("Status") != "running":
                 return False
             self._cancel_idle_timer()
-            await self.stop()
+            await self.stop(idle=True)
             return True
 
     async def exec(self, command: str, timeout: int = 120, network: bool = False) -> tuple[int, str]:
@@ -1208,14 +1208,15 @@ class Sandbox:
                 await self._discard(cid)
         self._sweep_running = False
 
-    async def stop(self) -> None:
+    async def stop(self, *, idle: bool = False) -> None:
         """Stop the current container by its ID (the idle stop and the end of a run). It is never started again: the
         next command removes it and creates a new one. With no current container, this install's containers of the
         session are found and removed by their full IDs instead, but only when the session could have left one: the
         run is recovered (`mark_recovered`, a new object after a daemon restart), or this object tried to create one
         that it no longer holds. So the end of a recovered run leaves nothing running, a failure there is logged, and
         a run that never touched the sandbox makes no Docker call (#1122), unless Merge or Push found a container of
-        the session still running (`mark_left_running`): then that container goes too."""
+        the session still running (`mark_left_running`): then the end of the next run removes it too. An `idle` stop
+        never does, since the run's provider CLI and MCP containers may still be running."""
         self._cancel_idle_timer()
         if self.container_id:
             code, _, err = await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
@@ -1223,7 +1224,7 @@ class Sandbox:
             if self.stop_failed:
                 log.warning("sandbox %s: docker stop failed (exit %s): %s", self.name or self.legacy_name, code,
                             err.strip()[-300:])
-            if self._sweep_running:
+            if self._sweep_running and not idle:
                 try:
                     await self._remove_left_running()
                 except SandboxUnavailable as e:
@@ -1234,7 +1235,7 @@ class Sandbox:
         try:
             for cid in await self._left_behind():
                 await self._discard(cid)
-            if self._sweep_running:
+            if self._sweep_running and not idle:
                 await self._remove_left_running()
         except SandboxUnavailable as e:
             log.warning("sandbox %s: could not remove what an earlier process left: %s", self.legacy_name, e)
