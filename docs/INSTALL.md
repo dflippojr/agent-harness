@@ -686,10 +686,13 @@ still lacks the options and puts the container back on it. The Linux
 deployment runs it while the daemon is stopped, before it compares the egress proxies, and a failure rolls
 back: once that step has begun, the previous daemon starts again only if `--cli-networks --check` passes (plain
 `--check`, which checks both, once the sandbox network step has begun). The command exits 3, not 1, when it failed
-and left every CLI network as it was: a refusal before any change, an engine or inspection failure, or a restore that
-put the old network and its container back with no other network changed. After that exit, with no later step begun,
-the rollback starts the previous daemon on the networks it ran on before and the deployment fails with the command's
-message; after any other failure the unit stays stopped as above.
+and left every CLI network as it was: a refusal before any change, an engine or inspection failure, or a failed step
+after which Docker shows the old network as it was (driver, options, labels and members) with no other network
+changed. A network missing while its compose container exists exits 1 even though the run changed nothing. After
+exit 3, with no later step begun and the unit active before the deployment stopped it, the rollback starts the
+previous daemon on the networks it ran on before, once every restore step has worked, and the deployment fails with
+the command's message. After any other failure, or when the unit was already stopped, the unit stays stopped as
+above. The deployment reads the command's error lines through `2>&1`, so it needs PowerShell 7.2 or later.
 
 The proxy (`harness/egress_proxy.py`, policy in `ops/egress/sandbox-proxy.conf`) allows `CONNECT` to port 443 and
 plain `http://` to port 80. It resolves the destination once and refuses it with 403, opening no connection, if any

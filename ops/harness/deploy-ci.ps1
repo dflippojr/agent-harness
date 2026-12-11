@@ -584,6 +584,7 @@ $egressRecreated = [string[]]@()
 $stopInitiated = $false
 $cliNetworkMaintenanceInitiated = $false
 $cliNetworksUnchanged = $false
+$unitStateBeforeStop = 'unknown'
 $networkMaintenanceInitiated = $false
 $venvSwitchInitiated = $false
 $stablesSwitchInitiated = $false
@@ -591,6 +592,8 @@ $supervisorSwitchInitiated = $false
 $mergeInitiated = $false
 $imageRetagInitiated = $false
 try {
+    # Whether a daemon ran before this stop: only then are the CLI networks found at the migration ones it ran on.
+    if ($onLinux -and -not $DryRun) { $unitStateBeforeStop = Get-LinuxUnitState }
     $stopInitiated = $true
     Stop-DeploymentDaemon
     Write-Host '[deploy] daemon stopped'
@@ -675,12 +678,21 @@ try {
 
     # Once network maintenance began, the previous daemon starts again only on verified networks: the ones it began
     # on are checked with the release that ran the maintenance, before its checkout is restored. Health is no proof.
-    # The one exception is a CLI network migration that failed and changed nothing, with no later step begun: the
-    # previous daemon ran on exactly those networks before the stop, and the check would fail on them by design.
+    # The one exception is a CLI network migration that failed and changed nothing, with no later step begun, while
+    # the unit was active before the stop: the previous daemon ran on exactly those networks, and the check would
+    # fail on them by design. It starts only once every restore step below worked, so it is the previous release.
+    # The migration's code speaks only for its own run: after a stopped unit (an earlier deployment that left it
+    # stopped), the networks are checked as after any other failure.
+    $startOnUnchangedNetworks = $cliNetworksUnchanged -and $unitStateBeforeStop -eq 'active' -and
+        $egressRecreateInitiated.Count -eq 0 -and -not $networkMaintenanceInitiated
+    if ($cliNetworksUnchanged -and -not $startOnUnchangedNetworks) {
+        Write-Host ("[rollback] $DaemonUnit was $unitStateBeforeStop before the deployment stopped it, so the CLI " +
+            'networks are checked although their migration changed nothing')
+    }
     $networkUnverified = if ($networkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified) }
-        elseif ($cliNetworksUnchanged -and $egressRecreateInitiated.Count -eq 0) {
+        elseif ($startOnUnchangedNetworks) {
             Write-Host ('[rollback] the CLI network migration changed nothing, so the previous daemon starts on the ' +
-                'networks it ran on before')
+                'networks it ran on before the stop once the previous deployment is restored')
             $false
         }
         elseif ($cliNetworkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified -CliNetworksOnly) }
@@ -692,6 +704,8 @@ try {
             "$daemonConfigDir and harness sandbox migrate-network --config-dir $daemonConfigDir) or run those " +
             "commands from release $Commit, and start the unit with systemctl --user start $DaemonUnit")
     }
+    $notStartedBecause = if ($networkUnverified) { 'the sandbox network is not verified' } else { '' }
+    $restoreErrorsFrom = $rollbackErrors.Count
 
     if ($mergeInitiated) {
         try {
@@ -761,8 +775,15 @@ try {
             ($egressRecreateInitiated -join ' '))
     }
 
-    if ($networkUnverified) {
-        Write-Warning '[rollback] previous daemon not started: the sandbox network is not verified'
+    if ($startOnUnchangedNetworks -and $rollbackErrors.Count -gt $restoreErrorsFrom) {
+        $notStartedBecause = 'the previous deployment is not fully restored'
+        $rollbackErrors.Add("CLI networks: the previous deployment is not fully restored, and $DaemonUnit runs on " +
+            "CLI networks without the gateway options only as the previous release, so it is left stopped. Fix the " +
+            "cause shown above, then deploy $Commit again or restore release $previousCommit, and start the unit " +
+            "with systemctl --user start $DaemonUnit")
+    }
+    if ($notStartedBecause) {
+        Write-Warning "[rollback] previous daemon not started: $notStartedBecause"
     } else { try {
         if ($onLinux) {
             # A start is a no-op on a unit that never stopped, so that one is restarted: either way a fresh supervisor

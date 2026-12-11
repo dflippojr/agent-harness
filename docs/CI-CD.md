@@ -743,8 +743,8 @@ deployment leaves them alone. The Windows runner
 registered only to `dflippojr/agent-harness` with the custom label `agent-harness-tower-linux` (#812). The runner
 runs as `daniel`, the user that owns the daemon's unit: `systemctl --user` reaches only its own user's manager. That
 user must own the live checkout and its parent directory (deployments stage environments and Stables copies next to
-it), write `~/.local/share/agent-harness/bin/run-daemon.sh`, use Docker, and have `pwsh` 7 on its `PATH`. No sudo or
-sudoers rule is involved.
+it), write `~/.local/share/agent-harness/bin/run-daemon.sh`, use Docker, and have `pwsh` 7.2 or later on its `PATH`.
+No sudo or sudoers rule is involved.
 
 Register it with a fresh short-lived token and the official runner's `config.sh`, under the name the health check
 below looks for. The token is never saved, and goes in the environment rather than on a command line:
