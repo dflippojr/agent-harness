@@ -30,7 +30,13 @@ def _snapshots(conn: sqlite3.Connection) -> list[Path]:
     main = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
     if not main:
         return []
-    return sorted(p for p in (Path(main).parent / "pre-migration").glob("*.sqlite3") if p.is_file())
+    found = []
+    for p in sorted((Path(main).parent / "pre-migration").glob("*.sqlite3")):
+        if p.is_symlink():  # its target lives outside this folder: leave it as it is
+            log.warning("approval link cleanup skipped %s: it is a symbolic link", p)
+        elif p.is_file():
+            found.append(p)
+    return found
 
 
 def _blank_snapshot(path: Path) -> None:
@@ -46,7 +52,9 @@ def _blank_snapshot(path: Path) -> None:
         if "token" in columns:
             snap.execute("UPDATE approvals SET token = '' WHERE token != ''")
         snap.execute("VACUUM")  # also rewrites freed pages that may hold older link text
-        snap.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        busy, _, _ = snap.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:  # the compacted copy is still only in the WAL; the main file keeps its old pages
+            raise RuntimeError("snapshot cleanup is waiting for other database readers to close")
         check = snap.execute("PRAGMA integrity_check").fetchone()[0]
     if check != "ok":
         raise RuntimeError(f"snapshot {path} failed its integrity check: {check}")
