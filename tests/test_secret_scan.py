@@ -965,7 +965,8 @@ class _Engine:
             c = self.containers.get(args[3])
             if c is None:
                 return 1, "", f"Error response from daemon: No such container: {args[3]}"
-            return 0, json.dumps([{"Id": args[3], "Config": {"Labels": c["labels"]}, "Mounts": []}]), ""
+            return 0, json.dumps([{"Id": args[3], "Config": {"Labels": c["labels"]}, "Mounts": [],
+                                   "State": {"Status": c["status"]}}]), ""
         if verb in ("stop", "rm", "kill") and self.broken:
             return 1, "", "the daemon did not answer"
         if verb == "stop":
@@ -1029,4 +1030,30 @@ def test_a_text_only_run_removes_the_container_a_refused_merge_found(tmp_path, m
         assert cid not in engine.containers
         assert (await m.review(sid, "merge"))["review"] == "merged"
         await m.stop()
+    asyncio.run(body())
+
+
+def test_an_idle_stop_leaves_the_running_containers_of_the_session(tmp_path, monkeypatch):
+    from harness import sandbox as sandbox_mod
+    from harness.config import SandboxConfig
+    from harness.sandbox import Sandbox
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    engine = _Engine()
+    sid, current, cli = "0123456789", "e" * 64, "f" * 64
+    engine.containers[current] = {"status": "running", "labels": {
+        "agent-harness.session": sid, "agent-harness.sandbox": sid, "agent-harness.install": "itest"}}
+    engine.containers[cli] = {"status": "running", "labels": {"agent-harness.session": sid}}
+
+    async def body():
+        monkeypatch.setattr(sandbox_mod, "run_cmd", engine.run_cmd)
+        sb = Sandbox(sid, tmp_path, SandboxConfig(), install="itest")
+        sb.container_id = current
+        sb.mark_left_running()  # a refused Merge found a container; then a run started its provider CLI
+        assert await sb.stop_if_idle()  # the idle stop in the middle of that run
+        assert engine.containers[current]["status"] == "exited"
+        assert cli in engine.containers
+        await sb.stop()  # the run's end
+        assert cli not in engine.containers
     asyncio.run(body())
