@@ -169,6 +169,8 @@ def _isolate_env() -> dict:
     env["GIT_PAGER"] = "cat"
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_ASKPASS"] = env.get("GIT_ASKPASS") or ""
+    # Host-side git reads the repository's own objects, the ones a push sends.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -859,7 +861,11 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
     not upload-pack inside the agent-writable clone.
     """
     src = source_path(project)
-    if src is None or not (workspace / ".git").exists():
+    if src is None:
+        return False
+    if not (workspace / ".git").exists():
+        if source_ref is not None:  # the scanned commit is what must be published, and it can't be
+            raise GitError("the workspace is not a git repository; nothing to publish")
         return False
     git(workspace, "push", "--quiet", "--no-verify", str(src), f"+{source_ref or branch}:refs/heads/{branch}")
     return True

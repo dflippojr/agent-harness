@@ -316,3 +316,70 @@ def test_remote_history_fix_respects_publication(tmp_path, monkeypatch, caplog, 
             assert "secret_published" in runner.seen_ops
             assert KEY not in json.dumps(fix) and _leaks(m, s["id"], caplog) == []
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("action,replaced", [("merge", "base"), ("merge", "base-and-session"),
+                                             ("push", "base-and-session")])
+@needs_host_git
+def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
+    async def body():
+        async with session(tmp_path, url=action == "push") as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            (ws / "settings.py").write_text(f"AWS_ACCESS_KEY_ID = '{KEY}'\n")
+            sh(ws, "add", "settings.py")
+            sh(ws, "commit", "-qm", "settings")
+            head, tree = sh(ws, "rev-parse", "HEAD"), sh(ws, "rev-parse", "HEAD^{tree}")
+            sh(ws, "replace", "-f", s["base_commit"], sh(ws, "commit-tree", tree, "-m", "replacement"))
+            if replaced == "base-and-session":
+                sh(ws, "replace", "-f", head, sh(ws, "commit-tree", tree, "-p", s["base_commit"], "-m", "replacement"))
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], action)
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert action not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs  # nothing published
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
+    from test_secret_scan import _commit_key_without_checkout
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real, calls = projects.snapshot, []
+
+            def snapshot(workspace, message):
+                calls.append(message)
+                if len(calls) == 1:  # the scan's snapshot: the branch moves, the working tree stays clean
+                    done = real(workspace, message)
+                    _commit_key_without_checkout(ws, s["branch"], index=True)
+                    return done
+                (ws / "keys.py").write_text(f"KEY = '{KEY}'\n")  # the tree matches the head before publishing
+                return real(workspace, message)
+
+            monkeypatch.setattr(projects, "snapshot", snapshot)
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_changes_scan_input_carries_no_merge_tree_diff(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    project = harness_runner.Project(str(src))
+    ws = ex.workspace(sid)
+    branch = projects.prepare(project, ws, sid)
+    (ws / "app.py").write_text("VALUE = 2\n")
+    projects.snapshot(ws, "work")
+    (ws / "app.py").write_text("VALUE = 3\n")  # an uncommitted edit: the working tree differs from the head
+    base = branch["base_commit"]
+    view = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False})
+    assert all("net" not in d for d in view["diffs"])
+    gate = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False, "net": True})
+    assert any("net" in d for d in gate["diffs"] if d["path"] == ".")

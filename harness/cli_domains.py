@@ -30,6 +30,7 @@ import hashlib
 import json
 import logging
 import re
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -249,36 +250,78 @@ async def prepare(backend: str, cfg, app_id: str = "", end_user: str = "") -> No
     _prepared.add(key)
 
 
-def erase_command(backend: str, cfg, app_id: str, conversation_id: str) -> list[str]:
+def erase_command(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "",
+                  name: str = "") -> list[str]:
+    """A throwaway container that deletes one conversation from the volume its session ran on: the end user's own
+    volume when the session had one (as `docker_args` mounts it), else the domain's state volume. `name` names the
+    container, so that a failed run can be stopped and its removal confirmed."""
     from . import cli_erase
     if not cli_erase.SAFE_ID.fullmatch(conversation_id):
         raise ValueError(f"unsafe {backend} conversation id {conversation_id!r}")
+    state = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
+    named = ["--name", name] if name else []
     if getattr(cfg, "is_cli", False):  # a kind: cli backend deletes its own session (#168), offline
         from .backends.print_mode import PRINT_MODE_PARSERS
         layout = CLI_LAYOUT
         parser = PRINT_MODE_PARSERS[cfg.parser]
         return ["docker", "run", "--rm", "--network", "none", "--user", AGENT_UID,
                 *[a for item in (*layout.env, *getattr(parser, "env", ())) for a in ("-e", item)],
-                "-v", f"{state_volume(backend, cfg, app_id)}:{layout.state_dir}", cfg.image,
+                "-v", f"{state}:{layout.state_dir}", *named, cfg.image,
                 *parser.erase_args(conversation_id)]
     return ["docker", "run", "--rm", "-i", "--network", "none", "--user", AGENT_UID,
-            "-v", f"{state_volume(backend, cfg, app_id)}:{cli_erase.STATE_DIR}", cfg.image,
+            "-v", f"{state}:{cli_erase.STATE_DIR}", *named, cfg.image,
             "python3", "-", conversation_id]
 
 
-async def erase_history(backend: str, cfg, app_id: str, conversation_id: str) -> None:
-    """Delete one conversation's CLI history from its domain's state volume (session erase)."""
+class EraseFailed(RuntimeError):
+    """The eraser did not confirm the erase. `stopped`: its container `name` is known to be gone, so nothing of this
+    attempt can still change the volume; otherwise it may still be running (a timeout, or Docker could not be
+    reached)."""
+
+    def __init__(self, message: str, stopped: bool, name: str = ""):
+        super().__init__(message)
+        self.stopped, self.name = stopped, name
+
+
+ERASER_NAME = re.compile(r"harness-erase-[0-9a-f]{16}")
+
+
+async def container_gone(name: str) -> bool:
+    """Force-remove eraser container `name`; True only when Docker answers (`docker version` succeeds) and then
+    itself reports that no container of exactly that name exists. A transport, daemon or unexpected answer is not
+    confirmation."""
+    if not ERASER_NAME.fullmatch(name):
+        return False
+    code, _out, _err = await run_cmd(["docker", "version"], timeout=60)
+    if code != 0:
+        return False
+    await run_cmd(["docker", "rm", "-f", name], timeout=60)
+    code, out, err = await run_cmd(["docker", "inspect", "--type", "container", name], timeout=60)
+    if code in (0, 124) or out.strip() not in ("", "[]"):
+        return False
+    gone = re.compile(r"Error(?: response from daemon)?: No such (?:object|container): " + re.escape(name))
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    return bool(lines) and all(gone.fullmatch(line) for line in lines)
+
+
+async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
+    """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
+    volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not."""
     from . import cli_erase
     source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
-    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id), timeout=120,
-                                   input_=source)
-    if code != 0 and getattr(cfg, "is_cli", False):
+    name = f"harness-erase-{uuid.uuid4().hex[:16]}"
+    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id, end_user, name),
+                                   timeout=120, input_=source)
+    if code == 0:
+        log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+        return
+    stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
+    if stopped and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):
             return  # nothing left of it
-    if code != 0:
-        raise RuntimeError(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}")
-    log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+    raise EraseFailed(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}",
+                      stopped=stopped, name=name)
 
 
 def app_volumes(backends: dict, app_id: str) -> list[str]:

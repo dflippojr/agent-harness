@@ -73,10 +73,10 @@ def _repo_diff(repo: Path, base: str, untracked: list[str], strict: bool = False
     return diff
 
 
-def commit_diffs(repo: Path, base: str, strict: bool = False) -> list[dict]:
-    """Each commit in base..HEAD, oldest first, with its own diff against its first parent: what a push sends."""
+def commit_diffs(repo: Path, base: str, strict: bool = False, head: str = "HEAD") -> list[dict]:
+    """Each commit in base..head, oldest first, with its own diff against its first parent: what a push sends."""
     out = []
-    for sha in _git(repo, "rev-list", "--reverse", f"{base}..HEAD", strict=strict).split() if base else ():
+    for sha in _git(repo, "rev-list", "--reverse", f"{base}..{head}", strict=strict).split() if base else ():
         parent = _git(repo, "rev-parse", "--verify", "-q", f"{sha}^").strip() or EMPTY_TREE
         out.append({"sha": sha, "diff": _git(repo, "diff", parent, sha, "--text", "--no-color", "--no-ext-diff",
                                              "--no-textconv", strict=strict)})
@@ -96,9 +96,11 @@ def published(repo: Path, commit: str, tips: list[str]) -> bool:
     return False
 
 
-def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False) -> list[dict]:
+def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False,
+               net: bool = False) -> list[dict]:
     """Each repository's full (untruncated) diff from its base to the working tree, untracked files included,
-    and each commit since the base with its own diff (`commits`)."""
+    and each commit since the base with its own diff (`commits`). With `net` (a Merge's gate), also the diff from
+    the base to the head commit (`net`) where it differs from the working-tree diff."""
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
@@ -108,14 +110,27 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
         base = _base_commit(repo, workspace, base_commit)
         if strict:
             _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}", strict=True)
-        out.append({"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
-                    "base": base, "diff": _repo_diff(repo, base, untracked, strict),
-                    "head": _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip(),
-                    "commits": commit_diffs(repo, base, strict),
-                    "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                    "subjects": _git(repo, "log", "--oneline", "--no-color", f"{base}..HEAD").splitlines()
-                    if base else []})
+        # The head is resolved once; every history read below uses that commit.
+        head = _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip()
+        diff = _repo_diff(repo, base, untracked, strict)
+        entry = {"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
+                 "base": base, "diff": diff, "head": head,
+                 "commits": commit_diffs(repo, base, strict, head or "HEAD"),
+                 "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                 "subjects": _git(repo, "log", "--oneline", "--no-color", f"{base}..{head or 'HEAD'}").splitlines()
+                 if base else []}
+        squashed = _net_diff(repo, base, head, strict) if net else diff
+        if squashed != diff:  # the head's tree differs from the working tree: Merge scans what it squashes too
+            entry["net"] = squashed
+        out.append(entry)
     return out
+
+
+def _net_diff(repo: Path, base: str, head: str, strict: bool = False) -> str:
+    """The diff from `base` to the commit `head`, tree to tree: what a squash merge of `head` applies."""
+    if not base or not head:
+        return ""
+    return _git(repo, "diff", base, head, "--text", "--no-color", "--no-ext-diff", "--no-textconv", strict=strict)
 
 
 def workspace_changes(workspace: Path, base_commit: str | None = None, scan=None) -> dict:

@@ -223,7 +223,7 @@ bearer token, the owner, an App or a guest) and carry no user id, so nobody mana
 | `GET /api/v1/me/api-keys` | `{keys: [{backend, provider, env, configured, last4, updated_at}], billing_warning, usage}`: `last4` is all that is ever shown; `usage` is the member's session and token counts per backend |
 | `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it) |
 | `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key |
-| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume |
+| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume |
 
 Each set, replace, delete and test writes one owner-reviewable audit row (`member_key.*`: member id, backend, configured/replaced and the outcome only; never the key, ciphertext, last four or provider response) in the same transaction as the stored change. See [admin-api.md](admin-api.md#credential-pairing-and-provider-grant-history-468).
 
@@ -851,7 +851,14 @@ fingerprint). No workspace `.gitleaks.toml`, `.gitleaksignore`, baseline, or `gi
 comment changes the result.
 
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
-Merge and Push use the default snapshotting mode before applying the gate.
+Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
+was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
+checked out, and 503 `secret_scan_unavailable` when the scan can't read the workspace's git history.
+While a container of the session (its sandbox or its provider CLI) is still running, paused or restarting, they
+answer 409 `session_container_running`: send the session a message, since its next run stops or removes the
+container, or retry once it has stopped. When Docker can't be asked, they answer 503 `session_container_unknown`.
+A member's GitHub Push publishes the scanned commit by SHA and answers 409 ("the session branch changed; review again")
+when the managed branch is no longer at that commit.
 
 ```json
 "secret_scan": {"status": "ok", "message": "", "scanner": "gitleaks 8.30.1", "cached": false, "elapsed_ms": 140.2,
@@ -904,7 +911,21 @@ and the response waits for its run to end, including a run that just reached `do
 and transcript, so nothing of it is written after the erase. Then its sandbox container, working directory, checkpoint
 snapshots, transcript and its `agent/<session id>` branch in a local project's repository are removed, and last its rows:
 the session, its events, tool calls and results, approvals, artifacts, checkpoints, review drafts and search entries.
-It is idempotent: deleting a session that is already gone returns `204` again. A create retried with the
+A hosted-CLI session's own copy of the conversation, in the CLI's state, is erased too: the conversation's own files
+in the CLI's known state layouts, its lines in the CLI's prompt indexes and its rows in the CLI's thread tables. That
+is what an erase guarantees. It does not guarantee that copies the session made of its conversation inside its own
+writable state volume are gone (a file copied or hard-linked under another name there), nor anything that other
+sessions or processes writing to the same volume change while the erase runs (a folder replaced by a link mid-erase,
+or another session's open prompt index written after the erase replaced it). The erase checks for links and extra
+hard links it can see when it runs, but those checks do not widen the guarantee. When the erase of the
+conversation's own files cannot be confirmed (part of it could not be removed, or the session's backend is no
+longer configured) the answer is `503 erase_incomplete` (retryable) and the session is kept; retry, after
+configuring the backend again in the second case. When the erase of that copy timed out and the server cannot confirm
+that it has stopped, the answer is `503 erase_unconfirmed`: the session is kept, and every later delete in the same
+App (and erasing the App) also answers `503 erase_unconfirmed` while that stays unconfirmed. To recover, retry the
+delete once Docker is reachable again: the server first force-removes the earlier eraser container by its recorded
+name and confirms it is gone, and only then erases again; the other deletes in the App work again too. It is idempotent: deleting a session that is already gone returns
+`204` again. A create retried with the
 `Idempotency-Key` that made the session gets `410 idempotency_session_erased` until the key expires. Usage counters (tokens, cost) stay
 with the owner as metadata. Older nightly backups keep the session until they rotate out (see Backups above). A
 session that ran on a runner (the Mac) has its branch and working directory there removed too when the runner is
