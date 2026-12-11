@@ -469,7 +469,8 @@ def _web_session_refusal(request: Request, m: Manager, ident, web, public_path: 
     if web.via_session and request.method not in access_mod.SAFE_METHODS:
         problem = m.google_signin.csrf_problem(request, web)
         if problem:
-            log.warning("refused %s %s for a Google Web session (%s)", request.method, request.url.path, problem)
+            log.warning("refused %s %s for a Google Web session (%s)", request.method,
+                        _logged_path(request.url.path), problem)
             return JSONResponse({"detail": problem}, status_code=403, headers=cors_headers)
     return None
 

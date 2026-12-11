@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 import time
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
@@ -545,3 +547,15 @@ def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothi
         ok = client.post(f"/sessions/{sid}/approvals/pending", json={"decision": "approve", "note": "fine ✓"})
         assert ok.status_code == 200, ok.text
         wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+@pytest.mark.parametrize("path,logged", [
+    ("/a/SomeLink123/approve", "/a/<redacted>/approve"),
+    ("/a/SomeLink123/deny", "/a/<redacted>/deny"),
+    ("/a/SomeLink123/other", "/a/<redacted>/other"),
+    ("/api/v1/sessions", "/api/v1/sessions"),
+    ("/a/b/c/d", "/a/b/c/d"),
+])
+def test_refusal_logs_leave_the_one_tap_link_out(path, logged):
+    from harness.api import _logged_path
+    assert _logged_path(path) == logged

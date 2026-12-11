@@ -521,10 +521,12 @@ def test_approval_link_upgrade_blanks_links_in_earlier_snapshots_and_copies(tmp_
     for name in ("harness-web-store-20250101T000000.sqlite3", "harness-app-stores-20250101T000000.sqlite3"):
         (folder / name).write_bytes(older[0].read_bytes())
     (folder / "notes.txt").write_text(link)  # not a snapshot: left alone
+    junk = folder / "garbage.sqlite3"
+    junk.write_bytes(b"not a database " + link.encode())  # skipped with a warning; it does not block startup
 
     with closing(Database(path, migrations=shipped)) as db:
         assert db.sessions.approval_by_token(link)["id"] == "ap1"
-        copies = sorted(folder.glob("*.sqlite3"))
+        copies = sorted(p for p in folder.glob("*.sqlite3") if p != junk)
         assert len(copies) == 4  # three earlier copies and the one this upgrade wrote
         for copy in copies:
             assert link.encode() not in copy.read_bytes(), copy
@@ -532,7 +534,8 @@ def test_approval_link_upgrade_blanks_links_in_earlier_snapshots_and_copies(tmp_
                 assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
                 assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
         assert sorted(_version(copy) for copy in copies) == [65, 65, 65, 66]
-        assert sorted(p.name for p in folder.iterdir()) == sorted([c.name for c in copies] + ["notes.txt"])
+        assert sorted(p.name for p in folder.iterdir()) == sorted([c.name for c in copies] + ["notes.txt", junk.name])
+        assert junk.read_bytes() == b"not a database " + link.encode()
 
     restored = tmp_path / "restored" / "harness.sqlite3"
     restored.parent.mkdir()
