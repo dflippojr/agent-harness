@@ -702,6 +702,13 @@ def _restore_dropped_the_labels(docker):
     docker.hook = hook
 
 
+def _missing_network_behind_a_refusal(docker):
+    """A backend container still uses the first network, and a later network is missing while its compose container
+    exists: the trace of a stopped migration is reported whatever refusal comes before it."""
+    docker.add_container("harness-s1-claude", "harness-cli-claude", labels={"agent-harness.session": "s1"})
+    _drop_network(docker, "harness-cli-codex")
+
+
 def _engine_gone_from_the_first_disconnect(docker):
     """The engine stops answering once the migration starts changing networks: nothing it answers can show the
     network as it was."""
@@ -718,10 +725,12 @@ def _engine_gone_from_the_first_disconnect(docker):
 @pytest.mark.parametrize("setup", [_restored_later_network, _restore_failed, _restore_left_its_container_off,
                                    _container_left_off_after_the_replace, _create_printed_no_id,
                                    _unremovable_new_network, _missing_network_with_its_container,
-                                   _restore_dropped_the_labels, _engine_gone_from_the_first_disconnect],
+                                   _restore_dropped_the_labels, _engine_gone_from_the_first_disconnect,
+                                   _missing_network_behind_a_refusal],
                          ids=["restore-after-a-replace", "restore-failed", "restore-left-container-off",
                               "container-left-off", "create-printed-no-id", "new-network-not-removed",
-                              "missing-network-with-container", "restore-dropped-labels", "engine-gone-in-apply"])
+                              "missing-network-with-container", "restore-dropped-labels", "engine-gone-in-apply",
+                              "missing-network-behind-a-refusal"])
 def test_a_failure_that_left_a_network_changed_exits_1(docker, tmp_path, monkeypatch, capsys, setup):
     """A network was replaced before the failure, or is missing (the trace of a migration that stopped after removing
     it), or its container is off it, or a network the migration made may remain, or the restored network is not the
