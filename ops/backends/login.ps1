@@ -76,6 +76,47 @@ if (-not (docker image inspect $Image 2>$null)) { throw "image $Image not found;
 if ((docker inspect -f '{{.State.Running}}' "harness-egress-$Backend" 2>$null) -ne 'true') {
     throw "proxy harness-egress-$Backend isn't running; start ops/egress/compose.yaml first"
 }
+# The daemon starts no CLI container on a network that isn't isolated (harness/sandbox.py cli_network_problem), and
+# neither does this script: Docker Engine 28.0 or newer, and the network internal with both gateway options and no
+# gateway address.
+function Get-NetworkProblem([string]$Name) {
+    $ErrorActionPreference = 'Continue'   # a failed docker call is an answer here, not an error
+    $v4 = 'com.docker.network.bridge.gateway_mode_ipv4=isolated'
+    $v6 = 'com.docker.network.bridge.gateway_mode_ipv6=isolated'
+    $need = "the CLI backend networks need 28.0 or newer for $v4 and $v6"
+    $version = (docker version --format '{{.Server.Version}}' 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z][0-9A-Za-z.~-]*)?$') {
+        return "could not read the Docker Engine version: $need"
+    }
+    if ([int]$Matches[1] -lt 28) { return "Docker Engine $version is too old: $need" }
+    $shown = (docker network inspect $Name 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        if ($shown -match 'not found') { return "network $Name does not exist" }
+        return "could not inspect network ${Name}: $shown"
+    }
+    try { $info = @(ConvertFrom-Json -InputObject $shown | ForEach-Object { $_ }) } catch { $info = @() }
+    if ($info.Count -ne 1) { return "could not read the inspection of network $Name" }
+    $net = $info[0]
+    $problems = @()
+    # Exact comparisons, as the daemon makes them: case counts, and Internal must be the JSON boolean true.
+    if ($net.Driver -cne 'bridge') { $problems += "driver '$($net.Driver)', not bridge" }
+    if ($net.Internal -isnot [bool] -or -not $net.Internal) { $problems += 'not internal' }
+    foreach ($opt in @($v4, $v6)) {
+        $key, $value = $opt -split '=', 2
+        $found = @(if ($null -ne $net.Options) { $net.Options.PSObject.Properties | Where-Object { $_.Name -ceq $key } })
+        if ($found.Count -ne 1 -or $found[0].Value -cne $value) { $problems += "lacks $opt" }
+    }
+    $gateways = @($net.IPAM.Config | Where-Object { $_.Gateway } | ForEach-Object { $_.Gateway })
+    if ($gateways.Count) { $problems += "has a gateway address ($($gateways -join ', '))" }
+    if ($problems.Count) {
+        return "network $Name is not isolated ($($problems -join '; ')): it must be internal with $v4 and $v6 " +
+               '(Docker Engine 28.0 or newer). Stop the daemon and run: harness sandbox migrate-network --cli-networks'
+    }
+    return ''
+}
+$problem = Get-NetworkProblem $network
+if ($problem) { throw "the login can't start: $problem" }
+
 if ($Token) {
     # No volume: setup-token only prints the token. Nothing it writes outlives the container.
     & docker run --rm -it --network $network -e "HTTPS_PROXY=$proxy" -e "HTTP_PROXY=$proxy" -e 'NO_PROXY=localhost,127.0.0.1' $Image claude setup-token

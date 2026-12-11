@@ -24,8 +24,8 @@ import json
 import os
 
 from .. import cli_domains
-from ..cli_backends import (HARDENING, WORKSPACE, CliBackendError, JsonlProcess, container_limits, provider_run,
-                            split_note, workspace_args)
+from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBackendError, JsonlProcess,
+                            container_limits, provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
@@ -306,11 +306,10 @@ class CodexSession(JsonlProcess):
             *cli_domains.docker_args("codex", self.backend, self.app_id, end_user=self.end_user),
             *workspace_args(self.workspace, self.split),
             *container_limits(self.sandbox),
-            # Docker's default seccomp profile blocks the unprivileged user
-            # namespace that Linux Codex uses for bubblewrap. The outer
-            # container still has no-new-privileges, dropped capabilities,
-            # a workspace-only bind mount, and a provider-only network.
-            "--security-opt", "seccomp=unconfined",
+            # Linux Codex runs commands in bubblewrap, which starts in new user,
+            # mount, PID, IPC and network namespaces. The pinned profile is
+            # Docker's default plus only those (harness/seccomp/cli.json).
+            *INNER_SANDBOX_SECCOMP,
             *HARDENING,
             self.backend.image, "codex", "app-server", "--stdio",
         ]

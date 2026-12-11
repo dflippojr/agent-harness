@@ -1,7 +1,9 @@
+import hashlib
 import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +17,7 @@ import response_model_capture
 # Server's modules are imported, so every route FastAPI builds gets the check.
 response_model_capture.install()
 
-from harness import backend_state, cli_domains, manager as manager_mod, metrics, secret_scan, stables_shell
+from harness import backend_state, cli_domains, manager as manager_mod, metrics, sandbox, secret_scan, stables_shell
 from harness.fileops import grant_tree_owner_access
 from harness_modules.local_model import service as gpu_guard
 from harness_modules.local_model.warmup import READY, ModelWarmer
@@ -135,9 +137,113 @@ def writable_basetemp(tmp_path_factory):
     grant_tree_owner_access(tmp_path_factory.getbasetemp())
 
 
-# One pinned gitleaks per machine, fetched once and checked against harness/gitleaks/pin.json (issue #263).
-SCANNER_TOOLS = Path(tempfile.gettempdir()) / "agent-harness-test-tools"
+# One pinned gitleaks per machine, fetched once and checked against harness/gitleaks/pin.json (issue #263). CI keeps
+# the folder in an actions/cache keyed on the pin (#1116): TOOLS_DIR_ENV names the cached folder, and TOOLS_CACHED_ENV
+# is the cache step's cache-hit output, so a restored cache makes no request at all.
+TOOLS_DIR_ENV = "HARNESS_TEST_TOOLS_DIR"
+TOOLS_CACHED_ENV = "HARNESS_TEST_TOOLS_CACHED"
+FETCH_ATTEMPTS = 3
 _real_download = secret_scan._download
+
+
+def scanner_tools_dir(environ) -> Path:
+    return Path(environ.get(TOOLS_DIR_ENV) or Path(tempfile.gettempdir()) / "agent-harness-test-tools")
+
+
+SCANNER_TOOLS = scanner_tools_dir(os.environ)
+
+
+def retrying(fetch, attempts: int = FETCH_ATTEMPTS, sleep=time.sleep):
+    """`fetch`, tried up to `attempts` times with a doubling pause; the last failure propagates."""
+    def call(url):
+        for attempt in range(1, attempts + 1):
+            try:
+                return fetch(url)
+            except Exception:
+                if attempt == attempts:
+                    raise
+                sleep(2 ** attempt)
+    return call
+
+
+def scanner_fetch(environ, download=None, sleep=time.sleep):
+    """How the tests may fetch the pinned release: never once CI restored the tools cache, else with a bounded retry."""
+    if environ.get(TOOLS_CACHED_ENV) == "true":
+        def refuse(url):
+            raise RuntimeError(f"the CI cache of the test tools was restored ({TOOLS_CACHED_ENV}), so tests "
+                               f"download nothing, yet {url} was requested")
+        return refuse
+    return retrying(download or _real_download, sleep=sleep)
+
+
+def archive_fetch(tools: Path, fetch):
+    """A fetch that serves the release archive kept in `tools`, and keeps a downloaded one there once it matches the
+    pin, so the archive is fetched at most once and the CI cache holds it beside the binary."""
+    asset = secret_scan.PIN["assets"][secret_scan.asset_key()]
+    kept = Path(tools) / asset["name"]
+
+    def call(url):
+        if kept.exists():
+            return kept.read_bytes()
+        data = fetch(url)
+        if hashlib.sha256(data).hexdigest() == asset["sha256"]:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            part = kept.with_name(f"{kept.name}.{os.getpid()}.part")
+            part.write_bytes(data)
+            os.replace(part, kept)
+        return data
+    return call
+
+
+def pinned_scanner_problem() -> str:
+    """Install the pinned gitleaks into SCANNER_TOOLS unless it is there; '' or the scanner's error. A fresh install
+    keeps the archive too, so a cache saved from any job serves the daemon-start tests without a request."""
+    return secret_scan.Scanner(SCANNER_TOOLS).ensure(fetch=archive_fetch(SCANNER_TOOLS, scanner_fetch(os.environ)))
+
+
+BOOTSTRAP_OK = "ok"
+BOOTSTRAP_RESULT = "agent_harness_gitleaks_bootstrap"  # config attribute and xdist workerinput key: the result file
+
+
+def bootstrap_problem(result: Path) -> str:
+    """'' or the error of this run's one bootstrap, read from its result file. Never fetches: a worker with no
+    readable result reports that instead of downloading on its own."""
+    try:
+        text = Path(result).read_text(encoding="utf-8").strip()
+    except OSError as e:
+        return f"the run's gitleaks bootstrap left no readable result at {result}: {type(e).__name__}: {e}"
+    return secret_scan.Scanner(SCANNER_TOOLS).problem() if text == BOOTSTRAP_OK else text
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session):
+    """Fetch once per run: on the xdist controller before any worker starts. The result (ok, or the error) goes to a
+    file of this run in the tools dir, which the workers read instead of fetching again."""
+    config = session.config
+    if hasattr(config, "workerinput"):
+        return
+    problem = pinned_scanner_problem()
+    result = SCANNER_TOOLS / f"gitleaks-bootstrap-{os.getpid()}-{time.time_ns()}.txt"
+    setattr(config, BOOTSTRAP_RESULT, result)
+    try:
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(problem or BOOTSTRAP_OK, encoding="utf-8")
+    except OSError:
+        pass  # the workers report the missing result, and fetch nothing
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """xdist: each worker learns which result file is this run's, so a file left by another run never counts."""
+    result = getattr(node.config, BOOTSTRAP_RESULT, None)
+    if result is not None:
+        node.workerinput[BOOTSTRAP_RESULT] = str(result)
+
+
+def pytest_unconfigure(config):
+    result = getattr(config, BOOTSTRAP_RESULT, None)
+    if result is not None:
+        Path(result).unlink(missing_ok=True)
 
 
 def fresh_metric_values(monkeypatch):
@@ -167,6 +273,9 @@ def block_real_cli_volumes(monkeypatch):
     monkeypatch.setattr(cli_domains, "prepare", prepare)
     # The login probe runs `docker run -v <login volume>`, which would also create a missing one.
     monkeypatch.setattr(backend_state, "_probe_subscription", lambda *_args, **_kwargs: False)
+    # Nor the server's CLI networks: a backend start finds its network isolated. tests/test_cli_networks.py checks
+    # the real check against a fake engine.
+    monkeypatch.setattr(sandbox, "cli_network_problem", lambda _network, _setting="": None)
 
 
 @pytest.fixture(autouse=True)
@@ -237,10 +346,12 @@ def model_awake(monkeypatch):
 
 
 @pytest.fixture(scope="session")
-def gitleaks_tools() -> Path:
-    """A tools dir holding the pinned gitleaks. Review push/merge fail closed without it."""
-    scanner = secret_scan.Scanner(SCANNER_TOOLS)
-    problem = scanner.ensure(fetch=_real_download)
+def gitleaks_tools(pytestconfig) -> Path:
+    """A tools dir holding the pinned gitleaks. Review push/merge fail closed without it. The run's bootstrap
+    (pytest_sessionstart) already tried; only a process it didn't run for (no conftest at session start) fetches."""
+    result = getattr(pytestconfig, "workerinput", {}).get(BOOTSTRAP_RESULT) or getattr(pytestconfig,
+                                                                                         BOOTSTRAP_RESULT, None)
+    problem = bootstrap_problem(result) if result is not None else pinned_scanner_problem()
     assert not problem, f"tests need the pinned gitleaks: {problem}"
     return SCANNER_TOOLS
 
