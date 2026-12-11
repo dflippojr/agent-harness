@@ -259,7 +259,27 @@ SANDBOX_LABEL = "agent-harness.sandbox"   # on each session container this modul
 INSTALL_LABEL = "agent-harness.install"   # with the install's identity (`install_identity`): whose container it is
 CLIENT_DRAIN = 30   # seconds a cancelled exec client gets to end before its container is marked for removal
 FULL_ID = re.compile(r"[0-9a-f]{64}")
+# The seccomp profile every session container runs under, named in its `docker create`. It is Docker's default
+# profile, unchanged; its source and hash are in harness/seccomp/pin.json.
+SECCOMP_PROFILE = Path(__file__).resolve().parent / "seccomp" / "sandbox.json"
 MIGRATE_COMMAND = "harness sandbox migrate-network"
+CLI_MIGRATE_COMMAND = f"{MIGRATE_COMMAND} --cli-networks"
+# The internal networks the compose files make with NO_HOST_ADDRESS as driver options: each CLI backend's network and
+# the session sandbox proxy's own network. Each maps to its compose project, and the compose service and container
+# the file puts on it, its only member besides the backend's own containers. `harness-cli-opencode-host`, the opencode
+# forwarder's way to the host's llama-server, is not one of them.
+CLI_NETWORKS = {
+    "harness-cli-claude": ("harness-egress", "claude", "harness-egress-claude"),
+    "harness-cli-codex": ("harness-egress", "codex", "harness-egress-codex"),
+    "harness-cli-cursor": ("harness-egress", "cursor", "harness-egress-cursor"),
+    "harness-sandbox-egress": ("harness-egress", "sandbox", "harness-egress-sandbox"),
+    "harness-cli-opencode": ("harness-cli-llm", "opencode", "harness-cli-opencode-llm"),
+}
+# The compose file of each compose project above, from the checkout's root: `docker compose -f <file> up -d` makes a
+# missing network again and puts its container on it.
+CLI_COMPOSE_FILES = {"harness-egress": "ops/egress/compose.yaml", "harness-cli-llm": "ops/cli-llm/compose.yaml"}
+ICC_OFF_NETWORKS = frozenset({"harness-sandbox-egress"})   # compose turns inter-container traffic off on these too
+SANDBOX_PROXY_NETWORK = "harness-sandbox-egress"           # the only `sandbox.proxy_network` the checks know
 _networks_checked: dict[str, str] = {}   # sandbox network name -> the full ID this process verified
 _engine_checked = False                  # this process has seen a Docker Engine new enough for the gateway options
 # A Docker server version: MAJOR.MINOR.PATCH, decimal without sign or leading zeros, optionally followed by a vendor
@@ -361,37 +381,115 @@ async def inspect_network(net: str) -> dict | None:
         if network_not_found(f"{out}\n{err}", net):
             return None
         raise SandboxUnavailable(f"could not inspect network {net}: {(err or out).strip()[:300]}")
+    info = one_network(out)
+    if info is None:
+        raise SandboxUnavailable(f"could not read the inspection of network {net}")
+    return info
+
+
+def one_network(out: str) -> dict | None:
+    """The JSON object of a `docker network inspect` answer that shows exactly one network, or None."""
     try:
         found = json.loads(out)
     except ValueError:
-        found = None
+        return None
     if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict) or \
             not FULL_ID.fullmatch(str(found[0].get("Id", ""))):
-        raise SandboxUnavailable(f"could not read the inspection of network {net}")
+        return None
     return found[0]
 
 
-def network_problems(info: dict, role: str) -> list[str]:
-    """What keeps an inspected network from being a sandbox network of `role`: empty when it is a bridge, internal,
-    carries both gateway options (and, for the session network, ICC off), has no gateway address, and carries the
-    harness ownership label for `role`."""
+def isolation_problems(info: dict, *, icc_off: bool = False) -> list[str]:
+    """What keeps an inspected network from giving its containers no address on the Docker host: empty when it is a
+    bridge, internal, carries both gateway options (and, with `icc_off`, ICC off) and has no gateway address."""
     problems = []
     options = info.get("Options") or {}
-    labels = info.get("Labels") or {}
     if info.get("Driver") != "bridge":
         problems.append(f"driver {info.get('Driver')!r}, not bridge")
     if info.get("Internal") is not True:
         problems.append("not internal")
-    for opt in NO_HOST_ADDRESS + ((ICC_OFF,) if role == SANDBOX_ROLE else ()):
+    for opt in NO_HOST_ADDRESS + ((ICC_OFF,) if icc_off else ()):
         key, value = opt.split("=", 1)
         if options.get(key) != value:
             problems.append(f"lacks {opt}")
     gateways = [c.get("Gateway") for c in ((info.get("IPAM") or {}).get("Config") or []) if c.get("Gateway")]
     if gateways:
         problems.append(f"has a gateway address ({', '.join(gateways)})")
-    if labels.get(OWNER_LABEL) != role:
+    return problems
+
+
+def network_problems(info: dict, role: str) -> list[str]:
+    """What keeps an inspected network from being a sandbox network of `role`: empty when it is a bridge, internal,
+    carries both gateway options (and, for the session network, ICC off), has no gateway address, and carries the
+    harness ownership label for `role`."""
+    problems = isolation_problems(info, icc_off=role == SANDBOX_ROLE)
+    if (info.get("Labels") or {}).get(OWNER_LABEL) != role:
         problems.append(f"lacks the label {OWNER_LABEL}={role}")
     return problems
+
+
+def cli_network_problems(net: str, info: dict) -> list[str]:
+    """`isolation_problems` of the inspected CLI network `net`, with ICC off where the compose file turns it off."""
+    return isolation_problems(info, icc_off=net in ICC_OFF_NETWORKS)
+
+
+def docker_sync(args: list[str], timeout: float = 30) -> tuple[int, str, str]:
+    """`docker <args>` from synchronous code: (exit code, stdout, stderr). A docker that can't run answers 1."""
+    try:
+        result = subprocess.run(["docker", *args], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=timeout,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+    return result.returncode, result.stdout or "", result.stderr or ""
+
+
+def unknown_network(setting: str, net: str, known) -> str | None:
+    """Why the network `net` that the setting `setting` names can't be used, or None when it is one of `known`: the
+    CLI network check and `CLI_MIGRATE_COMMAND` know the compose files' network names only, and nothing checks or
+    migrates another."""
+    if net in known:
+        return None
+    return (f"{setting} is {net!r}, which is not a network the CLI network check and `{CLI_MIGRATE_COMMAND}` know "
+            f"({', '.join(sorted(known))}): set {setting} back to one of them")
+
+
+def proxy_network_problem(cfg: SandboxConfig) -> str | None:
+    """Why network commands can't run with this `sandbox.proxy_network`, or None (`unknown_network`)."""
+    return unknown_network("sandbox.proxy_network", cfg.proxy_network, {SANDBOX_PROXY_NETWORK})
+
+
+def cli_network_problem(net: str, setting: str = "") -> str | None:
+    """Why no CLI backend container may run on the network `net`, or None when one may: `net` is one of
+    `CLI_NETWORKS` (`unknown_network`; `setting` names the setting it came from), the Docker Engine is 28.0 or newer,
+    and the network is internal with both gateway options and no gateway address (`cli_network_problems`). A network
+    that is missing, or whose inspection fails or can't be read, is refused too. Synchronous (it runs `docker`
+    itself), so the backends' threads and their async starts (through a thread) share it."""
+    global _engine_checked
+    unknown = unknown_network(setting or "the backend's network setting", net, CLI_NETWORKS)
+    if unknown:
+        return unknown
+    if not _engine_checked:
+        code, out, err = docker_sync(["version", "--format", "{{.Server.Version}}"])
+        problem = engine_problem(out) if code == 0 else \
+            f"could not read the Docker Engine version: {(err or out).strip()[:300]}"
+        if problem:
+            return f"{problem}: the CLI backend networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}"
+        _engine_checked = True
+    code, out, err = docker_sync(["network", "inspect", net])
+    if code != 0:
+        if network_not_found(f"{out}\n{err}", net):
+            return f"network {net} does not exist"
+        return f"could not inspect network {net}: {(err or out).strip()[:300]}"
+    info = one_network(out)
+    if info is None:
+        return f"could not read the inspection of network {net}"
+    problems = cli_network_problems(net, info)
+    if problems:
+        return (f"network {net} is not isolated ({'; '.join(problems)}): it must be internal with "
+                f"{' and '.join(NO_HOST_ADDRESS)} (Docker Engine 28.0 or newer). Stop the daemon and run: "
+                f"{CLI_MIGRATE_COMMAND}")
+    return None
 
 
 async def verify_network(net: str, role: str) -> dict:
@@ -751,24 +849,8 @@ class Sandbox:
         self._attempts.append((name, ended))
         self._sweep = True      # whatever happens to this attempt, a container may now exist that the stop must find
         self._found = False     # until this attempt is settled, the next call also looks for what it left
-        code, out, err = await run_cmd([
-            "docker", "create", "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
-            "--name", name,
-            "--label", f"{SESSION_LABEL}={self.session_id}",
-            "--label", f"{SANDBOX_LABEL}={self.session_id}",
-            "--label", f"{INSTALL_LABEL}={self.install}",
-            "--label", f"agent-harness.cache={self._cache_key()}",
-            "--network", net_id,
-            "--memory", self.cfg.memory,
-            "--cpus", str(self.cfg.cpus),
-            "--pids-limit", str(self.cfg.pids),
-            "--security-opt", "no-new-privileges",
-            "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD", "--cap-drop", "AUDIT_WRITE",
-            "--mount", f"type=bind,source={self.workspace},target=/workspace",
-            *self._cache_mounts(),
-            "-w", "/workspace",
-            self.cfg.image, "sleep", "infinity",
-        ], timeout=120, drain=CLIENT_DRAIN, finished=ended, late=True)
+        code, out, err = await run_cmd(["docker", "create", *self.create_options(name, net_id)], timeout=120,
+                                       drain=CLIENT_DRAIN, finished=ended, late=True)
         cid = out.strip().splitlines()[-1].strip() if code == 0 and out.strip() else ""
         if code != 0 or not FULL_ID.fullmatch(cid):
             try:
@@ -779,6 +861,28 @@ class Sandbox:
         self._attempts.remove((name, ended))
         self.container_id, self.name, self._found = cid, name, True
         await self._start(cid, net_id)
+
+    def create_options(self, name: str, net_id: str) -> list[str]:
+        """What follows `docker create` for this session's container, named `name`, on the network `net_id`."""
+        return [
+            "--init",  # --init: `sleep` would ignore SIGTERM and slow every stop
+            "--name", name,
+            "--label", f"{SESSION_LABEL}={self.session_id}",
+            "--label", f"{SANDBOX_LABEL}={self.session_id}",
+            "--label", f"{INSTALL_LABEL}={self.install}",
+            "--label", f"agent-harness.cache={self._cache_key()}",
+            "--network", net_id,
+            "--memory", self.cfg.memory,
+            "--cpus", str(self.cfg.cpus),
+            "--pids-limit", str(self.cfg.pids),
+            "--security-opt", "no-new-privileges",
+            "--security-opt", f"seccomp={SECCOMP_PROFILE}",
+            "--cap-drop", "NET_RAW", "--cap-drop", "MKNOD", "--cap-drop", "AUDIT_WRITE",
+            "--mount", f"type=bind,source={self.workspace},target=/workspace",
+            *self._cache_mounts(),
+            "-w", "/workspace",
+            self.cfg.image, "sleep", "infinity",
+        ]
 
     def _cache_key(self) -> str:
         """Whose caches the container mounts: 'owner', or 'u' and a hash of the user id."""
@@ -821,6 +925,9 @@ class Sandbox:
                 f"network commands go out only through the sandbox egress proxy, and its container {proxy} is not "
                 f"running. Start it from the agent-harness checkout with: {PROXY_START}")
         proxy_id = info["Id"]
+        unknown = proxy_network_problem(self.cfg)
+        if unknown:
+            raise SandboxUnavailable(f"the network command did not run: {unknown}")
         await ensure_engine()
         net = egress_network(self.cfg, self.session_id)
         create = ["docker", "network", "create", *EGRESS_NETWORK_OPTIONS,

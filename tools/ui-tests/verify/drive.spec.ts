@@ -43,7 +43,7 @@ test('smoke: sign in, tab bar, Agents shows the seed @smoke', async ({ page, err
   await page.goto('/#/agents');
   await expect(page.getByRole('region', { name: 'Needs you', exact: true })).toBeVisible();
   const ask = page.locator('a.agent-row', { hasText: 'Protected settings' }).first();
-  await expect(ask).toContainText('write_file protected/settings.json');
+  await expect(ask).toContainText('read_file protected/settings.json');
   await expect(page.getByRole('region', { name: 'Recent', exact: true })).toBeVisible();
   await capture(page, info, 'agents');
   expect(errors).toEqual([]);

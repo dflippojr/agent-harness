@@ -350,7 +350,9 @@ def install(monkeypatch, engine: FakeEngine | None = None, cfg: SandboxConfig | 
     engine = engine or FakeEngine()
     cfg = cfg or SandboxConfig()
     engine.add_network(cfg.egress_network, internal=False, options={"com.docker.network.bridge.enable_icc": "false"})
-    engine.add_network(cfg.proxy_network)
+    engine.add_network(cfg.proxy_network, options=dict(SANDBOX_NET_OPTIONS),   # as ops/egress/compose.yaml makes it
+                       labels={"com.docker.compose.project": "harness-egress",
+                               "com.docker.compose.network": cfg.proxy_network})
     engine.add_network(cfg.network, options=dict(SANDBOX_NET_OPTIONS),
                        labels={sandbox.OWNER_LABEL: sandbox.SANDBOX_ROLE})
     engine.add_container(PROXY, cfg.egress_network)

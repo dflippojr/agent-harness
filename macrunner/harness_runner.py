@@ -252,9 +252,22 @@ class Executor:
                         search_matches_max=int(p.get("search_matches_max") or 500))
         return getattr(files, p["name"])(**p["args"])
 
+    def op_file_bound(self, p: dict):
+        """An approved write_file or edit_file: written only while the file is in its approved state, checked and
+        written as one step."""
+        ws = self.workspace(p["session"], create=True)
+        files = FileOps(ws, int(p.get("context_tokens") or 65536), prefixes=(str(ws), WORKSPACE))
+        return files.write_bound(p["name"], p["args"], p["binding"])
+
     def op_preview(self, p: dict):
         ws = self.workspace(p["session"], create=True)
         return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).preview_diff(p["name"], p["args"])
+
+    def op_card(self, p: dict):
+        """An approval card's diff and the binding it approves, from one read of the file."""
+        ws = self.workspace(p["session"], create=True)
+        diff, binding = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_card(p["name"], p["args"])
+        return [diff, binding]
 
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])

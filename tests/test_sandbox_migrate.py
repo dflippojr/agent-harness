@@ -38,6 +38,9 @@ def docker(monkeypatch):
     engine = install(monkeypatch)
     engine.networks.pop(engine.net("harness-sandbox"))
     engine.add_network("harness-sandbox", options=opts({ICC}), labels=dict(LABEL), net_id=OLD)
+    proxy, proxy_net = engine.ctr(PROXY), engine.net("harness-sandbox-egress")   # compose puts the proxy on its own
+    engine.containers[proxy]["nets"]["harness-sandbox-egress"] = proxy_net      # network too (`--check` looks)
+    engine.containers[proxy]["endpoints"].add(proxy_net)
     return engine
 
 

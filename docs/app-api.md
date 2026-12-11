@@ -928,6 +928,49 @@ awake; otherwise they stay until that runner's own cleanup.
 `{"decision": "approve" | "deny", "note": "..."}`. The note is recorded with your app's name. The owner's Web doesn't
 list your sessions' approvals (#330), so an App whose sessions can ask for approval needs this scope.
 
+#### What an approved file change is checked against
+
+An approval of a file change (`write_file`, `edit_file`, an applied delegated edit, a memory library write) is for the
+diff on its card, and the change is made only while each file is still in the state that diff was worked out from:
+the same bytes, the same permission bits, and still present or still missing. The session's host (the Server, or the
+runner that holds the workspace) checks and writes in one step:
+
+1. Under the lock every harness write to those files takes, each file is read again through directories opened one
+   at a time from the workspace root, without following a link, and compared with the approved state. A new file's
+   missing parent directories are made on the way, one at a time. An edit is worked out again from the bytes this
+   read returned.
+2. The new contents are written to a new file beside each target.
+3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
+   then (or must still be missing), and each new file must hold exactly the bytes that were written to it and the
+   permission bits it was given (the target's, or, for a target that was missing, those it was created with).
+4. Each new file is checked again and renamed over its target.
+
+A directory stays open even after it is moved, so before step 1 makes or opens each directory below the one it has
+open, and each time a file is read, written, looked at or renamed through its directory, the directories opened so
+far must still be where the file's path names them: walked again from the workspace root without following a link,
+each directory on the way must be the one step 1 opened. A directory moved since then (out of the workspace or within
+it), replaced, or swapped for a link stops the change, and gets nothing made in it.
+
+Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
+changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
+renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be. Each
+is put back as it was changed: the bytes and mode step 1 read go to a new file beside it, which must still hold
+exactly those bytes and that mode, under no other name, before it is renamed in (a file that was missing is removed
+again only while it is still the file step 4 renamed in). A copy another writer changed is not renamed in, and that
+file is named as not put back.
+
+**The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
+Another process with write access to the same workspace (a shell command the session started, or another tool
+outside the harness) is not excluded. A change it makes to a target between step 3's look at that target and the
+target's rename, or to a new file or a directory between that file's last check and its rename, is not seen. For a
+target that time covers reading the new file back and, in a change of several files, the renames before its own; each
+new file's last check, and the last look at its directories, come immediately before its rename. A change made at any
+time before step 3's look is refused. In step 1, each look at the directories comes immediately before the next
+directory is made or opened, or the file read, through them: a directory moved in the moment between that look and
+that step can still get the one directory made then, and the next look stops the change. Where the
+platform can't open directories without following links (no `dir_fd` support, as on Windows), approved file changes
+are refused rather than made without these checks.
+
 ### `POST /api/v1/images`, `GET /api/v1/images/{id}`, `GET /api/v1/images/{id}.png`, `POST /api/v1/images/{id}/upscale`  (scope `images`)
 `{"prompt": "...", "model": "fast" | "quality" | "quality-fast" | "flux-fast", "aspect_ratio": "1:1", "upscale": "none" | "2x" | "4x"}`
 queues a job; `upscale` defaults to `none` and must stay that way unless the caller asks. These routes, the
