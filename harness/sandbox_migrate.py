@@ -39,9 +39,11 @@ verified, the old definition is restored and the container put back, and the com
 networks too; one that does not exist passes (compose creates it with the options).
 
 A `--cli-networks` run that fails and leaves every CLI network as it was before it exits with `UNCHANGED_EXIT` (3),
-not 1: a refusal before any change, an engine or inspection failure, or a restore that made the old network again and
-put its container back, with no other network changed before it. The Linux deployment then starts the previous
-daemon again on the networks it ran on before; any other failure exits 1 and leaves the daemon stopped.
+not 1: a refusal before any change, an engine or inspection failure, or a failed step after which Docker shows the
+old network as it was inspected (its driver, options, labels and members), with no other network changed before it.
+A network that is missing while its compose container exists, the trace of a migration that stopped part way, exits
+1 although the run changed nothing. The code speaks only for this run: the Linux deployment starts the previous
+daemon again after it only if that daemon was running before the deployment stopped it. Any other failure exits 1.
 """
 
 from __future__ import annotations
@@ -78,7 +80,8 @@ UNCHANGED_EXIT = 3
 
 class MigrationError(Exception):
     """The migration refused, or stopped part way (the message says which). `changed` is False only where the code
-    raising it knows that nothing it changed remains; anything else counts as a change."""
+    raising it knows that the networks are as they were before the command and that nothing it changed remains;
+    anything else counts as a change."""
 
     def __init__(self, message: str, *, changed: bool = True):
         super().__init__(message)
@@ -389,19 +392,21 @@ async def _removed(network_id: str) -> bool:
 
 async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
     old = info["Id"]
-    taken_off: list[str] = []
     try:
         for member in members:
             code, out, err = await _docker("network", "disconnect", "-f", old, member)
             if code != 0:
                 raise _cli_stopped(f"taking {CLI_NETWORKS[net][2]} off {net}", err or out)
-            taken_off.append(member)
         code, out, err = await _docker("network", "rm", old)
         if code != 0:
             raise _cli_stopped(f"removing {net} ({old})", err or out)
     except MigrationError as e:
-        await _connect(net, taken_off)   # the old network is still there: put back what was taken off it
-        e.changed = False                # and it is as it was
+        # A command that failed may still have been done (the client is stopped at its time limit, the engine goes
+        # on): it is as it was only once Docker shows the old network with every member back on it.
+        try:
+            e.changed = not await _members_back(net, old, members)
+        except MigrationError as back:
+            raise MigrationError(f"{e}; {back}") from e
         raise
     try:
         await _create_cli_verified(net, info)
@@ -413,12 +418,58 @@ async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
             await _connect(net, members)
         except MigrationError as restore:
             raise MigrationError(f"{e}; {restore}") from e
-        # The old definition is back with its members; it is as it was unless a network the create made remains.
+        # It is as it was only if Docker shows the restored network as the old one, and no network the create made
+        # remains.
+        differences = await _restore_differences(out, net, info, members)
+        if differences:
+            raise MigrationError(f"{e}; the previous {net} was made again without the options, but not as it was: "
+                                 f"{'; '.join(differences)}") from e
         raise MigrationError(f"{e}; the previous {net} was restored, without the options",
                              changed=not isinstance(e, MigrationError) or e.changed) from e
     await _connect(net, members)
     return f"{net} replaced with {' and '.join(NO_HOST_ADDRESS)}" + \
         (f"; {CLI_NETWORKS[net][2]} put back on it" if members else "")
+
+
+async def _members_back(net: str, old: str, members: list[str]) -> bool:
+    """After a failed disconnect or removal: put each member that is off the old network (ID `old`) back on it, and
+    whether Docker then shows that network with every member on it. A network that is gone or can't be read is not
+    as it was. Raises MigrationError when putting a member back fails."""
+    try:
+        info = await inspect_network(old)
+        if info is None or info.get("Id") != old or info.get("Name") != net:
+            return False
+        on = set(await members_of(old))
+    except (MigrationError, SandboxUnavailable):
+        return False
+    await _connect(net, [member for member in members if member not in on])
+    try:
+        return set(members) <= set(await members_of(old))
+    except MigrationError:
+        return False
+
+
+async def _restore_differences(out: str, net: str, info: dict, members: list[str]) -> list[str]:
+    """How the network the restore made (its create printed `out`) differs from `info`, the inspection of the one it
+    replaces: its name, driver, internal flag, options, labels and members. Anything that can't be read differs."""
+    made = out.strip().splitlines()[-1].strip() if out.strip() else ""
+    if not FULL_ID.fullmatch(made):
+        return ["Docker did not print its ID"]
+    try:
+        new = await inspect_network(made)
+        on = set(await members_of(made)) if new is not None else set()
+    except (MigrationError, SandboxUnavailable) as e:
+        return [str(e)]
+    if new is None:
+        return ["it does not exist after the create"]
+    want = {"Name": net, "Driver": info.get("Driver") or "bridge", "Internal": info.get("Internal") is True}
+    seen = {"Name": new.get("Name"), "Driver": new.get("Driver"), "Internal": new.get("Internal") is True}
+    differences = [f"its {key.lower()} is {seen[key]!r}, not {want[key]!r}" for key in want if seen[key] != want[key]]
+    differences += [f"its {key.lower()} differ" for key in ("Options", "Labels")
+                    if (new.get(key) or {}) != (info.get(key) or {})]
+    if on != set(members):
+        differences.append("its members are not the ones it had")
+    return differences
 
 
 async def _off_network(net: str) -> dict | None:
@@ -460,24 +511,31 @@ async def migrate_cli_networks() -> list[str]:
 
 async def _plan_cli_networks() -> tuple[list[tuple[str, dict | None, list[str]]], list[str]]:
     """Inspect every CLI network and check its members, changing nothing: what to replace, and a line for each that
-    needs nothing. Raises MigrationError or SandboxUnavailable, all of which leave the networks as they were."""
+    needs nothing. Raises MigrationError or SandboxUnavailable, all of which leave the networks as they were. Only
+    the refusal on a missing network whose compose container exists, which comes before any other, says it changed
+    (see the module docstring)."""
     await sandbox.ensure_engine()
-    plan, done, missing = [], [], []
-    for net in CLI_NETWORKS:
-        info = await inspect_network(net)
-        if info is None:
-            orphan = await _missing_with_container(net)
-            if orphan:
-                missing.append(f"{net} does not exist, but {orphan}")
-            done.append(f"{net} does not exist here; compose creates it with {' and '.join(NO_HOST_ADDRESS)}")
-        elif not cli_network_problems(net, info):
-            done.append(f"{net} already has {' and '.join(NO_HOST_ADDRESS)}")
-            plan.append((net, None, []))
-        else:
-            check_cli_owned(net, info)
-            plan.append((net, info, await _cli_members(net, info)))
+    found = {net: await inspect_network(net) for net in CLI_NETWORKS}
+    missing = [f"{net} does not exist, but {orphan}" for net, info in found.items()
+               if info is None and (orphan := await _missing_with_container(net))]
     if missing:
-        raise MigrationError(f"{'; '.join(missing)}, then run the command again. Nothing was changed")
+        # This run changed nothing, but the networks are the ones a migration that stopped part way left, not the
+        # ones a daemon ran on.
+        raise MigrationError(f"{'; '.join(missing)}, then run the command again. Nothing was changed", changed=True)
+    plan, done = [], []
+    try:
+        for net, info in found.items():
+            if info is None:
+                done.append(f"{net} does not exist here; compose creates it with {' and '.join(NO_HOST_ADDRESS)}")
+            elif not cli_network_problems(net, info):
+                done.append(f"{net} already has {' and '.join(NO_HOST_ADDRESS)}")
+                plan.append((net, None, []))
+            else:
+                check_cli_owned(net, info)
+                plan.append((net, info, await _cli_members(net, info)))
+    except MigrationError as e:
+        e.changed = False   # a refusal or a failed read before any change
+        raise
     return plan, done
 
 
@@ -564,9 +622,12 @@ def _run_cli_migration() -> int:
     as it was before the command, 1 for any other failure."""
     try:
         plan, lines = asyncio.run(_plan_cli_networks())
-    except (MigrationError, SandboxUnavailable) as e:
+    except SandboxUnavailable as e:
         print(f"error: {e}", file=sys.stderr)
         return UNCHANGED_EXIT
+    except MigrationError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1 if e.changed else UNCHANGED_EXIT
     try:
         lines += asyncio.run(_apply_cli_networks(plan))
     except (MigrationError, SandboxUnavailable) as e:
