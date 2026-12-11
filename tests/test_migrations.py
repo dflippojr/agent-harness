@@ -603,6 +603,88 @@ def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_
     assert _cleanup_marker(path) is None
 
 
+def _wal_size(path: Path) -> int:
+    wal = path.with_name(path.name + "-wal")
+    return wal.stat().st_size if wal.exists() else 0
+
+
+def _hold_open(path: Path) -> sqlite3.Connection:
+    """A read-only reader inside a read transaction: it cannot checkpoint the snapshot when it closes."""
+    reader = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM approvals").fetchall()
+    return reader
+
+
+def _assert_snapshots_clean(folder: Path, link: str) -> None:
+    for copy in folder.glob("*.sqlite3"):
+        assert link.encode() not in copy.read_bytes(), copy
+        assert _wal_size(copy) == 0, copy
+        with closing(sqlite3.connect(str(copy))) as snapshot:
+            assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+
+
+def test_approval_link_upgrade_writes_nothing_more_to_a_held_snapshot_on_later_starts(tmp_path):
+    """Each start that finds a snapshot still held open stops before writing to it, so repeated restarts do not
+    add to its WAL; once the reader closes, the next start finishes the cleanup."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkHeldTwice001"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+
+    reader = _hold_open(older)
+    try:
+        sizes = []
+        for _ in range(2):
+            with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+                Database(path, migrations=shipped)
+            assert _cleanup_marker(path) == ("1",)
+            sizes.append(_wal_size(older))
+        assert sizes[1] == sizes[0], sizes
+    finally:
+        reader.close()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+    assert _cleanup_marker(path) is None
+    _assert_snapshots_clean(folder, link)
+
+
+def test_approval_link_upgrade_keeps_cleanup_pending_until_every_snapshot_is_clean(tmp_path):
+    """With one snapshot held open and another still holding link text, startup stops and the cleanup stays
+    pending; after the reader closes, the next start cleans both."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkTwoCopies001"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+    held = folder / "harness-app-stores-20250101T000000.sqlite3"  # sorts before the other snapshot
+    held.write_bytes(older.read_bytes())
+    assert link.encode() in held.read_bytes() and link.encode() in older.read_bytes()
+
+    reader = _hold_open(held)
+    try:
+        with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+            Database(path, migrations=shipped)
+        assert _cleanup_marker(path) == ("1",)
+    finally:
+        reader.close()
+    assert link.encode() in older.read_bytes()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+    assert _cleanup_marker(path) is None
+    assert len(list(folder.glob("*.sqlite3"))) == 3
+    _assert_snapshots_clean(folder, link)
+
+
 @pytest.mark.parametrize("kind", ["file", "directory"])
 def test_approval_link_upgrade_leaves_linked_files_outside_its_folder_alone(tmp_path, kind, caplog):
     """A symbolic link in the snapshot folder is skipped with a warning: the file it points to is not changed."""
