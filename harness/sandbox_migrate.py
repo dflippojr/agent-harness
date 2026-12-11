@@ -41,7 +41,8 @@ networks too; one that does not exist passes (compose creates it with the option
 A `--cli-networks` run that fails and leaves every CLI network as it was before it exits with `UNCHANGED_EXIT` (3),
 not 1: a refusal before any change, an engine or inspection failure, or a failed step after which Docker shows the
 old network as it was inspected (its driver, options, labels and members), with no other network changed before it.
-A network that is missing while its compose container exists, the trace of a migration that stopped part way, exits
+A disconnect, removal or create the Docker client timed out on exits 1, even once the old network is back: the
+engine may still complete it. A network that is missing while its compose container exists, the trace of a migration that stopped part way, exits
 1 although the run changed nothing. The code speaks only for this run: the Linux deployment starts the previous
 daemon again after it only if that daemon was running before the deployment stopped it. Any other failure exits 1.
 """
@@ -76,6 +77,7 @@ _ISOLATED_OPTIONS = _options(ICC_OFF, *NO_HOST_ADDRESS)
 
 # `--cli-networks` failed and left every CLI network as it was before the command.
 UNCHANGED_EXIT = 3
+TIMED_OUT = 124   # run_cmd's code for a client stopped at its time limit; the engine may still finish the command
 
 
 class MigrationError(Exception):
@@ -370,7 +372,8 @@ async def _create_cli_verified(net: str, info: dict) -> None:
     whether a network it made may remain: one whose ID Docker did not print, or whose removal failed."""
     code, out, err = await _docker(*_cli_create_args(net, info.get("Labels") or {}))
     if code != 0:
-        raise _cli_stopped(f"creating {net} with {' and '.join(NO_HOST_ADDRESS)}", err or out, changed=False)
+        raise _cli_stopped(f"creating {net} with {' and '.join(NO_HOST_ADDRESS)}", err or out,
+                           changed=code == TIMED_OUT)
     made = out.strip().splitlines()[-1].strip() if out.strip() else ""
     if not FULL_ID.fullmatch(made):
         raise _cli_stopped(f"verifying {net}", "Docker did not print the new network's ID")
@@ -392,6 +395,7 @@ async def _removed(network_id: str) -> bool:
 
 async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
     old = info["Id"]
+    code = 0
     try:
         for member in members:
             code, out, err = await _docker("network", "disconnect", "-f", old, member)
@@ -401,12 +405,13 @@ async def _replace_cli(net: str, info: dict, members: list[str]) -> str:
         if code != 0:
             raise _cli_stopped(f"removing {net} ({old})", err or out)
     except MigrationError as e:
-        # A command that failed may still have been done (the client is stopped at its time limit, the engine goes
-        # on): it is as it was only once Docker shows the old network with every member back on it.
+        # A command that failed may still have been done: it is as it was only once Docker shows the old network with
+        # every member back on it. A command the client timed out on may still be done after that, so it never is.
         try:
-            e.changed = not await _members_back(net, old, members)
-        except MigrationError as back:
-            raise MigrationError(f"{e}; {back}") from e
+            back = await _members_back(net, old, members)
+        except MigrationError as failed:
+            raise MigrationError(f"{e}; {failed}") from e
+        e.changed = code == TIMED_OUT or not back
         raise
     try:
         await _create_cli_verified(net, info)
