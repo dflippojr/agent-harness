@@ -161,7 +161,8 @@ exit 0
 # its arguments. A sandbox network migration leaves the network as $FAKE_MIGRATE_LEAVES says ("verified", or "missing"
 # when its create failed after the removal, or "legacy" when it changed nothing) in $FAKE_NETWORK_STATE and exits with
 # $FAKE_MIGRATE_EXIT. With `--cli-networks` it leaves the CLI networks as $FAKE_CLI_MIGRATE_LEAVES says in
-# $FAKE_CLI_NETWORK_STATE and exits with $FAKE_CLI_MIGRATE_EXIT. `--check` exits 0 only when both are verified, and
+# $FAKE_CLI_NETWORK_STATE and exits with $FAKE_CLI_MIGRATE_EXIT. A migration that fails says why on stderr, as the real
+# one does ($FAKE_MIGRATE_MESSAGE or $FAKE_CLI_MIGRATE_MESSAGE). `--check` exits 0 only when both are verified, and
 # `--cli-networks --check` when the CLI networks are.
 FAKE_MIGRATE = """import json, os, sys
 with open(os.environ["FAKE_MIGRATE_LOG"], "a", encoding="utf-8") as f:
@@ -179,7 +180,10 @@ cli = "--cli-networks" in sys.argv
 prefix = "FAKE_CLI_MIGRATE" if cli else "FAKE_MIGRATE"
 with open(cli_state if cli else state, "w", encoding="utf-8") as f:
     f.write(os.environ.get(f"{prefix}_LEAVES", "verified"))
-sys.exit(int(os.environ.get(f"{prefix}_EXIT", "0")))
+code = int(os.environ.get(f"{prefix}_EXIT", "0"))
+if code:
+    print(f"error: {os.environ.get(f'{prefix}_MESSAGE', 'the fake migration failed')}", file=sys.stderr)
+sys.exit(code)
 """
 
 # systemd's D-Bus API as `busctl --user --json=short` answers: the unit's object path, and its ExecStart as the
@@ -736,6 +740,59 @@ def test_linux_rollback_leaves_the_daemon_stopped_without_verified_cli_networks(
     assert status["unit_state"] == "inactive"
     assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
     assert migrations(layout)[-1] == ["--cli-networks", "--check", "--config-dir", str(layout["config"])]
+
+
+def test_linux_rollback_starts_the_previous_daemon_when_the_cli_network_migration_changed_nothing(tmp_path, deploy_venv):
+    """The CLI network migration refused before changing anything (exit 3): the CLI networks are the ones the previous
+    daemon ran on a minute earlier, still without the gateway options. The previous release is restored and started
+    on them without the check that would fail on them, and the deployment fails with the migration's own message.
+    The new release never starts, and no later step began."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    refusal = "harness-s1-codex still use harness-cli-codex: stop the daemon. Nothing was changed"
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES="legacy", FAKE_CLI_MIGRATE_MESSAGE=refusal)
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert status["error"].startswith("deployment failed after daemon stop; previous deployment restored: "), \
+        status["error"]
+    assert "failed with exit code 3" in status["error"] and refusal in status["error"], status["error"]
+    assert "rollback also failed" not in status["error"]
+    out = output(result)
+    assert "[deploy] CLI networks checked" not in out and "[deploy] daemon started and healthy" not in out
+    assert "[rollback] the CLI network migration changed nothing" in out
+    assert "[rollback] previous daemon started and healthy" in out
+    assert status["systemctl"][0] == "stop" and status["systemctl"][-1] == "start", status["systemctl"]
+    assert status["unit_state"] == "active"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert status["supervisor_venv"] == "installer"
+    assert layout["state"]["cli"].read_text(encoding="utf-8").strip() == "sha256:old-cli"
+    assert egress_calls(layout) == []
+    # The migration ran once; no check ran after it, and the sandbox network's migration never began.
+    assert migrations(layout) == [["--cli-networks", "--config-dir", str(layout["config"])]]
+
+
+@pytest.mark.parametrize("step", ["egress", "sandbox-network"])
+def test_linux_a_later_step_failure_after_the_cli_networks_keeps_the_check(tmp_path, deploy_venv, step):
+    """The CLI network migration completed, and a later step failed: the rollback checks the networks before it
+    starts the previous daemon, as before, and leaves it stopped when they are not verified."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    # The check finds a CLI network that is not verified, whatever the later step was.
+    layout["env"]["FAKE_CLI_MIGRATE_LEAVES"] = "legacy"
+    if step == "egress":
+        set_egress(layout["egress"], "sandbox", layout["deploy"], image="sha256:egress-sandbox-v0")
+        layout["env"]["FAKE_EGRESS_FAIL"] = "build"
+    else:
+        layout["env"]["FAKE_MIGRATE_EXIT"] = "1"
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "rollback also failed" in status["error"] and "left stopped" in status["error"], status["error"]
+    assert "[rollback] the CLI network migration changed nothing" not in output(result)
+    assert "[rollback] previous daemon started and healthy" not in output(result)
+    assert status["unit_state"] == "inactive"
+    assert migrations(layout)[-1][-3:-2] == ["--check"]
 
 
 def migrations(layout: dict[str, object]) -> list[list[str]]:

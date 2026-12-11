@@ -562,6 +562,149 @@ def test_a_missing_network_without_its_compose_container_passes_the_check_and_th
     assert "harness-cli-cursor does not exist here" in "\n".join(migrate())
 
 
+# --- the exit code: whether the deployment's rollback may start the previous daemon again ----------------------------
+
+UNCHANGED = 3   # `--cli-networks` failed and left every CLI network as it was before the command
+
+
+def networks_as_found(docker) -> dict[str, list]:
+    """Each CLI network as Docker shows it, ignoring its ID: every network of that name with its driver, options,
+    labels and members (a second network of the same name shows as a second entry)."""
+    return {net: sorted([n["driver"], n["internal"], sorted(n["options"].items()), sorted(n["labels"].items()),
+                         sorted(docker.containers[c]["name"] for c in docker.members(nid))]
+                        for nid, n in docker.networks.items() if n["name"] == net) for net in FIVE}
+
+
+def migrate_command(tmp_path, monkeypatch, capsys) -> tuple[int, str]:
+    monkeypatch.setattr("harness.config.load", lambda c, d: _cfg(tmp_path))
+    capsys.readouterr()
+    code = sandbox_migrate.main(["--cli-networks", "--config-dir", str(tmp_path)])
+    return code, capsys.readouterr().err
+
+
+def _new_create(net: str):
+    """Whether a command is the migration's create of `net` with the gateway options (not the restore)."""
+    return lambda args: args[1:3] == ["network", "create"] and args[-1] == net and "--internal" in args \
+        and sandbox.NO_HOST_ADDRESS_OPTIONS[1] in args
+
+
+def _foreign_member(docker):
+    docker.add_container("harness-s1-codex", "harness-cli-codex", labels={"agent-harness.session": "s1"})
+
+
+def _no_compose_labels(docker):
+    docker.networks[docker.net("harness-cli-cursor")]["labels"] = {}
+
+
+def _old_engine(docker):
+    docker.version = "27.5.1"
+
+
+def _unreadable_network(docker):
+    docker.hook = lambda args: (1, "", "Error response from daemon: permission denied") \
+        if args[1:3] == ["network", "inspect"] and args[-1] == "harness-cli-cursor" else None
+
+
+def _missing_network_with_its_container(docker):
+    _drop_network(docker, "harness-cli-codex")
+
+
+def _removal_refused(docker):
+    old = docker.net("harness-cli-claude")
+    docker.hook = lambda args: (1, "", "Error response from daemon: error while removing network") \
+        if args[1:3] == ["network", "rm"] and args[-1] == old else None
+
+
+def _restored_first_network(docker):
+    is_new = _new_create("harness-cli-claude")
+    docker.hook = lambda args: (1, "", "Error response from daemon: an unexpected failure") if is_new(args) else None
+
+
+@pytest.mark.parametrize("setup", [_foreign_member, _no_compose_labels, _old_engine, _unreadable_network,
+                                   _missing_network_with_its_container, _removal_refused, _restored_first_network],
+                         ids=["foreign-member", "no-compose-labels", "engine-27", "failed-inspection",
+                              "missing-network-with-container", "removal-refused", "completed-restore"])
+def test_a_failure_that_changed_nothing_exits_with_its_own_code(docker, tmp_path, monkeypatch, capsys, setup):
+    """A refusal before any change, an engine or inspection failure, or a restore that put the old network and its
+    container back: every CLI network is as it was, so the previous release can run on them again. The command says
+    why it failed and exits with its own code, not 1."""
+    setup(docker)
+    before = networks_as_found(docker)
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code == UNCHANGED, err
+    assert err.startswith("error: ")
+    assert networks_as_found(docker) == before
+
+
+def _restored_later_network(docker):
+    is_new = _new_create("harness-cli-opencode")
+    docker.hook = lambda args: (1, "", "Error response from daemon: an unexpected failure") if is_new(args) else None
+
+
+def _restore_failed(docker):
+    docker.hook = lambda args: (1, "", "Error response from daemon: an unexpected failure") \
+        if args[1:3] == ["network", "create"] and args[-1] == "harness-cli-claude" else None
+
+
+def _restore_left_its_container_off(docker):
+    is_new = _new_create("harness-cli-claude")
+    docker.hook = lambda args: (1, "", "Error response from daemon: boom") \
+        if is_new(args) or args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-claude" else None
+
+
+def _container_left_off_after_the_replace(docker):
+    docker.hook = lambda args: (1, "", "Error response from daemon: boom") \
+        if args[1:3] == ["network", "connect"] and args[-2] == "harness-cli-claude" else None
+
+
+def _create_printed_no_id(docker):
+    """The engine may have made the network, but its ID is unknown, so nothing removes it."""
+    is_new = _new_create("harness-cli-claude")
+    docker.hook = lambda args: (0, "", "") if is_new(args) else None
+
+
+def _unremovable_new_network(docker):
+    """The create answers with a network of another name, which the verification rejects; removing it fails, so it
+    stays beside the restored one."""
+    is_new = _new_create("harness-cli-claude")
+    made = []
+
+    def hook(args):
+        if is_new(args):
+            made.append(docker.add_network("harness-cli-claude-made", options=opts(IPV4, IPV6)))
+            return 0, made[0] + "\n", ""
+        if args[1:3] == ["network", "rm"] and made and args[-1] == made[0]:
+            return 1, "", "Error response from daemon: error while removing network"
+        return None
+    docker.hook = hook
+
+
+@pytest.mark.parametrize("setup", [_restored_later_network, _restore_failed, _restore_left_its_container_off,
+                                   _container_left_off_after_the_replace, _create_printed_no_id,
+                                   _unremovable_new_network],
+                         ids=["restore-after-a-replace", "restore-failed", "restore-left-container-off",
+                              "container-left-off", "create-printed-no-id", "new-network-not-removed"])
+def test_a_failure_that_left_a_network_changed_exits_1(docker, tmp_path, monkeypatch, capsys, setup):
+    """A network was replaced before the failure, or is missing, or its container is off it, or a network the
+    migration made may remain: the command exits 1, so the rollback leaves the daemon stopped."""
+    setup(docker)
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code == 1, err
+    assert err.startswith("error: ")
+
+
+def test_a_migration_that_completes_exits_0_and_a_rerun_too(docker, tmp_path, monkeypatch, capsys):
+    assert migrate_command(tmp_path, monkeypatch, capsys)[0] == 0
+    assert migrate_command(tmp_path, monkeypatch, capsys)[0] == 0
+
+
+def test_the_sandbox_network_migration_still_exits_1_when_it_refuses(docker, tmp_path, monkeypatch, capsys):
+    """Only `--cli-networks` has the code; the sandbox network migration's refusals exit 1 as before."""
+    monkeypatch.setattr("harness.config.load", lambda c, d: _cfg(tmp_path))
+    _old_engine(docker)
+    assert sandbox_migrate.main(["--config-dir", str(tmp_path)]) == 1
+
+
 # --- the checks: --check and harness doctor ---------------------------------------------------------------------------
 
 def _cfg(tmp_path):
