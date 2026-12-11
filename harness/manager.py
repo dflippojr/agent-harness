@@ -1894,8 +1894,8 @@ class Manager:
         """Refuse while a container of the session may still be running (409), or when Docker can't say (503). One
         that Docker lists is removed by the session's next run, even a run that never touches the sandbox."""
         running = HarnessError(409, f"{action} refused: a container of this session is still running; send the "
-                                    "session a message (its next run replaces the container) or retry once it has "
-                                    "stopped", code="session_container_running")
+                                    "session a message (its next run stops or removes the container) or retry once "
+                                    "it has stopped", code="session_container_running")
         sandbox = self.runner._sandboxes.get(sid)
         if sandbox is not None and sandbox.stop_failed:
             raise running
