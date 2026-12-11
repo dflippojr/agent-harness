@@ -563,10 +563,27 @@ function Test-SandboxNetworkVerified([switch]$CliNetworksOnly) {
         return $false
     } finally { Pop-Location }
 }
+function Invoke-CliNetworkMigration {
+    # The release's CLI network migration, from the deploy checkout: its exit code and the last error it printed. Its
+    # output is shown as it comes, its error lines on stderr. It exits 3 when it failed and left every CLI network as
+    # it was before it (harness/sandbox_migrate.py, UNCHANGED_EXIT).
+    $arguments = @('-m', 'harness.sandbox_migrate', '--cli-networks', '--config-dir', $daemonConfigDir)
+    if ($DryRun) { Write-Host "[dry run] $stagedPython $($arguments -join ' ')"; return @{ Exit = 0; Error = '' } }
+    $lastError = ''
+    & $stagedPython @arguments 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            [Console]::Error.WriteLine($line)
+            if ($line.StartsWith('error: ')) { $lastError = $line.Substring(7).Trim() }
+        } else { Write-Host $line }
+    }
+    return @{ Exit = $LASTEXITCODE; Error = $lastError }
+}
 $egressRecreateInitiated = [string[]]@()
 $egressRecreated = [string[]]@()
 $stopInitiated = $false
 $cliNetworkMaintenanceInitiated = $false
+$cliNetworksUnchanged = $false
 $networkMaintenanceInitiated = $false
 $venvSwitchInitiated = $false
 $stablesSwitchInitiated = $false
@@ -606,11 +623,16 @@ try {
         # With the daemon stopped no backend container starts: give the CLI backends' internal networks and the
         # sandbox proxy's network the gateway options (docs/INSTALL.md, Sandbox network commands) before the proxies
         # are compared, so compose finds them as its file describes them. It refuses while a backend container still
-        # uses one, and a failure rolls back.
+        # uses one, and a failure rolls back; one that left every CLI network as it was says so with exit code 3.
         $cliNetworkMaintenanceInitiated = $true
         Push-Location -LiteralPath $deploy
-        try { Run $stagedPython @('-m', 'harness.sandbox_migrate', '--cli-networks', '--config-dir', $daemonConfigDir) }
+        try { $cliMigration = Invoke-CliNetworkMigration }
         finally { Pop-Location }
+        if ($cliMigration.Exit -ne 0) {
+            $cliNetworksUnchanged = $cliMigration.Exit -eq 3
+            $because = if ($cliMigration.Error) { ": $($cliMigration.Error)" } else { '' }
+            throw "$stagedPython failed with exit code $($cliMigration.Exit)$because"
+        }
         Write-Host '[deploy] CLI networks checked'
         # With the daemon stopped no network command runs through a proxy, so recreating one cuts none off.
         $egressRecreated = [string[]]@(Update-EgressProxies)
@@ -653,7 +675,14 @@ try {
 
     # Once network maintenance began, the previous daemon starts again only on verified networks: the ones it began
     # on are checked with the release that ran the maintenance, before its checkout is restored. Health is no proof.
+    # The one exception is a CLI network migration that failed and changed nothing, with no later step begun: the
+    # previous daemon ran on exactly those networks before the stop, and the check would fail on them by design.
     $networkUnverified = if ($networkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified) }
+        elseif ($cliNetworksUnchanged -and $egressRecreateInitiated.Count -eq 0) {
+            Write-Host ('[rollback] the CLI network migration changed nothing, so the previous daemon starts on the ' +
+                'networks it ran on before')
+            $false
+        }
         elseif ($cliNetworkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified -CliNetworksOnly) }
         else { $false }
     if ($networkUnverified) {
