@@ -24,11 +24,13 @@ import asyncio
 import logging
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
-from harness.modules import (MemoryLibraryConfig, ToolError, file_diff, harness_tool_names, replace_file_spans, run_cmd,
-                             split_file_lines, truncate_middle, write_text_within)
+from harness.modules import (MemoryLibraryConfig, ToolError, card_diff, file_diff, file_state, harness_tool_names,
+                             replace_file_spans, require_bound_writes, run_cmd, split_file_lines, write_bound_within,
+                             write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -38,6 +40,8 @@ TOOLS = READ_TOOLS + WRITE_TOOLS
 TEXT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".json", ".csv"}
 MAX_READ_CHARS = 60_000
 MAX_FILE_CHARS = 200_000
+# How to make a change too long for one approval card (card_diff) in smaller steps.
+SPLIT_HINT = "change or write part of the file, then the rest with memory_edit, one section at a time"
 # Never prompt for credentials: a push that needs a login fails instead of hanging the daemon.
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 # Added lines matching these get a warning on the approval request. A hint for the reviewer, not a filter.
@@ -109,6 +113,33 @@ def sensitive_hits(diff: str) -> list[str]:
 
 ALERT_AFTER = 3          # consecutive failed refreshes before one alert per episode
 CHANGED_PATHS_CAP = 50
+
+
+def _read_once(f: Path) -> tuple[bool, bytes, int | None]:
+    """(exists, bytes, permission bits) of the file `f` from one open descriptor: the card and its binding are
+    worked out from the same read."""
+    try:
+        fd = os.open(f, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return False, b"", None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, b"", None
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return True, b"".join(chunks), stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(fd)
+
+
+def _card_or_none(diff: str) -> str | None:
+    """The card a diff gets now; None when it is now too long for one (so it can't match an approved card)."""
+    try:
+        return card_diff(diff, SPLIT_HINT)
+    except ToolError:
+        return None
 
 
 class MemoryLibrary:
@@ -318,13 +349,19 @@ class MemoryLibrary:
     # writes
     def _proposal(self, name: str, args: dict) -> tuple[Path, str, str, str]:
         """(file, relative path, old text, new text) for a write, or ToolError."""
+        return self._bound_proposal(name, args)[:4]
+
+    def _bound_proposal(self, name: str, args: dict) -> tuple[Path, str, str, str, dict]:
+        """_proposal and its binding: the file's state (file_state: existence, exact bytes, mode) that the card's
+        normalized diff is made from, read with it."""
         f = self._resolve(args.get("path", ""), must_exist=(name == "memory_edit"))
         rel = self._rel(f)
-        data = f.read_bytes() if f.is_file() else b""
+        exists, data, mode = _read_once(f)
         try:
-            old = data.decode("utf-8", "strict" if name == "memory_edit" else "replace")
+            old = data.decode("utf-8")
         except UnicodeDecodeError:
-            raise ToolError(f"{rel} is not UTF-8 text; memory_edit cannot preserve its bytes") from None
+            raise ToolError(f"{rel} is not UTF-8 text, so an approval card can't show its change exactly") from None
+        binding = {rel: file_state(rel, data if exists else None, mode)}
         matching = old.replace("\r\n", "\n")
         if name == "memory_edit":
             old_text = args.get("old_text", "")
@@ -354,7 +391,7 @@ class MemoryLibrary:
                              if rel == self.profile_rel else ""))
         if not args.get("summary", "").strip():
             raise ToolError("summary is empty")
-        return f, rel, old, new
+        return f, rel, old, new, binding
 
     @staticmethod
     def _diff(rel: str, old: str, new: str) -> str:
@@ -363,19 +400,27 @@ class MemoryLibrary:
         return "\n".join(diff)
 
     async def preview(self, name: str, args: dict) -> tuple[str, str]:
-        """(detail for the approval card: summary, blank line, diff; extra reason text). ToolError when the change
-        can't be applied, so the agent hears about it without bothering the user. Refreshes first so the diff is
-        against current files."""
+        """(detail for the approval card: summary, blank line, the whole diff; extra reason text). ToolError when the
+        change can't be applied, or is too long to review in one approval, so the agent hears about it without
+        bothering the user. Refreshes first so the diff is against current files."""
+        detail, warning, _ = await self.preview_bound(name, args)
+        return detail, warning
+
+    async def preview_bound(self, name: str, args: dict) -> tuple[str, str, dict]:
+        """preview and the binding the approval records with its card (_bound_proposal); apply writes only while
+        both still hold."""
+        require_bound_writes()  # an approval it could not apply safely is never asked
         async with self._lock:
             try:
                 await self._refresh()
             except ToolError:
                 pass
-            _, rel, old, new = self._proposal(name, args)
+            _, rel, old, new, binding = self._bound_proposal(name, args)
         diff = self._diff(rel, old, new)
+        card = card_diff(diff, SPLIT_HINT)
         hits = sensitive_hits(diff)
         warning = f"⚠ added lines may mention {', '.join(hits)} details" if hits else ""
-        return f"{' '.join(args['summary'].split())}\n\n{truncate_middle(diff, 12000)}", warning
+        return f"{' '.join(args['summary'].split())}\n\n{card}", warning, binding
 
     async def apply(self, name: str, args: dict, session_id: str, call_id: str) -> str:
         # The approval of this exact call (#1063), asked natively or over MCP: a reused call id is another call.
@@ -385,13 +430,16 @@ class MemoryLibrary:
             raise ToolError("memory library changes need the user's approval, and this one wasn't approved")
         async with self._lock:
             await self._sync_for_write()
-            f, rel, old, new = self._proposal(name, args)
+            f, rel, old, new, binding = self._bound_proposal(name, args)
             diff = self._diff(rel, old, new)
+            # The card holds the whole diff (the summary has no blank line, so the card's part starts after the first).
+            # Its binding holds what the card can't show: the file's exact bytes, existence and mode.
             approved_diff = approval["detail"].split("\n\n", 1)[-1]
-            if truncate_middle(diff, 12000) != approved_diff:
+            if _card_or_none(diff) != approved_diff or binding != approval.get("binding"):
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
-            write_text_within(self.root, f, new, preserve_newlines=True)
+            # Checked against the binding again and written as one step, under the file's lock.
+            write_bound_within(self.root, rel, approval["binding"], new.encode("utf-8"))
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
             for step in (("add", "--", rel), ("commit", "-q", "-m", message)):

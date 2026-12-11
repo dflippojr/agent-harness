@@ -35,7 +35,7 @@ test('AH-01/AH-02 connection persists; Agents groups and transcript search', asy
   // The pending approval is on the row: it links to the approval and names the tool and file.
   const ask = page.locator('a.agent-row', { hasText: 'Protected settings' }).first();
   await expect(ask).toHaveAttribute('href', /approval/);
-  await expect(ask).toContainText('write_file protected/settings.json');
+  await expect(ask).toContainText('read_file protected/settings.json');
   await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('compaction');
   await expect(page.getByRole('heading', { name: 'Long task with compaction', exact: true })).toBeVisible();
   await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('');
@@ -77,7 +77,7 @@ for (const decision of ['approve', 'deny'] as const) {
     const sessionId = page.url().split('/').pop()!;
     const sheet = page.getByRole('region', { name: 'Approval needed', exact: true });
     await expect(sheet).toContainText('protected file (fake-model UI testing)');
-    await expect(sheet).toContainText('"theme": "system"');
+    await expect(sheet).toContainText('"path": "protected/settings.json"');
     if (decision === 'deny') {
       await sheet.getByRole('button', { name: 'Add a note for the agent' }).click();
       await sheet.getByPlaceholder('Note for the agent (optional)').fill('UI pass deny');
@@ -96,6 +96,35 @@ for (const decision of ['approve', 'deny'] as const) {
     ).length).toBe(1);
   });
 }
+
+test('AH-23 a write asks with its diff, or is refused without asking where approved writes are', async ({ signedIn: page }) => {
+  // Approved file changes need dir_fd support and are refused before asking without it (Windows, where CI's UI job
+  // runs). Elsewhere the owner sees the write's own diff on the sheet before approving it.
+  const refused = process.platform === 'win32';
+  await createTask(page, 'UI write ' + randomUUID(), 'Make a protected write to the settings file.');
+  const sheet = page.getByRole('region', { name: 'Approval needed', exact: true });
+  const row = page.locator('details.tool').filter({ has: page.locator('summary').filter({ hasText: /write_file.*protected\/settings\.json/s }) });
+  if (refused) {
+    await expectDone(page);
+    await expect(sheet).toHaveCount(0);
+    await expect(page.locator('main .approval')).toHaveCount(0);  // never asked
+    await expect(row.locator('.tool-state')).toContainText('error');
+    await row.locator('summary').first().click();
+    await expect(row).toContainText("Approved file changes can't be made safely on this platform");
+  } else {
+    const diff = sheet.locator('.approval-diff');
+    await expect(diff).toContainText('+  "theme": "system",');
+    await expect(diff).toContainText('+  "notifications": true');
+    await expect(sheet.locator('.approval-tool')).toHaveText('write_file protected/settings.json');
+    await sheet.getByRole('button', { name: /Approve/ }).click();
+    await expect(sheet).toHaveCount(0);
+    await expectDone(page);
+    await expect(page.locator('main .approval')).toContainText('approved');
+    await row.locator('summary').first().click();
+    await expect(row).toContainText(/wrote \d+ characters to protected\/settings\.json/);
+  }
+  await expect(page.locator('main .final').last()).toContainText('approved, denied or refused');
+});
 
 test('AH-06 empty validation then markdown task persists', async ({ signedIn: page }) => {
   await page.goto('/#/new');

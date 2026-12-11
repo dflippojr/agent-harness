@@ -37,8 +37,8 @@ sys.argv = ["harness.fake_instance", *sys.argv[1:]]
 runpy.run_module("harness.fake_instance", run_name="__main__")
 """
 ADMIN = "/api/admin/v1"
-TWO_APPROVALS = "Please make two approvals"       # script approval-batch: a.json and b.json under protected/
-PROTECTED = "Update the protected settings"       # script approval-sheet: protected/settings.json, then "Finished."
+TWO_APPROVALS = "Please make two approvals"       # script approval-batch: reads of a.json and b.json under protected/
+PROTECTED = "Update the protected settings"       # script approval-sheet: a read of protected/settings.json, then "Finished."
 SLOW = "Run a slow task"                          # script slow-running: six turns 8 s apart
 HELLO = "Hello there"                             # script tab-bar-tour
 # The end of its answer, read from the stored session: streamed deltas are not replayed, so what a watch prints of the
@@ -205,7 +205,7 @@ def test_new_list_show_transcript_approve_deny_and_send_watch(harness, daemon):
     daemon.wait_status(sid, "done")
     code, out = harness("watch", sid, "--no-prompt")   # replays the whole session
     assert code == 0
-    assert f"approval needed [{first['id']}]: write_file — protected file (fake-model UI testing)" in out
+    assert f"approval needed [{first['id']}]: read_file — protected file (fake-model UI testing)" in out
     assert f"approval {first['id']} approved" in out and f"approval {second['id']} denied" in out
     assert out.rstrip().splitlines()[-1].startswith("status: done")
     before = daemon.get(f"/sessions/{sid}")["last_event_seq"]
@@ -252,11 +252,11 @@ def test_watch_prints_the_approval_needed_line_while_the_owner_approves_elsewher
     helper.join(timeout=scaled(30))
     assert not failures, failures
     assert code == 0 and approved
-    assert re.search(r"approval needed \[\S+\]: write_file — protected file \(fake-model UI testing\)", out)
+    assert re.search(r"approval needed \[\S+\]: read_file — protected file \(fake-model UI testing\)", out)
     assert '"path": "protected/settings.json"' in out
     assert f"approval {approved[0]['id']} approved" in out
     [stored] = mine()
-    assert daemon.get(f"/sessions/{stored['id']}")["answer"] == "Finished. The tool row shows whether the write was approved or denied."
+    assert daemon.get(f"/sessions/{stored['id']}")["answer"] == "Finished. The tool row shows whether the read was approved or denied."
     assert out.rstrip().splitlines()[-1].startswith("status: done")
 
 
