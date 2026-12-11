@@ -57,7 +57,8 @@ def _blank_snapshot(path: Path) -> None:
             log.warning("approval link cleanup skipped %s: not a SQLite database", path)
             return
         waiting = "snapshot cleanup is waiting for other database readers to close"
-        _checkpoint(snap, waiting)  # first, so a start that cannot finish writes nothing to the snapshot
+        # First: a copy an earlier blocked start left in the WAL stops this start before it writes another.
+        _checkpoint(snap, waiting)
         if "token" in columns:
             snap.execute("UPDATE approvals SET token = '' WHERE token != ''")
         snap.execute("VACUUM")  # also rewrites freed pages that may hold older link text
@@ -72,7 +73,8 @@ def _finish(conn: sqlite3.Connection) -> None:
         return
     # Rebuild from current rows, including free pages, then replace the primary file and discard the old WAL.
     waiting = "approval link storage cleanup is waiting for other database readers to close"
-    _checkpoint(conn, waiting)  # first, so a start that cannot finish adds no compacted copy to the WAL
+    # First: a copy an earlier blocked start left in the WAL stops this start before it writes another.
+    _checkpoint(conn, waiting)
     conn.execute("VACUUM")
     _checkpoint(conn, waiting)
     for snapshot in _snapshots(conn):
