@@ -78,8 +78,9 @@ link fields in every older `.sqlite3` file in the store's `pre-migration/` folde
 earlier upgrades and the `harness-web-store-*` and `harness-app-stores-*` copies. Each keeps its schema version and
 stays restorable as described below, but links issued before the upgrade no longer work after a restore; approvals
 remain pending for owner decisions. A file in that folder that is not a SQLite database, and a symbolic link (its
-target is left as it is), are skipped with a warning. While another process has a snapshot open, startup stops with
-a `MigrationError` and keeps the cleanup pending; close it and start again.
+target is left as it is), are skipped with a warning. While another process is reading or writing a snapshot,
+startup stops with a `MigrationError` and keeps the cleanup pending. Once the other process is done, the
+supervisor's next restart finishes the cleanup by itself.
 
 If a step raises, that step is rolled back (its `user_version` bump with it), earlier steps stay applied, and
 the daemon fails to start with a `MigrationError` naming the step and the backup path. Fixing the migration

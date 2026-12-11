@@ -39,6 +39,13 @@ def _snapshots(conn: sqlite3.Connection) -> list[Path]:
     return found
 
 
+def _checkpoint(conn: sqlite3.Connection, message: str) -> None:
+    """Move the WAL into the main file and truncate it; raise while another connection still reads older pages."""
+    busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy:
+        raise RuntimeError(message)
+
+
 def _blank_snapshot(path: Path) -> None:
     """Blank the links in one snapshot and compact it; its schema and version stay as they are."""
     with closing(sqlite3.connect(str(path), isolation_level=None)) as snap:
@@ -49,12 +56,12 @@ def _blank_snapshot(path: Path) -> None:
                 raise
             log.warning("approval link cleanup skipped %s: not a SQLite database", path)
             return
+        waiting = "snapshot cleanup is waiting for other database readers to close"
+        _checkpoint(snap, waiting)  # first, so a start that cannot finish writes nothing to the snapshot
         if "token" in columns:
             snap.execute("UPDATE approvals SET token = '' WHERE token != ''")
         snap.execute("VACUUM")  # also rewrites freed pages that may hold older link text
-        busy, _, _ = snap.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        if busy:  # the compacted copy is still only in the WAL; the main file keeps its old pages
-            raise RuntimeError("snapshot cleanup is waiting for other database readers to close")
+        _checkpoint(snap, waiting)  # the compacted copy must reach the main file, not stay only in the WAL
         check = snap.execute("PRAGMA integrity_check").fetchone()[0]
     if check != "ok":
         raise RuntimeError(f"snapshot {path} failed its integrity check: {check}")
@@ -64,10 +71,10 @@ def _finish(conn: sqlite3.Connection) -> None:
     if not conn.execute("SELECT 1 FROM meta WHERE key = ?", (_CLEANUP,)).fetchone():
         return
     # Rebuild from current rows, including free pages, then replace the primary file and discard the old WAL.
+    waiting = "approval link storage cleanup is waiting for other database readers to close"
+    _checkpoint(conn, waiting)  # first, so a start that cannot finish adds no compacted copy to the WAL
     conn.execute("VACUUM")
-    busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-    if busy:
-        raise RuntimeError("approval link storage cleanup is waiting for other database readers to close")
+    _checkpoint(conn, waiting)
     for snapshot in _snapshots(conn):
         try:
             _blank_snapshot(snapshot)
