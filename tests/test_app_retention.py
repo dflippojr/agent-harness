@@ -17,6 +17,7 @@ from harness import storage
 from harness.api import create_app
 from harness.app_stores import APP_STORE_FILE, SessionStores
 from harness.credential_store import CredentialStore
+from harness.digests import sha256_hex
 from harness.db import APP_ERASE_GRACE_SECONDS, Database
 from harness.llm import Completion
 from harness.manager import Manager
@@ -159,7 +160,13 @@ def test_an_app_deletes_its_session_and_everything_tied_to_it(tmp_path):
         held = rows_of(store, {sid})
         assert held["events"] and held["app_tool_calls"] and held["search_index"] and held["artifacts"]
         assert Path(s["workspace"]).is_dir()
-        token = m.db.sessions.get_approval(f"ap-{sid}")["token"]
+        # An App's approval gets no link; one an older store still holds is dropped from routing with the session.
+        token = "synthetic-link-of-an-older-app-store"
+        app_db = m.db.for_session(sid)
+        app_db.write(lambda: app_db.conn.execute("UPDATE approvals SET token = ? WHERE id = ?",
+                                                 (sha256_hex(token), f"ap-{sid}")))
+        m.db._tokens[sha256_hex(token)] = a_id
+        assert m.db.sessions.approval_by_token(token)["id"] == f"ap-{sid}"
 
         # Another App (sessions:all too), the owner (token or Web) and the owner's admin route get a 404.
         assert client.delete(f"/api/v1/sessions/{sid}", headers=b).status_code == 404
@@ -173,6 +180,7 @@ def test_an_app_deletes_its_session_and_everything_tied_to_it(tmp_path):
         assert not any(rows_of(store, {sid}).values())
         assert not any(p.exists() for p in _files(cfg, s))
         assert m.db.sessions.get_approval(f"ap-{sid}") is None and m.db.sessions.approval_by_token(token) is None
+        assert sha256_hex(token) not in m.db._tokens
         assert m.db.app_of(sid) == ""
         found = client.get("/api/v1/search?q=pelican", headers=a).json()["results"]
         assert [r["id"] for r in found] == [kept]
