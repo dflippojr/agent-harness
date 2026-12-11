@@ -690,6 +690,71 @@ def test_member_review_push_uses_managed_repo_and_stored_origin(tmp_path, fake):
         close(client)
 
 
+def _member_session(client, m, fake, ids, name):
+    a = ids[ALICE]
+    connect(client, fake, ALICE, a)
+    fake.add_repo("alice/app", allowed=["alice"])
+    assert _project(client, ALICE, "app", "https://github.com/alice/app").status_code == 201
+    row = m.db.accounts.get_member_project(a, "app")
+    from harness import catalog, clone
+    from harness.storage import workspaces_dir
+    project = catalog.get_project(m.cfg, m.db, a, "app")
+    ws = workspaces_dir(m.cfg, a) / name
+    info = clone.isolated_prepare(ws, project.repo, name, workspaces_dir(m.cfg, a))
+    return {"id": name, "owner_id": a, "branch": info["branch"]}, project, ws, row
+
+
+@needs_host_git
+def test_member_push_publishes_the_scanned_commit(tmp_path, fake):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        from harness import projects
+        from harness.storage import repos_dir
+        s, project, ws, row = _member_session(client, m, fake, ids, "s-sha")
+        (ws / "feature.txt").write_text("feature\n", encoding="utf-8")
+        projects.snapshot(ws, "scanned work")
+        scanned = projects.head(ws)
+        detail = asyncio.run(m._push_member_github(s, project, ws, row, scanned))
+        assert detail == f"pushed {s['branch']} to alice/app"
+        push_call = [c for c in fake.git_calls() if "push" in c["argv"]][-1]
+        assert push_call["argv"][-1] == f"{scanned}:refs/heads/{s['branch']}"
+        bare = Path(fake.server["repos"]["alice/app"]["path"])
+        assert _git(bare, "rev-parse", s["branch"]).strip() == scanned
+        # the managed branch must be at the commit the caller names
+        with pytest.raises(GitHubAuthError) as e:
+            m.github_auth.push(s["owner_id"], row["source_url"], Path(row["repo"]),
+                               repos_dir(m.cfg, s["owner_id"]),
+                               s["branch"], "0" * 40)
+        assert e.value.status == 409
+    finally:
+        close(client)
+
+
+@needs_host_git
+def test_member_push_refuses_when_the_workspace_is_not_a_repository(tmp_path, fake):
+    import shutil
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        from harness import projects
+        s, project, ws, row = _member_session(client, m, fake, ids, "s-gone")
+        (ws / "feature.txt").write_text("earlier\n", encoding="utf-8")
+        projects.snapshot(ws, "end of run")
+        projects.publish_local(project, ws, s["branch"])  # the run end copies the branch to the managed repository
+        (ws / "feature.txt").write_text("scanned\n", encoding="utf-8")
+        projects.snapshot(ws, "scanned work")
+        scanned = projects.head(ws)
+        shutil.rmtree(ws / ".git")
+        pushes = len([c for c in fake.git_calls() if "push" in c["argv"]])
+        with pytest.raises(projects.GitError):
+            asyncio.run(m._push_member_github(s, project, ws, row, scanned))
+        assert len([c for c in fake.git_calls() if "push" in c["argv"]]) == pushes
+        bare = Path(fake.server["repos"]["alice/app"]["path"])
+        assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q", s["branch"]],
+                              capture_output=True).returncode != 0
+    finally:
+        close(client)
+
+
 def test_helper_relays_only_valid_prompts(tmp_path):
     from harness import gcm_ui_helper
     assert gcm_ui_helper.main(["credentials", "--username", "x"]) == 1

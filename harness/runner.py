@@ -36,14 +36,14 @@ from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
-                     ChatPolicy, Policy, canonical_args, mcp_harness_tool)
+                     ChatPolicy, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
-from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
+from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
 from .tools import ToolError, Workspace, artifact_footer, bound_shell_text, truncate_middle, utf8_text, validate_args
 from .verify import ToolOutput, bound_rendered, render_verify
 from .local_inference import EXPECTED_WAKE_SECONDS, SLEEPING, UNLOADED, WAKING, NoWarmer
@@ -78,6 +78,12 @@ ACTIVE = ("queued", "running", *WAITING)
 # run ends, parked or queued again meanwhile (and across a daemon restart). new_run() does not carry it (#524).
 HOLDS_PLACE = "holds_place"
 RUN_SECONDS = "run_seconds"  # on `run`: its time spent running so far, kept for a restart (#524)
+# How to make a file change too long for one approval card (card_diff) in smaller steps, by the tool that asks.
+FILE_SPLIT_HINTS = {
+    "write_file": "write part of the file first, then add the rest with edit_file, one section at a time",
+    "edit_file": "replace a smaller old_text in each edit_file call",
+    delegate_edit.APPLY: "delegate fewer edits at a time and apply each proposal on its own",
+}
 # Set on `run` in the write that commits a live run's final status, RUN_FINISHED once its run_finished commits, and
 # cleared after its branch save and transcript: a daemon stopped in between leaves it set, and the next start finishes
 # that run's end from where it stopped (Manager.start).
@@ -104,9 +110,11 @@ PROGRESS_MIN_TOKENS = 4000   # show prompt-reading progress only when this much 
 
 
 def new_run(carry: dict | None = None) -> dict:
-    """Counters for one run. Notes and the token calibration belong to the session, so they carry over."""
+    """Counters for one run, and its id. Notes and the token calibration belong to the session, so they carry
+    over."""
     run = {"turns": 0, "tool_calls": 0, "invalid_tool_calls": 0, "tool_errors": 0, "prompt_tokens": 0,
-           "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time()}
+           "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time(),
+           "run_id": uuid.uuid4().hex}  # the run its approvals belong to (approval_for_exact_call)
     for key in ("notes", "summary", "summary_notes", "chars_per_token", "backend_session_id", "rate_limits",
                 "state", "trace", "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
         if carry and key in carry:
@@ -538,15 +546,17 @@ class Runner(HostedRuns):
             asked = 120
         return {**args, "timeout": max(1, min(asked, math.ceil(left)))}
 
-    async def _split_call(self, s: dict, name: str, args: dict) -> str:
+    async def _split_call(self, s: dict, name: str, args: dict, call_id: str = "") -> str:
         """A split-mode shell or file call: the same Workspace tools and Sandbox.exec the native loop runs, with the
-        same argument checks and output bound."""
+        same argument checks and output bound. `call_id`: the call its approval was recorded under."""
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
         ws = self.split_workspace(s)
         schema = next(t for t in ws.schemas() if t["function"]["name"] == name)
+        binding = self._approved_binding(s["id"], call_id, name, args)
         try:
-            output = await ws.call(name, validate_args(schema, args))
+            checked = validate_args(schema, args)
+            output = await (ws.call(name, checked) if binding is None else ws.write_bound(name, checked, binding))
         except TypeError as e:
             raise ToolError(f"bad arguments for {name}: {e}") from None
         if name == "run_shell":
@@ -583,7 +593,7 @@ class Runner(HostedRuns):
 
     async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict):
         if name in SPLIT_TOOLS and self.split_mode(s):
-            return await self._split_call(s, name, args)
+            return await self._split_call(s, name, args, call_id)
         if self.app_tools is not None and name in self.app_tools.names(s):
             sid = s["id"]
             parked = {"waiting": False}
@@ -1143,9 +1153,7 @@ class Runner(HostedRuns):
                                              "Stopped: the task reached its time budget while this ran.")
             else:
                 await self._close_unresolved(sid, "Not run: nobody decided its approval in time.")
-            for approval in self.db.sessions.pending_approvals(sid):  # nothing is left to decide, as on a cancel
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
-            await self.aset_status(sid, "done", stop_reason=reason)
+            await self.aset_status(sid, "done", stop_reason=reason)  # and cancels its pending approvals
         if sid in self._unended:
             await self._end_run(sid)
 
@@ -1176,16 +1184,14 @@ class Runner(HostedRuns):
 
     async def _fail_run(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         """End a run that failed, as a cancel ends one (#924): each tool call it leaves gets a result, so the next run's
-        context answers every call, and its pending approvals are cancelled. One unit, so a daemon stop meanwhile can't
-        leave the run active."""
+        context answers every call, and its pending approvals are cancelled (by its final status). One unit, so a
+        daemon stop meanwhile can't leave the run active."""
         await finish_then_cancel(self._fail_run_inner(sid, code, message, retryable, stop_reason))
 
     async def _fail_run_inner(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         try:
             await self._close_unresolved(sid, "Not run: the run failed.",
                                          "Stopped: the run failed while this ran; its effects are unknown.")
-            for approval in self.db.sessions.pending_approvals(sid):
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
         except Exception:  # noqa: BLE001 - whatever broke the run may break this too: it must still end failed
             log.exception("session %s: could not answer the failed run's open tool calls", sid)
         self._record_failure(sid, code, message, retryable, stop_reason)
@@ -1782,12 +1788,12 @@ class Runner(HostedRuns):
                 output = f"Error: blocked by policy ({decision.reason or 'not allowed'}). Don't retry this."
                 await self._record_result(sid, call, name, output, ok=False)
                 return output
-            detail, reason, error = await self._ask_details(s, name, args, ws, decision.reason)
+            detail, reason, error, binding = await self._ask_card(s, name, args, ws, decision.reason)
             if error is not None:
                 await self._record_result(sid, call, name, error, ok=False)
                 return error
             existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call["id"],
-                        "tool": name, "args": args, "reason": reason, "detail": detail}
+                        "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
             extra = await self._review_ask(s, name, args, decision)
             existing = self._persist_ask(sid, existing, extra)
 
@@ -1901,21 +1907,50 @@ class Runner(HostedRuns):
                            reason: str) -> tuple[str, str, str | None]:
         """What the user sees when asked to approve a call: (detail, reason, error). An error means the call can't
         be applied as proposed, so the agent is told instead of bothering the user."""
+        detail, reason, error, _ = await self._ask_card(s, name, args, ws, reason)
+        return detail, reason, error
+
+    async def _ask_card(self, s: dict, name: str, args: dict, ws: Workspace,
+                        reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_details and the approval's binding: the state of each file its card was made from (file_state), from
+        the same read as the card. A file change is applied only while that state still holds."""
         if name in ("write_file", "edit_file"):
-            return await ws.preview(name, args), reason, None
-        if name == delegate_edit.APPLY:
+            empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
+                     "the file can't be read, or nothing changes), so it was not asked and nothing was written.")
+        elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
-                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first."
-            return await asyncio.to_thread(delegate_edit.preview, ws.files, proposal), reason, None
+                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first.", {}
+            empty = ("Error: this proposal no longer applies to the files as they are now (or changes nothing), so "
+                     "it was not asked and nothing was written. Call delegate_edit again.")
+        else:
+            return await self._kit_details(s, name, args, reason)
+        try:
+            # The diff and the binding from one read of each file, on the host that writes it.
+            diff, binding = (await ws.approval_card(name, args) if name != delegate_edit.APPLY
+                             else await asyncio.to_thread(delegate_edit.preview_bound, ws.files, proposal))
+            if not diff:  # a card that shows nothing would not show what the write does
+                return "", reason, empty, {}
+            card = card_diff(diff, FILE_SPLIT_HINTS[name])
+        except ToolError as e:
+            return "", reason, f"Error: {e}", {}
+        return card, reason, None, binding
+
+    async def _kit_details(self, s: dict, name: str, args: dict,
+                           reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_card for a module tool whose toolkit makes its own card (the memory library): its preview_bound
+        returns (detail, warning, binding), or its preview (detail, warning) with no binding."""
         kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names and hasattr(k, "preview")), None)
         if kit is None:
-            return "", reason, None
+            return "", reason, None, {}
         try:
-            detail, warning = await kit.preview(name, args)
+            if hasattr(kit, "preview_bound"):
+                detail, warning, binding = await kit.preview_bound(name, args)
+            else:
+                (detail, warning), binding = await kit.preview(name, args), {}
         except ToolError as e:
-            return "", reason, f"Error: {e}"
-        return detail, f"{reason} {warning}".strip(), None
+            return "", reason, f"Error: {e}", {}
+        return detail, f"{reason} {warning}".strip(), None, binding
 
     async def _wait_approval(self, aid: str) -> dict:
         """Wait for the decision. Past `approval_timeout_seconds` the approval is denied and ApprovalExpired raised."""
@@ -2097,7 +2132,7 @@ class Runner(HostedRuns):
             if not self.delegate_edit_available(s) or not isinstance(ws, Workspace):
                 raise ToolError(f"unknown tool '{name}'")
             output = await (self._delegate_propose(sid, args, ws) if name == delegate_edit.PROPOSE
-                            else self._delegate_apply(sid, args, ws))
+                            else self._delegate_apply(sid, args, ws, call["id"]))
         elif self.app_tools is not None and name in self.app_tools.names(s):
             def waiting() -> None:  # the app works on it: give the GPU to other sessions meanwhile
                 self.scheduler.release(sid)
@@ -2112,10 +2147,27 @@ class Runner(HostedRuns):
             output = await kit.call(name, args)  # daemon-side for every target
         elif isinstance(ws, RemoteWorkspace):
             await self._wait_for_target(sid)
-            output = await self._remote_call(sid, ws, name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (self._remote_call(sid, ws, name, args) if binding is None
+                            else self._remote_await(sid, ws, name, ws.write_bound(name, args, binding)))
         else:
-            output = await ws.call(name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (ws.call(name, args) if binding is None else ws.write_bound(name, args, binding))
         return output
+
+    def _approved_binding(self, sid: str, call_id: str, name: str, args: dict) -> dict | None:
+        """For an approved write_file or edit_file, the state its card was made from (its binding: each file's bytes,
+        existence and mode), which the write checks as it writes (write_bound); None for a call the policy allowed,
+        which showed no card."""
+        if name not in ("write_file", "edit_file"):
+            return None
+        approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
+        if approval is None or approval["status"] != "approved":
+            return None
+        if not approval.get("binding"):  # asked before approvals recorded it: it can't be checked, so ask again
+            raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
+                            "longer matches. Nothing was written: read the file again and propose the change again.")
+        return approval["binding"]
 
     # delegated edits (#157)
     @staticmethod
@@ -2167,14 +2219,28 @@ class Runner(HostedRuns):
         self.db.sessions.update_session(sid, run=run)
         return self._delegate_result(patch_id, summary)
 
-    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace) -> str:
-        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry."""
+    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
+        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry. An
+        approved apply writes only while the change worked out again is the one its card showed."""
         patch_id = str(args.get("patch_id", ""))
         proposal = (self.db.sessions.get_session(sid)["run"].get("delegate_proposals") or {}).get(patch_id)
         try:
             if proposal is None:
                 raise ToolError(f"unknown patch_id {patch_id!r}; call delegate_edit first")
-            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal)
+            approval = self.db.sessions.approval_for_exact_call(sid, call_id, delegate_edit.APPLY, args)
+            binding = None
+            if approval is not None and approval["status"] == "approved":
+                diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
+                try:
+                    card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
+                except ToolError:
+                    card = None
+                binding = approval.get("binding")
+                if card is None or card != approval["detail"] or not binding:
+                    raise ToolError("the files changed after this proposal was approved, so the approved diff no "
+                                    "longer matches. Nothing was written: call delegate_edit again.")
+            # Approved: checked against its binding and written as one step.
+            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal, binding)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
         run = self.db.sessions.get_session(sid)["run"]
@@ -2643,9 +2709,7 @@ class Runner(HostedRuns):
     async def _record_cancel(self, sid: str) -> None:
         await self._close_unresolved(sid, "Not run: the user cancelled the task.",
                                      "Cancelled by the user while running.")
-        for approval in self.db.sessions.pending_approvals(sid):
-            self.db.sessions.decide_approval(approval["id"], "cancelled")
-        await self.aset_status(sid, "cancelled", stop_reason="cancelled")
+        await self.aset_status(sid, "cancelled", stop_reason="cancelled")  # and cancels its pending approvals
 
     async def _end_run(self, sid: str) -> None:
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that

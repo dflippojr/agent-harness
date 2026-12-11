@@ -34,8 +34,9 @@ BOMS = ("\udcff\udcfe", "\udcfe\udcff", "\x00\x00\udcfe\udcff")
 # Longest first: FF FE 00 00 also starts with the UTF-16LE mark.
 CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-be", 4),
           (b"\xff\xfe", "utf-16-le", 2), (b"\xfe\xff", "utf-16-be", 2))
-# What `repo_diffs` reads beyond plain diffs. A runner's scan input lists it, so the tower can tell its build.
-SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers")
+# What `repo_diffs` reads beyond plain diffs. A runner's scan input lists it, so the tower can tell its build: one
+# that doesn't list "merge-head-tree" may leave out `net` when a Merge asks for it, so its input is not scanned.
+SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers", "merge-head-tree")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
@@ -447,13 +448,14 @@ def _range_submodules(walk: _Walk, repo: Path, old: str, new: str, prefix: str, 
     return out
 
 
-def commit_diffs(repo: Path, base: str, strict: bool = False, *, found: Submodules | None = None) -> list[dict]:
-    """Each commit in base..HEAD, oldest first, with its own diff against its first parent: what a push sends.
+def commit_diffs(repo: Path, base: str, strict: bool = False, head: str = "HEAD", *,
+                 found: Submodules | None = None) -> list[dict]:
+    """Each commit in base..head, oldest first, with its own diff against its first parent: what a push sends.
 
     A commit that moves a checked-out submodule's pointer also carries what the submodule's commits added."""
     walk = _Walk(repo, found if found is not None else Submodules())
     out = []
-    for sha in _git(repo, "rev-list", "--reverse", f"{base}..HEAD", strict=strict).split() if base else ():
+    for sha in _git(repo, "rev-list", "--reverse", f"{base}..{head}", strict=strict).split() if base else ():
         parent = _git(repo, "rev-parse", "--verify", "-q", f"{sha}^").strip() or EMPTY_TREE
         diff = _diff(repo, parent, sha, strict=strict).add(_range_submodules(walk, repo, parent, sha, "", 0))
         commit: dict = {"sha": sha, "diff": diff.text}
@@ -478,14 +480,17 @@ def published(repo: Path, commit: str, tips: list[str]) -> bool:
     return False
 
 
-def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False) -> list[dict]:
+def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool = False,
+               net: bool = False) -> list[dict]:
     """Each repository's full (untruncated) diff from its base to the working tree, untracked files included,
     and each commit since the base with its own diff (`commits`).
 
     Checked-out submodules add their changed content under their paths (`files` too). Optional keys: `raw` (as
     written, for the scan, of files shown decoded), `undecoded`, `submodules_unavailable` (could not be read, so
     the scan can't pass), `submodules_not_checked_out` (only their pointer is known) and `submodule_pointers` (the
-    repository's submodules whose pointer changed since the base: Merge refuses them)."""
+    repository's submodules whose pointer changed since the base: Merge refuses them). With `net` (a Merge's gate),
+    also the diff from the base to the head commit (`net`, with `net_raw` and `net_undecoded` read as for the
+    working diff) where it differs from the repository's own working-tree diff."""
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
@@ -495,24 +500,43 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
         base = _base_commit(repo, workspace, base_commit)
         if strict:
             _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}", strict=True)
+        # The head is resolved once; every history read below uses that commit.
+        head = _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip()
         found = Submodules()
         diff = _repo_diff(repo, base, untracked, strict)
+        own = Diff(diff.text, diff.raw, list(diff.undecoded))  # the repository's own files, before its submodules
         diff.add(_worktree_submodules(_Walk(repo, found, files), repo, base, "", 0))
         entry: dict = {"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
-                 "base": base, "diff": diff.text,
-                 "head": _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip(),
-                 "commits": commit_diffs(repo, base, strict, found=found),
-                 "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                 "subjects": _git(repo, "log", "--oneline", "--no-color", f"{base}..HEAD").splitlines()
-                 if base else []}
+                       "base": base, "diff": diff.text, "head": head,
+                       "commits": commit_diffs(repo, base, strict, head or "HEAD", found=found),
+                       "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                       "subjects": _git(repo, "log", "--oneline", "--no-color",
+                                        f"{base}..{head or 'HEAD'}").splitlines() if base else []}
+        # Merge squashes the head commit: where its tree differs from the working tree, Merge scans that too. A
+        # submodule pointer it would move is refused by Merge whatever its content, so only the repository's own
+        # files are compared and scanned here.
+        squashed = _net_diff(repo, base, head, strict) if net else own
         for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
                            ("submodules_unavailable", found.unavailable),
                            ("submodules_not_checked_out", found.not_checked_out),
                            ("submodule_pointers", found.moved)):
             if value:
                 entry[key] = value
+        if squashed != own:
+            entry["net"] = squashed.text
+            for key, value in (("net_raw", squashed.raw), ("net_undecoded", squashed.undecoded)):
+                if value:
+                    entry[key] = value
         out.append(entry)
     return out
+
+
+def _net_diff(repo: Path, base: str, head: str, strict: bool = False) -> Diff:
+    """The diff from `base` to the commit `head`, tree to tree: what a squash merge of `head` applies. UTF-16 and
+    UTF-32 text is decoded as in the working diff."""
+    if not base or not head:
+        return Diff()
+    return _diff(repo, base, head, strict=strict)
 
 
 def workspace_changes(workspace: Path, base_commit: str | None = None, scan=None) -> dict:

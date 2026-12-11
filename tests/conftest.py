@@ -17,7 +17,7 @@ import response_model_capture
 # Server's modules are imported, so every route FastAPI builds gets the check.
 response_model_capture.install()
 
-from harness import backend_state, cli_domains, manager as manager_mod, metrics, secret_scan, stables_shell
+from harness import backend_state, cli_domains, manager as manager_mod, metrics, sandbox, secret_scan, stables_shell
 from harness.fileops import grant_tree_owner_access
 from harness_modules.local_model import service as gpu_guard
 from harness_modules.local_model.warmup import READY, ModelWarmer
@@ -273,6 +273,18 @@ def block_real_cli_volumes(monkeypatch):
     monkeypatch.setattr(cli_domains, "prepare", prepare)
     # The login probe runs `docker run -v <login volume>`, which would also create a missing one.
     monkeypatch.setattr(backend_state, "_probe_subscription", lambda *_args, **_kwargs: False)
+    # Nor the server's CLI networks: a backend start finds its network isolated. tests/test_cli_networks.py checks
+    # the real check against a fake engine.
+    monkeypatch.setattr(sandbox, "cli_network_problem", lambda _network, _setting="": None)
+
+
+@pytest.fixture(autouse=True)
+def no_running_session_containers(monkeypatch):
+    """Review asks Docker whether a session container still runs; tests answer "none" without an engine.
+    tests/test_secret_scan.py drives the real query (`sandbox._running_session_containers`) against a fake one."""
+    async def none_running(_session_id, _install):
+        return []
+    monkeypatch.setattr(sandbox, "running_session_containers", none_running)
 
 
 @pytest.fixture(autouse=True)

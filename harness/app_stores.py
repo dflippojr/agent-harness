@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .db import Database, merge_newest_first
-from .session_store import SessionStore
+from .session_store import SessionStore, approval_link_digest
 from .fileops import remove_tree
 from .sqlite_backup import backup_sqlite
 
@@ -55,6 +55,7 @@ APP_STORE_FILE = "harness.sqlite3"
 # call reopens it, so this only bounds the threads and file handles of Apps that have gone quiet.
 APP_STORE_IDLE_SECONDS = 300.0
 _APP_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+LINK_DIGEST_VERSION = 67  # migration 0067 keeps each approval link as its digest
 # Rows tied to one session (by session_id) that live in its App's store. The search index is rebuilt there from the
 # events; `usage` (metadata) and `stream_tickets` (auth) stay in the main store.
 SESSION_TABLES = ("events", "artifacts", "approvals", "app_tool_calls", "smart_reviews", "review_comments",
@@ -67,13 +68,14 @@ _BY_SESSION = frozenset({
     "delete_review_comments", "insert_event", "events", "has_tool_result", "pushed_heads", "last_event_seq",
     "session_card_bits", "approval_for_exact_call", "approvals", "insert_app_tool_call",
     "get_app_tool_call", "app_tool_calls", "finish_app_tool_call", "patch_run", "unset_run",
+    "adopt_unnamed_run",
 })
 # The by-session calls above that write. An erased App session's id leaves the index, so they would land in the main
 # store (the owner's): they are refused for it instead.
 _SESSION_WRITES = frozenset({
     "add_checkpoint", "show_checkpoints_through", "delete_checkpoints", "put_artifact", "add_review_comment",
     "add_secret_dismissal", "delete_review_comments", "insert_event", "insert_app_tool_call", "finish_app_tool_call",
-    "patch_run", "unset_run",
+    "patch_run", "unset_run", "adopt_unnamed_run",
 })
 # Session columns the in-memory index of App sessions mirrors.
 _INDEXED = ("app_id", "owner_id", "kind", "status")
@@ -352,7 +354,7 @@ class SessionStores:
         self._proxies: dict[str, _AppStore] = {}
         self._sessions: dict[str, dict] = {}
         self._approvals: dict[str, str] = {}   # approval id -> App
-        self._tokens: dict[str, str] = {}      # approval token -> App
+        self._tokens: dict[str, str] = {}      # approval link digest -> App
         self._erased: set[str] = set()       # Apps whose store and folder are gone: never reopened
         self._gone: set[str] = set()         # App sessions erased since startup: writes about them are refused
         self._closed = False
@@ -862,13 +864,10 @@ class SessionStores:
         if not app_id:
             return self.web.sessions.insert_approval(a)
         def insert(db: Database) -> None:
-            db.sessions.insert_approval(a)
-            token = (db.sessions.get_approval(a["id"]) or {}).get("token")
+            db.sessions.insert_approval(a)  # with no link: an App decides its own approvals
             with self._lock:  # routes from here on, like a new session's id; dropped if the insert rolls back
                 self._approvals[a["id"]] = app_id
-                if token:
-                    self._tokens[token] = app_id
-            db.after_rollback(lambda: self._forget_approval(a["id"], token))
+            db.after_rollback(lambda: self._forget_approval(a["id"], None))
         with self._using(app_id, write=True) as db:
             db.write(insert, db)
 
@@ -886,9 +885,16 @@ class SessionStores:
         return self._call(app_id, "get_approval", aid) if app_id else self.web.sessions.get_approval(aid)
 
     def approval_by_token(self, token: str) -> dict | None:
+        digest = approval_link_digest(token)
         with self._lock:
-            app_id = self._tokens.get(token) if token else None
+            app_id = self._tokens.get(digest) if digest else None
         return self._call(app_id, "approval_by_token", token) if app_id else self.web.sessions.approval_by_token(token)
+
+    def issue_approval_link(self, aid: str) -> str | None:
+        """Web's approvals only: an App's approval gets no one-tap link (an App decides its own approvals)."""
+        with self._lock:
+            app_id = self._approvals.get(aid)
+        return None if app_id else self.web.sessions.issue_approval_link(aid)
 
     def decide_approval(self, aid: str, status: str, note: str = "") -> bool:
         with self._lock:
@@ -923,6 +929,8 @@ class SessionStores:
             try:
                 sessions = conn.execute("SELECT id, owner_id, kind, status FROM sessions").fetchall()
                 approvals = conn.execute("SELECT id, token FROM approvals").fetchall()
+                # Below the digest migration a store holds each link as issued, whatever its shape.
+                links_as_issued = conn.execute("PRAGMA user_version").fetchone()[0] < LINK_DIGEST_VERSION
             except sqlite3.OperationalError:  # created but never migrated: no sessions yet
                 continue
             finally:
@@ -934,7 +942,9 @@ class SessionStores:
                                                "seq": 0, "committed": True}
                 for r in approvals:
                     self._approvals[r["id"]] = folder.name
-                    self._tokens[r["token"]] = folder.name
+                    if r["token"]:
+                        digest = approval_link_digest(r["token"]) if links_as_issued else r["token"]
+                        self._tokens[digest] = folder.name
 
     def migrate_app_sessions(self) -> Path | None:
         """Move App sessions still in the main store (written before #330) into their Apps' stores, with everything

@@ -436,3 +436,151 @@ def test_runner_coverage_with_an_item_that_is_not_text_is_unavailable(tmp_path, 
             assert "merge" not in runner.seen_ops
             assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("action,replaced", [("merge", "base"), ("merge", "base-and-session"),
+                                             ("push", "base-and-session")])
+@needs_host_git
+def test_remote_scan_reads_the_objects_that_get_published(tmp_path, action, replaced):
+    async def body():
+        async with session(tmp_path, url=action == "push") as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            (ws / "settings.py").write_text(f"AWS_ACCESS_KEY_ID = '{KEY}'\n")
+            sh(ws, "add", "settings.py")
+            sh(ws, "commit", "-qm", "settings")
+            head, tree = sh(ws, "rev-parse", "HEAD"), sh(ws, "rev-parse", "HEAD^{tree}")
+            sh(ws, "replace", "-f", s["base_commit"], sh(ws, "commit-tree", tree, "-m", "replacement"))
+            if replaced == "base-and-session":
+                sh(ws, "replace", "-f", head, sh(ws, "commit-tree", tree, "-p", s["base_commit"], "-m", "replacement"))
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], action)
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert action not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs  # nothing published
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_merge_scans_the_tree_of_the_commit_it_publishes(tmp_path, monkeypatch):
+    from test_secret_scan import _commit_key_without_checkout
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real, calls = projects.snapshot, []
+
+            def snapshot(workspace, message):
+                calls.append(message)
+                if len(calls) == 1:  # the scan's snapshot: the branch moves, the working tree stays clean
+                    done = real(workspace, message)
+                    _commit_key_without_checkout(ws, s["branch"], index=True)
+                    return done
+                (ws / "keys.py").write_text(f"KEY = '{KEY}'\n")  # the tree matches the head before publishing
+                return real(workspace, message)
+
+            monkeypatch.setattr(projects, "snapshot", snapshot)
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_changes_scan_input_carries_no_merge_tree_diff(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    project = harness_runner.Project(str(src))
+    ws = ex.workspace(sid)
+    branch = projects.prepare(project, ws, sid)
+    (ws / "app.py").write_text("VALUE = 2\n")
+    projects.snapshot(ws, "work")
+    (ws / "app.py").write_text("VALUE = 3\n")  # an uncommitted edit: the working tree differs from the head
+    base = branch["base_commit"]
+    view = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False})
+    assert all("net" not in d for d in view["diffs"])
+    gate = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False, "net": True})
+    assert any("net" in d for d in gate["diffs"] if d["path"] == ".")
+
+
+def _commit_utf16_key_without_checkout(ws, branch: str) -> str:
+    """Point `branch` at a new commit that adds a UTF-16 file holding a key; the index follows, the working tree
+    doesn't."""
+    import os
+    import subprocess
+
+    from test_secret_scan_utf16 import utf16
+    blob = subprocess.run(["git", "-C", str(ws), "hash-object", "-w", "--stdin"],
+                          input=utf16(["alpha", f"aws = '{KEY}'"], "le"),
+                          check=True, capture_output=True).stdout.decode().strip()
+    env = {**os.environ, "GIT_INDEX_FILE": str(ws.parent / f"{ws.name}-scratch-index")}
+    git = ["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+    subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"100644,{blob},notes.txt"], env=env, check=True)
+    tree = subprocess.run([*git, "write-tree"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+    commit = sh(ws, "commit-tree", tree, "-p", "HEAD", "-m", "notes")
+    sh(ws, "update-ref", f"refs/heads/{branch}", commit)
+    sh(ws, "read-tree", commit)
+    return commit
+
+
+@needs_host_git
+def test_merge_tree_diff_reads_utf16_text_as_the_working_diff_does(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    ws = ex.workspace(sid)
+    branch = projects.prepare(harness_runner.Project(str(src)), ws, sid)
+    _commit_utf16_key_without_checkout(ws, branch["branch"])
+    gate = ex.op_scan_input({"session": sid, "base_commit": branch["base_commit"], "snapshot": False, "net": True})
+    [root] = [d for d in gate["diffs"] if d["path"] == "."]
+    assert f"+aws = '{KEY}'" in root["net"]  # decoded, as the working diff shows it
+    assert f"+aws = '{KEY}'" not in root["diff"]  # the working tree doesn't hold the file
+    assert root["net_raw"] and "net_undecoded" not in root
+
+
+@needs_host_git
+def test_remote_merge_finds_a_utf16_value_only_the_head_tree_holds(tmp_path, monkeypatch):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real, calls = projects.snapshot, []
+
+            def snapshot(workspace, message):
+                calls.append(message)
+                done = real(workspace, message)
+                if len(calls) == 1:  # the scan's snapshot: the branch moves, the working tree stays as it was
+                    _commit_utf16_key_without_checkout(ws, s["branch"])
+                return done
+
+            monkeypatch.setattr(projects, "snapshot", snapshot)
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert (error.value.status, error.value.code) == (409, "secret_findings")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_runner_coverage_without_the_merge_tree_diff_is_unsupported(tmp_path, monkeypatch):
+    async def body():
+        async with session(tmp_path, url=False) as (m, s, ws, src, ex, runner):
+            real_call = m.hub.call
+
+            async def call(name, op, params, **kwargs):
+                data = await real_call(name, op, params, **kwargs)
+                if op == "scan_input":
+                    data = {**data, "covers": [c for c in data["covers"] if c != "merge-head-tree"]}
+                return data
+
+            monkeypatch.setattr(m.hub, "call", call)
+            for action in ("merge", "push"):
+                with pytest.raises(HarnessError) as error:
+                    await m.review(s["id"], action)
+                assert (error.value.status, error.value.code) == (503, "secret_scan_unavailable")
+            assert "push" not in runner.seen_ops and "merge" not in runner.seen_ops
+            assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
+    asyncio.run(body())

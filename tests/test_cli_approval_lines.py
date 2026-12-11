@@ -8,9 +8,10 @@ from harness import cli, delegate_edit
 from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps
 from harness_modules.memory_library.service import MemoryLibrary
+from test_daemon import needs_pinned_dirs
 
 
-@pytest.fixture(params=["direct", "delegated", "memory"])
+@pytest.fixture(params=["direct", "delegated", pytest.param("memory", marks=needs_pinned_dirs)])
 def approval(tmp_path, request):
     path = "categories/work/a.txt"
     target = tmp_path / path

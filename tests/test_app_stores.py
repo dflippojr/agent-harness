@@ -28,7 +28,9 @@ from test_phase6 import wait_for
 BALANCE = {"name": "get_balance", "description": "Balance of one account",
            "parameters": {"type": "object", "properties": {"account": {"type": "string"}},
                           "required": ["account"]}}
-RULES = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
+# A read that asks: every platform can ask about it (an approved write is refused where file changes can't be
+# made safely, as on Windows).
+RULES = [{"tool": "read_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
 
 
 def rows(path: Path, sql: str, *params) -> list[tuple]:
@@ -53,7 +55,7 @@ def rows_of(path: Path, sids: set[str]) -> dict[str, int]:
 
 
 def test_two_apps_sessions_are_written_only_to_their_own_stores(tmp_path):
-    steps = [Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x"),
+    steps = [Completion(tool_calls=[call("read_file", 0, path="secret/a.txt"),
                                     call("get_balance", 1, account="checking")]),
              Completion(content="Checking has $120."),
              Completion(content="Still $120.")]
@@ -550,7 +552,7 @@ def test_app_tool_arguments_and_results_never_reach_logs_spans_or_the_audit_log(
 def test_an_apps_approvals_never_reach_the_owners_phone_or_one_tap_links(tmp_path):
     """The ntfy push and its approve/deny link are owner credentials; an App decides its own approvals."""
     from harness_modules.notifications.service import Notifier
-    steps = [Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x")]),
+    steps = [Completion(tool_calls=[call("read_file", 0, path="secret/a.txt")]),
              Completion(content="done")]
     cfg = make_cfg(tmp_path, rules=RULES)
     m = Manager(cfg, chat=Script(steps))
@@ -560,14 +562,23 @@ def test_an_apps_approvals_never_reach_the_owners_phone_or_one_tap_links(tmp_pat
                                          "scopes": ["sessions", "approvals"]}).json()
         auth = {"Authorization": f"Bearer {key['key']}"}
         sid = client.post("/api/v1/sessions", headers=auth, json={
-            "prompt": "write the secret", "project": "guarded", "tools": [BALANCE]}).json()["id"]
+            "prompt": "read the secret", "project": "guarded", "tools": [BALANCE]}).json()["id"]
         pending = wait_for(lambda: client.get(f"/api/v1/sessions/{sid}/approvals", headers=auth).json())
         approval = m.db.sessions.get_approval(pending[0]["id"])
         cfg.notify.enabled = True
         notifier = Notifier(cfg, m.db)
         notifier.listener({"type": "approval_requested", "session_id": sid, "data": {"id": approval["id"]}})
         assert notifier.queue.empty()
-        assert client.post(f"/a/{approval['token']}/approve").status_code == 404
+        assert approval["token"] == "" and m.db.sessions.issue_approval_link(approval["id"]) is None
+        # Even a link an older store still holds for an App's approval decides nothing.
+        from harness.digests import sha256_hex
+        link = "synthetic-link-of-an-older-app-store"
+        db = m.db.for_session(sid)
+        db.write(lambda: db.conn.execute("UPDATE approvals SET token = ? WHERE id = ?",
+                                         (sha256_hex(link), approval["id"])))
+        m.db._tokens[sha256_hex(link)] = m.db.app_of(sid)
+        assert m.db.sessions.approval_by_token(link)["id"] == approval["id"]
+        assert client.post(f"/a/{link}/approve").status_code == 404
         assert m.db.sessions.get_approval(approval["id"])["status"] == "pending"
 
 
@@ -627,3 +638,67 @@ def test_metrics_session_counts_are_fresh_on_every_scrape(tmp_path, monkeypatch)
     assert 'harness_sessions{status="running"} 1' in text and 'harness_app_sessions{status="queued"} 1' in text
     assert 'harness_sessions_active 1' in text
     m.db.close()
+
+
+def test_an_app_stores_approval_link_from_an_older_store_is_routed_by_its_digest(tmp_path):
+    """An App store written before links were kept as digests: its index and its rows hold only the digest."""
+    from harness import migrations
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    old = Database(path, migrations=[step for step in migrations.discover() if step[0] < 67])
+    old.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    legacy = "Lk3v9QxYp2Rz8TwN5mB7cD1fG4hJ6kLs"  # synthetic, the length token_urlsafe(24) gives
+    old.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, "
+                     "token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)", (legacy,))
+    old.conn.commit()
+    old.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(legacy): "k-aaaa"}
+    assert stores.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert stores.sessions.approval_by_token(sha256_hex(legacy)) is None
+    assert stores.sessions.issue_approval_link("ap1") is None  # an App decides its own approvals: no new link
+    stores.close()
+    assert rows(path, "SELECT token FROM approvals") == [(sha256_hex(legacy),)]
+
+
+def test_an_older_app_stores_link_that_looks_like_a_digest_is_still_hashed_and_dropped_on_delete(tmp_path):
+    """A store below the digest migration holds links as issued, whatever their shape: its schema version decides."""
+    from harness import migrations
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    old = Database(path, migrations=[step for step in migrations.discover() if step[0] < 67])
+    old.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    legacy = "0123456789abcdef" * 4  # synthetic: 64 hex characters, yet a link as issued
+    old.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, "
+                     "token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)", (legacy,))
+    old.conn.commit()
+    assert old.conn.execute("PRAGMA user_version").fetchone()[0] == 66
+    old.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(legacy): "k-aaaa"}
+    assert stores.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert stores.sessions.approval_by_token(sha256_hex(legacy)) is None
+    stores.sessions.delete_session("a1")  # before any restart: routing forgets the link with the session
+    assert stores._tokens == {} and stores.sessions.approval_by_token(legacy) is None
+    stores.close()
+
+
+def test_a_migrated_app_stores_digest_is_routed_as_stored(tmp_path):
+    """A store at or above the digest migration already holds digests: the index keys them as they are."""
+    from harness.digests import sha256_hex
+    path = tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE
+    path.parent.mkdir(parents=True)
+    current = Database(path)
+    current.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval"))
+    link = "synthetic-link-of-a-migrated-app-store"
+    current.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                         "created_at, token) VALUES ('ap1', 'a1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                         (sha256_hex(link),))
+    current.conn.commit()
+    current.close()
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    assert stores._tokens == {sha256_hex(link): "k-aaaa"}
+    assert stores.sessions.approval_by_token(link)["id"] == "ap1"
+    stores.close()

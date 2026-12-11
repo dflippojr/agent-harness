@@ -2,8 +2,10 @@
 import asyncio
 import hashlib
 import json
+import os
 import time
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,9 +14,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import audit_context, namespace_audit
+from harness import audit_context, cli_domains, cli_erase, namespace_audit
 from harness.accounts import AccountService
 from harness.api import create_app
+from harness.config import BackendConfig
 from harness.db import Database
 from harness.session_store import SessionStore
 from harness.manager import HarnessError, Manager
@@ -127,6 +130,184 @@ def test_explicit_delete_removes_detail_only_aggregate_receipt(setup, monkeypatc
     assert sid not in caplog.text
     assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204
     assert len(m.db.main.accounts.audit_page(action="namespace.erase")["items"]) == 2
+
+
+def _hosted(m, sid, backend="claude", end_user="alice"):
+    """Make `sid` look like a hosted-CLI session that ran: its backend and the CLI's own conversation id."""
+    conversation = str(uuid.uuid4())
+    store = m.db.for_session(sid).sessions
+    store.update_session(sid, backend=backend, end_user=end_user)
+    store.patch_run(sid, backend_session_id=conversation)
+    return conversation
+
+
+def _eraser_in(root):
+    """`cli_domains.run_cmd` for the eraser container, run in this process on `root` instead of the volume."""
+    async def run(args, *_rest, **_kwargs):
+        if args[1] != "run":  # the container's cleanup: `--rm` already removed it
+            return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+                args[1], (1, "", f"Error: No such container: {args[-1]}"))
+        try:
+            return 0, str(cli_erase.erase(str(root), args[-1])), ""
+        except Exception as e:  # noqa: BLE001 - the container reports any failure as a non-zero exit
+            return 1, "", type(e).__name__
+    return run
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs POSIX directory permissions as a non-root user")
+def test_erase_fails_and_keeps_the_session_while_cli_history_remains_then_a_retry_succeeds(setup, monkeypatch,
+                                                                                           tmp_path):
+    m, client, _, apps, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    sid = create(client, headers[0])
+    conversation = _hosted(m, sid)
+    state = tmp_path / "cli-state"
+    stuck = state / "projects" / "-workspace" / conversation
+    stuck.mkdir(parents=True)
+    (stuck / "part.jsonl").write_text("{}\n")
+    (state / "projects" / "-workspace" / f"{conversation}.jsonl").write_text("{}\n")
+    monkeypatch.setattr(cli_domains, "run_cmd", _eraser_in(state))
+    stuck.chmod(0o500)
+    try:
+        response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    finally:
+        stuck.chmod(0o700)
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == "erase_incomplete" and error["retryable"] and "may_have_completed" not in error
+    assert conversation not in response.text
+    assert m.db.sessions.get_session(sid) is not None
+    assert client.get(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 200
+    assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204
+    assert m.db.sessions.get_session(sid) is None
+    assert not any(conversation in p.name for p in state.rglob("*"))
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["ok", "started", "failure", "started"]
+    assert all(r["target_id"] == apps[0][0]["id"] for r in receipts)
+
+
+def test_erase_keeps_a_session_whose_cli_backend_is_no_longer_configured(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    sid = create(client, headers[0])
+    conversation = _hosted(m, sid)
+    effect = AsyncMock()
+    monkeypatch.setattr(cli_domains, "erase_history", effect)
+    response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "erase_incomplete"
+    assert "history" in response.json()["error"]["message"]
+    effect.assert_not_awaited()
+    assert m.db.sessions.get_session(sid) is not None
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204
+    effect.assert_awaited_once()
+    assert effect.await_args.args[3] == conversation and effect.await_args.kwargs["end_user"] == "alice"
+    assert m.db.sessions.get_session(sid) is None
+
+
+def _stalled_eraser(runs, cleanup_works):
+    """`cli_domains.run_cmd` whose eraser outlives its timeout; its cleanup works, or Docker cannot be reached."""
+    async def fake(command, **_kwargs):
+        if command[1] == "run":
+            runs.append(command)
+            return 124, "", "timed out"
+        if not cleanup_works:
+            return 1, "", "Cannot connect to the Docker daemon"
+        return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
+    return fake
+
+
+def test_a_stalled_eraser_blocks_every_later_erase_while_it_may_still_write(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    first, second = create(client, headers[0]), create(client, headers[0])
+    _hosted(m, first)
+    _hosted(m, second)
+    runs = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _stalled_eraser(runs, cleanup_works=False))
+    response = client.delete(f"/api/v1/sessions/{first}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_unconfirmed"
+    assert m.db.sessions.get_session(first) is not None
+    for sid in (second, first):
+        again = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+        assert again.status_code == 503 and again.json()["error"]["code"] == "erase_unconfirmed"
+    assert len(runs) == 1  # no second eraser started beside the first
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["unknown", "started"]
+
+
+def test_an_unconfirmed_erase_recovers_once_docker_is_back(setup, monkeypatch):
+    m, client, _, apps, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    first, second = create(client, headers[0]), create(client, headers[0])
+    _hosted(m, first)
+    _hosted(m, second)
+    docker = {"up": False}
+    calls = []
+
+    async def fake(command, **_kwargs):
+        calls.append(command)
+        if not docker["up"]:
+            return (124, "", "timed out") if command[1] == "run" else (1, "", "Cannot connect to the Docker daemon")
+        return {"run": (0, "1", ""), "version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
+    monkeypatch.setattr(cli_domains, "run_cmd", fake)
+    response = client.delete(f"/api/v1/sessions/{first}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_unconfirmed"
+    eraser = calls[0][calls[0].index("--name") + 1]
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["unknown", "started"]
+    assert receipts[0]["metadata"]["eraser"] == eraser and "eraser" not in receipts[1]["metadata"]
+    blocked = client.delete(f"/api/v1/sessions/{second}", headers=headers[0])  # Docker still down
+    assert blocked.status_code == 503 and blocked.json()["error"]["code"] == "erase_unconfirmed"
+    assert [c for c in calls if c[1] == "run"] == [calls[0]]
+    docker["up"] = True
+    calls.clear()
+    assert client.delete(f"/api/v1/sessions/{first}", headers=headers[0]).status_code == 204
+    assert calls[:3] == [["docker", "version"], ["docker", "rm", "-f", eraser],
+                         ["docker", "inspect", "--type", "container", eraser]]
+    assert calls[3][1] == "run"  # only then the erase itself runs again
+    assert client.delete(f"/api/v1/sessions/{second}", headers=headers[0]).status_code == 204
+    assert m.db.sessions.get_session(first) is None and m.db.sessions.get_session(second) is None
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["ok", "started", "ok", "started", "failure", "unknown", "started"]
+    assert receipts[4]["metadata"]["operation_id"] == receipts[5]["metadata"]["operation_id"]
+    assert all(r["target_id"] == apps[0][0]["id"] for r in receipts)
+
+
+def test_a_timed_out_eraser_confirmed_gone_allows_a_retry(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    sid = create(client, headers[0])
+    _hosted(m, sid)
+    runs = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _stalled_eraser(runs, cleanup_works=True))
+    response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "erase_incomplete"
+    assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).json()["error"]["code"] == "erase_incomplete"
+    assert len(runs) == 2
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["failure", "started", "failure", "started"]
+
+
+def test_an_unexpected_erase_failure_still_blocks_the_next_erase(setup, monkeypatch):
+    m, client, _, _, headers = setup
+    sid = create(client, headers[0])
+    monkeypatch.setattr(m, "_erase_cli_history", AsyncMock())
+
+    def broken(_s):
+        raise OSError("disk")
+    monkeypatch.setattr(m, "_erase_files", broken)
+    with pytest.raises(OSError):
+        client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    monkeypatch.undo()
+    monkeypatch.setattr(m, "_erase_cli_history", AsyncMock())
+    response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    assert response.status_code == 503 and response.json()["error"]["code"] == "audit_record_incomplete"
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["unknown", "started"]
 
 
 @pytest.mark.parametrize("outcome", ["started", "ok"])

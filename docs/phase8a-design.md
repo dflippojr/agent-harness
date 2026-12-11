@@ -37,9 +37,10 @@ background and the promises made to app builders are in `docs/app-api.md` → "S
   command/file approval messages. `CodexSession` runs that JSON-RPC stream in the Codex-only container, resumes by
   thread ID, maps approvals through harness policy and durable approval cards, and preserves the same branch-review
   lifecycle as Claude. Fake-server coverage includes allow/deny, inbox steering, cancellation and approval recovery.
-  The CLI image now installs the documented Linux `bubblewrap` prerequisite; Codex containers relax only Docker's
-  seccomp filter so the inner user-namespace sandbox can start, while retaining `no-new-privileges`, dropped
-  capabilities, the workspace-only bind mount and provider-only network. The backend uses the supported
+  The CLI image now installs the documented Linux `bubblewrap` prerequisite; Codex containers run under the pinned
+  seccomp profile `harness/seccomp/cli.json` (Docker's default plus only the namespace and mount calls bubblewrap
+  makes) so the inner user-namespace sandbox can start, while retaining `no-new-privileges`, dropped capabilities,
+  the workspace-only bind mount and provider-only network. The backend uses the supported
   `workspace-write` + `on-request` policy. Live session `1569974567` fixed invoice-tools on branch
   `agent/1569974567` (`28e4c75`), reported **4 passed**, saved the branch for review, and surfaced 7-day usage. Full
   suite: **149 passed, 1 skipped**.
@@ -49,10 +50,11 @@ background and the promises made to app builders are in `docs/app-api.md` → "S
   because print mode has no live stdin protocol. Cancellation and daemon recovery retain the shared CLI lifecycle.
   Cursor has no host approval bridge in print mode, so the recorded user decision is enforced exactly: `--force`
   only inside its workspace-mounted container, with `--sandbox enabled`, provider-only egress and branch review.
-  Docker's default AppArmor and seccomp profiles are relaxed only for Cursor's container so its inner unprivileged
-  user-namespace sandbox can start; `no-new-privileges`, dropped capabilities and resource limits remain. Browser
-  auth now persists by placing Cursor's home-relative state under its provider volume, and the Cursor allowlist
-  accepts multi-level `*.cursor.sh` endpoints used by the current CLI. Fake-CLI tests cover events, usage, queued
+  Cursor's container runs under its own pinned seccomp profile (`harness/seccomp/cursor.json`: Codex's plus a UTS
+  namespace for `unshare`) and with AppArmor unconfined, until a Cursor AppArmor profile is loaded on the Docker host
+  (docs/INSTALL.md), so its inner unprivileged user-namespace sandbox can start; `no-new-privileges`, dropped
+  capabilities and resource limits remain. Browser auth now persists by placing Cursor's home-relative state under its provider volume, and the
+  Cursor allowlist accepts multi-level `*.cursor.sh` endpoints used by the current CLI. Fake-CLI tests cover events, usage, queued
   follow-ups, cancellation and restart recovery. Live session `941ad71f77` fixed invoice-tools on branch
   `agent/941ad71f77` (`a2a1cb9`), with the one-line diff independently reviewed and **4 passed** independently.
   Full suite: **153 passed, 1 skipped**. Phase 8a is complete; Phase 8 still needs only the separate 8b native
@@ -243,12 +245,45 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   container creates the volumes and hands their roots to uid 1000. The login scripts do the same for the login
   volume.
 - **Erase:** erasing a session (App API delete, App retention) deletes the CLI's copy of its conversation, found by
-  `backend_session_id`, from its domain's state volume: `harness/cli_erase.py` runs as uid 1000 in a throwaway
-  container and removes every file or directory named with the id, its lines in `history.jsonl` /
-  `session_index.jsonl`, and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite stores
-  (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). Erasing an App
+  `backend_session_id`, from the volume the session ran on (an App end user's or household member's own
+  `harness-eu-*` volume when the session had one, else its domain's state volume): `harness/cli_erase.py` runs as
+  uid 1000 in a throwaway container and removes the conversation's own paths in the supported CLI layouts, by exact
+  name (Claude `projects/*/<id>.jsonl` and `projects/*/<id>/`, `file-history/<id>`, `todos/<id>-agent-*.json`,
+  `session-env/<id>`; Codex `rollout-<timestamp>-<id>.jsonl` under `sessions/` and `archived_sessions/`; Cursor
+  `config/chats/<hash>/<id>/` and its transcripts `data/projects/*/agent-transcripts/<id>/` and
+  `data/projects/*/agent-transcripts/<id>.jsonl` (`.txt`, `.json`); nothing goes merely because its name contains the id; every directory on the way is
+  checked without following links, and a link there, dangling or not, makes the erase incomplete), its lines in
+  `history.jsonl` (field `sessionId` or `session_id`) / `session_index.jsonl` (field `id`) whose conversation field
+  is the id (a damaged line, being not valid JSON, not strict UTF-8, holding NaN or Infinity, with a key given twice
+  or not an object, whatever it holds, and a line that names the id with conflicting or missing conversation fields
+  are kept and make the erase incomplete; an index is rewritten as a synced copy beside it, with its mode and owner, that is renamed over it, so
+  an interruption leaves the whole old or the whole new index (a copy an interrupted erase left behind is removed
+  by the next erase, which is incomplete if it cannot remove it), and an index with another name is not rewritten
+  and makes the erase incomplete), and its rows in the thread-keyed tables of Codex 0.154.0's top-level SQLite
+  stores (`threads`, `logs`, goals, memories, queue; recheck them when the pin moves). It then checks that none of
+  those paths is left and that no file of the conversation keeps another name in the volume (a hard link); a
+  conversation path or prompt index that is a symbolic link, dangling or not, is left in place and counts as left.
+  If anything is left, or a part could not be read or removed, it exits non-zero and the session erase fails with
+  `503 erase_incomplete`, keeping the session for a retry (as it does when the session's backend is no longer
+  configured). That failure settles the erase's audit receipt, so it does not block the next erase. The eraser
+  container has a name of the harness's choosing; after a failed run (a timeout or a Docker error included) the daemon
+  force-removes it by that name, and the failure counts as settled only once Docker answers (`docker version`
+  succeeds) and `docker inspect` then reports exactly "No such container" (or "No such object") for that name; any
+  other answer, a transport error included, is not confirmation. This holds for every failed run, including an
+  OpenCode answer that the session is already gone. Otherwise the answer is `503 erase_unconfirmed` and the receipt
+  stays unresolved, with the container's name in it, so no other erase in that namespace starts while the first may
+  still write. Every later erase in the namespace (session or App) first force-removes and inspects that recorded
+  container; once Docker confirms it is gone, the old receipt is settled as a failure and the erase goes ahead, so
+  retrying once Docker is back recovers. What an erase guarantees is the removal of the conversation's own files,
+  index lines and rows in the known layouts above. It does not guarantee that copies the session made of its
+  conversation inside its own writable volume are gone (a file copied or hard-linked under another name there; the
+  hard-link and link checks catch what they can see when the erase runs, no more), nor anything that other sessions
+  or processes writing to the same volume change while the erase runs (a folder swapped for a link mid-erase, another
+  session's open prompt index written after the erase replaced it). Erasing an App
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
-  shared login.
+  shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
+  removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
+  a household member's key for it is removed, or when the App is erased.
 - **Migration (owner, once):** `ops/backends/migrate-cli-state.ps1` (or `.sh`) moves the Claude and Cursor
   credentials out of `harness-auth-claude` / `harness-auth-cursor` into the login volumes. Everything else stays: the
   old volumes are Web's state. App sessions start with fresh CLI state; the history of App sessions that ran before

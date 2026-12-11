@@ -27,6 +27,10 @@ from the fast-forwarded checkout and recreates each proxy container whose image,
 file differs from the checkout, or that is not running. The session sandbox's proxy is created if it is missing; a
 provider proxy the install never created is left out. A proxy that does not run the release after it was recreated
 fails the deployment. A rollback leaves recreated proxies on the new release, for the next deployment to compare.
+Before the proxies, it gives the CLI backends' internal networks and the sandbox proxy's network the gateway options
+(harness sandbox migrate-network --cli-networks); after them, the sandbox network (harness sandbox migrate-network).
+Each refuses while a container still uses a network it would replace, and a rollback after either began leaves the
+daemon stopped unless the networks check as verified.
 
 Rerunning the live commit changes nothing: if its environment, Stables copy, images (and on Linux the supervisor and
 unit) are the deployed ones and the daemon is healthy, the script reports that and exits; otherwise it fails.
@@ -542,10 +546,12 @@ function Start-DeploymentDaemon {
     }
     Start-HarnessDaemon
 }
-function Test-SandboxNetworkVerified {
-    # Whether the configured sandbox network is a verified one (labelled, internal, gateway mode isolated), by the
-    # release's own inspection; a failed or unreadable check counts as not verified.
-    $arguments = @('-m', 'harness.sandbox_migrate', '--check', '--config-dir', $daemonConfigDir)
+function Test-SandboxNetworkVerified([switch]$CliNetworksOnly) {
+    # Whether every CLI network that exists is internal with gateway mode isolated and, unless -CliNetworksOnly, the
+    # configured sandbox network is a verified one (labelled, internal, gateway mode isolated), by the release's own
+    # inspection; a failed or unreadable check counts as not verified.
+    $only = [string[]]@(if ($CliNetworksOnly) { '--cli-networks' })
+    $arguments = @('-m', 'harness.sandbox_migrate') + $only + @('--check', '--config-dir', $daemonConfigDir)
     if ($DryRun) { Write-Host "[dry run] $stagedPython $($arguments -join ' ')"; return $true }
     try { Push-Location -LiteralPath $deploy }
     catch { Write-Warning "[rollback] sandbox network check failed: $($_.Exception.Message)"; return $false }
@@ -557,9 +563,28 @@ function Test-SandboxNetworkVerified {
         return $false
     } finally { Pop-Location }
 }
+function Invoke-CliNetworkMigration {
+    # The release's CLI network migration, from the deploy checkout: its exit code and the last error it printed. Its
+    # output is shown as it comes, its error lines on stderr. It exits 3 when it failed and left every CLI network as
+    # it was before it (harness/sandbox_migrate.py, UNCHANGED_EXIT).
+    $arguments = @('-m', 'harness.sandbox_migrate', '--cli-networks', '--config-dir', $daemonConfigDir)
+    if ($DryRun) { Write-Host "[dry run] $stagedPython $($arguments -join ' ')"; return @{ Exit = 0; Error = '' } }
+    $lastError = ''
+    & $stagedPython @arguments 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            [Console]::Error.WriteLine($line)
+            if ($line.StartsWith('error: ')) { $lastError = $line.Substring(7).Trim() }
+        } else { Write-Host $line }
+    }
+    return @{ Exit = $LASTEXITCODE; Error = $lastError }
+}
 $egressRecreateInitiated = [string[]]@()
 $egressRecreated = [string[]]@()
 $stopInitiated = $false
+$cliNetworkMaintenanceInitiated = $false
+$cliNetworksUnchanged = $false
+$unitStateBeforeStop = 'unknown'
 $networkMaintenanceInitiated = $false
 $venvSwitchInitiated = $false
 $stablesSwitchInitiated = $false
@@ -567,6 +592,8 @@ $supervisorSwitchInitiated = $false
 $mergeInitiated = $false
 $imageRetagInitiated = $false
 try {
+    # Whether a daemon ran before this stop: only then are the CLI networks found at the migration ones it ran on.
+    if ($onLinux -and -not $DryRun) { $unitStateBeforeStop = Get-LinuxUnitState }
     $stopInitiated = $true
     Stop-DeploymentDaemon
     Write-Host '[deploy] daemon stopped'
@@ -596,10 +623,24 @@ try {
     Run docker @('tag', $sandbox, $sandboxStable)
     Run docker @('tag', $cli, $cliStable)
     if ($onLinux) {
+        # With the daemon stopped no backend container starts: give the CLI backends' internal networks and the
+        # sandbox proxy's network the gateway options (docs/INSTALL.md, Sandbox network commands) before the proxies
+        # are compared, so compose finds them as its file describes them. It refuses while a backend container still
+        # uses one, and a failure rolls back; one that left every CLI network as it was says so with exit code 3.
+        $cliNetworkMaintenanceInitiated = $true
+        Push-Location -LiteralPath $deploy
+        try { $cliMigration = Invoke-CliNetworkMigration }
+        finally { Pop-Location }
+        if ($cliMigration.Exit -ne 0) {
+            $cliNetworksUnchanged = $cliMigration.Exit -eq 3
+            $because = if ($cliMigration.Error) { ": $($cliMigration.Error)" } else { '' }
+            throw "$stagedPython failed with exit code $($cliMigration.Exit)$because"
+        }
+        Write-Host '[deploy] CLI networks checked'
         # With the daemon stopped no network command runs through a proxy, so recreating one cuts none off.
         $egressRecreated = [string[]]@(Update-EgressProxies)
-        # With the daemon stopped no command is admitted: give an existing sandbox network the gateway options
-        # (docs/INSTALL.md, Sandbox network commands). It refuses while a command still runs, and a failure rolls back.
+        # With the daemon stopped no command is admitted: give an existing sandbox network the gateway options.
+        # It refuses while a command still runs, and a failure rolls back.
         $networkMaintenanceInitiated = $true
         Push-Location -LiteralPath $deploy
         try { Run $stagedPython @('-m', 'harness.sandbox_migrate', '--config-dir', $daemonConfigDir) }
@@ -635,15 +676,36 @@ try {
     # a running interpreter's files are locked there, so removing them fails instead of pulling them from under it.
     $stagedVenvReleased = (-not $onLinux) -or $daemonStopped
 
-    # Once network maintenance began, the previous daemon starts again only on a verified sandbox network: it is
-    # checked with the release that ran the maintenance, before its checkout is restored. Health is no proof of it.
-    $networkUnverified = $networkMaintenanceInitiated -and -not (Test-SandboxNetworkVerified)
-    if ($networkUnverified) {
-        $rollbackErrors.Add("sandbox network: it is not a verified sandbox network after the failed network " +
-            "maintenance, so $DaemonUnit is left stopped. Fix the cause shown above, then deploy $Commit again (its " +
-            "deployment runs harness sandbox migrate-network --config-dir $daemonConfigDir) or run that command " +
-            "from release $Commit, and start the unit with systemctl --user start $DaemonUnit")
+    # Once network maintenance began, the previous daemon starts again only on verified networks: the ones it began
+    # on are checked with the release that ran the maintenance, before its checkout is restored. Health is no proof.
+    # The one exception is a CLI network migration that failed and changed nothing, with no later step begun, while
+    # the unit was active before the stop: the previous daemon ran on exactly those networks, and the check would
+    # fail on them by design. It starts only once every restore step below worked, so it is the previous release.
+    # The migration's code speaks only for its own run: after a stopped unit (an earlier deployment that left it
+    # stopped), the networks are checked as after any other failure.
+    $startOnUnchangedNetworks = $cliNetworksUnchanged -and $unitStateBeforeStop -eq 'active' -and
+        $egressRecreateInitiated.Count -eq 0 -and -not $networkMaintenanceInitiated
+    if ($cliNetworksUnchanged -and -not $startOnUnchangedNetworks) {
+        Write-Host ("[rollback] $DaemonUnit was $unitStateBeforeStop before the deployment stopped it, so the CLI " +
+            'networks are checked although their migration changed nothing')
     }
+    $networkUnverified = if ($networkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified) }
+        elseif ($startOnUnchangedNetworks) {
+            Write-Host ('[rollback] the CLI network migration changed nothing, so the previous daemon starts on the ' +
+                'networks it ran on before the stop once the previous deployment is restored')
+            $false
+        }
+        elseif ($cliNetworkMaintenanceInitiated) { -not (Test-SandboxNetworkVerified -CliNetworksOnly) }
+        else { $false }
+    if ($networkUnverified) {
+        $rollbackErrors.Add("sandbox network: the sandbox network or a CLI network is not verified after the " +
+            "failed network maintenance, so $DaemonUnit is left stopped. Fix the cause shown above, then deploy " +
+            "$Commit again (its deployment runs harness sandbox migrate-network --cli-networks --config-dir " +
+            "$daemonConfigDir and harness sandbox migrate-network --config-dir $daemonConfigDir) or run those " +
+            "commands from release $Commit, and start the unit with systemctl --user start $DaemonUnit")
+    }
+    $notStartedBecause = if ($networkUnverified) { 'the sandbox network is not verified' } else { '' }
+    $restoreErrorsFrom = $rollbackErrors.Count
 
     if ($mergeInitiated) {
         try {
@@ -713,8 +775,15 @@ try {
             ($egressRecreateInitiated -join ' '))
     }
 
-    if ($networkUnverified) {
-        Write-Warning '[rollback] previous daemon not started: the sandbox network is not verified'
+    if ($startOnUnchangedNetworks -and $rollbackErrors.Count -gt $restoreErrorsFrom) {
+        $notStartedBecause = 'the previous deployment is not fully restored'
+        $rollbackErrors.Add("CLI networks: the previous deployment is not fully restored, and $DaemonUnit runs on " +
+            "CLI networks without the gateway options only as the previous release, so it is left stopped. Fix the " +
+            "cause shown above, then deploy $Commit again or restore release $previousCommit, and start the unit " +
+            "with systemctl --user start $DaemonUnit")
+    }
+    if ($notStartedBecause) {
+        Write-Warning "[rollback] previous daemon not started: $notStartedBecause"
     } else { try {
         if ($onLinux) {
             # A start is a no-op on a unit that never stopped, so that one is restarted: either way a fresh supervisor

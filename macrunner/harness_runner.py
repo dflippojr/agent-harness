@@ -253,9 +253,22 @@ class Executor:
                         search_matches_max=int(p.get("search_matches_max") or 500))
         return getattr(files, p["name"])(**p["args"])
 
+    def op_file_bound(self, p: dict):
+        """An approved write_file or edit_file: written only while the file is in its approved state, checked and
+        written as one step."""
+        ws = self.workspace(p["session"], create=True)
+        files = FileOps(ws, int(p.get("context_tokens") or 65536), prefixes=(str(ws), WORKSPACE))
+        return files.write_bound(p["name"], p["args"], p["binding"])
+
     def op_preview(self, p: dict):
         ws = self.workspace(p["session"], create=True)
         return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).preview_diff(p["name"], p["args"])
+
+    def op_card(self, p: dict):
+        """An approval card's diff and the binding it approves, from one read of the file."""
+        ws = self.workspace(p["session"], create=True)
+        diff, binding = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_card(p["name"], p["args"])
+        return [diff, binding]
 
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])
@@ -495,7 +508,7 @@ class Executor:
             projects.snapshot(ws, f"Work in progress from session {sid}")
         head = projects.head(ws)
         diffs = [{k: v for k, v in d.items() if k != "repo"}
-                 for d in repo_diffs(ws, p.get("base_commit") or None, strict=True)]
+                 for d in repo_diffs(ws, p.get("base_commit") or None, strict=True, net=bool(p.get("net")))]
         data = {"head": head, "diffs": diffs, "covers": list(SCAN_COVERS)}
         if (sum(len(d["commits"]) for d in diffs) > MAX_SCAN_COMMITS
                 or len(json.dumps(data).encode("utf-8")) > MAX_DIFF_CHARS):

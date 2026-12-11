@@ -14,7 +14,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ASK, Decision, harness_tool_names
 from waits import scaled
-from test_daemon import Script, call, events, make_cfg, wait_status
+from test_daemon import Script, call, events, make_cfg, wait_status, needs_pinned_dirs
 
 RULES = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"},
          {"tool": "edit_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
@@ -43,6 +43,7 @@ async def _settled(m: Manager, sid: str, first: str, timeout: float = 30) -> Non
     _reuse("write_file", path="secret/b.txt", content="x"),           # same tool, different path
     _reuse("edit_file", path="secret/a.txt", old_text="x", new_text="evil"),    # different tool
 ], ids=["args", "path", "tool"])
+@needs_pinned_dirs
 def test_a_reused_call_id_is_asked_again_and_a_denial_holds(tmp_path, second):
     cfg = make_cfg(tmp_path, rules=RULES)
     script = Script([
@@ -77,6 +78,7 @@ def test_a_reused_call_id_is_asked_again_and_a_denial_holds(tmp_path, second):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_the_same_call_with_its_id_reused_keeps_its_approval(tmp_path):
     """Id, tool and arguments all equal: it is the approved call (as on a replay), so it is not asked again."""
     cfg = make_cfg(tmp_path, rules=RULES)
@@ -107,7 +109,7 @@ CALL_ID, TOOL, ARGS = "tool-1", "Bash", {"command": "git push origin main", "tim
 def _session(db, sid: str, backend: str = "claude") -> None:
     db.sessions.insert_session({"id": sid, "title": "t", "project": "p", "target": "tower", "model": "m",
                                 "backend": backend, "status": "running", "workspace": "",
-                                "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {}})
+                                "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {"run_id": "r-" + sid}})
 
 
 @pytest.fixture

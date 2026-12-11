@@ -19,12 +19,27 @@ import json
 import secrets
 import sqlite3
 import time
+import uuid
 from typing import cast
 
 from .db import (AND_APP, AND_JOIN, AND_KIND, AND_OWNER, JSON_COLUMNS, CoreStore, _reads, _row, _rows, _writes,
                  merge_newest_first)
 from .digests import sha256_hex
 from .policy import canonical_args
+
+
+# The run a session is on now, as SQL taking the session id: its `run.run_id`, '' for a run started before runs had ids.
+# An approval with no run ('', every row from before runs had ids) matches no run: recovery gives such a run an id.
+_CURRENT_RUN = "COALESCE((SELECT json_extract(run, '$.run_id') FROM sessions WHERE id = ?), '')"
+
+
+def approval_link_digest(token: str) -> str:
+    """What an approval keeps of its one-tap link token: the SHA-256 hex digest, "" for no token or one that is not
+    text UTF-8 can encode (no link was ever issued as such)."""
+    try:
+        return sha256_hex(token) if token else ""
+    except UnicodeEncodeError:
+        return ""
 
 
 def _like_prefix(prefix: str) -> str:
@@ -64,11 +79,17 @@ class SessionStore(CoreStore):
 
     @_writes
     def update_session(self, sid: str, **fields) -> None:
+        """Every write of a session's status goes through here. A status that ends its run (any outside
+        runner.ACTIVE) cancels the session's pending approvals in the same transaction: once the run is over nothing
+        is left to decide, and the next run must not find an approval the last one asked."""
+        from .runner import ACTIVE
         fields["updated_at"] = time.time()
         sets = ", ".join(f"{k} = ?" for k in fields)
         values = [json.dumps(v) if k in JSON_COLUMNS else v for k, v in fields.items()]
         with self.lock:
             self.conn.execute(f"UPDATE sessions SET {sets} WHERE id = ?", [*values, sid])
+        if "status" in fields and fields["status"] not in ACTIVE:
+            self._cancel_pending_approvals(sid)
 
     @_writes
     def patch_run(self, sid: str, /, **fields: object) -> dict | None:
@@ -82,6 +103,20 @@ class SessionStore(CoreStore):
         run.update(fields)
         self.update_session(sid, run=run)
         return run
+
+    @_writes
+    def adopt_unnamed_run(self, sid: str, /) -> bool:
+        """Give session `sid`'s run an id if it was saved before runs had them, and cancel its pending approvals,
+        which were recorded with no run and so can never be decided for it (approval_for_exact_call): its calls are
+        asked again. One writer transaction. True when the run had no id."""
+        current = self.get_session(sid)
+        if current is None or (current.get("run") or {}).get("run_id"):
+            return False
+        self.patch_run(sid, run_id=uuid.uuid4().hex)
+        with self.lock:
+            self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
+                              "WHERE session_id = ? AND status = 'pending' AND run_id = ''", (time.time(), sid))
+        return True
 
     @_writes
     def unset_run(self, sid: str, /, *keys: str) -> dict | None:
@@ -497,24 +532,43 @@ class SessionStore(CoreStore):
     # approvals
     @_writes
     def insert_approval(self, a: dict) -> None:
+        """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
+        while that run is the session's. `binding`: the state of each file its card was made from (file_state).
+        It has no one-tap link until `issue_approval_link` issues one."""
         status = a.get("status") or "pending"
         decided_at = time.time() if status != "pending" else None
         smart = a.get("smart") if isinstance(a.get("smart"), dict) else {}
         with self.lock:
             self.conn.execute(
                 "INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, detail, status, note, "
-                "created_at, token, smart, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, token, smart, decided_at, binding, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                f"?, {_CURRENT_RUN})",
                 (a["id"], a["session_id"], a["tool_call_id"], a["tool"], json.dumps(a["args"]),
                  a["reason"], a.get("detail", ""), status, a.get("note") or "", time.time(),
-                 secrets.token_urlsafe(24), json.dumps(smart), decided_at),
+                 "", json.dumps(smart), decided_at, json.dumps(a.get("binding") or {}),
+                 a["session_id"]),
             )
+
+    @_writes
+    def issue_approval_link(self, aid: str) -> str | None:
+        """The one-tap link token for a pending approval, issued once: the row keeps only its digest
+        (`approval_link_digest`), so the token is returned here and never again. None when the approval is not
+        pending or already has a link."""
+        token = secrets.token_urlsafe(24)
+        with self.lock:
+            issued = self.conn.execute(
+                "UPDATE approvals SET token = ? WHERE id = ? AND status = 'pending' AND token = ''",
+                (approval_link_digest(token), aid)).rowcount
+        return token if issued else None
 
     @_reads
     def approval_by_token(self, token: str) -> dict | None:
-        if not token:
+        """The approval a one-tap link token was issued for, found by the token's digest."""
+        digest = approval_link_digest(token)
+        if not digest:
             return None
         with self.lock:
-            return _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (token,)).fetchone())
+            return _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone())
 
     @_reads
     def get_approval(self, aid: str) -> dict | None:
@@ -523,17 +577,19 @@ class SessionStore(CoreStore):
 
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
-        """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063). A
-        backend whose call ids come from model output can reuse an id; a reused id with another tool or other
-        arguments is a different call, so it finds nothing here and is asked anew. `tool` may name each form the
-        same tool is recorded under (a harness tool asked natively or over MCP)."""
+        """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063), asked
+        in the session's current run. A backend whose call ids come from model output can reuse an id; a reused id
+        with another tool or other arguments is a different call, and the same call in a later run is another
+        call too, so it finds nothing here and is asked anew. An approval recorded with no run matches nothing.
+        `tool` may name each form the same tool is recorded under (a harness tool asked natively or over MCP)."""
         tools = (tool,) if isinstance(tool, str) else tuple(tool)
         wanted = canonical_args(args)
         with self.lock:
             rows = _rows(self.conn.execute(
                 f"SELECT * FROM approvals WHERE session_id = ? AND tool_call_id = ? "
-                f"AND tool IN ({', '.join('?' * len(tools))}) ORDER BY created_at DESC, rowid DESC",
-                (sid, call_id, *tools),
+                f"AND tool IN ({', '.join('?' * len(tools))}) AND run_id != '' AND run_id = {_CURRENT_RUN} "
+                "ORDER BY created_at DESC, rowid DESC",
+                (sid, call_id, *tools, sid),
             ).fetchall())
         return next((row for row in rows if canonical_args(row["args"]) == wanted), None)
 
@@ -582,6 +638,14 @@ class SessionStore(CoreStore):
         return [dict(r) for r in rows]
 
     # approval decisions and smart approval reviews
+    @_writes
+    def _cancel_pending_approvals(self, sid: str) -> int:
+        """Cancel every approval of `sid` still pending (its run ended); how many were."""
+        with self.lock:
+            cur = self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
+                                    "WHERE session_id = ? AND status = 'pending'", (time.time(), sid))
+        return cur.rowcount
+
     @_writes
     def decide_approval(self, aid: str, status: str, note: str = "") -> bool:
         with self.lock:
