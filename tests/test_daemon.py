@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import compaction
+from harness import compaction, fileops
 from harness.config import Config, ModelConfig, Project, SandboxConfig
 from harness.sandbox import proxy_container
 from harness.db import Database
@@ -34,6 +34,11 @@ SANDBOX_PROXY = os.environ.get("HARNESS_TEST_SANDBOX_PROXY") or SandboxConfig.pr
 # Sessions with a project mount pip and npm cache volumes. The tests' own are never the live instance's
 # (`harness-cache-*`), and the lane gives the run's, which it removes afterwards.
 SANDBOX_CACHE_PREFIX = os.environ.get("HARNESS_TEST_SANDBOX_CACHE_PREFIX") or "harness-test-cache"
+
+# Approved file changes are refused where directories can't be pinned (no dir_fd: Windows); tests that ask or apply
+# one run only where they can be made.
+needs_pinned_dirs = pytest.mark.skipif(not fileops.bound_writes_supported(),
+                                       reason="approved file changes need dir_fd support (refused on Windows)")
 
 
 def make_cfg(tmp: Path, context_tokens: int = 65536, rules: list | None = None) -> Config:
@@ -221,6 +226,7 @@ def test_basic_run_writes_file_and_finishes(tmp_path):
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_approval_survives_restart(tmp_path):
     rules = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
     cfg = make_cfg(tmp_path, rules=rules)
@@ -257,15 +263,24 @@ def test_approval_survives_restart(tmp_path):
     asyncio.run(second(sid))
 
 
-def test_denied_call_is_reported_to_model(tmp_path):
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
+def test_denied_call_is_reported_to_model(tmp_path, monkeypatch):
+    """A denied call is reported to the model with the owner's note, and is never run: no tool call reaches the
+    runner's dispatch. The same call approved does reach it, so the spy sees what runs."""
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])  # asked everywhere
     script = Script([
-        Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+        Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
         lambda msgs: Completion(content="ok, skipped: " + msgs[-1]["content"]),
     ])
 
     async def body():
         m = Manager(cfg, chat=script)
+        ran: list[tuple[str, str]] = []  # (session, tool) of every call the runner dispatches
+        dispatch = m.runner._dispatch
+
+        async def spy(sid, s, call, name, args, ws, kit):
+            ran.append((sid, name))
+            return await dispatch(sid, s, call, name, args, ws, kit)
+        monkeypatch.setattr(m.runner, "_dispatch", spy)
         await m.start()
         s = m.create("try", project="guarded")
         await wait_status(m, s["id"], "waiting_approval")
@@ -273,7 +288,13 @@ def test_denied_call_is_reported_to_model(tmp_path):
         s = await wait_status(m, s["id"], "done")
         assert "denied" in s["answer"]
         assert "not now" in s["answer"]
-        assert not (Path(s["workspace"]) / "a.txt").exists()
+        assert [r["ok"] for r in events(m, s["id"], "tool_result")] == [False]
+        assert ran == [], "the denied call was run"
+        approved = m.create("try", project="guarded")
+        await wait_status(m, approved["id"], "waiting_approval")
+        m.decide(approved["id"], None, approve=True)
+        await wait_status(m, approved["id"], "done")
+        assert ran == [(approved["id"], "read_file")]
         await m.stop()
     asyncio.run(body())
 
@@ -388,8 +409,8 @@ def test_a_saved_stuck_stop_runs_no_pending_call_after_restart(tmp_path):
 
 
 def test_cancel_and_follow_up_message(tmp_path):
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a", content="x")]),
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a")]),
                      Completion(content="continued")])
 
     async def body():
@@ -501,8 +522,8 @@ def test_daemon_stop_during_the_final_status_write_ends_the_run(tmp_path):
 def test_shutdown_during_a_user_cancel_still_ends_the_run(tmp_path):
     """The daemon's cancel lands while a user cancel commits the cancelled status: the run still ends, once."""
     import threading
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a", content="x")])])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a")])])
 
     async def body():
         m = Manager(cfg, chat=script)

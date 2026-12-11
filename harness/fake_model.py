@@ -16,8 +16,8 @@ A fixture file (YAML; every ``*.yaml`` / ``*.yml`` in the directory, in name ord
     context_tokens: 16384       # the fake model's context; compaction thresholds scale from it
     summary: "## Done so far ..."  # what a compaction summary request gets back
     scripts:
-      - name: approval-sheet    # slug; it also goes into the tool-call ids
-        match: "protected"      # case-insensitive regex searched in the user's message (or `prompt:`, exact)
+      - name: protected-write   # slug; it also goes into the tool-call ids
+        match: "protected write"  # case-insensitive regex searched in the user's message (or `prompt:`, exact)
         turns:                  # one model call each; every turn but the last needs tool_calls
           - reasoning: "Checking the rules."
             text: ["I'll update ", "the protected file."]   # streamed chunk by chunk (a string is split by words)
