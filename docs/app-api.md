@@ -854,10 +854,10 @@ Viewing Changes reads uncommitted and untracked work without committing it (`sca
 Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
 was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
 checked out, and 503 `secret_scan_unavailable` when the scan can't read the workspace's git history.
-While a container of the session (its sandbox or its provider CLI) is still running, they answer 409
-`session_container_running`: send the session a message, since its next run replaces the container, or retry
-once it has stopped. When Docker can't be asked, they answer 503 `session_container_unknown`. A member's
-GitHub Push publishes the scanned commit by SHA and answers 409 ("the session branch changed; review again")
+While a container of the session (its sandbox or its provider CLI) is still running, paused or restarting, they
+answer 409 `session_container_running`: send the session a message, since its next run stops or removes the
+container, or retry once it has stopped. When Docker can't be asked, they answer 503 `session_container_unknown`.
+A member's GitHub Push publishes the scanned commit by SHA and answers 409 ("the session branch changed; review again")
 when the managed branch is no longer at that commit.
 
 ```json
