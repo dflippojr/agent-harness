@@ -233,7 +233,7 @@ jobs:
         run: |
           python -m coverage combine --keep coverage-data/coverage-data-windows/.coverage coverage-data/coverage-data-linux/.coverage
           python -m coverage report --fail-under=88
-          python -c "import coverage; c = coverage.Coverage(source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner', 'tools']); c.load(); c.xml_report(outfile='coverage.xml')"
+          python -c "import coverage; c = coverage.Coverage(source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner', 'tools', 'ops/review']); c.load(); c.xml_report(outfile='coverage.xml')"
 
       - name: Upload coverage
         uses: actions/upload-artifact@v7
