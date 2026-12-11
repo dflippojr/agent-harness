@@ -620,10 +620,17 @@ def _restored_first_network(docker):
     docker.hook = lambda args: (1, "", "Error response from daemon: an unexpected failure") if is_new(args) else None
 
 
+def _disconnect_timed_out_before_detaching(docker):
+    """The Docker client is stopped at its time limit before the engine took the container off: it is still on."""
+    old = docker.net("harness-cli-claude")
+    docker.hook = lambda args: (124, "", "[timed out after 60s]") \
+        if args[1:3] == ["network", "disconnect"] and old in args else None
+
+
 @pytest.mark.parametrize("setup", [_foreign_member, _no_compose_labels, _old_engine, _unreadable_network,
-                                   _missing_network_with_its_container, _removal_refused, _restored_first_network],
+                                   _removal_refused, _restored_first_network, _disconnect_timed_out_before_detaching],
                          ids=["foreign-member", "no-compose-labels", "engine-27", "failed-inspection",
-                              "missing-network-with-container", "removal-refused", "completed-restore"])
+                              "removal-refused", "completed-restore", "disconnect-timed-out-still-on"])
 def test_a_failure_that_changed_nothing_exits_with_its_own_code(docker, tmp_path, monkeypatch, capsys, setup):
     """A refusal before any change, an engine or inspection failure, or a restore that put the old network and its
     container back: every CLI network is as it was, so the previous release can run on them again. The command says
@@ -679,18 +686,128 @@ def _unremovable_new_network(docker):
     docker.hook = hook
 
 
+def _restore_dropped_the_labels(docker):
+    """The create with the options fails, and the engine makes the restored network without its compose labels while
+    reporting success: the restore did not bring back the network as it was."""
+    is_new = _new_create("harness-cli-claude")
+
+    def hook(args):
+        if is_new(args):
+            return 1, "", "Error response from daemon: an unexpected failure"
+        if args[1:3] == ["network", "create"] and args[-1] == "harness-cli-claude":
+            rest = args[3:]
+            unlabelled = [a for i, a in enumerate(rest) if a != "--label" and (i == 0 or rest[i - 1] != "--label")]
+            return docker._network("create", unlabelled, args)
+        return None
+    docker.hook = hook
+
+
+def _engine_gone_from_the_first_disconnect(docker):
+    """The engine stops answering once the migration starts changing networks: nothing it answers can show the
+    network as it was."""
+    gone = []
+
+    def hook(args):
+        if args[1:3] == ["network", "disconnect"]:
+            gone.append(args)
+        return (1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon "
+                       "running?") if gone else None
+    docker.hook = hook
+
+
 @pytest.mark.parametrize("setup", [_restored_later_network, _restore_failed, _restore_left_its_container_off,
                                    _container_left_off_after_the_replace, _create_printed_no_id,
-                                   _unremovable_new_network],
+                                   _unremovable_new_network, _missing_network_with_its_container,
+                                   _restore_dropped_the_labels, _engine_gone_from_the_first_disconnect],
                          ids=["restore-after-a-replace", "restore-failed", "restore-left-container-off",
-                              "container-left-off", "create-printed-no-id", "new-network-not-removed"])
+                              "container-left-off", "create-printed-no-id", "new-network-not-removed",
+                              "missing-network-with-container", "restore-dropped-labels", "engine-gone-in-apply"])
 def test_a_failure_that_left_a_network_changed_exits_1(docker, tmp_path, monkeypatch, capsys, setup):
-    """A network was replaced before the failure, or is missing, or its container is off it, or a network the
-    migration made may remain: the command exits 1, so the rollback leaves the daemon stopped."""
+    """A network was replaced before the failure, or is missing (the trace of a migration that stopped after removing
+    it), or its container is off it, or a network the migration made may remain, or the restored network is not the
+    one it replaced, or the engine stopped answering while networks were changing: the command exits 1, so the
+    rollback leaves the daemon stopped."""
     setup(docker)
     code, err = migrate_command(tmp_path, monkeypatch, capsys)
     assert code == 1, err
     assert err.startswith("error: ")
+
+
+def test_an_engine_error_while_putting_back_a_container_exits_1(docker, tmp_path, monkeypatch, capsys):
+    """Every network already has the options, and the engine fails while the migration looks for a compose container
+    left off one: an engine error once the changes have begun is never read as nothing changed."""
+    assert migrate_command(tmp_path, monkeypatch, capsys)[0] == 0
+    docker.hook = lambda args: (1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock") \
+        if args[1:3] == ["container", "inspect"] else None
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code == 1, err
+    assert err.startswith("error: ")
+
+
+def _timed_out_after(verb: str, net: str):
+    """A setup under which the engine completes the migration's first `network <verb>` on `net`'s network, but the
+    Docker client is stopped at its time limit and answers as run_cmd does then."""
+    def setup(docker):
+        old, seen = docker.net(net), []
+
+        def hook(args):
+            if args[1:3] == ["network", verb] and old in args and not seen:
+                seen.append(args)
+                docker._network(verb, args[3:], args)
+                return 124, "", "[timed out after 60s]"
+            return None
+        docker.hook = hook
+    return setup
+
+
+@pytest.mark.parametrize("setup", [_timed_out_after("disconnect", "harness-cli-claude"),
+                                   _timed_out_after("disconnect", "harness-cli-opencode"),
+                                   _timed_out_after("rm", "harness-cli-claude")],
+                         ids=["disconnect-first-network", "disconnect-last-network", "removal"])
+def test_a_command_that_timed_out_after_the_engine_completed_it_never_claims_nothing_changed(
+        docker, tmp_path, monkeypatch, capsys, setup):
+    """The engine took the compose container off its network (or removed the network), but the client timed out and
+    reported a failure. The command exits 1, or exits with its own code only once every CLI network is as it was,
+    its container on it."""
+    before = networks_as_found(docker)
+    setup(docker)
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code in (1, UNCHANGED), err
+    assert err.startswith("error: ")
+    if code == UNCHANGED:
+        assert networks_as_found(docker) == before
+
+
+def test_a_rerun_after_a_migration_that_left_a_network_missing_exits_1(docker, tmp_path, monkeypatch, capsys):
+    """The first run removed a network and could neither make it with the options nor restore it, so the network is
+    missing while its compose container remains (exit 1). The rerun refuses on that trace without changing anything,
+    and still exits 1: the networks are not the ones the previous daemon ran on."""
+    _restore_failed(docker)
+    assert migrate_command(tmp_path, monkeypatch, capsys)[0] == 1
+    assert networks_as_found(docker)["harness-cli-claude"] == []
+    docker.hook = None
+    docker.calls.clear()
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code == 1, err
+    assert "harness-cli-claude does not exist, but harness-egress-claude does" in err
+    assert changes(docker.calls) == []
+
+
+def test_a_rerun_on_mixed_networks_that_changes_nothing_reports_only_its_own_run(docker, tmp_path, monkeypatch,
+                                                                                  capsys):
+    """The first run replaced the first networks and restored the last one without the options (exit 1). A rerun
+    whose create fails again restores that network and changes nothing, so it exits with its own code: it speaks only
+    for its own run, and the networks are not the ones the previous daemon ran on before the first run. The
+    deployment therefore starts the previous daemon after that code only if the unit was running before its stop."""
+    original = networks_as_found(docker)
+    _restored_later_network(docker)
+    assert migrate_command(tmp_path, monkeypatch, capsys)[0] == 1
+    mixed = networks_as_found(docker)
+    assert mixed != original
+    assert mixed["harness-cli-opencode"] == original["harness-cli-opencode"]
+    code, err = migrate_command(tmp_path, monkeypatch, capsys)
+    assert code == UNCHANGED, err
+    assert networks_as_found(docker) == mixed
 
 
 def test_a_migration_that_completes_exits_0_and_a_rerun_too(docker, tmp_path, monkeypatch, capsys):

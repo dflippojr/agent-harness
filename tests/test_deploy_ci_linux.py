@@ -39,7 +39,8 @@ case $3 in
     merge-base) [[ $FAKE_NOT_ANCESTOR == 1 ]] && exit 1 ;;
     merge) [[ $FAKE_FAIL_MERGE == 1 ]] && { echo "fatal: Not possible to fast-forward, aborting." >&2; exit 128; }
         echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
-    reset) echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
+    reset) [[ $FAKE_FAIL_RESET == 1 ]] && { echo "fatal: Could not reset index file to revision." >&2; exit 128; }
+        echo "$5" >"$FAKE_CHECKOUT_STATE" ;;
     *) exit 91 ;;
 esac
 exit 0
@@ -322,6 +323,7 @@ def _layout(
         "FAKE_UNIT_MISSING": "0",
         "FAKE_NOT_ANCESTOR": "0",
         "FAKE_FAIL_MERGE": "0",
+        "FAKE_FAIL_RESET": "0",
         "FAKE_FAIL_STOP_CALLS": "",
         "FAKE_FAIL_RESTART": "0",
         "FAKE_MIGRATE_LOG": str(state["migrate"]),
@@ -793,6 +795,54 @@ def test_linux_a_later_step_failure_after_the_cli_networks_keeps_the_check(tmp_p
     assert "[rollback] previous daemon started and healthy" not in output(result)
     assert status["unit_state"] == "inactive"
     assert migrations(layout)[-1][-3:-2] == ["--check"]
+
+
+@pytest.mark.parametrize("leaves", ["missing", "legacy"])
+def test_linux_a_rerun_after_a_failed_cli_network_migration_keeps_a_stopped_unit_stopped(tmp_path, deploy_venv, leaves):
+    """An earlier deployment's CLI network migration failed and left the unit stopped, with a network missing or
+    with some networks replaced and one restored without the options. This deployment's migration then changes
+    nothing (exit 3), but the networks are not the ones a running daemon used before the stop: nothing was running.
+    The rollback checks them as before, and the unit stays stopped."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["state"]["unit"].write_text("inactive", encoding="utf-8")
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES=leaves,
+                         FAKE_CLI_MIGRATE_MESSAGE="incomplete migration: creating harness-cli-opencode failed")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "previous deployment restored" not in status["error"], status["error"]
+    assert "rollback also failed" in status["error"] and "left stopped" in status["error"], status["error"]
+    assert "harness sandbox migrate-network --cli-networks --config-dir" in status["error"]
+    out = output(result)
+    assert "[rollback] the CLI network migration changed nothing" not in out
+    assert "[rollback] previous daemon started and healthy" not in out
+    assert not {"start", "restart"} & set(status["systemctl"]), status["systemctl"]
+    assert status["unit_state"] == "inactive"
+    assert layout["state"]["checkout"].read_text(encoding="utf-8").strip() == PREVIOUS_COMMIT
+    assert migrations(layout) == [["--cli-networks", "--config-dir", str(layout["config"])],
+                                  ["--cli-networks", "--check", "--config-dir", str(layout["config"])]]
+
+
+def test_linux_a_cli_network_migration_that_changed_nothing_starts_nothing_after_a_failed_restore(tmp_path,
+                                                                                                    deploy_venv):
+    """The CLI network migration changed nothing (exit 3) and the unit was running before the stop, but restoring
+    the previous checkout fails. The previous daemon starts on the networks without the gateway options only as the
+    previous release, so it is not started: the unit stays stopped and the error says why."""
+    venv = tmp_path / "install" / "venv"
+    shutil.copytree(deploy_venv, venv, symlinks=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES="legacy", FAKE_FAIL_RESET="1",
+                         FAKE_CLI_MIGRATE_MESSAGE="harness-s1-codex still use harness-cli-codex. Nothing was changed")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert "rollback also failed" in status["error"], status["error"]
+    assert "checkout: git failed with exit code 128" in status["error"]
+    assert "left stopped" in status["error"] and f"systemctl --user start {UNIT}" in status["error"]
+    assert "[rollback] previous daemon started and healthy" not in output(result)
+    assert not {"start", "restart"} & set(status["systemctl"]), status["systemctl"]
+    assert status["unit_state"] == "inactive"
+    assert egress_calls(layout) == []
 
 
 def migrations(layout: dict[str, object]) -> list[list[str]]:
