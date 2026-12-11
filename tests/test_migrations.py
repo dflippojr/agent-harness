@@ -561,6 +561,79 @@ def test_approval_link_upgrade_compacts_a_store_whose_linked_rows_were_deleted(t
                 assert link.encode() not in stored_file.read_bytes(), stored_file
 
 
+def _cleanup_marker(path: Path):
+    with closing(sqlite3.connect(str(path))) as conn:
+        return conn.execute("SELECT value FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+
+
+def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_path):
+    """While another connection reads an earlier snapshot, its compacted copy cannot replace the main file, so
+    startup stops and keeps the cleanup pending; the next start, after the reader closes, finishes it."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkInHeldCopy01"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+    assert link.encode() in older.read_bytes()
+
+    reader = sqlite3.connect(str(older))
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM approvals").fetchall()
+        with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+            Database(path, migrations=shipped)
+        assert _cleanup_marker(path) == ("1",)
+    finally:
+        reader.close()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+        for copy in folder.glob("*.sqlite3"):
+            assert link.encode() not in copy.read_bytes(), copy
+            wal = copy.with_name(copy.name + "-wal")
+            assert not wal.exists() or wal.stat().st_size == 0, wal
+            with closing(sqlite3.connect(str(copy))) as snapshot:
+                assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+    assert _cleanup_marker(path) is None
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_approval_link_upgrade_leaves_linked_files_outside_its_folder_alone(tmp_path, kind, caplog):
+    """A symbolic link in the snapshot folder is skipped with a warning: the file it points to is not changed."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "store" / "harness.sqlite3"
+    path.parent.mkdir()
+    link = "SyntheticApprovalLinkOutsideCopy1"
+    _store_with_link(path, [step for step in shipped if step[0] < 67], link)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    target = outside / "kept.sqlite3"
+    _store_with_link(target, [step for step in shipped if step[0] < 67], link)
+    before = target.read_bytes()
+    assert link.encode() in before
+    folder = path.parent / "pre-migration"
+    folder.mkdir()
+    entry = folder / "linked.sqlite3"
+    try:
+        entry.symlink_to(target if kind == "file" else outside, target_is_directory=kind == "directory")
+    except OSError as e:  # pragma: no cover - hosts without symbolic link support
+        pytest.skip(f"symbolic links unavailable: {e}")
+
+    with caplog.at_level("WARNING", logger="harness.migrations"), closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+    assert entry.is_symlink()
+    assert target.read_bytes() == before
+    assert sorted(p.name for p in outside.iterdir()) == ["kept.sqlite3"]
+    assert any("linked.sqlite3" in r.getMessage() and "symbolic link" in r.getMessage() for r in caplog.records)
+    for copy in folder.glob("harness-v*.sqlite3"):
+        assert link.encode() not in copy.read_bytes(), copy
+
+
 @pytest.mark.parametrize("blocked", [False, True])
 def test_approval_link_upgrade_resumes_storage_cleanup(tmp_path, blocked):
     shipped = _REAL_DISCOVER()
