@@ -664,6 +664,29 @@ def test_an_unpaired_surrogate_in_rejected_input_gets_a_422_not_a_500(hh, path, 
     assert [e["input"] for e in r.json()["detail"]] == ["\ud800"]
 
 
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999", '["\\ud800", NaN]'])
+@pytest.mark.parametrize("path,template", [
+    (f"{BASE}/pr-x/approve", '{"match": %s}'),
+    (f"{BASE}/pr-x/confirm", '{"match": %s}'),
+    ("/api/v1/pair/requests", '{"name": %s, "code_challenge": "c"}'),
+])
+def test_a_non_finite_number_in_rejected_input_gets_a_422_not_a_500(hh, path, template, value):
+    """A JSON body may spell a number no float holds (NaN, Infinity, 1e999); the 422 echoes it back as text."""
+    import json as json_mod
+    client, _ = hh
+    r = _loose(client).post(path, content=(template % value).encode("ascii"), headers={**H(OWNER), **JSON})
+    assert r.status_code == 422, r.text
+    assert r.content.isascii() and r.headers["content-type"] == "application/json"
+
+    def strict(constant):
+        raise AssertionError(f"the 422 holds a bare {constant}")
+    detail = json_mod.loads(r.content, parse_constant=strict)["detail"]
+    field = template.split('"')[1]
+    assert [e["loc"] for e in detail] == [["body", field]]
+    assert detail[0]["input"] == {"NaN": "NaN", "Infinity": "Infinity", "-Infinity": "-Infinity",
+                                  "1e999": "Infinity"}.get(value, ["\ud800", "NaN"])
+
+
 @pytest.mark.parametrize("path,body", [
     ("/sessions", {"prompt": 5}),
     ("/sessions", {}),

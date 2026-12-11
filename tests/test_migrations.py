@@ -496,6 +496,68 @@ def test_approval_link_upgrade_finishes_snapshot_and_live_storage(tmp_path, vers
         assert new_link and restored.sessions.approval_by_token(new_link)["id"] == "ap1"
 
 
+def _store_with_link(path: Path, steps, link: str, *, delete: bool = False) -> None:
+    with closing(Database(path, migrations=steps)) as db:
+        db.conn.execute("PRAGMA secure_delete = OFF")
+        db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                        "created_at, token) VALUES ('ap1', 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                        (link,))
+        if delete:
+            db.conn.execute("DELETE FROM approvals")
+
+
+def test_approval_link_upgrade_blanks_links_in_earlier_snapshots_and_copies(tmp_path):
+    """Snapshots an earlier upgrade or store move left beside the store lose their link text too; each stays a
+    restorable copy at its own version, whose approval is still pending and can get a new link."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkInOldCopies1"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    older = list(folder.glob("harness-v65-*.sqlite3"))
+    assert len(older) == 1 and link.encode() in older[0].read_bytes()
+    for name in ("harness-web-store-20250101T000000.sqlite3", "harness-app-stores-20250101T000000.sqlite3"):
+        (folder / name).write_bytes(older[0].read_bytes())
+    (folder / "notes.txt").write_text(link)  # not a snapshot: left alone
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        copies = sorted(folder.glob("*.sqlite3"))
+        assert len(copies) == 4  # three earlier copies and the one this upgrade wrote
+        for copy in copies:
+            assert link.encode() not in copy.read_bytes(), copy
+            with closing(sqlite3.connect(str(copy))) as snapshot:
+                assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+        assert sorted(_version(copy) for copy in copies) == [65, 65, 65, 66]
+        assert sorted(p.name for p in folder.iterdir()) == sorted([c.name for c in copies] + ["notes.txt"])
+
+    restored = tmp_path / "restored" / "harness.sqlite3"
+    restored.parent.mkdir()
+    restored.write_bytes(older[0].read_bytes())
+    with closing(Database(restored, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link) is None
+        assert db.sessions.get_approval("ap1")["status"] == "pending"
+        new_link = db.sessions.issue_approval_link("ap1")
+        assert new_link and db.sessions.approval_by_token(new_link)["id"] == "ap1"
+
+
+def test_approval_link_upgrade_compacts_a_store_whose_linked_rows_were_deleted(tmp_path):
+    """A store holding no link any more is still compacted, so no link text stays in its freed pages."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkOnFreedPage1"
+    _store_with_link(path, [step for step in shipped if step[0] < 67], link, delete=True)
+    assert link.encode() in path.read_bytes()
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link) is None
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                assert link.encode() not in stored_file.read_bytes(), stored_file
+
+
 @pytest.mark.parametrize("blocked", [False, True])
 def test_approval_link_upgrade_resumes_storage_cleanup(tmp_path, blocked):
     shipped = _REAL_DISCOVER()

@@ -492,3 +492,56 @@ def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
         assert m.db.sessions.get_approval(row["id"])["status"] == "pending"
         assert client.post(approve_path).json()["status"] == "approved"
         wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+def _pending_link(tmp_path):
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
+    client, m, sent = make_client(tmp_path, steps, rules=rules)
+    return client, m, sent
+
+
+def test_a_refused_one_tap_request_logs_its_path_without_the_link(tmp_path, caplog):
+    """The refusal log names the one-tap route with the link left out; the link still decides afterwards."""
+    from datetime import datetime, timedelta, timezone
+
+    from harness.config import GuestAccess
+
+    client, m, sent = _pending_link(tmp_path)
+    guest = "buddy@example.com"
+    m.cfg.guests = [GuestAccess(login=guest, until=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat())]
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
+        approve_path = note["actions"][0]["url"][len(PUBLIC):]
+        link = approve_path.split("/")[2]
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="harness.api"):
+            stranger = client.post(approve_path, headers={"Tailscale-User-Login": "stranger@example.com"})
+            visitor = client.post(f"/a/{link}/deny", headers={"Tailscale-User-Login": guest})
+        assert (stranger.status_code, visitor.status_code) == (403, 403)
+        refusals = [r.getMessage() for r in caplog.records if r.getMessage().startswith("refused")]
+        assert len(refusals) == 2, refusals
+        assert all(link not in line for line in refusals), refusals
+        assert "POST /a/<redacted>/approve from tailnet login" in refusals[0]
+        assert "POST /a/<redacted>/deny from" in refusals[1]
+        assert m.db.sessions.pending_approvals(sid)
+        assert client.post(approve_path).json()["status"] == "approved"
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothing(tmp_path):
+    client, m, sent = _pending_link(tmp_path)
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        wait_for(lambda: m.db.sessions.pending_approvals(sid))
+        loose = TestClient(client.app, raise_server_exceptions=False)
+        r = loose.post(f"/sessions/{sid}/approvals/pending", content=b'{"decision": "approve", "note": "\\ud800"}',
+                       headers={"Content-Type": "application/json"})
+        assert r.status_code == 422, r.text
+        assert [e["loc"] for e in r.json()["detail"]] == [["body", "note"]]
+        assert m.db.sessions.pending_approvals(sid)
+        assert m.db.sessions.get_session(sid)["status"] == "waiting_approval"
+        ok = client.post(f"/sessions/{sid}/approvals/pending", json={"decision": "approve", "note": "fine ✓"})
+        assert ok.status_code == 200, ok.text
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
