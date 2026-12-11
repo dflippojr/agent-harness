@@ -46,6 +46,11 @@ const knownDefects: { issue: string; surfaces: string[]; projects: string[]; fin
   { issue: 'dflippojr/stables#2', surfaces: SESSION_PAGES, projects: ['phone-landscape'], finding: /^"(Transcript|Changes)" in button\./ },
   { issue: 'dflippojr/stables#3', surfaces: ['Chat thread'], projects: ['iphone-se-light'],
     finding: /^composer covers the last message by \d+ px with the visual viewport shrunk$/ },
+  // The #664 backend and model fields push the Fork and Run again actions below a landscape phone screen (#1159).
+  { issue: 'dflippojr/agent-harness#1159', surfaces: ['Session › Fork sheet'], projects: ['phone-landscape', 'iphone-se-landscape'],
+    finding: /^(Cancel|Fork) is outside the \d+x\d+ visual viewport/ },
+  { issue: 'dflippojr/agent-harness#1159', surfaces: ['Session › Run again sheet'], projects: ['iphone-se-landscape'],
+    finding: /^Run again is outside the \d+x\d+ visual viewport/ },
 ];
 const allowed = (rule: Rule) => allowList.filter(entry => entry.rule === rule).map(entry => entry.selector);
 
