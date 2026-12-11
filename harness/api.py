@@ -14,9 +14,12 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from starlette.datastructures import MutableHeaders
 
 from . import operation_audit, namespace_audit, access as access_mod
@@ -148,6 +151,12 @@ class Decision(BaseModel):
     decision: str  # approve | deny
     note: str = ""
 
+    @field_validator("note")
+    @classmethod
+    def _note_encodes(cls, note: str) -> str:
+        note.encode("utf-8")  # an unpaired surrogate (from a \ud800 escape) fails here, as a 422
+        return note
+
 
 class ProfileUpdate(BaseModel):
     emoji: str
@@ -268,23 +277,32 @@ def _origin_info(request: Request, m: Manager, public_path: str) -> _OriginInfo:
     return _OriginInfo(raw_origin, origin, browser_api, cross_origin_api, cors_headers)
 
 
+def _logged_path(path: str) -> str:
+    """The request path for a log line, with a one-tap approval link left out."""
+    parts = path.split("/")
+    if len(parts) == 4 and parts[0] == "" and parts[1] == "a":
+        return f"/a/<redacted>/{parts[3]}"
+    return path
+
+
 def _access_refusal(request: Request, m: Manager, ident, login: str | None,
                     cors_headers: dict) -> JSONResponse | None:
     """403 when the tailnet login, guest scope, or member scope may not make this request."""
+    logged_path = _logged_path(request.url.path)
     if not ident.allowed:
         log.warning("refused %s %s from tailnet login %s (%s)",
-                    request.method, request.url.path, login, ident.detail)
+                    request.method, logged_path, login, ident.detail)
         m.db.accounts.insert_audit(ident.user_id or "unknown", ident.user_id or "", "auth", "denied",
                                    ident.detail or "not allowed")
         return JSONResponse({"detail": ident.detail or "this tailnet login is not allowed"},
                             status_code=403, headers=cors_headers)
     guest_block = access_mod.guest_forbidden(ident, request.method, request.url.path)
     if guest_block:
-        log.warning("refused guest %s %s from %s (%s)", request.method, request.url.path, login, guest_block)
+        log.warning("refused guest %s %s from %s (%s)", request.method, logged_path, login, guest_block)
         return JSONResponse({"detail": guest_block}, status_code=403, headers=cors_headers)
     member_block = access_mod.member_forbidden(ident, request.method, request.url.path, m.cfg)
     if member_block:
-        log.warning("refused member %s %s from %s (%s)", request.method, request.url.path, login, member_block)
+        log.warning("refused member %s %s from %s (%s)", request.method, logged_path, login, member_block)
         m.db.accounts.insert_audit(ident.user_id, ident.user_id, "cross_user", "denied", member_block)
         return JSONResponse({"detail": member_block}, status_code=403, headers=cors_headers)
     return None
@@ -451,7 +469,8 @@ def _web_session_refusal(request: Request, m: Manager, ident, web, public_path: 
     if web.via_session and request.method not in access_mod.SAFE_METHODS:
         problem = m.google_signin.csrf_problem(request, web)
         if problem:
-            log.warning("refused %s %s for a Google Web session (%s)", request.method, request.url.path, problem)
+            log.warning("refused %s %s for a Google Web session (%s)", request.method,
+                        _logged_path(request.url.path), problem)
             return JSONResponse({"detail": problem}, status_code=403, headers=cors_headers)
     return None
 
@@ -467,6 +486,32 @@ async def harness_error(request: Request, exc: HarnessError):
     if getattr(exc, "details", None):
         body["error"]["details"] = exc.details
     return JSONResponse(body, status_code=exc.status)
+
+
+def _finite(value):
+    """`value` with each float JSON cannot hold (NaN, an infinity) replaced by its JSON spelling as a string."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_finite(item) for item in value]
+    return value
+
+
+async def validation_error(request: Request, exc: Exception):
+    """FastAPI's own 422 for a request that fails validation, byte for byte. Only when that rendering cannot encode
+    the rejected input it echoes back (an unpaired surrogate, decoded from a `\\ud800` escape in a JSON body, or a
+    number no float holds, from `NaN`, `Infinity` or `1e999`) is the same body sent with ASCII escapes and those
+    numbers as strings instead of failing with a 500."""
+    if not isinstance(exc, RequestValidationError):
+        raise exc
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except ValueError:  # UnicodeEncodeError, or the renderer's allow_nan=False refusal
+        body = json.dumps({"detail": _finite(jsonable_encoder(exc.errors()))}, ensure_ascii=True, allow_nan=False,
+                          separators=(",", ":"))
+        return Response(body.encode("ascii"), status_code=422, media_type="application/json")
 
 
 # Stables, the bundled browser client: installed only when its shell is present (see stables_shell)
@@ -1394,6 +1439,7 @@ def create_app(manager: Manager | None = None) -> FastAPI:
     app = _FramingFastAPI(title="agent-harness", lifespan=lifespan)
     app.middleware("http")(_access_guard)
     app.add_exception_handler(HarnessError, harness_error)
+    app.add_exception_handler(RequestValidationError, validation_error)
     shell = app.state.stables = stables_shell.locate()
     if shell is not None:
         app.add_middleware(WebGzipMiddleware, web=shell)

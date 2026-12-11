@@ -81,7 +81,7 @@ def test_approval_aliases(manager, path, source, approve):
 
 def test_notification_identity_and_idempotency(manager):
     approval(manager)
-    token = manager.db.sessions.get_approval("a-test")["token"]
+    token = manager.db.sessions.issue_approval_link("a-test")
     manager.decide_by_token(token, True)
     manager.decide_by_token(token, False)
     ctx = audit_context.AuditContext("owner", "owner", "", "notification_link")
