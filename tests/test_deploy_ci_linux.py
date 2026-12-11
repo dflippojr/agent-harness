@@ -797,16 +797,20 @@ def test_linux_a_later_step_failure_after_the_cli_networks_keeps_the_check(tmp_p
     assert migrations(layout)[-1][-3:-2] == ["--check"]
 
 
+@pytest.mark.parametrize("unit_before", ["inactive", "failed", "activating", ""],
+                         ids=["inactive", "failed", "activating", "no-state"])
 @pytest.mark.parametrize("leaves", ["missing", "legacy"])
-def test_linux_a_rerun_after_a_failed_cli_network_migration_keeps_a_stopped_unit_stopped(tmp_path, deploy_venv, leaves):
-    """An earlier deployment's CLI network migration failed and left the unit stopped, with a network missing or
-    with some networks replaced and one restored without the options. This deployment's migration then changes
-    nothing (exit 3), but the networks are not the ones a running daemon used before the stop: nothing was running.
-    The rollback checks them as before, and the unit stays stopped."""
+def test_linux_a_rerun_after_a_failed_cli_network_migration_keeps_a_stopped_unit_stopped(tmp_path, deploy_venv, leaves,
+                                                                                       unit_before):
+    """An earlier deployment's CLI network migration failed and left the unit stopped (or failed, still starting, or
+    showing no state), with a network missing or with some networks replaced and one restored without the options.
+    This deployment's migration then changes nothing (exit 3), but the networks are not the ones a running daemon
+    used before the stop: only a unit that was active ran on them. The rollback checks them as before, and the unit
+    stays stopped."""
     venv = tmp_path / "install" / "venv"
     shutil.copytree(deploy_venv, venv, symlinks=True)
     layout = _layout(tmp_path, python=venv / "bin" / "python")
-    layout["state"]["unit"].write_text("inactive", encoding="utf-8")
+    layout["state"]["unit"].write_text(unit_before, encoding="utf-8")
     layout["env"].update(FAKE_CLI_MIGRATE_EXIT="3", FAKE_CLI_MIGRATE_LEAVES=leaves,
                          FAKE_CLI_MIGRATE_MESSAGE="incomplete migration: creating harness-cli-opencode failed")
     result, status = invoke(tmp_path, layout)
@@ -815,6 +819,7 @@ def test_linux_a_rerun_after_a_failed_cli_network_migration_keeps_a_stopped_unit
     assert "rollback also failed" in status["error"] and "left stopped" in status["error"], status["error"]
     assert "harness sandbox migrate-network --cli-networks --config-dir" in status["error"]
     out = output(result)
+    assert f"{UNIT} was {unit_before or 'unknown'} before the deployment stopped it" in out
     assert "[rollback] the CLI network migration changed nothing" not in out
     assert "[rollback] previous daemon started and healthy" not in out
     assert not {"start", "restart"} & set(status["systemctl"]), status["systemctl"]
