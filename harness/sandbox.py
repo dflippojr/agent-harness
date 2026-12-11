@@ -339,11 +339,13 @@ def network_not_found(text: str, net: str) -> bool:
 
 
 async def _running_session_containers(session_id: str, install: str) -> list[str]:
-    """Full IDs of the running containers labelled for `session_id`: its sandbox containers and its provider CLI
-    containers. One that carries another install's label is left out. Raises SandboxUnavailable when Docker can't
-    be asked. Tests replace `running_session_containers`; this is the query itself."""
+    """Full IDs of the running (or paused, or restarting) containers labelled for `session_id`: its sandbox
+    containers and its provider CLI containers. One that carries another install's label is left out. Raises
+    SandboxUnavailable when Docker can't be asked. Tests replace `running_session_containers`; this is the query
+    itself."""
     code, out, err = await run_cmd(["docker", "ps", "--no-trunc", "--filter", f"label={SESSION_LABEL}={session_id}",
-                                    "--filter", "status=running",
+                                    "--filter", "status=running", "--filter", "status=paused",
+                                    "--filter", "status=restarting",
                                     "--format", f'{{{{.ID}}}} {{{{.Label "{INSTALL_LABEL}"}}}}'], timeout=30)
     if code != 0:
         raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
@@ -679,6 +681,7 @@ class Sandbox:
         self.stop_failed = False    # the last `docker stop` of the current container failed: it may still be running
         self._found = False         # this process has looked for containers an earlier one left
         self._sweep = False         # the stop looks for leftovers: this object tried a creation, or the run is recovered
+        self._sweep_running = False  # the stop also removes what `running_session_containers` finds (`mark_left_running`)
         self._retire = False        # the current container must be removed before anything else uses it
         self._attempts: list[tuple[str, asyncio.Event]] = []   # creations not settled: (name, the client has ended)
         self._clients: list[tuple[asyncio.Future, asyncio.Event]] = []   # exec clients and their 'gone' events
@@ -1190,13 +1193,29 @@ class Sandbox:
         a container of the session running, so the next stop without a current container looks for it (#1118)."""
         self._sweep = True
 
+    def mark_left_running(self) -> None:
+        """Merge or Push found a container of this session still running that this process does not hold, for example
+        after a failed stop and a daemon restart: the next stop removes it, and every other container that check
+        finds, even when that run never touched the sandbox."""
+        self.mark_recovered()
+        self._sweep_running = True
+
+    async def _remove_left_running(self) -> None:
+        """Remove by full ID each container of the session that `running_session_containers` finds, except the
+        current one."""
+        for cid in await running_session_containers(self.session_id, self.install):
+            if cid != self.container_id:
+                await self._discard(cid)
+        self._sweep_running = False
+
     async def stop(self) -> None:
         """Stop the current container by its ID (the idle stop and the end of a run). It is never started again: the
         next command removes it and creates a new one. With no current container, this install's containers of the
         session are found and removed by their full IDs instead, but only when the session could have left one: the
         run is recovered (`mark_recovered`, a new object after a daemon restart), or this object tried to create one
         that it no longer holds. So the end of a recovered run leaves nothing running, a failure there is logged, and
-        a run that never touched the sandbox makes no Docker call (#1122)."""
+        a run that never touched the sandbox makes no Docker call (#1122), unless Merge or Push found a container of
+        the session still running (`mark_left_running`): then that container goes too."""
         self._cancel_idle_timer()
         if self.container_id:
             code, _, err = await run_cmd(["docker", "stop", "-t", "2", self.container_id], timeout=60)
@@ -1204,12 +1223,19 @@ class Sandbox:
             if self.stop_failed:
                 log.warning("sandbox %s: docker stop failed (exit %s): %s", self.name or self.legacy_name, code,
                             err.strip()[-300:])
+            if self._sweep_running:
+                try:
+                    await self._remove_left_running()
+                except SandboxUnavailable as e:
+                    log.warning("sandbox %s: could not remove a container left running: %s", self.legacy_name, e)
             return
         if not self._sweep:
             return
         try:
             for cid in await self._left_behind():
                 await self._discard(cid)
+            if self._sweep_running:
+                await self._remove_left_running()
         except SandboxUnavailable as e:
             log.warning("sandbox %s: could not remove what an earlier process left: %s", self.legacy_name, e)
             return

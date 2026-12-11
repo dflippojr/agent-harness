@@ -1864,7 +1864,7 @@ class Manager:
         Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
         the branch that gets published.
         """
-        await self._container_stopped(sid, action)
+        await self._container_stopped(sid, s, action)
 
         def checked_out() -> None:
             if not (ws / ".git").exists():
@@ -1890,8 +1890,9 @@ class Manager:
         await self._secret_gate(sid, diffs, action)
         return head
 
-    async def _container_stopped(self, sid: str, action: str) -> None:
-        """Refuse while a container of the session may still be running (409), or when Docker can't say (503)."""
+    async def _container_stopped(self, sid: str, s: dict, action: str) -> None:
+        """Refuse while a container of the session may still be running (409), or when Docker can't say (503). One
+        that Docker lists is removed by the session's next run, even a run that never touches the sandbox."""
         running = HarnessError(409, f"{action} refused: a container of this session is still running; send the "
                                     "session a message (its next run replaces the container) or retry once it has "
                                     "stopped", code="session_container_running")
@@ -1907,6 +1908,7 @@ class Manager:
                                     "is still running; retry when Docker answers",
                                code="session_container_unknown") from None
         if found:
+            self.runner.sandbox(s).mark_left_running()
             raise running
 
     def _member_github_project(self, s: dict, project) -> dict | None:
