@@ -579,7 +579,8 @@ def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_
     (older,) = folder.glob("harness-v65-*.sqlite3")
     assert link.encode() in older.read_bytes()
 
-    reader = sqlite3.connect(str(older))
+    # A read-only reader cannot checkpoint when it closes, so only the next start can finish the snapshot.
+    reader = sqlite3.connect(f"{older.as_uri()}?mode=ro", uri=True)
     try:
         reader.execute("BEGIN")
         reader.execute("SELECT * FROM approvals").fetchall()
@@ -588,6 +589,7 @@ def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_
         assert _cleanup_marker(path) == ("1",)
     finally:
         reader.close()
+    assert link.encode() in older.read_bytes()
 
     with closing(Database(path, migrations=shipped)) as db:
         assert db.sessions.approval_by_token(link)["id"] == "ap1"
