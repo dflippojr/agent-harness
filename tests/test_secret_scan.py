@@ -865,7 +865,7 @@ def test_review_event_names_the_published_commit(tmp_path, monkeypatch):
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("docker", ["running", "unreachable", "other-install", "none"])
+@pytest.mark.parametrize("docker", ["running", "no-install-label", "unreachable", "other-install", "none"])
 @needs_host_git
 def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypatch, docker):
     from harness import sandbox as sandbox_mod
@@ -882,7 +882,8 @@ def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypat
         await m.stop()
         install = sandbox_mod.install_identity(cfg.data_dir)
         cid = "a" * 64
-        listed = {"running": f"{cid} {install}\n", "other-install": f"{cid} iother\n", "none": ""}
+        listed = {"running": f"{cid} {install}\n", "no-install-label": f"{cid} \n",
+                  "other-install": f"{cid} iother\n", "none": ""}
         asked = []
 
         async def run_cmd(args, *a, **k):
@@ -897,16 +898,17 @@ def test_review_asks_docker_whether_a_session_container_runs(tmp_path, monkeypat
         m = Manager(cfg, chat=edit_steps())  # a new process: it holds no sandbox object for the session
         await m.start(maintenance=False)
         base_tip = sh(src, "rev-parse", "main")
-        if docker in ("running", "unreachable"):
+        if docker in ("running", "no-install-label", "unreachable"):
             for action in ("merge", "push"):
                 with pytest.raises(HarnessError) as e:
                     await m.review(s["id"], action)
-                expected = (409, "session_container_running") if docker == "running" else \
+                expected = (409, "session_container_running") if docker != "unreachable" else \
                     (503, "session_container_unknown")
                 assert (e.value.status, e.value.code) == expected
             assert sh(src, "rev-parse", "main") == base_tip
             assert any(f"label=agent-harness.session={s['id']}" in a for a in asked)
             assert any("status=running" in a for a in asked)
+            assert any("status=paused" in a and "status=restarting" in a for a in asked)
         else:
             assert (await m.review(s["id"], "merge"))["review"] == "merged"
         await m.stop()
@@ -929,4 +931,102 @@ def test_removing_the_container_clears_a_failed_stop(tmp_path, monkeypatch):
         assert sb.stop_failed
         await sb._discard()
         assert not sb.stop_failed and sb.container_id == ""
+    asyncio.run(body())
+
+
+class _Engine:
+    """A Docker engine for one session's containers: `ps` honours label and status filters, `rm -f` removes, and
+    `stop`, `rm` and `kill` fail while it is `broken`. `calls` records every docker argv."""
+
+    def __init__(self):
+        self.containers: dict[str, dict] = {}
+        self.broken = False
+        self.calls: list[list[str]] = []
+
+    async def run_cmd(self, args, *a, **k):
+        self.calls.append(list(args))
+        verb = args[1] if len(args) > 1 else ""
+        if verb == "ps":
+            filters = [args[i + 1] for i, x in enumerate(args) if x == "--filter"]
+            labels = [f[len("label="):].split("=", 1) for f in filters if f.startswith("label=")]
+            statuses = {f[len("status="):] for f in filters if f.startswith("status=")}
+            if not statuses and "-a" not in args:
+                statuses = {"running"}
+            lines = []
+            for cid, c in self.containers.items():
+                if any(c["labels"].get(key) != value for key, value in labels):
+                    continue
+                if statuses and c["status"] not in statuses:
+                    continue
+                with_owner = "agent-harness.install" in args[-1]
+                lines.append(f"{cid} {c['labels'].get('agent-harness.install', '')}" if with_owner else cid)
+            return 0, "".join(f"{line}\n" for line in lines), ""
+        if verb == "container" and args[2] == "inspect":
+            c = self.containers.get(args[3])
+            if c is None:
+                return 1, "", f"Error response from daemon: No such container: {args[3]}"
+            return 0, json.dumps([{"Id": args[3], "Config": {"Labels": c["labels"]}, "Mounts": []}]), ""
+        if verb in ("stop", "rm", "kill") and self.broken:
+            return 1, "", "the daemon did not answer"
+        if verb == "stop":
+            self.containers[args[-1]]["status"] = "exited"
+        if verb == "rm":
+            self.containers.pop(args[-1], None)
+        return 0, "", ""
+
+
+@pytest.mark.parametrize("left", ["sandbox", "no-install-label", "paused", "restarting", "after-a-run"])
+@needs_host_git
+def test_a_text_only_run_removes_the_container_a_refused_merge_found(tmp_path, monkeypatch, left):
+    from harness import sandbox as sandbox_mod
+    real = getattr(sandbox_mod, "_running_session_containers", None)
+    if real is not None:  # the suite's stub answers "none running"; this test drives the real query
+        monkeypatch.setattr(sandbox_mod, "running_session_containers", real)
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+    engine = _Engine()
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump", project="proj")["id"])
+        sid = s["id"]
+        install = sandbox_mod.install_identity(cfg.data_dir)
+        cid = "d" * 64
+        labels = {"agent-harness.session": sid}  # a provider CLI container carries only the session label
+        if left != "no-install-label":
+            labels.update({"agent-harness.sandbox": sid, "agent-harness.install": install})
+        status = left if left in ("paused", "restarting") else "running"
+        engine.containers[cid] = {"labels": labels, "status": status}
+        monkeypatch.setattr(sandbox_mod, "run_cmd", engine.run_cmd)
+
+        sb = m.runner.sandbox(s)  # the run's stop fails, and the daemon restarts with the container still there
+        sb.container_id = cid
+        engine.broken = True
+        await sb.stop()
+        assert sb.stop_failed
+        await m.stop()
+        engine.broken = False
+        engine.containers[cid]["status"] = status
+
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        if left == "after-a-run":  # a run after the restart leaves the server holding a sandbox object
+            await m.send(sid, "anything else?")
+            await finished(m, sid)
+            assert cid in engine.containers
+        base_tip = sh(src, "rev-parse", "main")
+        with pytest.raises(HarnessError) as e:
+            await m.review(sid, "merge")
+        assert (e.value.status, e.value.code) == (409, "session_container_running")
+        assert sh(src, "rev-parse", "main") == base_tip
+
+        engine.calls.clear()
+        await m.send(sid, "thanks")  # the model answers with text only: nothing touches the sandbox
+        await finished(m, sid)
+        assert not any(c[1] in ("create", "run", "exec", "start") for c in engine.calls)
+        assert ["docker", "rm", "-f", cid] in engine.calls
+        assert cid not in engine.containers
+        assert (await m.review(sid, "merge"))["review"] == "merged"
+        await m.stop()
     asyncio.run(body())
