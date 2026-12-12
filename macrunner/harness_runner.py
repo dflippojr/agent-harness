@@ -41,7 +41,8 @@ APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
 from harness import projects  # noqa: E402
-from harness.changes import MAX_DIFF_CHARS, MAX_SCAN_COMMITS, published, repo_diffs, workspace_changes  # noqa: E402
+from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
+                             workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION  # noqa: E402
 from harness.fileops import FILE_TOOLS, FileOps, ToolError, cap_command_output, dir_size, remove_tree, resolve_path  # noqa: E402
 from harness.updater import apply_update, schedule_launchd_handoff  # noqa: E402
@@ -508,7 +509,7 @@ class Executor:
         head = projects.head(ws)
         diffs = [{k: v for k, v in d.items() if k != "repo"}
                  for d in repo_diffs(ws, p.get("base_commit") or None, strict=True, net=bool(p.get("net")))]
-        data = {"head": head, "diffs": diffs}
+        data = {"head": head, "diffs": diffs, "covers": list(SCAN_COVERS)}
         if (sum(len(d["commits"]) for d in diffs) > MAX_SCAN_COMMITS
                 or len(json.dumps(data).encode("utf-8")) > MAX_DIFF_CHARS):
             return {"unavailable": True, "message": "the scan input exceeds the runner limit"}

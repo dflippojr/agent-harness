@@ -18,7 +18,8 @@ from pathlib import Path
 
 from .bus import EventBus
 from . import cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
-from .changes import MAX_DIFF_CHARS, MAX_SCAN_COMMITS, changes_from_diffs, published, repo_diffs, workspace_changes
+from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
+                      workspace_changes)
 from .maintenance import Maintenance, remove_tree
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
@@ -115,6 +116,15 @@ def _secret_rewrite_message(findings: list[dict], bases: dict[str, str]) -> str:
             "still adds it.")
 
 
+def _scan_extras_valid(entry: dict) -> bool:
+    """A runner's optional scan fields (see `harness.changes.repo_diffs`) have the types the scanner reads."""
+    lists = ("undecoded", "net_undecoded", "submodules_unavailable", "submodules_not_checked_out",
+             "submodule_pointers")
+    return (isinstance(entry.get("raw", ""), str) and isinstance(entry.get("net_raw", ""), str)
+            and all(isinstance(entry.get(k, []), list) and all(isinstance(v, str) for v in entry.get(k, []))
+                    for k in lists))
+
+
 def _secret_fix_summary(drafted: int, already: int, rewrite: int, pushed: int) -> str:
     """What Ask agent to fix did, for the toast and API clients."""
     parts = []
@@ -147,6 +157,11 @@ class HarnessError(Exception):
                              429: "rate_limited"}.get(status, "server_error" if status >= 500 else "http_error")
         self.keys = keys or {}
         self.details = details or {}
+
+
+class _OlderRunnerScan(HarnessError):
+    """A runner whose scan input doesn't state that it reads everything `SCAN_COVERS` names: a build from before
+    then. Push and Merge are blocked as for any scan that could not run; Changes reports the scan unsupported."""
 
 
 # The namespace erase receipt of the session erase running in this task (its audit metadata), if any.
@@ -1411,11 +1426,7 @@ class Manager:
             return {"repos": [], "removed": True}
         sid = s["id"]
         if s["target"] != "tower" and not self._remote_scan_supported(s):
-            data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
-            return {**data, "secret_scan": {
-                "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
-                "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
-                           "are blocked; update the runner with harness update"}}
+            return await self._unsupported_changes(s)
 
         def scan(diffs: list[dict]) -> tuple[dict, list[str]]:
             result = self.secret_scanner.scan(diffs, sid)
@@ -1426,6 +1437,8 @@ class Manager:
         if s["target"] != "tower":
             try:
                 data = await self._remote_scan_input(s, snapshot=False)
+            except _OlderRunnerScan:
+                return await self._unsupported_changes(s)
             except HarnessError as e:
                 return {"repos": [], "secret_scan": {"status": "unavailable", "scanner": secret_scan.SCANNER,
                                                      "findings": [], "open": 0, "message": str(e)}}
@@ -1434,6 +1447,13 @@ class Manager:
             return await asyncio.to_thread(workspace_changes, Path(s["workspace"]), s["base_commit"] or None, scan)
         except projects.GitError as e:  # the Windows refusal among them (#973): an error, never an empty diff
             raise HarnessError(e.status, str(e)) from e
+
+    async def _unsupported_changes(self, s: dict) -> dict:
+        data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
+        return {**data, "secret_scan": {
+            "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
+            "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
+                       "are blocked; update the runner with harness update"}}
 
     def _remote_scan_supported(self, s: dict) -> bool:
         state = self.hub.state.get(s["target"])
@@ -1462,13 +1482,18 @@ class Manager:
                      and sum(len(d["commits"]) for d in diffs) <= MAX_SCAN_COMMITS
                      and any(d["path"] == "." and d["head"] == data["head"] for d in diffs)
                      and all(isinstance(d["diff"], str) and isinstance(d.get("net", ""), str)
-                             and not d.get("truncated")
+                             and not d.get("truncated") and _scan_extras_valid(d)
                              and all(isinstance(c["diff"], str) and c["sha"] and not c.get("truncated")
-                                     for c in d["commits"]) for d in diffs))
+                                     and _scan_extras_valid(c) for c in d["commits"]) for d in diffs))
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
             raise HarnessError(503, message, code="secret_scan_unavailable")
+        covers: object = data.get("covers")
+        if not (isinstance(covers, list) and all(isinstance(c, str) for c in covers)
+                and set(SCAN_COVERS) <= set(covers)):
+            raise _OlderRunnerScan(503, "the secret scan could not run on this runner's build; update the runner "
+                                        "with harness update and review again", code="secret_scan_unavailable")
         return data
 
     # secret scanning before push/merge (issue #263)
@@ -1516,23 +1541,46 @@ class Manager:
         out["open"] = sum(not f["dismissed"] for f in out["findings"])
         return out
 
-    async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
-        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
+    async def _secret_gate(self, sid: str, diffs: list[dict], action: str, *, can_push: bool = True) -> None:
+        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed).
+
+        Merge also refuses any submodule pointer change: it would carry the pointer to the base branch whether or
+        not the submodule's content could be read here. It is checked last, so a finding or a scan that could not
+        run is reported first. Its advice depends on `can_push`: a project that can Push sends the submodule first
+        and pushes the branch; a local project, where Push is not offered, merges its branch itself."""
         await self._scanner_waited()
         inputs = [diffs]
         if action == "merge":  # a merge squashes the head commit: scan its tree where it differs from the working tree
-            squashed = [{"path": d["path"], "head": d["head"], "diff": d["net"], "commits": []}
+            squashed = [{"path": d["path"], "head": d["head"], "diff": d["net"], "raw": d.get("net_raw", ""),
+                         "undecoded": d.get("net_undecoded", []), "commits": []}
                         for d in diffs if d.get("net")]
             inputs += [squashed] if squashed else []
         findings: dict[str, dict] = {}
+        undecoded: list[dict] = []
         for repos in inputs:
             result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, repos, sid))
             if result["status"] != "ok":
+                fix = ("Fetch or check out the commits that submodule records"
+                       if result["message"].startswith(secret_scan.UNREADABLE)
+                       else "Fix the gitleaks install (python -m harness.doctor)")
                 raise HarnessError(503, f"{action} is blocked: the secret scan could not run "
-                                        f"({result['message']}). Fix the gitleaks install (python -m harness.doctor) "
-                                        "and retry.", code="secret_scan_unavailable")
+                                        f"({result['message']}). {fix} and retry.", code="secret_scan_unavailable")
             for f in result["findings"]:
                 findings.setdefault(f["fingerprint"], f)
+            undecoded += [u for u in result.get("undecoded", ()) if u not in undecoded]
+        # As for findings: a merge squashes, so a file only an earlier commit held doesn't reach the base branch.
+        undecoded = [u for u in undecoded if action == "push" or "commit" not in u]
+        if undecoded:
+            names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in undecoded})
+            n = len(names)
+            in_commit = any("commit" in u for u in undecoded)
+            raise HarnessError(409, f"{action} is blocked: {_plural(n, 'file')} with a UTF-16 or UTF-32 byte order "
+                                    f"mark did not decode as text ({', '.join(names)}). Save "
+                                    f"{'it' if n == 1 else 'them'} in a valid encoding, or without the byte order "
+                                    "mark, and retry"
+                                    + ("; one found in an earlier commit also needs that commit rewritten."
+                                       if in_commit else "."),
+                               code="secret_scan_undecoded", details={"files": names})
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
         blocking = [f for f in findings.values()
                     if not f["dismissed"] and (action == "push" or "commit" not in f)]
@@ -1546,6 +1594,18 @@ class Manager:
                                     f"{'' if n == 1 else 's'} ({counts}). On the Changes tab, ask the agent to "
                                     "fix them or dismiss each with a reason.",
                                code="secret_findings", details={"findings": n, "rules": rules})
+        if action == "merge":
+            moved = sorted({p if d["path"] == "." else f"{d['path']}/{p}"
+                            for d in diffs for p in d.get("submodule_pointers", ())})
+            if moved:
+                if can_push:
+                    advice = "push the submodule first, then push this branch instead of merging it."
+                else:
+                    branch = (self.db.sessions.get_session(sid) or {}).get("branch") or projects.branch_name(sid)
+                    advice = (f"ask the agent to put the pointer back, or merge the branch {branch} in the project's "
+                              "repository yourself with git once the submodule commit is there.")
+                raise HarnessError(409, f"merge is blocked: a submodule pointer changed ({', '.join(moved)}): {advice}",
+                                   code="secret_scan_submodule_pointer", details={"submodules": moved})
 
     async def _on_remote(self, s: dict, repos: list[dict], finding: dict) -> bool:
         """Whether a commit-only finding's commit is at or before the remote branch's tip: its remote-tracking ref,
@@ -1865,7 +1925,7 @@ class Manager:
         """Run a review action on the tower; returns the resulting review state, detail and the published head."""
         scanned = ""
         if action in ("merge", "push"):
-            scanned = await self._scanned_head(sid, s, ws, action)
+            scanned = await self._scanned_head(sid, s, project, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"], source_ref=scanned)
@@ -1884,7 +1944,7 @@ class Manager:
             return "discarded", "branch deleted and workspace removed", ""
         raise HarnessError(404, f"unknown review action {action!r}")
 
-    async def _scanned_head(self, sid: str, s: dict, ws: Path, action: str) -> str:
+    async def _scanned_head(self, sid: str, s: dict, project, ws: Path, action: str) -> str:
         """Snapshot and gate the session branch; return the commit that was scanned, the one Merge and Push publish.
 
         Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
@@ -1913,7 +1973,9 @@ class Manager:
         head = root["head"] if root else ""
         if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
             raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
-        await self._secret_gate(sid, diffs, action)
+        can_push = project is not None and (projects.is_url(project.repo)
+                                             or self._member_github_project(s, project) is not None)
+        await self._secret_gate(sid, diffs, action, can_push=can_push)
         return head
 
     async def _container_stopped(self, sid: str, s: dict, action: str) -> None:
@@ -1965,7 +2027,7 @@ class Manager:
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
         if action in ("merge", "push"):
             data = await self._remote_scan_input(s, net=action == "merge")
-            await self._secret_gate(sid, data["diffs"], action)
+            await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
             params["expect_head"] = data["head"]
         try:
             result = await self.remote(s, action, params, timeout=600)
