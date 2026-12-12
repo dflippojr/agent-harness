@@ -380,6 +380,7 @@ def test_the_code_expires_with_the_attempt(tmp_path, monkeypatch, stub):
         url = "/api/v1/end-users/dana/logins/claude"
         first = client.post(url, headers=headers).json()
         proc = manager.end_user_logins._attempts[first["attempt_id"]].process
+        manager.end_user_logins._attempts[first["attempt_id"]].deadline -= 3  # it ran out 3 s ago, before the first poll
         assert wait_for(lambda: client.get(url, headers=headers).json()["attempt"]["state"] == "expired", 8)
         assert wait_for(lambda: proc.poll() is not None, 5)  # the waiting login was killed
         late = client.post(f"{url}/{first['attempt_id']}/code", headers=headers, json={"code": CANARY})
