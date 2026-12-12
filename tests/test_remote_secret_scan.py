@@ -508,12 +508,17 @@ def test_changes_scan_input_carries_no_merge_tree_diff(tmp_path):
 def _commit_utf16_key_without_checkout(ws, branch: str) -> str:
     """Point `branch` at a new commit that adds a UTF-16 file holding a key; the index follows, the working tree
     doesn't."""
+    from test_secret_scan_utf16 import utf16
+    return _commit_file_without_checkout(ws, branch, utf16(["alpha", f"aws = '{KEY}'"], "le"))
+
+
+def _commit_file_without_checkout(ws, branch: str, data: bytes) -> str:
+    """Point `branch` at a new commit that adds notes.txt holding `data`; the index follows, the working tree
+    doesn't."""
     import os
     import subprocess
 
-    from test_secret_scan_utf16 import utf16
-    blob = subprocess.run(["git", "-C", str(ws), "hash-object", "-w", "--stdin"],
-                          input=utf16(["alpha", f"aws = '{KEY}'"], "le"),
+    blob = subprocess.run(["git", "-C", str(ws), "hash-object", "-w", "--stdin"], input=data,
                           check=True, capture_output=True).stdout.decode().strip()
     env = {**os.environ, "GIT_INDEX_FILE": str(ws.parent / f"{ws.name}-scratch-index")}
     git = ["git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -583,4 +588,76 @@ def test_runner_coverage_without_the_merge_tree_diff_is_unsupported(tmp_path, mo
                 assert (error.value.status, error.value.code) == (503, "secret_scan_unavailable")
             assert "push" not in runner.seen_ops and "merge" not in runner.seen_ops
             assert (await m.changes(s["id"]))["secret_scan"]["status"] == "unsupported"
+    asyncio.run(body())
+
+
+async def _merge_with_a_head_only_file(m, s, ws, monkeypatch, data: bytes) -> HarnessError:
+    """Merge while the branch's head holds notes.txt (`data`) and the working tree doesn't; returns the refusal."""
+    real, calls = projects.snapshot, []
+
+    def snapshot(workspace, message):
+        calls.append(message)
+        done = real(workspace, message)
+        if len(calls) == 1:  # the scan's snapshot: the branch moves, the working tree stays as it was
+            _commit_file_without_checkout(ws, s["branch"], data)
+        return done
+
+    monkeypatch.setattr(projects, "snapshot", snapshot)
+    with pytest.raises(HarnessError) as error:
+        await m.review(s["id"], "merge")
+    return error.value
+
+
+@needs_host_git
+def test_remote_merge_finds_a_value_only_the_head_tree_holds_as_written(tmp_path, monkeypatch):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            # A byte order mark before plain text: the key is read from the lines as written.
+            data = b"\xff\xfe" + f"aws = '{KEY}'\n".encode() + b"\n"
+            error = await _merge_with_a_head_only_file(m, s, ws, monkeypatch, data)
+            assert (error.status, error.code) == (409, "secret_findings")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_remote_merge_refuses_a_head_only_file_that_does_not_decode(tmp_path, monkeypatch):
+    from test_secret_scan_utf16 import utf16
+
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            error = await _merge_with_a_head_only_file(m, s, ws, monkeypatch, utf16(["alpha", "beta"], "le") + b"\x00")
+            assert (error.status, error.code) == (409, "secret_scan_undecoded")
+            assert error.details == {"files": ["notes.txt"]}
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("key,value", [("net_raw", 1), ("net_undecoded", [1])], ids=["net_raw", "net_undecoded"])
+@needs_host_git
+def test_remote_merge_refuses_a_head_tree_diff_of_the_wrong_type(tmp_path, monkeypatch, key, value):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real_call, sent = m.hub.call, []
+
+            async def call(name, op, params, **kwargs):
+                data = await real_call(name, op, params, **kwargs)
+                if op == "scan_input" and params.get("net"):
+                    for d in data["diffs"]:
+                        if d.get("net"):
+                            d[key] = value
+                            sent.append(d["path"])
+                return data
+
+            monkeypatch.setattr(m.hub, "call", call)
+            error = await _merge_with_a_head_only_file(m, s, ws, monkeypatch, b"VALUE = 1\n")
+            assert sent == ["."]
+            assert (error.status, error.code) == (503, "secret_scan_unavailable")
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
     asyncio.run(body())
