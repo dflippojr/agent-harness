@@ -50,7 +50,7 @@ const knownDefects: { issue: string; surfaces: string[]; projects: string[]; fin
   { issue: 'dflippojr/agent-harness#1159', surfaces: ['Session › Fork sheet'], projects: ['phone-landscape', 'iphone-se-landscape'],
     finding: /^(Cancel|Fork) is outside the \d+x\d+ visual viewport/ },
   { issue: 'dflippojr/agent-harness#1159', surfaces: ['Session › Run again sheet'], projects: ['iphone-se-landscape'],
-    finding: /^Run again is outside the \d+x\d+ visual viewport/ },
+    finding: /^(Cancel|Run again) is outside the \d+x\d+ visual viewport/ },
 ];
 const allowed = (rule: Rule) => allowList.filter(entry => entry.rule === rule).map(entry => entry.selector);
 
