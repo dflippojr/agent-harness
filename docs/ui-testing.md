@@ -318,11 +318,14 @@ readiness signal.
   defect regressions assert routes, persistence, audit rows, 44px targets and reflow overflow, none of which depends on
   the theme, so the dark projects would only repeat them (#703).
   - **Light projects only** (`test`: `desktop-light`, `iphone-se-light`, `pixel7-light`): AH-01 to AH-14, AH-16 and
-    AH-23 (`journeys.spec.ts`, `jobs.spec.ts`), every other test in `defects.spec.ts` and `redesign.spec.ts`, and
+    AH-23 (`journeys.spec.ts`, `jobs.spec.ts`), every other test in `defects.spec.ts` and `redesign.spec.ts`, the Fork and Run again journeys in
+    `third-pass.spec.ts`, and
     `layout.spec.ts` "live resize…". Tests that already skip a device class (phone-only, iPhone-only) still do.
   - **`desktop-light` and `iphone-se-light` only** (`selfSizingTest`): the tests that set their own viewport sizes. A
     `pixel7` run adds nothing to them, because they replace its viewport. They are #591, #593, #885, "Settings subpages and
-    Actions tabs reflow…" and "Chat thread and an existing job reflow…".
+    Actions tabs reflow…", "Chat thread and an existing job reflow…" and `third-pass.spec.ts` "Fork and Run again sheets reflow…".
+  - **`desktop-light` only** (`desktopTest`): AH-18 to AH-22 (`shell.spec.ts`, `approvals.spec.ts`) and the
+    `third-pass.spec.ts` short-screen, 200% zoom and keyboard-only tests.
   - **Light and dark, on `desktop` and `iphone-se` only** (`reflowTest`): `layout.spec.ts` "primary pages reflow…", which asserts the
     scheme's `--bg` on every primary page. This is the one dark run.
   - **Phones, portrait and landscape** (`phoneTest`: `iphone-se-light`, `pixel7-light`, `phone-landscape`,
@@ -413,6 +416,28 @@ where they are.
 - WebKit does not focus a button on click, so a sheet opened by a click returns focus to `body` there. Tests open the sheet from the keyboard when they check where focus returns.
 - A Web origin opened without `/connect` (no stored Server URL or token) shows "Demo access — look around only" and an HTTP 404 note. That is the expected state for an unconfigured, separately hosted copy, not a sign-in path.
 
+## Third pass coverage (#1157)
+
+- The third pass ran on 2026-12-11 against Stables `v0.1.2`. It focused on what changed since #625: the Server-side
+  rename to Stables, daemon administration moved to the Hub (#545), Agents paging (#663, #677), and the backend and
+  model pickers of Fork from here and Run again (#664). It swept every primary page, Settings subpage and session state
+  on desktop 1440x900, iPhone SE, iPhone 15, Pixel 7 and iPad Mini, in portrait and landscape, in light and dark. It
+  found no horizontal overflow, no console errors, no unexpected HTTP failures, and no input below 16 px.
+- `tests/third-pass.spec.ts` locks in the flows it found passing:
+  - Fork from here: an empty instruction is refused with the sheet still open; the Backend select offers "Same as
+    this session (Local model)" and "Local model", and picking Local model enables Model with `fake`; Escape closes
+    the sheet; the fork opens as "Fork: Tool rows", finishes done and is still there after a reload
+  - Run again: Escape starts nothing and returns focus to Session menu; Local model starts a new session
+  - with each sheet open, reflow at 320, 375, 768 and 1440 px; the Fork sheet also keeps its draft and focus through
+    rotation, keyboard height and a live resize back to the start, with Fork reachable inside the sheet
+  - at 1280x600, 1024x500 and 640x450 (1280x900 at 200% zoom): no overflow on the primary pages; the session
+    composer is on screen; Approve, Deny and Fork are reachable
+  - keyboard only on Agents: every Tab stop has a focus ring and is on screen, in rail, search, rows, Settings order;
+    the theme switches with Enter and Space; Session menu opens with Enter, moves with arrow keys, and closes with
+    Escape back to its button
+- `tests/inventory.ts` gained the Fork and Run again sheets. In phone landscape their actions start below the screen
+  (#1159), which `knownDefects` records.
+
 ## Layout invariants (#734)
 
 The nine defects of the second pass (#626–#634) were one class: layout on small and rotated screens. No journey would
@@ -436,7 +461,8 @@ reason:
 
 - **`allowList`**: reviewed exceptions to a rule, such as full-width list rows that share a hairline, or a secondary
   text link held to 24×24.
-- **`knownDefects`**: open defects of the pinned Stables release, each with its dflippojr/stables issue. Their
+- **`knownDefects`**: open defects of the pinned Stables release, each with its dflippojr/stables issue (or its
+  agent-harness issue where it could not be filed there, as with #1159). Their
   findings are subtracted on the surfaces and projects they name. A case fails once its entry stops reproducing, so
   the entry leaves with the re-pin that fixes it.
 
