@@ -850,6 +850,51 @@ is still in the commit a push sends, so it is reported with that commit's short 
 fingerprint). No workspace `.gitleaks.toml`, `.gitleaksignore`, baseline, or `gitleaks:allow`
 comment changes the result.
 
+UTF-16 and UTF-32 text files are decoded before the scan. A file whose old or new content starts with a byte order
+mark (`FF FE 00 00` UTF-32 little-endian, `00 00 FE FF` UTF-32 big-endian, checked first, then `FF FE` UTF-16
+little-endian and `FE FF` UTF-16 big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
+and the Changes diff shows that text, with flagged values masked as for any other file. Files without a byte order mark
+are not detected as UTF-16 or UTF-32, so a file whose new version drops its byte order mark stops being decoded and is
+read as written. The lines as written are scanned too, so decoding never hides a value the raw
+bytes held; a value found in both at the same line is reported once. An old version that does not decode is read as far
+as it decodes. A new version that claims UTF-16 or UTF-32 but does not decode (a trailing partial character, an
+unpaired surrogate) is shown as far as it decodes, with flagged values masked, and scanned both that way and as
+written, and `secret_scan.undecoded` names the file: `[{"repo", "file"}]`, plus `"commit"` for one found in a commit's
+own diff. A file counts when its new version starts with the mark, not when the bytes appear later in it. While
+`undecoded` lists a file without a `"commit"`, Merge and Push return 409 `secret_scan_undecoded` naming it; saving it
+in a valid encoding, or without the byte order mark, clears it. An entry with a `"commit"` blocks Push only, until that
+commit is rewritten: Merge squashes, so it ignores such entries, as it does findings with a `"commit"`. Files stored
+with a `working-tree-encoding` attribute are already UTF-8 in the repository and are scanned once.
+
+Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from
+there (`vendor/lib/config.py`), nested submodules too. The harness reads each submodule with its own isolated Git
+(`git diff` in the submodule, not `git diff --submodule=diff` in the parent). The working diff covers the commit the base records for the submodule (all of its files for a new one)
+up to the submodule's working tree, untracked files included. When the commit the parent records for the submodule, or
+the submodule's checked-out commit, differs from that working tree, the content from the base's commit up to it is
+scanned too (a missing one makes the scan `unavailable`). Each commit that moves a submodule's pointer also carries
+the submodule's diff from the old commit to the new one. Workspace settings such as `diff.ignoreSubmodules`,
+`submodule.<name>.ignore` or `ignore = all` in `.gitmodules` do not change what is scanned. A submodule that is not
+checked out (never initialized, as in member clones) has no content in the workspace. Only its pointer line is read,
+with no error and no finding, and the repo in the Changes response lists it under `submodules_not_checked_out`. If
+a checked-out submodule is missing the old or new commit it needs, or its Git directory or path leads outside the
+repository or through a link, the scan returns `unavailable` and names it. Submodules are read up to eight levels
+deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pushing the parent repository sends only
+a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
+is not scanned with it.
+
+Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
+would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
+`secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is
+checked out and whatever its `ignore` setting. A change inside a nested submodule reaches the branch as a pointer
+change of the submodule that holds it, so it is refused the same way. The message says what to do next: for a URL
+project, push the submodule first, then push the branch; for a local project, where Push is not offered, ask the agent
+to put the pointer back, or merge the session branch (already in the project's repository) yourself with git once the
+submodule commit is there. Push is not affected: it scans every commit, submodules included, as above. Each repo in the scan input lists these
+submodules in `submodule_pointers`. A value found only in the lines as written (for example on a line the decoded diff
+shows as unchanged) is masked in the Changes diff on each line that holds it, or on every added line of the file
+when no shown line does. A value over several lines (a private key) is masked on each shown line that holds any of
+its lines, or on every shown line of the file, unchanged lines included, when none does.
+
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
 Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
 was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
@@ -866,8 +911,12 @@ when the managed branch is no longer at that commit.
   "fingerprint": "64e5b1561387016aa53e", "preview": "AK…7Q", "dismissed": false}]}
 ```
 
-`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version), `error` (it failed to run), or
-`unsupported` (a runner older than protocol 3). Remote input is bounded to 400,000 UTF-8 bytes including metadata
+`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version, or a checked-out submodule could
+not be read), `error` (it failed to run), or
+`unsupported` (a runner older than protocol 3, or one whose `scan_input` does not list `covers`: `submodules`,
+`utf-16`, `utf-32`, `submodule-pointers` and `merge-head-tree`, meaning a build from before submodules, these encodings
+and the head commit's tree diff for Merge were read; update it with
+`harness update`, and until then Merge and Push return 503 `secret_scan_unavailable`). Remote input is bounded to 400,000 UTF-8 bytes including metadata
 and commit diffs, and 1,000 commits. Exceeding either cap returns `unavailable`; partial input never passes.
 `preview` shows at most the first and last two characters. The value is never returned, logged, or stored, and the
 diff in the same response shows each flagged value as `[secret AK…7Q]`. A dismissed finding has
@@ -879,7 +928,9 @@ Review `merge` and `push` on tower and Mac Runner sessions scan after committing
 `push` sends every commit, so it counts every
 finding; `merge` squashes, so it ignores findings with a `"commit"` (values no longer in the net diff). They return
 **409** `secret_findings` (`details: {findings, rules: {rule: count}}`) while any such finding is not dismissed, and
-**503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
+**409** `secret_scan_undecoded` (`details: {files}`) while a file listed in `undecoded` counts for that action (see
+above), **409** `secret_scan_submodule_pointer` (`details: {submodules}`, Merge only) when a submodule pointer changed
+in the session, and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
 fixed (`python -m harness.doctor` reports it; the daemon fetches the pinned release at start).
 An offline, timed-out or older runner also returns **503** `secret_scan_unavailable`: update or reconnect it.
 The runner checks `expect_head` after its own snapshot and publishes that immutable scanned commit. A changed
