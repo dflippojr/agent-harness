@@ -382,25 +382,28 @@ def test_the_code_expires_with_the_attempt(tmp_path, monkeypatch, stub):
         proc = attempt.process
         # The attempt's time is up before the first poll, so the poll itself expires it. No wall-clock window is involved:
         # the attempt is still inside its prune grace (ATTEMPT_SECONDS, 600 s), so the poll reports it, not null (#1075).
-        attempt.deadline = time.time() - 1
+        with attempt.lock:
+            attempt.deadline = time.time() - 1
         assert client.get(url, headers=headers).json()["attempt"]["state"] == "expired"
         assert wait_for(lambda: proc.poll() is not None, 5)  # the waiting login was killed
         late = client.post(f"{url}/{first['attempt_id']}/code", headers=headers, json={"code": CANARY})
         assert late.status_code == 409
 
 
-def test_a_login_whose_time_runs_out_is_marked_expired_and_killed(tmp_path, monkeypatch, stub):
-    """The watcher's own timeout expires a waiting login (#1075). The state is read directly, not polled through the
-    API: a poll prunes an attempt after its grace, so reading it there would race the watcher."""
-    _, _marker, command_for = stub
-    monkeypatch.setattr(end_users, "ATTEMPT_SECONDS", 1)
-    logins = EndUserLogins(_cfg(tmp_path), command=command_for("hang"))
+def test_a_login_whose_time_runs_out_is_marked_expired_and_killed(tmp_path):
+    """The watcher's own timeout branch (#1075): a waiting login whose time is up is marked expired and killed. The
+    attempt is built by hand and the watcher runs in this thread, so no start-up time or poll can race the deadline."""
+    logins = EndUserLogins(_cfg(tmp_path), command=lambda *_: [sys.executable, "-c", "import time; time.sleep(60)"])
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    attempt = end_users.Attempt("attempt-1", "app-1", "dana", "claude", time.time() + 0.5, process=proc, state="waiting")
+    logins._attempts[attempt.attempt_id] = attempt
     try:
-        started = asyncio.run(logins.start("app-1", "dana", "claude"))
-        attempt = logins._attempts[started["attempt_id"]]
-        assert wait_for(lambda: attempt.state == "expired", 8)
-        assert wait_for(lambda: attempt.process.poll() is not None, 5)  # the waiting login was killed
+        logins._watch(attempt)  # waits out the deadline (at least 1 s), then expires the attempt and kills the process
+        assert attempt.state == "expired"
+        assert wait_for(lambda: proc.poll() is not None, 5)
     finally:
+        if proc.poll() is None:
+            proc.kill()
         logins.close()
 
 
