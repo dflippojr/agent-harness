@@ -371,7 +371,6 @@ def test_a_wrong_code_fails_the_attempt_and_a_new_attempt_replaces_it(tmp_path, 
 
 def test_the_code_expires_with_the_attempt(tmp_path, monkeypatch, stub):
     _, marker, command_for = stub
-    monkeypatch.setattr(end_users, "ATTEMPT_SECONDS", 1)
     manager = _manager(tmp_path)
     manager.end_user_logins = EndUserLogins(manager.cfg, command=command_for("hang"))
     _linked_when(monkeypatch, marker)
@@ -379,12 +378,30 @@ def test_the_code_expires_with_the_attempt(tmp_path, monkeypatch, stub):
         _, headers = _app(client)
         url = "/api/v1/end-users/dana/logins/claude"
         first = client.post(url, headers=headers).json()
-        proc = manager.end_user_logins._attempts[first["attempt_id"]].process
-        manager.end_user_logins._attempts[first["attempt_id"]].deadline -= 3  # it ran out 3 s ago, before the first poll
-        assert wait_for(lambda: client.get(url, headers=headers).json()["attempt"]["state"] == "expired", 8)
+        attempt = manager.end_user_logins._attempts[first["attempt_id"]]
+        proc = attempt.process
+        # The attempt's time is up before the first poll, so the poll itself expires it. No wall-clock window is involved:
+        # the attempt is still inside its prune grace (ATTEMPT_SECONDS, 600 s), so the poll reports it, not null (#1075).
+        attempt.deadline = time.time() - 1
+        assert client.get(url, headers=headers).json()["attempt"]["state"] == "expired"
         assert wait_for(lambda: proc.poll() is not None, 5)  # the waiting login was killed
         late = client.post(f"{url}/{first['attempt_id']}/code", headers=headers, json={"code": CANARY})
         assert late.status_code == 409
+
+
+def test_a_login_whose_time_runs_out_is_marked_expired_and_killed(tmp_path, monkeypatch, stub):
+    """The watcher's own timeout expires a waiting login (#1075). The state is read directly, not polled through the
+    API: a poll prunes an attempt after its grace, so reading it there would race the watcher."""
+    _, _marker, command_for = stub
+    monkeypatch.setattr(end_users, "ATTEMPT_SECONDS", 1)
+    logins = EndUserLogins(_cfg(tmp_path), command=command_for("hang"))
+    try:
+        started = asyncio.run(logins.start("app-1", "dana", "claude"))
+        attempt = logins._attempts[started["attempt_id"]]
+        assert wait_for(lambda: attempt.state == "expired", 8)
+        assert wait_for(lambda: attempt.process.poll() is not None, 5)  # the waiting login was killed
+    finally:
+        logins.close()
 
 
 # --- the Codex device flow (stub) --------------------------------------------------------------------------------
