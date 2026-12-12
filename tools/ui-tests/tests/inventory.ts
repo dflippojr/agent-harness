@@ -90,6 +90,18 @@ export const inventory: Surface[] = [
     await page.locator('.note.checkpoint').first().getByRole('button', { name: 'Rewind here', exact: true }).click();
     await expect(page.locator(SHEET)).toBeVisible();
   } },
+  // #664 gave Fork from here and Run again a backend and model picker; the #1157 pass added their sheets here.
+  { name: 'Session › Fork sheet', sheet: { selector: SHEET, actions: ['Cancel', 'Fork'], modal: true }, open: async page => {
+    await openDone(page, 'Tool rows');
+    await page.locator('.note.checkpoint').first().getByRole('button', { name: 'Fork from here', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Fork from checkpoint 1', exact: true })).toBeVisible();
+  } },
+  { name: 'Session › Run again sheet', sheet: { selector: SHEET, actions: ['Cancel', 'Run again'], modal: true }, open: async page => {
+    await openSession(page, 'Failed run');
+    await page.getByRole('button', { name: 'Session menu', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Run again as new session' }).click();
+    await expect(page.getByRole('dialog', { name: 'Run again as a new session?', exact: true })).toBeVisible();
+  } },
   { name: 'Session › Session menu', open: async page => {
     await openDone(page, 'Tool rows');
     await page.getByRole('button', { name: 'Session menu', exact: true }).click();
