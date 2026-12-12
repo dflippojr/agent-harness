@@ -387,3 +387,20 @@ def test_push_is_not_held_up_by_a_submodule_pointer_change(tmp_path):
         assert sh(remote, "ls-tree", s["branch"], "vendor/lib").startswith("160000 commit ")
         await m.stop()
     asyncio.run(body())
+
+
+@needs_host_git
+def test_merge_input_lists_a_pointer_the_head_moves_from_the_base(tmp_path):
+    """A head merge commit whose first parent is an ancestor of the base, taking that parent's tree: no commit in
+    the range moves the pointer against its first parent, and the index still matches the base."""
+    ws, sub, earlier = workspace(tmp_path)
+    (sub / "later.py").write_text("VALUE = 2\n")
+    commit_all(sub, "a later library")
+    base = commit_all(ws, "bump the library")
+    head = sh(ws, "commit-tree", sh(ws, "rev-parse", f"{earlier}^{{tree}}"), "-p", earlier, "-p", base, "-m", "merge")
+    sh(ws, "update-ref", "HEAD", head)
+    assert sh(ws, "diff", "--raw", base, head).startswith(":160000 160000 ")
+    [merge] = repo_diffs(ws, base, strict=True, net=True)
+    assert merge["submodule_pointers"] == ["vendor/lib"]
+    [changes] = repo_diffs(ws, base, strict=True)  # Changes and Push read no base-to-head tree diff
+    assert "submodule_pointers" not in changes

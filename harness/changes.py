@@ -488,7 +488,8 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     Checked-out submodules add their changed content under their paths (`files` too). Optional keys: `raw` (as
     written, for the scan, of files shown decoded), `undecoded`, `submodules_unavailable` (could not be read, so
     the scan can't pass), `submodules_not_checked_out` (only their pointer is known) and `submodule_pointers` (the
-    repository's submodules whose pointer changed since the base: Merge refuses them). With `net` (a Merge's gate),
+    repository's submodules whose pointer changed since the base, and with `net` also those whose pointer differs
+    between the base and the head commit: Merge refuses them). With `net` (a Merge's gate),
     also the diff from the base to the head commit (`net`, with `net_raw` and `net_undecoded` read as for the
     working diff) where it differs from the repository's own working-tree diff."""
     workspace = workspace.resolve()
@@ -516,6 +517,9 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
         # submodule pointer it would move is refused by Merge whatever its content, so only the repository's own
         # files are compared and scanned here.
         squashed = _net_diff(repo, base, head, strict) if net else own
+        if net and base and head:  # every pointer that differs between the base and the commit Merge applies
+            for path, _, _ in _gitlink_changes(repo, base, head, None):
+                found.note(found.moved, path)
         for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
                            ("submodules_unavailable", found.unavailable),
                            ("submodules_not_checked_out", found.not_checked_out),
