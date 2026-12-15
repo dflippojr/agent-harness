@@ -546,13 +546,17 @@ def test_a_command_read_in_full_shows_no_unknown(command):
     ('git clone "fd::17"', None),
     ('git clone https://github.com/a/b && git clone "ext::sh -c true"', "github.com"),
     ("git clone ext::sh", None),
+    # a host a URL parser reads as an IPv4 number, not as the name the text shows
+    ("curl http://0x7f000001/", None),
+    ("curl https://2130706433/", None),
+    ("curl http://1.2.3/", None),
+    ("wget 0x5d.0xb8.0xd8.0x22", None),
 ])
 def test_a_part_the_list_does_not_read_in_full_says_unknown(command, shown):
     found = nd.destinations(command)
     assert "unknown" in found, found
     assert not {"ext", "fd", "sh"} & set(found), found
-    if shown is not None:
-        assert shown in found
+    assert found == ["unknown"] if shown is None else shown in found
 
 
 @pytest.mark.parametrize("command,expected", [
