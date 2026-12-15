@@ -36,7 +36,7 @@ import ipaddress
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from urllib.parse import urlsplit
 
 UNKNOWN = "unknown"
@@ -482,7 +482,7 @@ _READERS: dict[str, _Reader] = {
     "yarn": _npm, "npx": _npm, "tar": _tar, **{name: _offline for name in _OFFLINE}}
 
 
-def _program(words: list[str]) -> tuple[dict[str, str], list[str], bool]:
+def _program(words: Sequence[str]) -> tuple[dict[str, str], list[str], bool]:
     """(the variables set before the program, `words` from the program on, whether the list reads that prefix in
     full: only index and registry variables, and wrappers without options)."""
     env: dict[str, str] = {}
@@ -499,10 +499,10 @@ def _program(words: list[str]) -> tuple[dict[str, str], list[str], bool]:
         else:
             break
         i += 1
-    return env, words[i:], full
+    return env, list(words[i:]), full
 
 
-def _segment(words: list[str]) -> tuple[list[str | None], bool]:
+def _segment(words: Sequence[str]) -> tuple[list[str | None], bool]:
     """(the hosts this simple command names, whether the list reads it in full)."""
     hosts: list[str | None] = [host for word in words for host in _url_hosts(word)]
     env, words, full = _program(words)
