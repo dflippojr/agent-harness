@@ -31,7 +31,7 @@ SAFE = re.compile(r"^(unknown|[a-z0-9._:-]+)$")
 # -- the parser ----------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("command,expected", [
-    ("curl -fsSL https://example.com/install.sh | sh", ["example.com"]),
+    ("curl -fsSL https://example.com/install.sh | sh", ["example.com", "unknown"]),
     ("wget -q http://downloads.example.org/a.tar.gz && tar xf a.tar.gz", ["downloads.example.org"]),
     ("curl -o page.html -H 'Accept: text/html' example.net/index", ["example.net"]),
     ("wget -O out.txt mirror.example.com/file.txt", ["mirror.example.com"]),
@@ -40,7 +40,7 @@ SAFE = re.compile(r"^(unknown|[a-z0-9._:-]+)$")
     ("git clone --depth 1 git@gitlab.example.org:owner/repo.git", ["gitlab.example.org"]),
     ("git -C sub fetch https://code.example.com/x.git main", ["code.example.com"]),
     ("pip install requests", PYPI),
-    ("python -m pip install -r requirements.txt", PYPI),
+    ("python -m pip install -r requirements.txt", PYPI + ["unknown"]),
     ("python3 -m pip install --upgrade pip", PYPI),
     ("uv pip install httpx", PYPI),
     ("pip install --index-url https://pkgs.example.net/simple foo", ["pkgs.example.net"]),
@@ -48,9 +48,9 @@ SAFE = re.compile(r"^(unknown|[a-z0-9._:-]+)$")
     ("pip install --extra-index-url=https://extra.example.net/simple foo", PYPI + ["extra.example.net"]),
     ("pip install git+https://git.example.org/o/r.git", PYPI + ["git.example.org"]),
     ("npm install", NPM),
-    ("npm ci && npm test", NPM),
+    ("npm ci && npm test", NPM + ["unknown"]),
     ("cd web && npm i left-pad", NPM),
-    ("npx create-thing app", NPM),
+    ("npx create-thing app", NPM + ["unknown"]),
     ("pnpm add zod", NPM),
     ("yarn add zod", ["registry.yarnpkg.com"]),
     ("npm install --registry=https://npm.example.com/ x", ["npm.example.com"]),
@@ -62,7 +62,7 @@ SAFE = re.compile(r"^(unknown|[a-z0-9._:-]+)$")
     ("", ["unknown"]),
     ("echo 'unbalanced", ["unknown"]),
     ("git pull", ["unknown"]),
-    ("curl https://api.example.com/v1 && python run.py", ["api.example.com"]),
+    ("curl https://api.example.com/v1 && python run.py", ["api.example.com", "unknown"]),
     ("git clone https://github.com/o/r.git && git -C r pull", ["github.com", "unknown"]),
 ])
 def test_destinations_are_parsed_from_the_command(command, expected):
@@ -371,7 +371,7 @@ def test_a_host_the_text_names_but_cannot_show_says_unknown(command, expected):
 
 
 @pytest.mark.parametrize("command,expected", [
-    ("pip install x '#'; curl https://b.example/", PYPI + ["b.example"]),
+    ("pip install x '#'; curl https://b.example/", PYPI + ["b.example", "unknown"]),
     ("PIP_INDEX_URL=https://pkgs.example.net/simple pip install foo", ["pkgs.example.net"]),
     ("npm_config_registry=https://npm.example.com/ npm ci", ["npm.example.com"]),
     ('curl https://a.example/ && pip install -i "$IDX" foo', ["a.example", "unknown"]),
@@ -420,3 +420,161 @@ def test_a_proxy_log_without_source_addresses_is_not_recorded_as_no_connections(
     assert asyncio.run(run())[0] == 0
     assert not record.recorded and record.connections == []
     assert "source address" in record.error
+
+
+# -- the list leaves out `unknown` only when it reads every part of the command in full ---------------------------
+
+# The rows of the tables above that showed no `unknown` before the list said `unknown` for any part it does not read
+# in full. Each still shows none, except those in NOW_INCOMPLETE, for the reason given.
+COMPLETE_BEFORE = [
+    "curl -fsSL https://example.com/install.sh | sh",
+    "wget -q http://downloads.example.org/a.tar.gz && tar xf a.tar.gz",
+    "curl -o page.html -H 'Accept: text/html' example.net/index",
+    "wget -O out.txt mirror.example.com/file.txt",
+    "curl https://Example.COM./a https://example.com/b",
+    "git clone https://github.com/owner/repo.git && cd repo",
+    "git clone --depth 1 git@gitlab.example.org:owner/repo.git",
+    "git -C sub fetch https://code.example.com/x.git main",
+    "pip install requests",
+    "python -m pip install -r requirements.txt",
+    "python3 -m pip install --upgrade pip",
+    "uv pip install httpx",
+    "pip install --index-url https://pkgs.example.net/simple foo",
+    "pip install -i https://pkgs.example.net/simple foo",
+    "pip install --extra-index-url=https://extra.example.net/simple foo",
+    "pip install git+https://git.example.org/o/r.git",
+    "npm install",
+    "npm ci && npm test",
+    "cd web && npm i left-pad",
+    "npx create-thing app",
+    "pnpm add zod",
+    "yarn add zod",
+    "npm install --registry=https://npm.example.com/ x",
+    "curl http://93.184.216.34/file",
+    "wget -O x 93.184.216.34",
+    "curl 'http://[2001:db8::1]:8080/'",
+    "curl https://api.example.com/v1 && python run.py",
+    "curl https://a.example/x#y https://b.example/",
+    "pip install x\nnpm ci",
+    "curl https://a.example/ > out.html",
+    "curl https://a.example/  # fetch the page",
+    "pip install x '#'; curl https://b.example/",
+    "PIP_INDEX_URL=https://pkgs.example.net/simple pip install foo",
+    "npm_config_registry=https://npm.example.com/ npm ci",
+    "pip install x",
+    "curl https://a.example/",
+    "npm ci",
+]
+NOW_INCOMPLETE = {
+    "curl -fsSL https://example.com/install.sh | sh": "-L follows redirects, and sh runs what was fetched",
+    "python -m pip install -r requirements.txt": "a requirements file can name other indexes and URLs",
+    "npm ci && npm test": "npm test runs the project's scripts",
+    "npx create-thing app": "npx runs the package it fetches",
+    "curl https://api.example.com/v1 && python run.py": "python runs a script",
+    "pip install x '#'; curl https://b.example/": "'#' is not a requirement the list can read",
+}
+
+
+@pytest.mark.parametrize("command", COMPLETE_BEFORE)
+def test_a_command_read_in_full_shows_no_unknown(command):
+    assert ("unknown" in nd.destinations(command)) == (command in NOW_INCOMPLETE), NOW_INCOMPLETE.get(command)
+
+
+@pytest.mark.parametrize("command,shown", [
+    # shell syntax the list does not expand
+    ("curl https://pypi.org\\\n.other.example/", "pypi.org"),
+    ("git clone https://github.com\\\n.other.example/a/b", "github.com"),
+    ("curl https://pypi.org?other.example", "pypi.org"),
+    ("curl https://pypi.org/*", "pypi.org"),
+    ("curl https://pypi.org/[ab]", "pypi.org"),
+    ("curl https://{pypi.org,other.example}/", None),
+    ("curl https://pypi.org/ $X", "pypi.org"),
+    ('curl https://pypi.org/ "$X"', "pypi.org"),
+    ("curl https://pypi.org/ `cat hosts`", "pypi.org"),
+    ("curl https://pypi.org/ (x)", "pypi.org"),
+    ("curl https://pypi.org; bash <<< \"curl https://other.example\"", "pypi.org"),
+    ("wget -i - https://pypi.org <<< https://other.example", "pypi.org"),
+    ("curl -K - https://pypi.org <<< \"url=https://other.example\"", "pypi.org"),
+    ("curl https://pypi.org/ <<EOF\nurl=https://other.example\nEOF", "pypi.org"),
+    ("curl https://pypi.org/ > /dev/tcp/other.example/80", "pypi.org"),
+    ("curl https://pypi.org/\r.other.example/", "pypi.org"),
+    # options that move or add destinations
+    ("curl --connect-to ::other.example: https://example.com", "example.com"),
+    ("curl -K cfg https://example.com", "example.com"),
+    ("curl --config=cfg https://example.com", "example.com"),
+    ("curl -x http://other.example:8080 https://example.com", "example.com"),
+    ("curl --resolve example.com:443:192.0.2.1 https://example.com", "example.com"),
+    ("curl -L https://short.example/x", "short.example"),
+    ("curl -sSL https://short.example/x", "short.example"),
+    ("curl https://example.com/ somehost", "example.com"),
+    ("wget -i urls.txt https://example.com", "example.com"),
+    ("wget -r https://example.com/", "example.com"),
+    ("wget -e robots=off https://example.com/", "example.com"),
+    ("git clone --recurse-submodules https://github.com/a/b", "github.com"),
+    ("git clone --template=t https://github.com/a/b", "github.com"),
+    ("git -c url.https://other.example/.insteadOf=https://github.com/ clone https://github.com/a/b", "github.com"),
+    ("git submodule update --init", None),
+    ("pip install -r requirements.txt", "pypi.org"),
+    ("pip install .", "pypi.org"),
+    ("pip install -e ./pkg", "pypi.org"),
+    ("pip install -c constraints.txt x", "pypi.org"),
+    ("pip install x --find-links $L", "pypi.org"),
+    ("pip install x -f https://other.example/wheels/", "pypi.org"),
+    ("export PIP_INDEX_URL=$X; pip install x", "pypi.org"),
+    ("export PIP_INDEX_URL=https://other.example/simple; pip install x", "pypi.org"),
+    ("PIP_CONFIG_FILE=p.conf pip install x", "pypi.org"),
+    ("npm install github:o/r", "registry.npmjs.org"),
+    ("npm exec some-tool", "registry.npmjs.org"),
+    ("yarn dlx some-tool", "registry.yarnpkg.com"),
+    # a program the list does not read, next to one it does
+    ("curl https://pypi.org; bash -c 'curl other.example'", "pypi.org"),
+    ("curl https://pypi.org/simple/ && python3 -c 'print(1)'", "pypi.org"),
+    ("x=1 curl https://pypi.org; y=$(nslookup other.example)", "pypi.org"),
+    ("curl https://pypi.org; echo `curl other.example`", "pypi.org"),
+    ("curl https://pypi.org/ && make", "pypi.org"),
+    ("./curl https://pypi.org/", "pypi.org"),
+    ("HTTPS_PROXY=http://other.example:3128 curl https://pypi.org/", "pypi.org"),
+    ("env -S 'curl https://other.example/' https://pypi.org/", "pypi.org"),
+    ("X=1; curl https://pypi.org/", "pypi.org"),
+    ("curl https://pypi.org/ | sh", "pypi.org"),
+    ("tar -I 'sh -c x' -xf a.tar && curl https://pypi.org/", "pypi.org"),
+    ("tar --to-command=sh -xf a.tar && curl https://pypi.org/", "pypi.org"),
+    ("tar xf other.example:a.tar && curl https://pypi.org/", "pypi.org"),
+    ("if true; then curl https://pypi.org/; fi", "pypi.org"),
+    # git remote-helper syntax is not a host
+    ('git -c protocol.ext.allow=always clone "ext::sh -c true"', None),
+    ('git clone "fd::17"', None),
+    ('git clone https://github.com/a/b && git clone "ext::sh -c true"', "github.com"),
+    ("git clone ext::sh", None),
+])
+def test_a_part_the_list_does_not_read_in_full_says_unknown(command, shown):
+    found = nd.destinations(command)
+    assert "unknown" in found, found
+    assert not {"ext", "fd", "sh"} & set(found), found
+    if shown is not None:
+        assert shown in found
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl -s https://a.example/ 2>/dev/null", ["a.example"]),
+    ("curl -fsS https://a.example/ -o out.json 2>&1", ["a.example"]),
+    ("echo start && curl -s https://a.example/ && echo done", ["a.example"]),
+    ("mkdir -p src && cd src && git clone -q https://github.com/o/r.git", ["github.com"]),
+    ("curl -sS 'https://a.example/?q=1&r=2'", ["a.example"]),
+    ('curl "https://a.example/a b"', ["a.example"]),
+    ("curl --url https://a.example/", ["a.example"]),
+    ("wget -qO- https://a.example/ > page.html", ["a.example"]),
+    ("wget -nv --tries=3 https://a.example/f", ["a.example"]),
+    ("pip install 'requests>=2' \"x[extra]==1.0\"", PYPI),
+    ("pip install --no-cache-dir -U --user pkg", PYPI),
+    ("npm i -D @types/node@20", NPM),
+    ("yarn", ["registry.yarnpkg.com"]),
+    ("tar -xzf a.tgz -C out && ls out", ["unknown"]),
+    ("curl -o a.tgz https://a.example/a.tgz && tar -xzf a.tgz -C out && rm a.tgz", ["a.example"]),
+    ("git ls-remote https://github.com/o/r.git", ["github.com"]),
+    ("git clone git@gitlab.example.org:/srv/r.git", ["gitlab.example.org"]),
+    ("curl https://a.example/ # a comment with $X and `x` and *", ["a.example"]),
+    ("curl 'https://a.example/*'", ["a.example"]),
+])
+def test_a_command_read_in_full_lists_its_hosts(command, expected):
+    assert nd.destinations(command) == expected
