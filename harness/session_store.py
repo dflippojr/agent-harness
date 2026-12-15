@@ -49,6 +49,30 @@ def _approval_hosts(row: dict) -> list[str] | None:
     return network_destinations(str(row.get("tool") or ""), row["args"] if isinstance(row.get("args"), dict) else {})
 
 
+def _approval(store: SessionStore, row: dict | None) -> dict | None:
+    """An approval row as the store returns it: with `destinations` for a shell call with network access, the list its
+    `approval_requested` event showed, so the record keeps what was approved; read again from its stored tool and
+    arguments only when that event is not there."""
+    if row is None or _approval_hosts(row) is None:
+        return row
+    with store.lock:
+        found = store.conn.execute(
+            "SELECT json_extract(data, '$.destinations') FROM events WHERE session_id = ? "
+            "AND type = 'approval_requested' AND json_extract(data, '$.id') = ? ORDER BY seq LIMIT 1",
+            (row["session_id"], row["id"])).fetchone()
+    try:
+        shown = json.loads(found[0]) if found and found[0] else None
+    except ValueError:
+        shown = None
+    valid = isinstance(shown, list) and shown and all(isinstance(h, str) for h in shown)
+    row["destinations"] = shown if valid else _approval_hosts(row)
+    return row
+
+
+def _approvals(store: SessionStore, rows) -> list[dict]:
+    return [cast(dict, _approval(store, row)) for row in _rows(rows)]
+
+
 def _like_prefix(prefix: str) -> str:
     """`LIKE ? ESCAPE '\\'` pattern for ids that start with `prefix`, its own `%`, `_` and `\\` taken literally."""
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -537,28 +561,6 @@ class SessionStore(CoreStore):
         return row["seq"] or 0
 
     # approvals
-    def _approval(self, row: dict | None) -> dict | None:
-        """An approval row as the store returns it: with `destinations` for a shell call with network access, the list
-        its `approval_requested` event showed, so the record keeps what was approved; read again from its stored tool
-        and arguments only when that event is not there."""
-        if row is None or _approval_hosts(row) is None:
-            return row
-        with self.lock:
-            found = self.conn.execute(
-                "SELECT json_extract(data, '$.destinations') FROM events WHERE session_id = ? "
-                "AND type = 'approval_requested' AND json_extract(data, '$.id') = ? ORDER BY seq LIMIT 1",
-                (row["session_id"], row["id"])).fetchone()
-        try:
-            shown = json.loads(found[0]) if found and found[0] else None
-        except ValueError:
-            shown = None
-        valid = isinstance(shown, list) and shown and all(isinstance(h, str) for h in shown)
-        row["destinations"] = shown if valid else _approval_hosts(row)
-        return row
-
-    def _approvals(self, rows) -> list[dict]:
-        return [cast(dict, self._approval(row)) for row in _rows(rows)]
-
     @_writes
     def insert_approval(self, a: dict) -> None:
         """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
@@ -597,12 +599,12 @@ class SessionStore(CoreStore):
         if not digest:
             return None
         with self.lock:
-            return self._approval(_row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone()))
+            return _approval(self, _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone()))
 
     @_reads
     def get_approval(self, aid: str) -> dict | None:
         with self.lock:
-            return self._approval(_row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()))
+            return _approval(self, _row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()))
 
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
@@ -620,7 +622,7 @@ class SessionStore(CoreStore):
                 "ORDER BY created_at DESC, rowid DESC",
                 (sid, call_id, *tools, sid),
             ).fetchall())
-        return self._approval(next((row for row in rows if canonical_args(row["args"]) == wanted), None))
+        return _approval(self, next((row for row in rows if canonical_args(row["args"]) == wanted), None))
 
     @_reads
     def pending_approvals(self, sid: str | None = None, user_id: str | None = None) -> list[dict]:
@@ -636,14 +638,14 @@ class SessionStore(CoreStore):
             params.append(user_id)
         query += " WHERE " + AND_JOIN.join(where)
         with self.lock:
-            return self._approvals(self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
+            return _approvals(self, self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
 
     @_reads
     def approvals(self, sid: str) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT * FROM approvals WHERE session_id = ? ORDER BY created_at", (sid,)).fetchall()
-        return self._approvals(rows)
+        return _approvals(self, rows)
 
     # a scheduled job's sessions (the job rows themselves: harness_modules/jobs/store.py) and the retention sweep's
     # view of every session
