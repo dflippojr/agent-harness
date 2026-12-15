@@ -355,6 +355,29 @@ def test_a_host_the_text_names_but_cannot_show_says_unknown(command, expected):
     assert nd.destinations(command) == expected
 
 
+@pytest.mark.parametrize("command,expected", [
+    ("pip install x '#'; curl https://b.example/", PYPI + ["b.example"]),
+    ("PIP_INDEX_URL=https://pkgs.example.net/simple pip install foo", ["pkgs.example.net"]),
+    ("npm_config_registry=https://npm.example.com/ npm ci", ["npm.example.com"]),
+    ('curl https://a.example/ && pip install -i "$IDX" foo', ["a.example", "unknown"]),
+    ('npm install --registry "$REG"', ["unknown"]),
+])
+def test_an_index_override_or_a_quoted_hash_is_not_lost(command, expected):
+    assert nd.destinations(command) == expected
+
+
+_ROWS = [row for table in ("test_destinations_are_parsed_from_the_command",
+                           "test_a_host_the_text_names_but_cannot_show_says_unknown",
+                           "test_an_index_override_or_a_quoted_hash_is_not_lost")
+         for mark in globals()[table].pytestmark if mark.name == "parametrize" for row in mark.args[1]]
+
+
+@pytest.mark.parametrize("command", [row[0] for row in _ROWS])
+@pytest.mark.parametrize("separator", ["; ", "\n"])
+def test_a_command_after_any_other_still_shows_its_host(command, separator):
+    assert "z.example" in nd.destinations(f"{command}{separator}curl https://z.example/")
+
+
 def test_the_real_proxys_lines_become_connection_records():
     net = Net({"pkg.example": [["8.8.8.8"]]})
     _, allowed = asyncio.run(proxied(net, b"CONNECT pkg.example:443 HTTP/1.1\r\n\r\n", then=b"x"))
