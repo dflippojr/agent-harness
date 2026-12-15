@@ -482,6 +482,51 @@ def test_a_decided_approval_carries_the_list_its_request_showed(tmp_path, monkey
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("approve", [True, False], ids=["approved", "denied"])
+def test_an_approval_of_any_other_call_has_no_destinations(tmp_path, approve):
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
+
+    async def body():
+        m = Manager(cfg, chat=Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
+                                      Completion(content="done")]))
+        await m.start()
+        sid = m.create("read", project="guarded")["id"]
+        await wait_status(m, sid, "waiting_approval")
+        assert "destinations" not in events(m, sid, "approval_requested")[0]
+        assert "destinations" not in m.db.sessions.pending_approvals(sid)[0]
+        m.decide(sid, None, approve=approve)
+        (decided,) = events(m, sid, "approval_decided")
+        assert "destinations" not in decided
+        _valid("approval_decided", decided)
+        assert "destinations" not in public_approval(m.db.sessions.approvals(sid)[0])
+        await wait_status(m, sid, "done")
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_a_hosted_backends_network_shell_call_carries_its_destinations(tmp_path):
+    """A hosted CLI backend's shell call with network access, asked through the harness policy: its tool call, its
+    approval and the approval's request event carry the same list."""
+    from test_split_mode import FakeCli, _failed_session, _split_manager
+
+    async def body():
+        m = _split_manager(tmp_path)
+        sid = await _failed_session(m)
+        s, cli = m.db.sessions.get_session(sid), FakeCli()
+        args = {"command": "npm i left-pad", "network": True}
+        approval = await m.runner._ask_cli_policy(s, cli, "r1", {}, "mcp__harness__run_shell", args, "toolu-1")
+        assert approval is not None and approval["status"] == "pending" and cli.answers == []
+        assert approval["destinations"] == NPM
+        assert [e["destinations"] for e in events(m, sid, "tool_call") if e["id"] == "toolu-1"] == [NPM]
+        (requested,) = events(m, sid, "approval_requested")
+        assert requested["destinations"] == NPM
+        _valid("approval_requested", requested)
+        assert m.db.sessions.get_approval(approval["id"])["destinations"] == NPM
+        await m.runner._stop_cli(sid)
+        await m.stop()
+    asyncio.run(body())
+
+
 def test_an_approval_without_its_request_event_reads_the_command_again(tmp_path):
     async def body():
         m, _ = _session(tmp_path, "pytest -q", network=False)
