@@ -1,15 +1,24 @@
 """The hosts a network shell command is expected to contact, and the hosts the sandbox egress proxy saw it reach.
 
 `destinations(command)` reads them from the command text: every URL in it, `git` remotes (`clone`, `fetch`, `pull`,
-`push`, `ls-remote`, `submodule`), the targets of `curl` and `wget`, and the package indexes of installs: `pip`
-(`python -m pip`, `uv pip`) uses `pypi.org` and `files.pythonhosted.org` unless `--index-url`/`-i` names another
-index, and `--extra-index-url` adds one; `npm`, `npx` and `pnpm` use `registry.npmjs.org` and `yarn`
-`registry.yarnpkg.com`, unless `--registry` names another. The same overrides set as variables before the command
-(`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `npm_config_registry`) count too. It is what the command text says, not a limit: a script
-or a configured remote can go elsewhere. When nothing can be determined, when a `git` remote or a download target
-can't be, or when the text names a host the list can't show (a variable, a template, an authority parsers read
-differently), the list holds `unknown`; it is never empty. Every entry is a lower-case host name, an IP address, or
-`unknown`, so it carries no markup.
+`push`, `ls-remote`), the targets of `curl` and `wget`, and the package indexes of installs: `pip` (`python -m pip`,
+`uv pip`) uses `pypi.org` and `files.pythonhosted.org` unless `--index-url`/`-i` names another index, and
+`--extra-index-url` adds one; `npm`, `npx` and `pnpm` use `registry.npmjs.org` and `yarn` `registry.yarnpkg.com`,
+unless `--registry` names another. The same overrides set as variables before the command (`PIP_INDEX_URL`,
+`PIP_EXTRA_INDEX_URL`, `npm_config_registry`) count too.
+
+The list holds `unknown` unless it reads every part of the command in full, so it is never empty and never looks
+complete when it is not. It reads a part in full only when:
+- its program is one it models: `curl`, `wget`, `git` with an explicit remote, `pip` installs, `npm`, `pnpm` and `yarn`
+  installs, or a program that opens no connection (`cd`, `echo`, `ls`, `mkdir`, `cat`, `tar`, `cp`, `mv`, `rm` and a
+  few more), run by its plain name;
+- every option is one it knows, and every operand is a host, URL or package it can show;
+- the text holds no shell syntax it does not expand: a variable or command substitution, a backquote, a glob (`?`, `*`,
+  `[`), a brace, a parenthesis, a here-document or here-string, a line continuation or a control character.
+
+It is what the command text says, not what files the command reads (configuration such as `.curlrc`, `.gitconfig`,
+`.npmrc` or `pip.conf`, lock files and manifests, a repository's hooks), nor where a server redirects it or what code an
+install runs. Every entry is a lower-case host name, an IP address, or `unknown`, so it carries no markup.
 
 `proxy_connections(log, source)` turns the egress proxy's log lines (`harness/egress_proxy.py`) from one source
 address into connection records; the sandbox reads them for one network command into the `ConnectionLog` that
@@ -18,9 +27,9 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import shlex
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from urllib.parse import urlsplit
 
 UNKNOWN = "unknown"
@@ -37,21 +46,137 @@ _HOSTNAME = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
 # A bare download target (`curl example.com/x`): a dotted name ending in a letter label, or an IPv4 address.
 _BARE = re.compile(r"^(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*\.?|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/\S*)?$")
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`]+")
-_SCP = re.compile(r"^(?:[A-Za-z0-9._-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//)\S")
-_PUNCTUATION = "();<>|&\n"
-_GIT_REMOTE = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
-_GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
-_CURL_VALUE = set("oHdeuAXFTxbcwmKrEYyzCQtP") | {
-    "--output", "--header", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--user", "--user-agent",
-    "--referer", "--request", "--form", "--upload-file", "--proxy", "--cookie", "--cookie-jar", "--write-out",
-    "--max-time", "--retry", "--config", "--connect-to", "--resolve", "--cacert", "--cert", "--key", "--range",
-    "--continue-at", "--output-dir", "--connect-timeout", "--interface", "--dns-servers", "--noproxy"}
-_WGET_VALUE = set("OoPUeitTaBwQlADRIX") | {
-    "--output-document", "--output-file", "--directory-prefix", "--user-agent", "--header", "--input-file",
-    "--post-data", "--post-file", "--tries", "--timeout", "--append-output", "--base", "--wait", "--quota", "--level",
-    "--domains", "--exclude-domains", "--accept", "--reject", "--user", "--password", "--referer", "--execute"}
+# A git remote in scp form (`user@host:path`); `transport::address` is a remote helper, not a host.
+_SCP = re.compile(r"^(?:[A-Za-z0-9._-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//|:)\S")
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# A pip requirement by name, with extras and version clauses; an npm package by name, with a version or tag.
+_REQUIREMENT = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._, -]*\])?"
+                          r"(?:\s*(?:~=|===|==|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)?"
+                          r"(?:\s*,\s*(?:~=|===|==|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)*$")
+_PACKAGE = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*(?:@[A-Za-z0-9._^~-]+)?$")
+
+# Shell syntax the list does not expand, outside quotes; inside double quotes only `$` and the backquote expand.
+_UNQUOTED_SPECIAL = set("$`?*[]{}()")
+_SEPARATORS = ";&|\n"
+_REDIRECTIONS = ("<<<", "<<-", "<<", "&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<")
+# Variables a modelled program reads for its index or registry; any other assignment can change where it connects.
+_INDEX_VARIABLES = {"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "npm_config_registry", "NPM_CONFIG_REGISTRY",
+                    "YARN_REGISTRY"}
+_WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time"}
+# Programs that open no connection, whatever their options.
+_OFFLINE = {"cd", "echo", "printf", "ls", "pwd", "mkdir", "cat", "cp", "mv", "rm", "ln", "touch", "chmod", "true",
+            "false", "head", "tail", "wc", "unzip", "gzip", "gunzip", "sha256sum"}
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options of one program the list knows: flags, and options that take a value. `targets` are options whose
+    value is a download target. Short options cluster (`-fsS`); a short one that takes a value takes the rest of its
+    cluster or the next word."""
+    short_flags: str = ""
+    short_values: str = ""
+    long_flags: frozenset[str] = frozenset()
+    long_values: frozenset[str] = frozenset()
+    targets: frozenset[str] = frozenset()
+
+    def read(self, words: list[str]) -> tuple[list[str], bool]:
+        """(the operands of `words`, whether every option is one this knows)."""
+        operands: list[str] = []
+        known = True
+        i = 0
+        while i < len(words):
+            word = words[i]
+            i += 1
+            if word == "--":
+                operands += words[i:]
+                break
+            if word.startswith("--"):
+                name, eq, value = word.partition("=")
+                if name in self.targets:
+                    operands.append(value if eq else (words[i] if i < len(words) else ""))
+                    i += 0 if eq else 1
+                elif name in self.long_values:
+                    i += 0 if eq else 1
+                elif name not in self.long_flags or eq:
+                    known = False
+            elif word.startswith("-") and len(word) > 1:
+                for j, letter in enumerate(word[1:], 1):
+                    if letter in self.short_values:
+                        i += 1 if j == len(word) - 1 else 0
+                        break
+                    if letter not in self.short_flags:
+                        known = False
+                        break
+            else:
+                operands.append(word)
+        return operands, known
+
+
+def _names(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+_CURL = _Options(
+    short_flags="sSfkvqiIOJRgG#46NZ:", short_values="oHduAXFTbcwmerCYyz",
+    long_flags=_names("--silent --show-error --fail --fail-with-body --fail-early --insecure --verbose --include "
+                      "--head --remote-name --remote-name-all --remote-header-name --remote-time --create-dirs "
+                      "--compressed --globoff --get --http1.0 --http1.1 --http2 --no-progress-meter --progress-bar "
+                      "--ipv4 --ipv6 --tlsv1.2 --tlsv1.3 --no-buffer --parallel --next"),
+    long_values=_names("--output --header --data --data-raw --data-binary --data-urlencode --data-ascii --json --user "
+                       "--user-agent --referer --request --form --form-string --upload-file --cookie --cookie-jar "
+                       "--write-out --max-time --retry --retry-delay --retry-max-time --cacert --cert --key --range "
+                       "--continue-at --output-dir --connect-timeout --limit-rate --max-filesize --oauth2-bearer "
+                       "--time-cond --speed-limit --speed-time"),
+    targets=_names("--url"))
+_WGET = _Options(
+    short_flags="qvcNxSk46", short_values="OoaPUTtwnQ",
+    long_flags=_names("--quiet --verbose --no-verbose --continue --timestamping --no-clobber --no-directories "
+                      "--force-directories --server-response --no-check-certificate --show-progress "
+                      "--content-disposition --inet4-only --inet6-only --spider --no-cache --no-host-directories"),
+    long_values=_names("--output-document --output-file --append-output --directory-prefix --user-agent --header "
+                       "--tries --timeout --wait --user --password --post-data --post-file --method --body-data "
+                       "--body-file --progress --max-redirect --read-timeout --connect-timeout --dns-timeout "
+                       "--limit-rate --quota --waitretry --cut-dirs"))
+_GIT_GLOBAL = _Options(short_flags="P", short_values="C",
+                       long_flags=_names("--no-pager --no-replace-objects --literal-pathspecs"))
+_GIT = {
+    "clone": _Options(short_flags="qvn", short_values="bo",
+                      long_flags=_names("--quiet --verbose --progress --no-progress --no-checkout --bare "
+                                        "--single-branch --no-single-branch --no-tags --sparse"),
+                      long_values=_names("--depth --branch --filter --shallow-since --shallow-exclude --origin")),
+    "fetch": _Options(short_flags="qvtpf", long_flags=_names("--quiet --verbose --progress --tags --no-tags --prune "
+                                                             "--force --dry-run --unshallow"),
+                      long_values=_names("--depth --shallow-since --shallow-exclude")),
+    "pull": _Options(short_flags="qv", long_flags=_names("--quiet --verbose --progress --ff --no-ff --ff-only "
+                                                         "--rebase --no-rebase --tags --no-tags --prune --force"),
+                     long_values=_names("--depth")),
+    "push": _Options(short_flags="qvnuf", long_flags=_names("--quiet --verbose --progress --tags --dry-run "
+                                                            "--set-upstream --force --force-with-lease")),
+    "ls-remote": _Options(short_flags="qth", long_flags=_names("--quiet --heads --tags --refs --exit-code")),
+}
+_PIP = _Options(
+    short_flags="UqvI", short_values="itd",
+    long_flags=_names("--upgrade --user --quiet --verbose --no-deps --pre --no-cache-dir --force-reinstall "
+                      "--ignore-installed --no-build-isolation --break-system-packages --disable-pip-version-check "
+                      "--require-hashes --dry-run --no-input --prefer-binary --no-warn-script-location --no-compile "
+                      "--compile"),
+    long_values=_names("--index-url --extra-index-url --target --prefix --root --dest --only-binary --no-binary "
+                       "--progress-bar --timeout --retries --python-version --platform --implementation --abi "
+                       "--upgrade-strategy"))
+_NPM = _Options(
+    short_flags="DSEOPgsf",
+    long_flags=_names("--save-dev --save --save-exact --save-optional --save-prod --no-save --global --production "
+                      "--no-audit --no-fund --legacy-peer-deps --strict-peer-deps --silent --quiet --ignore-scripts "
+                      "--frozen-lockfile --prefer-offline --force --no-optional --dev --exact"),
+    long_values=_names("--omit --include --loglevel --registry"))
+_TAR = _Options(
+    short_flags="cxtruvzjJpkmOaSh", short_values="fC",
+    long_flags=_names("--extract --create --list --verbose --gzip --gunzip --ungzip --bzip2 --xz --zstd "
+                      "--no-same-owner --no-same-permissions --keep-old-files --overwrite --touch --wildcards"),
+    long_values=_names("--file --directory --strip-components --exclude"))
 _PIP_INSTALLS = {"install", "download", "wheel"}
-_NPM_INSTALLS = {"install", "i", "ci", "add", "update", "up", "upgrade", "exec", "dlx", "create", "init"}
+_NPM_INSTALLS = {"install", "i", "ci", "add", "update", "up", "upgrade"}
+_NPM_RUNS = {"exec", "x", "dlx", "create", "init"}   # fetch a package and run it
 
 
 def _host(raw: str | None) -> str | None:
@@ -85,45 +210,97 @@ def _url_hosts(token: str) -> list[str | None]:
     return found
 
 
-def _segments(command: str) -> list[list[str]] | None:
-    """The simple commands of `command`, split at shell operators and unquoted newlines, without redirection targets,
-    or None when it does not tokenize. A comment's words are kept: reading too much only adds hosts, and a quoted `#`
-    looks the same as a comment's once tokenized."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=_PUNCTUATION)
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return None
-    segments: list[list[str]] = [[]]
-    skip = False
-    for token in tokens:
-        operator = bool(token) and set(token) <= set(_PUNCTUATION)
-        if operator:
-            if "<" in token or ">" in token:
-                skip = True          # the next word is a redirection's file, not an argument
-            else:
-                segments.append([])
-        elif skip:
-            skip = False
+@dataclass
+class _Lexed:
+    """A command read the way a POSIX shell splits it: its simple commands' words (quotes removed; redirections and
+    comments dropped), the text of its comments, and whether it holds shell syntax this list does not expand."""
+    segments: list[list[str]] = field(default_factory=lambda: [[]])
+    comments: list[str] = field(default_factory=list)
+    unread: bool = False
+
+
+def _lex(command: str) -> _Lexed | None:
+    """`command` as `_Lexed`, or None when a quote is not closed."""
+    out = _Lexed()
+    word: str | None = None      # the word being read; None between words
+    redirection = False          # the next word is a redirection's target
+    i, n = 0, len(command)
+
+    def end_word() -> None:
+        nonlocal word, redirection
+        if word is None:
+            return
+        if redirection:
+            out.unread = out.unread or "/dev/tcp" in word or "/dev/udp" in word
+            redirection = False
         else:
-            segments[-1].append(token)
-    return [s for s in segments if s]
+            out.segments[-1].append(word)
+        word = None
 
-
-def _program(words: list[str]) -> tuple[dict[str, str], list[str]]:
-    """(the leading variable assignments, `words` from the program on), wrappers dropped."""
-    env: dict[str, str] = {}
-    i = 0
-    while i < len(words) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i])
-                              or words[i] in ("sudo", "env", "command", "exec", "nohup", "time")):
-        if "=" in words[i]:
-            key, _, value = words[i].partition("=")
-            env[key] = value
-        i += 1
-    return env, words[i:]
+    while i < n:
+        c = command[i]
+        if (c < " " and c not in "\t\n") or c == "\x7f":
+            out.unread = True
+        if c in " \t":
+            end_word()
+            i += 1
+        elif c == "#" and word is None:
+            end = command.find("\n", i)
+            end = n if end < 0 else end
+            out.comments.append(command[i + 1:end])
+            i = end
+        elif c in "<>" or (c == "&" and command[i + 1:i + 2] == ">"):
+            if c != "&" and word is not None and word.isdigit():
+                word = None          # a file descriptor number (`2>`), not an argument
+            end_word()
+            operator = next(op for op in _REDIRECTIONS if command.startswith(op, i))
+            out.unread = out.unread or redirection or operator.startswith("<<")
+            redirection = True
+            i += len(operator)
+        elif c in _SEPARATORS:
+            end_word()
+            out.unread = out.unread or redirection
+            redirection = False
+            out.segments.append([])
+            i += 1
+        elif c == "\\":
+            if i + 1 >= n or command[i + 1] == "\n":
+                out.unread = True    # a line continuation joins words the list would read apart
+                i += 2
+                continue
+            word = (word or "") + command[i + 1]
+            i += 2
+        elif c == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return None
+            word = (word or "") + command[i + 1:end]
+            i = end + 1
+        elif c == '"':
+            j, text = i + 1, ""
+            while j < n and command[j] != '"':
+                d = command[j]
+                if d in "$`":
+                    out.unread = True
+                if d == "\\" and j + 1 < n and command[j + 1] in '$`"\\\n':
+                    out.unread = out.unread or command[j + 1] == "\n"
+                    text += command[j + 1]
+                    j += 2
+                    continue
+                text += d
+                j += 1
+            if j >= n:
+                return None
+            word = (word or "") + text
+            i = j + 1
+        else:
+            out.unread = out.unread or c in _UNQUOTED_SPECIAL
+            word = (word or "") + c
+            i += 1
+    end_word()
+    out.unread = out.unread or redirection
+    out.segments = [s for s in out.segments if s]
+    return out
 
 
 def _override(values: list[str]) -> tuple[list[str | None], bool]:
@@ -149,84 +326,157 @@ def _option_value(words: list[str], names: tuple[str, ...]) -> list[str]:
     return values
 
 
-def _targets(words: list[str], takes_value: set[str]) -> list[str]:
-    """The operands of a curl or wget call: words that are not options or option values."""
-    out, skip = [], False
-    for word in words:
-        if skip:
-            skip = False
-            continue
-        if word.startswith("--"):
-            skip = "=" not in word and word in takes_value
-        elif word.startswith("-") and len(word) > 1:
-            skip = word[-1] in takes_value   # a short cluster such as -sSLo takes the next word for its last flag
-        else:
-            out.append(word)
-    return out
+def _url_shown(word: str) -> bool:
+    """Whether `word` holds a URL and every URL in it has a host the list can show."""
+    found = _url_hosts(word)
+    return bool(found) and None not in found
 
 
-def _segment_hosts(words: list[str]) -> tuple[list[str | None], bool]:
-    """(hosts this simple command names, whether it names a destination it can't show)."""
+# Each reader takes (program name, its words after the name, the variables set before it) and returns (the hosts it
+# adds, whether it read the call in full). The URLs in every word are added apart from these.
+_Reader = Callable[[str, list[str], dict[str, str]], tuple[list[str | None], bool]]
+
+
+def _download(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    operands, full = (_CURL if name == "curl" else _WGET).read(rest)
     hosts: list[str | None] = []
-    for word in words:
-        hosts += _url_hosts(word)
-    env, words = _program(words)
-    if not words:
-        return hosts, False
-    name = words[0].rsplit("/", 1)[-1]
-    rest = words[1:]
+    for word in operands:
+        if "://" in word:
+            full = full and _url_shown(word)
+        elif (match := _BARE.match(word)):
+            hosts.append(_host(match.group("host")))
+        else:
+            full = False             # curl and wget read any other word as a host too
+    return hosts, full and bool(operands)
+
+
+def _git(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    i, full = 0, True
+    while i < len(rest) and rest[i].startswith("-"):
+        _, known = _GIT_GLOBAL.read(rest[i:i + 1])
+        full = full and known
+        i += 2 if rest[i] == "-C" else 1
+    if i >= len(rest) or rest[i] not in _GIT:
+        return [], False
+    operands, known = _GIT[rest[i]].read(rest[i + 1:])
+    if not operands:
+        return [], False             # a configured remote
+    remote = operands[0]
+    if "://" in remote:
+        return [], full and known and _url_shown(remote)
+    match = _SCP.match(remote)
+    if match is None or "::" in remote or "/" in remote.split(":")[0]:
+        return [], False             # a remote's name, a local path, or a remote helper
+    return [_host(match.group("host"))], full and known
+
+
+def _pip(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    if not rest or rest[0] not in _PIP_INSTALLS:
+        return [], False
+    operands, full = _PIP.read(rest[1:])
+    index = _option_value(rest, ("--index-url", "-i")) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
+    extra = _option_value(rest, ("--extra-index-url",)) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
+    named, unclear = _override(index + extra)
+    for word in operands:
+        full = full and (_url_shown(word) if "://" in word else bool(_REQUIREMENT.match(word)))
+    return ([] if index else list(PYPI_HOSTS)) + named, full and not unclear and bool(operands)
+
+
+def _npm(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    default: list[str | None] = [YARN_HOST if name == "yarn" else NPM_HOST]
+    sub = next((w for w in rest if not w.startswith("-")), "")
+    if name == "npx" or sub in _NPM_RUNS:
+        return default, False
+    if not (sub in _NPM_INSTALLS or (name == "yarn" and sub == "")):
+        return [], False             # a script, or a command the list does not read
+    words = list(rest)
+    if sub:
+        words.remove(sub)
+    operands, full = _NPM.read(words)
+    registry = _option_value(rest, ("--registry",)) + [
+        env[k] for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY") if k in env]
+    named, unclear = _override(registry)
+    full = full and not unclear and all(_PACKAGE.match(w) for w in operands)
+    return (named if registry else default), full
+
+
+def _tar(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    words = list(rest)
+    if words and not words[0].startswith("-"):
+        words[0] = "-" + words[0]    # the old form: `tar xzf a.tgz`
+    _, full = _TAR.read(words)
+    return [], full and not any(":" in w for w in rest)   # `host:file` names a remote archive
+
+
+def _offline(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
+    return [], True
+
+
+_READERS: dict[str, _Reader] = {
+    "curl": _download, "wget": _download, "git": _git, "pip": _pip, "pip3": _pip, "npm": _npm, "pnpm": _npm,
+    "yarn": _npm, "npx": _npm, "tar": _tar, **{name: _offline for name in _OFFLINE}}
+
+
+def _program(words: list[str]) -> tuple[dict[str, str], list[str], bool]:
+    """(the variables set before the program, `words` from the program on, whether the list reads that prefix in
+    full: only index and registry variables, and wrappers without options)."""
+    env: dict[str, str] = {}
+    full = True
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if _ASSIGNMENT.match(word):
+            key, _, value = word.partition("=")
+            env[key] = value
+            full = full and key in _INDEX_VARIABLES
+        elif word in _WRAPPERS:
+            full = full and not (i + 1 < len(words) and words[i + 1].startswith("-"))
+        else:
+            break
+        i += 1
+    return env, words[i:], full
+
+
+def _segment(words: list[str]) -> tuple[list[str | None], bool]:
+    """(the hosts this simple command names, whether the list reads it in full)."""
+    hosts: list[str | None] = [host for word in words for host in _url_hosts(word)]
+    env, words, full = _program(words)
+    if not words or "/" in words[0]:
+        return hosts, False          # a bare assignment, or a program by its path
+    name, rest = words[0], words[1:]
     if name in ("python", "python3") and rest[:2] == ["-m", "pip"]:
         name, rest = "pip", rest[2:]
     elif name == "uv" and rest[:1] == ["pip"]:
         name, rest = "pip", rest[1:]
-    if name in ("pip", "pip3") and rest and rest[0] in _PIP_INSTALLS:
-        index = _option_value(rest, ("--index-url", "-i")) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
-        extra = _option_value(rest, ("--extra-index-url",)) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
-        named, unclear = _override(index + extra)
-        return ([] if index else list(PYPI_HOSTS)) + named + hosts, unclear
-    if name in ("npm", "pnpm", "yarn", "npx"):
-        sub = next((w for w in rest if not w.startswith("-")), "")
-        if name == "npx" or (name == "yarn" and sub in ("", "install", "add", "upgrade", "dlx", "create")) \
-                or (name != "yarn" and sub in _NPM_INSTALLS):
-            registry = _option_value(rest, ("--registry",)) + [
-                env[k] for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY") if k in env]
-            named, unclear = _override(registry)
-            default = [YARN_HOST if name == "yarn" else NPM_HOST]
-            return (named if registry else default) + hosts, unclear
+    reader = _READERS.get(name)
+    if reader is None:
         return hosts, False
-    if name == "git":
-        i = 0
-        while i < len(rest) and rest[i].startswith("-"):
-            i += 2 if rest[i] in _GIT_VALUE else 1
-        if i < len(rest) and rest[i] in _GIT_REMOTE:
-            scp = [_host(m.group("host")) for w in rest[i + 1:] if (m := _SCP.match(w)) and "/" not in w.split(":")[0]]
-            hosts += scp
-            return hosts, not hosts
-        return hosts, False
-    if name in ("curl", "wget"):
-        bare = [m.group("host") for w in _targets(rest, _CURL_VALUE if name == "curl" else _WGET_VALUE)
-                if "://" not in w and (m := _BARE.match(w))]
-        hosts += [_host(b) for b in bare]
-        return hosts, not hosts
-    return hosts, False
+    named, known = reader(name, rest, env)
+    first = name in ("pip", "pip3", "npm", "pnpm", "yarn", "npx")   # an install's index before the URLs it names
+    return (named + hosts if first else hosts + named), full and known
 
 
 def destinations(command: str) -> list[str]:
-    """The hosts `command` is expected to contact, in the order it names them, with `unknown` when some or all of
-    them can't be determined (see the module docstring). Never empty."""
-    segments = _segments(command or "")
-    if segments is None:
-        segments = [[w] for w in (command or "").split()]   # unbalanced quotes: still find any plain URL
+    """The hosts `command` is expected to contact, in the order it names them, with `unknown` unless the list reads
+    every part of it in full (see the module docstring). Never empty."""
+    lexed = _lex(command or "")
     found: list[str] = []
-    unknown = False
-    for words in segments:
-        hosts, unclear = _segment_hosts(words)
-        unknown = unknown or unclear
-        for host in hosts:
-            if host is None:
-                unknown = True       # the text names a host this list can't show
-            elif host not in found:
-                found.append(host)
+    unknown = True
+    named: list[str | None] = []
+    if lexed is None:                # a quote is not closed: still show any plain URL
+        named = [host for word in (command or "").split() for host in _url_hosts(word)]
+    else:
+        unknown = lexed.unread
+        for words in lexed.segments:
+            hosts, full = _segment(words)
+            unknown = unknown or not full
+            named += hosts
+        named += [host for text in lexed.comments for host in _url_hosts(text)]   # never run; shown all the same
+    for host in named:
+        if host is None:
+            unknown = True           # the text names a host this list can't show
+        elif host not in found:
+            found.append(host)
     if len(found) > MAX_DESTINATIONS:
         found, unknown = found[:MAX_DESTINATIONS], True
     if unknown or not found:

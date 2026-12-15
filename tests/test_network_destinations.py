@@ -482,8 +482,8 @@ def test_a_command_read_in_full_shows_no_unknown(command):
 
 @pytest.mark.parametrize("command,shown", [
     # shell syntax the list does not expand
-    ("curl https://pypi.org\\\n.other.example/", "pypi.org"),
-    ("git clone https://github.com\\\n.other.example/a/b", "github.com"),
+    ("curl https://pypi.org\\\n.other.example/", "pypi.org.other.example"),   # joined as the shell joins it
+    ("git clone https://github.com\\\n.other.example/a/b", "github.com.other.example"),
     ("curl https://pypi.org?other.example", "pypi.org"),
     ("curl https://pypi.org/*", "pypi.org"),
     ("curl https://pypi.org/[ab]", "pypi.org"),
