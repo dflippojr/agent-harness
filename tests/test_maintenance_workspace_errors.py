@@ -846,6 +846,7 @@ def test_no_claimed_operation_awaits_a_bare_thread():
     ("await self._settled_thread(work)", False),
 ])
 def test_the_bare_thread_check_sees_each_way_to_start_one(claimed, start, bare):
+    """Controls: these 21 cases are a self-test of the guard above, not of `harness`, and pass on the base too."""
     block = {"direct": f"async with self._exclusive(sid, 'review', ''):\n            {start}",
              "helper": "async with self._erase_claim(sid):\n            await self.helper()",
              "exit stack": "async with AsyncExitStack() as stack:\n"
