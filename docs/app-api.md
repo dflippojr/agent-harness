@@ -806,7 +806,7 @@ lists the host names and IP addresses the command is expected to contact, read f
 (`harness/network_destinations.py`): each URL, `git` remotes, the targets of the two common download tools, and the
 package indexes of installs (`pip`: `pypi.org` and `files.pythonhosted.org` unless `--index-url` names another, plus
 any `--extra-index-url`; `npm`, `npx`, `pnpm`: `registry.npmjs.org`; `yarn`: `registry.yarnpkg.com`; `--registry`
-replaces them). An entry `unknown` means some or all of the hosts could not be determined; the list is never empty.
+replaces them; `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` and `npm_config_registry` set before the command count too). An entry `unknown` means some or all of the hosts could not be determined; the list is never empty.
 It is what the command says, not a limit: a script or a configured remote can connect elsewhere. Each entry is a
 lower-case host name, an IP address or `unknown`; show it as plain text.
 

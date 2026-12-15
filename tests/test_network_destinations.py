@@ -289,6 +289,18 @@ def test_a_network_command_carries_its_destinations_through_approval_and_run(tmp
     asyncio.run(body())
 
 
+def test_the_approvals_endpoint_returns_the_destinations(tmp_path):
+    from test_api import make_client, wait_for
+    steps = [Completion(tool_calls=[call("run_shell", 0, command="npm ci", network=True)]), Completion(content="done")]
+    client, m, _ = make_client(tmp_path, steps)
+    m.runner.sandbox = lambda s: _NetBox()
+    with client:
+        sid = client.post("/sessions", json={"prompt": "install"}).json()["id"]
+        wait_for(lambda: m.db.sessions.pending_approvals(sid))
+        assert [a["destinations"] for a in client.get(f"/sessions/{sid}/approvals").json()] == [NPM]
+        assert [a["destinations"] for a in client.get(f"/sessions/{sid}/approvals?all=1").json()] == [NPM]
+
+
 def test_an_undeterminable_network_command_says_unknown(tmp_path):
     async def body():
         m, _ = _session(tmp_path, "make deps")

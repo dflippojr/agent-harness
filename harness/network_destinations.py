@@ -4,7 +4,8 @@
 `push`, `ls-remote`, `submodule`), the targets of `curl` and `wget`, and the package indexes of installs: `pip`
 (`python -m pip`, `uv pip`) uses `pypi.org` and `files.pythonhosted.org` unless `--index-url`/`-i` names another
 index, and `--extra-index-url` adds one; `npm`, `npx` and `pnpm` use `registry.npmjs.org` and `yarn`
-`registry.yarnpkg.com`, unless `--registry` names another. It is what the command text says, not a limit: a script
+`registry.yarnpkg.com`, unless `--registry` names another. The same overrides set as variables before the command
+(`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `npm_config_registry`) count too. It is what the command text says, not a limit: a script
 or a configured remote can go elsewhere. When nothing can be determined, when a `git` remote or a download target
 can't be, or when the text names a host the list can't show (a variable, a template, an authority parsers read
 differently), the list holds `unknown`; it is never empty. Every entry is a lower-case host name, an IP address, or
@@ -85,8 +86,9 @@ def _url_hosts(token: str) -> list[str | None]:
 
 
 def _segments(command: str) -> list[list[str]] | None:
-    """The simple commands of `command`, split at shell operators and unquoted newlines, without redirection targets
-    and comments, or None when it does not tokenize. A `#` inside a word (a URL fragment) is part of the word."""
+    """The simple commands of `command`, split at shell operators and unquoted newlines, without redirection targets,
+    or None when it does not tokenize. A comment's words are kept: reading too much only adds hosts, and a quoted `#`
+    looks the same as a comment's once tokenized."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=_PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -96,12 +98,9 @@ def _segments(command: str) -> list[list[str]] | None:
     except ValueError:
         return None
     segments: list[list[str]] = [[]]
-    skip = comment = False
+    skip = False
     for token in tokens:
         operator = bool(token) and set(token) <= set(_PUNCTUATION)
-        if comment and not (operator and "\n" in token):
-            continue
-        comment = False
         if operator:
             if "<" in token or ">" in token:
                 skip = True          # the next word is a redirection's file, not an argument
@@ -109,20 +108,33 @@ def _segments(command: str) -> list[list[str]] | None:
                 segments.append([])
         elif skip:
             skip = False
-        elif token.startswith("#"):
-            comment = True
         else:
             segments[-1].append(token)
     return [s for s in segments if s]
 
 
-def _program(words: list[str]) -> list[str]:
-    """`words` from the program on: leading variable assignments and wrappers dropped."""
+def _program(words: list[str]) -> tuple[dict[str, str], list[str]]:
+    """(the leading variable assignments, `words` from the program on), wrappers dropped."""
+    env: dict[str, str] = {}
     i = 0
     while i < len(words) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i])
                               or words[i] in ("sudo", "env", "command", "exec", "nohup", "time")):
+        if "=" in words[i]:
+            key, _, value = words[i].partition("=")
+            env[key] = value
         i += 1
-    return words[i:]
+    return env, words[i:]
+
+
+def _override(values: list[str]) -> tuple[list[str | None], bool]:
+    """(hosts of the index or registry URLs `values`, whether one of them shows no host: a variable, say)."""
+    hosts: list[str | None] = []
+    unclear = False
+    for value in values:
+        found = _url_hosts(value)
+        unclear = unclear or not found or None in found
+        hosts += found
+    return hosts, unclear
 
 
 def _option_value(words: list[str], names: tuple[str, ...]) -> list[str]:
@@ -155,12 +167,12 @@ def _targets(words: list[str], takes_value: set[str]) -> list[str]:
 
 def _segment_hosts(words: list[str]) -> tuple[list[str | None], bool]:
     """(hosts this simple command names, whether it names a destination it can't show)."""
-    words = _program(words)
-    if not words:
-        return [], False
     hosts: list[str | None] = []
     for word in words:
         hosts += _url_hosts(word)
+    env, words = _program(words)
+    if not words:
+        return hosts, False
     name = words[0].rsplit("/", 1)[-1]
     rest = words[1:]
     if name in ("python", "python3") and rest[:2] == ["-m", "pip"]:
@@ -168,18 +180,19 @@ def _segment_hosts(words: list[str]) -> tuple[list[str | None], bool]:
     elif name == "uv" and rest[:1] == ["pip"]:
         name, rest = "pip", rest[1:]
     if name in ("pip", "pip3") and rest and rest[0] in _PIP_INSTALLS:
-        index = _option_value(rest, ("--index-url", "-i"))
-        extra = _option_value(rest, ("--extra-index-url",))
-        named = [h for value in index + extra for h in _url_hosts(value)]
-        return ([] if index else list(PYPI_HOSTS)) + named + hosts, False
+        index = _option_value(rest, ("--index-url", "-i")) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
+        extra = _option_value(rest, ("--extra-index-url",)) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
+        named, unclear = _override(index + extra)
+        return ([] if index else list(PYPI_HOSTS)) + named + hosts, unclear
     if name in ("npm", "pnpm", "yarn", "npx"):
         sub = next((w for w in rest if not w.startswith("-")), "")
         if name == "npx" or (name == "yarn" and sub in ("", "install", "add", "upgrade", "dlx", "create")) \
                 or (name != "yarn" and sub in _NPM_INSTALLS):
-            registry = _option_value(rest, ("--registry",))
-            named = [h for value in registry for h in _url_hosts(value)]
+            registry = _option_value(rest, ("--registry",)) + [
+                env[k] for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY") if k in env]
+            named, unclear = _override(registry)
             default = [YARN_HOST if name == "yarn" else NPM_HOST]
-            return (named if registry else default) + hosts, False
+            return (named if registry else default) + hosts, unclear
         return hosts, False
     if name == "git":
         i = 0
