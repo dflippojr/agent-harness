@@ -43,18 +43,10 @@ def approval_link_digest(token: str) -> str:
         return ""
 
 
-def _approval(row: dict | None) -> dict | None:
-    """An approval row as the store returns it: with `destinations` for a shell call with network access, read from
-    its stored tool and arguments (`harness.network_destinations`), as its `approval_requested` event showed them."""
-    if row is not None:
-        hosts = network_destinations(str(row.get("tool") or ""), row["args"] if isinstance(row.get("args"), dict) else {})
-        if hosts is not None:
-            row["destinations"] = hosts
-    return row
-
-
-def _approvals(rows) -> list[dict]:
-    return [cast(dict, _approval(row)) for row in _rows(rows)]
+def _approval_hosts(row: dict) -> list[str] | None:
+    """The destinations of an approval of a shell call with network access, read from its stored tool and arguments
+    (`harness.network_destinations`); None for any other approval."""
+    return network_destinations(str(row.get("tool") or ""), row["args"] if isinstance(row.get("args"), dict) else {})
 
 
 def _like_prefix(prefix: str) -> str:
@@ -545,6 +537,28 @@ class SessionStore(CoreStore):
         return row["seq"] or 0
 
     # approvals
+    def _approval(self, row: dict | None) -> dict | None:
+        """An approval row as the store returns it: with `destinations` for a shell call with network access, the list
+        its `approval_requested` event showed, so the record keeps what was approved; read again from its stored tool
+        and arguments only when that event is not there."""
+        if row is None or _approval_hosts(row) is None:
+            return row
+        with self.lock:
+            found = self.conn.execute(
+                "SELECT json_extract(data, '$.destinations') FROM events WHERE session_id = ? "
+                "AND type = 'approval_requested' AND json_extract(data, '$.id') = ? ORDER BY seq LIMIT 1",
+                (row["session_id"], row["id"])).fetchone()
+        try:
+            shown = json.loads(found[0]) if found and found[0] else None
+        except ValueError:
+            shown = None
+        valid = isinstance(shown, list) and shown and all(isinstance(h, str) for h in shown)
+        row["destinations"] = shown if valid else _approval_hosts(row)
+        return row
+
+    def _approvals(self, rows) -> list[dict]:
+        return [cast(dict, self._approval(row)) for row in _rows(rows)]
+
     @_writes
     def insert_approval(self, a: dict) -> None:
         """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
@@ -583,12 +597,12 @@ class SessionStore(CoreStore):
         if not digest:
             return None
         with self.lock:
-            return _approval(_row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone()))
+            return self._approval(_row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone()))
 
     @_reads
     def get_approval(self, aid: str) -> dict | None:
         with self.lock:
-            return _approval(_row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()))
+            return self._approval(_row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()))
 
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
@@ -606,7 +620,7 @@ class SessionStore(CoreStore):
                 "ORDER BY created_at DESC, rowid DESC",
                 (sid, call_id, *tools, sid),
             ).fetchall())
-        return _approval(next((row for row in rows if canonical_args(row["args"]) == wanted), None))
+        return self._approval(next((row for row in rows if canonical_args(row["args"]) == wanted), None))
 
     @_reads
     def pending_approvals(self, sid: str | None = None, user_id: str | None = None) -> list[dict]:
@@ -622,14 +636,14 @@ class SessionStore(CoreStore):
             params.append(user_id)
         query += " WHERE " + AND_JOIN.join(where)
         with self.lock:
-            return _approvals(self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
+            return self._approvals(self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
 
     @_reads
     def approvals(self, sid: str) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT * FROM approvals WHERE session_id = ? ORDER BY created_at", (sid,)).fetchall()
-        return _approvals(rows)
+        return self._approvals(rows)
 
     # a scheduled job's sessions (the job rows themselves: harness_modules/jobs/store.py) and the retention sweep's
     # view of every session
