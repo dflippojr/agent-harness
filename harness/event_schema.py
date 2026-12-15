@@ -214,8 +214,10 @@ class QuotesEventData(TypedDict):
 @with_config(STRICT)
 class ToolCallEventData(TypedDict):
     """The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:
-    for a shell command with network access, its expected destinations (best effort, `harness.network_destinations`);
-    `network_connections` records the hosts it actually reached."""
+    for a shell command with network access, its expected destinations (best effort, `harness.network_destinations`):
+    they assume the container's programs, Python environment and configuration are as built, which an earlier command,
+    or an earlier part of the same command line, can change; `network_connections` is the authoritative record of the
+    hosts it actually reached."""
     id: str
     name: str
     args: AnyObject
@@ -247,7 +249,8 @@ class ApprovalRequestedEventData(TypedDict):
     `destinations`: for a shell command with network access, its expected destinations (best effort): the host
     names and addresses read from the command text, with `unknown` whenever the parser could not read the command in
     full under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,
-    Python environment and configuration are as built, which an earlier command can change; the command's
+    Python environment and configuration are as built, which an earlier command, or an earlier part of the same
+    command line, can change; the command's
     `network_connections` event is the authoritative record of the hosts it reached."""
     id: str
     tool_call_id: str

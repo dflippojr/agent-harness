@@ -22,7 +22,7 @@ part in full only when:
   the hosts it finds; it never stands in for reading the word.
 
 It is best effort: it assumes the container's programs, Python environment and configuration are as built, and an
-earlier command can change them. It is what the command text says, not what files the command reads (configuration
+earlier command, or an earlier part of the same command line, can change them. It is what the command text says, not what files the command reads (configuration
 such as `.curlrc`, `.gitconfig`, `.npmrc` or `pip.conf`, lock files and manifests, a repository's hooks), nor where a
 server redirects it or what code an install runs. The proxy's record of the hosts reached is the authoritative one.
 Every entry is a lower-case host name, an IP address, or `unknown`, so it carries no markup.

@@ -1445,7 +1445,7 @@
       },
       "ApprovalRequestedEventData": {
         "additionalProperties": false,
-        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.\n`destinations`: for a shell command with network access, its expected destinations (best effort): the host\nnames and addresses read from the command text, with `unknown` whenever the parser could not read the command in\nfull under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,\nPython environment and configuration are as built, which an earlier command can change; the command's\n`network_connections` event is the authoritative record of the hosts it reached.",
+        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.\n`destinations`: for a shell command with network access, its expected destinations (best effort): the host\nnames and addresses read from the command text, with `unknown` whenever the parser could not read the command in\nfull under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,\nPython environment and configuration are as built, which an earlier command, or an earlier part of the same\ncommand line, can change; the command's\n`network_connections` event is the authoritative record of the hosts it reached.",
         "properties": {
           "args": {
             "additionalProperties": true,
@@ -1516,7 +1516,7 @@
                 "type": "null"
               }
             ],
-            "description": "Expected destinations (best effort) of a shell command with network access, as its approval_requested event showed them: the hosts read from the command text, with `unknown` whenever the parser could not read the command in full under its grammar. It assumes the container's programs, Python environment and configuration are as built, which an earlier command can change. The network_connections event's record of the hosts actually reached is the authoritative one. Absent for other calls.",
+            "description": "Expected destinations (best effort) of a shell command with network access, as its approval_requested event showed them: the hosts read from the command text, with `unknown` whenever the parser could not read the command in full under its grammar. It assumes the container's programs, Python environment and configuration are as built, which an earlier command, or an earlier part of the same command line, can change. The network_connections event's record of the hosts actually reached is the authoritative one. Absent for other calls.",
             "title": "Destinations"
           },
           "detail": {
@@ -10541,7 +10541,7 @@
       },
       "ToolCallEventData": {
         "additionalProperties": false,
-        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:\nfor a shell command with network access, its expected destinations (best effort, `harness.network_destinations`);\n`network_connections` records the hosts it actually reached.",
+        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:\nfor a shell command with network access, its expected destinations (best effort, `harness.network_destinations`):\nthey assume the container's programs, Python environment and configuration are as built, which an earlier command,\nor an earlier part of the same command line, can change; `network_connections` is the authoritative record of the\nhosts it actually reached.",
         "properties": {
           "args": {
             "additionalProperties": true,

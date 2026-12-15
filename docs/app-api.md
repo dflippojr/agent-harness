@@ -822,7 +822,8 @@ remote URL or `host:path` (any `::` gives `unknown`), or a package name (a pip n
 `unknown`). A `curl` URL holding `{}` or `[]` gives `unknown` unless `-g`/`--globoff` is given.
 
 **Limits.** The list is best effort, not a limit on where the command can go. It assumes the container's programs,
-Python environment and configuration are as built, and an earlier command can change them: replace a program, add
+Python environment and configuration are as built, and an earlier command, or an earlier part of the same command
+line, can change them: replace a program, add
 to the Python environment, or write configuration such as `.curlrc`, `.gitconfig`, `.npmrc` or `pip.conf`. Files the
 command reads (configuration, lock files, a repository's hooks), a server's redirect, and code an install runs can
 also lead elsewhere. The `network_connections` record of the hosts actually reached is the authoritative one. Each
