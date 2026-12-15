@@ -545,12 +545,44 @@ def proxy_connections(log: str, source: str) -> list[dict]:
     return list(records.values())
 
 
+# The source and host of the request that closes a network command's window: no session container has this address.
+CLOSING_SOURCE = "127.0.0.1"
+
+
+# The closing request, run by the proxy image's own Python inside its container: argv 1 is the port it asks for, argv 2
+# the port the proxy listens on.
+CLOSING_REQUEST = (
+    "import socket, sys\n"
+    f"s = socket.create_connection(('{CLOSING_SOURCE}', int(sys.argv[2])), 10)\n"
+    f"s.sendall(b'CONNECT {CLOSING_SOURCE}:%d HTTP/1.1\\r\\n\\r\\n' % int(sys.argv[1]))\n"
+    "s.recv(64)\n")
+
+
+def closing_request(proxy: str, port: int, listen: int) -> list[str]:
+    """The command that makes the closing request inside the egress proxy's container `proxy` (never a session
+    container): a CONNECT to `port`, which the proxy listening on `listen` refuses and logs."""
+    return ["docker", "exec", "-w", "/", proxy, "python", "-I", "-c", CLOSING_REQUEST, str(port), str(listen)]
+
+
+def before_closing(log: str, port: int) -> str | None:
+    """The lines of `log` before the closing request's line (a CONNECT from and to `CLOSING_SOURCE` port `port`, made
+    from inside the proxy after the command ended), or None when that line is not in it yet."""
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
+        parts = line.strip().split(" ", 4)
+        if len(parts) == 5 and parts[1:4] == [CLOSING_SOURCE, CLOSING_SOURCE, str(port)]:
+            return "\n".join(lines[:i])
+    return None
+
+
 @dataclass
 class ConnectionLog:
-    """What one network command reached through the proxy. `recorded` once the proxy's log was read; `error` says
-    why it could not be."""
+    """What one network command reached through the proxy. `recorded` once the proxy's log was read up to a line
+    written after the command ended; `partial` when it was read but that line was not seen, so the command's last
+    lines may be missing; `error` says why it is not recorded."""
     connections: list[dict] = field(default_factory=list)
     recorded: bool = False
+    partial: bool = False
     error: str = ""
     truncated: bool = False
 
@@ -567,7 +599,7 @@ class ConnectionLog:
 
     def event(self, tool_call_id: str, destinations_: list[str]) -> dict:
         data = {"tool_call_id": tool_call_id, "destinations": destinations_, "recorded": self.recorded,
-                "connections": self.connections, "truncated": self.truncated}
+                "partial": self.partial, "connections": self.connections, "truncated": self.truncated}
         if not self.recorded:
             data["error"] = self.error or "the sandbox did not report its connections"
         return data

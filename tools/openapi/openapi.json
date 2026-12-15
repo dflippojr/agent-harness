@@ -6215,7 +6215,7 @@
       },
       "NetworkConnectionsEventData": {
         "additionalProperties": false,
-        "description": "What one shell command with network access reached through the sandbox egress proxy, at its end.\n`destinations` are the hosts its approval showed; `recorded` is false when the proxy's log could not be read\n(`error` says why), and `truncated` when there were more kinds of request than the event keeps.",
+        "description": "What one shell command with network access reached through the sandbox egress proxy, at its end.\n`destinations` are the hosts its approval showed; `recorded` is true only when the proxy's log was read up to a\nline written after the command ended. Otherwise `error` says why: `partial` when the log was read but that line\nwas not seen, so `connections` may lack the command's last requests. `truncated` when there were more kinds of\nrequest than the event keeps.",
         "properties": {
           "connections": {
             "items": {
@@ -6235,6 +6235,10 @@
             "title": "Error",
             "type": "string"
           },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
           "recorded": {
             "title": "Recorded",
             "type": "boolean"
@@ -6252,6 +6256,7 @@
           "tool_call_id",
           "destinations",
           "recorded",
+          "partial",
           "connections",
           "truncated"
         ],

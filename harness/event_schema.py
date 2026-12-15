@@ -462,11 +462,14 @@ class NetworkConnection(TypedDict):
 @with_config(STRICT)
 class NetworkConnectionsEventData(TypedDict):
     """What one shell command with network access reached through the sandbox egress proxy, at its end.
-    `destinations` are the hosts its approval showed; `recorded` is false when the proxy's log could not be read
-    (`error` says why), and `truncated` when there were more kinds of request than the event keeps."""
+    `destinations` are the hosts its approval showed; `recorded` is true only when the proxy's log was read up to a
+    line written after the command ended. Otherwise `error` says why: `partial` when the log was read but that line
+    was not seen, so `connections` may lack the command's last requests. `truncated` when there were more kinds of
+    request than the event keeps."""
     tool_call_id: str
     destinations: list[str]
     recorded: bool
+    partial: bool
     connections: list[NetworkConnection]
     truncated: bool
     error: NotRequired[str]

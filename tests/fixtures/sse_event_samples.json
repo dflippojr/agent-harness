@@ -628,6 +628,7 @@
           "files.pythonhosted.org",
           "api.example.com"
         ],
+        "partial": false,
         "recorded": true,
         "tool_call_id": "c0-run_shell",
         "truncated": false

@@ -31,7 +31,8 @@ from urllib.parse import urlsplit
 from .config import SandboxConfig
 from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
 from .fileops import CappedStream
-from .network_destinations import CONNECTIONS, ConnectionLog, proxy_connections, unattributed
+from .network_destinations import (CONNECTIONS, ConnectionLog, before_closing, closing_request,
+                                   proxy_connections, unattributed)
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -400,6 +401,12 @@ async def ensure_engine() -> None:
     if problem:
         raise SandboxUnavailable(f"{problem}: the sandbox networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}")
     _engine_checked = True
+
+
+# How a network command's record is closed (`Sandbox._close_window`): the log is read up to BARRIER_READS times,
+# BARRIER_WAIT seconds apart, until the closing request's line shows; past that the record says it is partial.
+BARRIER_READS = 10
+BARRIER_WAIT = 0.2
 
 
 _ENGINE_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
@@ -1158,7 +1165,9 @@ class Sandbox:
     async def _read_connections(self, record: ConnectionLog, net: str, net_id: str) -> None:
         """Add the proxy's log lines whose source is this container's address on `net` (ID `net_id`), from when the
         engine created that network, by the engine's own clock: the daemon's clock can be ahead of or behind it, and
-        no other container held that address on a network of this engine since then. A failure is noted in `record`;
+        no other container held that address on a network of this engine since then. The window closes at the line
+        of a request made after the command ended (`_close_window`); the log is read again, a bounded number of
+        times, until that line shows, and the record is partial if it never does. A failure is noted in `record`;
         it never changes the command's own result."""
         try:
             info = await inspect_container(self.container_id) if self.container_id else None
@@ -1172,20 +1181,48 @@ class Sandbox:
                 record.error = "could not read when the command's proxy network was created"
                 return
             seconds, nanos = divmod(since_ns, 10**9)
-            code, out, _err = await run_cmd(["docker", "logs", "--since", f"{seconds}.{nanos:09d}",
-                                             proxy_container(self.cfg)], timeout=30)
-            if code != 0:
-                record.error = "could not read the egress proxy log"
-                return
-            if unattributed(out):
-                record.error = "the egress proxy logs no source address; rebuild its image to record connections"
-                return
+            port = await self._close_window()
+            closed = None
+            for attempt in range(BARRIER_READS):
+                code, out, _err = await run_cmd(["docker", "logs", "--since", f"{seconds}.{nanos:09d}",
+                                                 proxy_container(self.cfg)], timeout=30)
+                if code != 0:
+                    record.error = "could not read the egress proxy log"
+                    return
+                if unattributed(out):
+                    record.error = "the egress proxy logs no source address; rebuild its image to record connections"
+                    return
+                closed = before_closing(out, port) if port is not None else None
+                if closed is not None or port is None or attempt == BARRIER_READS - 1:
+                    break
+                await asyncio.sleep(BARRIER_WAIT)
             for source in sources:
-                record.add(proxy_connections(out, str(source)))
-            record.recorded = True
+                record.add(proxy_connections(out if closed is None else closed, str(source)))
+            if closed is None:
+                record.partial = True
+                record.error = ("the egress proxy log could not be confirmed complete: the command's last requests "
+                                "may be missing")
+            else:
+                record.recorded = True
         except Exception as e:   # noqa: BLE001 - the record is best effort; the command already ran
             log.warning("could not read the egress proxy log for %s: %s", self.session_id, e)
             record.error = "could not read the egress proxy log"
+
+    async def _close_window(self) -> int | None:
+        """Make one request from inside the egress proxy's own container after the command ended: a CONNECT from and
+        to `CLOSING_SOURCE` on a random port, which the proxy refuses and logs. The proxy logs each request before it
+        answers and writes its log in order, so once that line shows in the engine's log, every line the command's
+        answered requests caused is there too. Its port, or None when the request could not be made."""
+        listen = urlsplit(self.cfg.proxy).port or 8888
+        port = listen
+        while port == listen:
+            port = 1024 + secrets.randbelow(65536 - 1024)
+        try:
+            code, _out, _err = await run_cmd(closing_request(proxy_container(self.cfg), port, listen), timeout=30)
+        except Exception as e:   # noqa: BLE001 - the record says it is partial instead
+            log.warning("could not close the egress proxy log window for %s: %s", self.session_id, e)
+            return None
+        return port if code == 0 else None
 
     async def _watched(self, args: list[str], timeout: float, cid: str) -> tuple[int, str, str]:
         """The exec client under the disk watchdog (#525). Once the command passes a limit, or the watchdog itself

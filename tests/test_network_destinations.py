@@ -287,6 +287,34 @@ def test_a_window_that_is_not_seen_closed_is_recorded_as_partial(monkeypatch, pr
     _valid("network_connections", event)
 
 
+def test_the_closing_request_is_refused_and_logged_by_the_real_proxy():
+    """The request the sandbox makes inside the proxy's container, run here against the proxy's own code: it is
+    refused without any upstream connection, and its line is the one the record waits for."""
+    import subprocess
+    import sys
+
+    from test_egress_proxy import COMMITTED, ep
+
+    async def run():
+        logs: list[str] = []
+        proxy = ep.EgressProxy(COMMITTED, log=logs.append)
+        server = await proxy.serve("127.0.0.1", 0)
+        listen = server.sockets[0].getsockname()[1]
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", nd.CLOSING_REQUEST, "40123", str(listen),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _, err = await asyncio.wait_for(process.communicate(), 30)
+        server.close()
+        await server.wait_closed()
+        return process.returncode, err, logs
+    code, err, logs = asyncio.run(run())
+    assert code == 0, err
+    (line,) = logs
+    assert line.split(" ", 4)[1:4] == ["127.0.0.1", "127.0.0.1", "40123"] and " deny (" in line
+    assert nd.before_closing("\n".join([*ATTRIBUTED.splitlines(), line, LATE]), 40123) == ATTRIBUTED
+    assert nd.before_closing(ATTRIBUTED, 40123) is None and nd.before_closing(line, 40124) is None
+
+
 @pytest.mark.parametrize("text,expected", [
     ("2026-12-15T10:00:00.123456789Z", 1797328800123456789),
     ("2026-12-15T11:00:00.123456789+01:00", 1797328800123456789),
@@ -482,7 +510,7 @@ def test_an_offline_command_has_no_destinations_or_connection_record(tmp_path):
 
 
 def test_the_new_fields_are_plain_json_strings():
-    data = {"tool_call_id": "c1", "destinations": ["unknown"], "recorded": False,
+    data = {"tool_call_id": "c1", "destinations": ["unknown"], "recorded": False, "partial": False,
             "error": "the sandbox did not report its connections", "connections": [], "truncated": False}
     _valid("network_connections", data)
     assert json.loads(json.dumps(data)) == data
