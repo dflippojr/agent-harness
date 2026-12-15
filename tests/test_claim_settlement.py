@@ -387,7 +387,7 @@ def test_files_a_failed_rewind_could_not_put_back_are_settled_at_the_next_start(
         remove = checkpoints.Store._remove
 
         def remove_one(workspace, rel):
-            return [f"{rel}: in use"] if rel == "extra.txt" else remove(workspace, rel)
+            return [f"{rel}: in use"] if rel == "b.txt" else remove(workspace, rel)      # later than any checkpoint
         with monkeypatch.context() as broken:
             broken.setattr(checkpoints.Store, "_remove", staticmethod(remove_one))
             broken.setattr(checkpointer, "put_git_state", failing)
