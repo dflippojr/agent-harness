@@ -272,6 +272,9 @@ def test_a_network_command_carries_its_destinations_through_approval_and_run(tmp
         (tool_call,) = events(m, sid, "tool_call")
         assert tool_call["destinations"] == want
         m.decide(sid, None, approve=True)
+        (decided,) = events(m, sid, "approval_decided")
+        assert decided["destinations"] == want
+        _valid("approval_decided", decided)
         await wait_status(m, sid, "done")
         assert box.commands and box.commands[0][1] is True
         (result,) = events(m, sid, "tool_result")
