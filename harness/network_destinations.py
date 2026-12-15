@@ -508,9 +508,9 @@ def _segment(words: list[str]) -> tuple[list[str | None], bool]:
     """(the hosts this simple command names, whether the list reads it in full)."""
     hosts: list[str | None] = [host for word in words for host in _url_hosts(word)]
     env, words, full = _program(words)
-    if not words or "/" in words[0]:
-        return hosts, False          # a bare assignment, or a program by its path
-    name, rest = words[0], words[1:]
+    if not words:
+        return hosts, False          # a bare assignment
+    name, rest = words[0], words[1:]     # a program by its path (`./curl`) is no reader's name
     if name in ("python", "python3") and rest[:2] == ["-m", "pip"]:
         name, rest = "pip", rest[2:]
     elif name == "uv" and rest[:1] == ["pip"]:
@@ -524,8 +524,8 @@ def _segment(words: list[str]) -> tuple[list[str | None], bool]:
 
 
 def destinations(command: str) -> list[str]:
-    """The hosts `command` is expected to contact, in the order it names them, with `unknown` unless the list reads
-    every part of it in full (see the module docstring). Never empty."""
+    """The hosts `command` is expected to contact, in the order it names them, with `unknown` whenever the list cannot
+    read it in full under its grammar (see the module docstring). Never empty."""
     lexed = _lex(command or "")
     found: list[str] = []
     unknown = True

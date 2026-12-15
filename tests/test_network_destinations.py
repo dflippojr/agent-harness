@@ -999,3 +999,77 @@ def test_a_request_still_answered_when_the_command_ends_is_recorded_or_the_recor
         loop.close()
     hosts = [c["host"] for c in record.connections]
     assert ("slow.example" in hosts and record.recorded) or (record.partial and not record.recorded), (record, entries)
+
+
+# -- each rule that makes the list say `unknown`, with a row no other rule catches ----------------------------------
+
+# A rule's name, and a command only that rule keeps from reading as complete.
+EACH_RULE = {
+    "a control character": "echo a\x01b; curl https://a.example/",
+    "an unquoted $": "echo $X; curl https://a.example/",
+    "an unquoted backquote": "echo `x`; curl https://a.example/",
+    "an unquoted ?": "echo a?; curl https://a.example/",
+    "an unquoted *": "echo a*; curl https://a.example/",
+    "an unquoted [": "echo a[; curl https://a.example/",
+    "an unquoted ]": "echo a]; curl https://a.example/",
+    "an unquoted {": "echo a{; curl https://a.example/",
+    "an unquoted }": "echo a}; curl https://a.example/",
+    "an unquoted (": "echo a(; curl https://a.example/",
+    "an unquoted )": "echo a); curl https://a.example/",
+    "$ or a backquote in double quotes": 'echo "$X"; curl https://a.example/',
+    "a line continuation in double quotes": 'echo "a\\\nb"; curl https://a.example/',
+    "a line continuation": "echo a\\\nb; curl https://a.example/",
+    "a here-document": "cat <<true\ncurl https://a.example/\ntrue",
+    "a redirection with no target, before another": "echo > > x; curl https://a.example/",
+    "a redirection with no target, before a separator": "echo >; curl https://a.example/",
+    "a redirection with no target, at the end": "curl https://a.example/ >",
+    "a redirection to /dev/tcp": "curl https://a.example/ > /dev/tcp/b.example/80",
+    "&>": "echo &>x true; curl https://a.example/",
+    "a file descriptor number sh reads apart": "echo '2'>x; curl https://a.example/",
+    "a leading ~": "echo ~; curl https://a.example/",
+    "an unclosed quote": "echo 'a; curl https://a.example/",
+    "an assignment other than an index's": "X=1 curl https://a.example/",
+    "a quoted assignment": "'PIP_INDEX_URL=https://a.example/simple' pip install x",
+    "a program the list does not read": "make; curl https://a.example/",
+    "an unknown long option": "curl --location https://a.example/",
+    "a long flag given a value": "curl --silent=x https://a.example/",
+    "an unknown short option": "curl -L https://a.example/",
+    "a download target that is not a host or URL": "curl https://a.example/ somehost",
+    "a curl URL pattern": "curl 'https://a.example/{a,b}'",
+    "a curl URL pattern after --next": "curl -g https://a.example/ --next 'https://a.example/{a,b}'",
+    "a download with no target": "curl -s; curl https://a.example/",
+    "an unknown git option": "git --bare clone https://github.com/a/b",
+    "a git command the list does not read": "git status; curl https://a.example/",
+    "a configured git remote": "git pull; curl https://a.example/",
+    "a git remote with ::": "git clone host.example:a::b",
+    "a git remote that is not a URL or host:path": "git clone ../repo; curl https://a.example/",
+    "a git URL that does not match as a whole": "git clone 'https://github.com\"@b.example/a/b'",
+    "an unknown git subcommand option": "git clone --recurse-submodules https://github.com/a/b",
+    "a pip command other than an install": "pip freeze; curl https://a.example/",
+    "a pip name ending like an archive": "pip install other.tar.gz",
+    "a pip operand that is not a name or URL": "pip install ./pkg",
+    "an index that is not a URL": "pip install -i other x; curl https://a.example/",
+    "a pip install with nothing to install": "pip install; curl https://a.example/",
+    "a package runner": "npx thing",
+    "an npm command other than an install": "npm test; curl https://a.example/",
+    "an npm operand that is not a package": "npm install github:o/r",
+    "a remote tar archive": "tar xf other.example:a.tar",
+    "a host the text names but cannot show": "curl https://a.example/ # see https://x@y@z.example/",
+    "a URL whose authority parsers read apart": "echo 'https://u@a.example@b.example/'; curl https://c.example/",
+    "a host a URL parser reads as a number": "echo http://0x7f000001/; curl https://a.example/",
+    "a bracketed IPv4 address": "curl -g 'http://[192.0.2.1]/'",
+    "nothing it can show": "echo hi",
+}
+
+
+@pytest.mark.parametrize("command", list(EACH_RULE.values()), ids=list(EACH_RULE))
+def test_each_rule_has_a_row_no_other_rule_catches(command):
+    assert "unknown" in nd.destinations(command)
+
+
+@pytest.mark.parametrize("command,full", [
+    ("env curl", True), ("env -i curl", False), ("sudo -u x curl", False), ("time -p curl", False),
+])
+def test_a_wrapper_is_read_only_without_options(command, full):
+    lexed = nd._lex(command)
+    assert lexed is not None and nd._program(lexed.segments[0])[2] is full
