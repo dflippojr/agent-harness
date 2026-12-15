@@ -17,6 +17,7 @@ import sqlite3
 import threading
 from asyncio import to_thread as renamed_thread
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -443,6 +444,53 @@ def test_files_a_failed_rewind_could_not_put_back_refuse_sends(tmp_path, monkeyp
     asyncio.run(restarted(left["m"], left["sid"], check))
 
 
+@pytest.mark.parametrize("fault", ["lookup", "store"])
+@needs_host_git
+def test_a_start_up_scan_settles_the_other_sessions_when_one_cannot_be_read(tmp_path, monkeypatch, fault):
+    """Two sessions are held at the start, and the row or the store of one cannot be read then: the other is settled
+    as ever, and the unread one refuses sends too, keeping its hold for the next start."""
+    left = {}
+
+    async def body():
+        m, left["sid"], left["ws"], left["rewinding"] = await cut_off_while_restoring(tmp_path, monkeypatch)
+        left["m"] = m
+        m.db.sessions.insert_session(_session("unread", workspace=str(tmp_path / "unread")))
+        store = m.runner.checkpointer.store(m.db.sessions.get_session("unread"))
+        store.init()
+        store.hold("unread", store._git(None, None, "mktree", input_="").out.strip())
+    run(body)
+    m, sid = left["m"], left["sid"]
+    m.db.close()
+    get_session, holds = SessionStore.get_session, checkpoints.Store.holds
+
+    def unread_row(self, sid):
+        if sid == "unread":
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return get_session(self, sid)
+
+    def unread_store(store, sid):
+        if sid == "unread":
+            raise PermissionError(13, "Permission denied")
+        return holds(store, sid)
+
+    with monkeypatch.context() as broken:
+        if fault == "lookup":
+            broken.setattr(SessionStore, "get_session", unread_row)
+        else:
+            broken.setattr(checkpoints.Store, "holds", unread_store)
+
+        async def check(m, row):
+            broken.undo()                                       # only the start-up could not read it
+            assert checkpoints.UNSETTLED in row["run"] and undo_refs(m, sid) == ""
+            await refuses_sends_until_a_rewind(m, sid, left["ws"])
+            with pytest.raises(HarnessError) as refused:
+                await m.send("unread", "on files nobody looked at")
+            assert refused.value.status == 409 and "rewind" in str(refused.value)
+            assert undo_refs(m, "unread")
+            assert checkpoints.UNSETTLED not in m.db.sessions.get_session("unread")["run"]
+        asyncio.run(restarted(m, sid, check))
+
+
 def test_unfinished_rewinds_are_found_for_every_account(tmp_path, monkeypatch):
     """The owner's, a member's and an App's checkpoint folders are all looked through."""
     m = _manager(tmp_path, monkeypatch)
@@ -455,19 +503,31 @@ def test_unfinished_rewinds_are_found_for_every_account(tmp_path, monkeypatch):
             store.init()
             store.hold(sid, store._git(None, None, "mktree", input_="").out.strip())
         assert len({cp.store(m.db.sessions.get_session(sid)).base.parent for sid in rows}) == 3
-        assert {s["id"] for s, _ in cp.unfinished_rewinds()} == set(rows)
-        holds = checkpoints.Store.holds
+        def look() -> tuple[set[str], list[str]]:
+            found, unread = cp.unfinished_rewinds()
+            return {s["id"] for s, _ in found}, unread
+        assert look() == (set(rows), [])
+        holds, iterdir = checkpoints.Store.holds, Path.iterdir
+        own_root = cp.store(m.db.sessions.get_session("own")).base.parent
 
         def unreadable(store, sid):
             if sid == "own":
                 raise PermissionError(13, "Permission denied")
             return holds(store, sid)
+
+        def unlisted(path):
+            if path == own_root:
+                raise PermissionError(13, "Permission denied")
+            return iterdir(path)
         with monkeypatch.context() as broken:                   # one that cannot be read does not hide the others
             broken.setattr(checkpoints.Store, "holds", unreadable)
-            assert {s["id"] for s, _ in cp.unfinished_rewinds()} == {"member", "app"}
-        for s, store in cp.unfinished_rewinds():
+            assert look() == ({"member", "app"}, ["own"])
+        with monkeypatch.context() as broken:                   # nor does a folder that cannot be listed
+            broken.setattr(Path, "iterdir", unlisted)
+            assert look() == ({"member", "app"}, [])
+        for s, store in cp.unfinished_rewinds()[0]:
             store.release(s["id"])
-        assert cp.unfinished_rewinds() == []
+        assert look() == (set(), [])
     finally:
         m.db.close()
 

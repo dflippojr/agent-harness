@@ -1229,10 +1229,11 @@ class Manager:
         branch and index of before are gone with the daemon, so the held files alone cannot undo it."""
         cp = self.runner.checkpointer
         try:
-            unfinished = await asyncio.to_thread(cp.unfinished_rewinds)
+            unfinished, unread = await asyncio.to_thread(cp.unfinished_rewinds)
         except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
             log.exception("could not look for rewinds that the last daemon left unfinished")
             return
+        self.unsettled.update(unread)  # in memory only: the next start looks at them again
         for s, store in unfinished:
             sid = s["id"]
             try:

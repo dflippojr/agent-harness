@@ -285,23 +285,27 @@ class Checkpointer:
         """End a rewind that is recorded or marked unsettled: the workspace as it was before may now be reclaimed."""
         done.store.release(done.sid)
 
-    def unfinished_rewinds(self) -> list[tuple[dict, Store]]:
-        """The sessions whose last rewind never reached its `release` (the daemon ended first), each with its store.
-        For start-up, before anything can rewind."""
-        found = []
+    def unfinished_rewinds(self) -> tuple[list[tuple[dict, Store]], list[str]]:
+        """The sessions whose last rewind never reached its `release` (the daemon ended first), each with its store;
+        and the ids of those for which that could not be told. For start-up, before anything can rewind."""
+        found, unread = [], []
         for root in storage.checkpoint_roots(self.cfg):
-            for base in sorted(root.iterdir()) if root.is_dir() else []:
-                store = Store(base)
+            try:
+                bases = sorted(root.iterdir()) if root.is_dir() else []
+            except Exception:       # noqa: BLE001 (one folder that cannot be listed must not hide the others)
+                log.exception("could not look for unfinished rewinds in %s", root)
+                continue
+            for base in bases:
                 try:
-                    held = store.holds(base.name)
-                except OSError as e:        # one unreadable store must not hide the others
-                    log.warning("could not look for an unfinished rewind of %s: %s", base.name, e)
-                    continue
-                if held:
-                    s = self.db.sessions.get_session(base.name)
-                    if s is not None and self.store(s).base == base:
-                        found.append((s, store))
-        return found
+                    store = Store(base)
+                    if store.holds(base.name):
+                        s = self.db.sessions.get_session(base.name)
+                        if s is not None and self.store(s).base == base:
+                            found.append((s, store))
+                except Exception:   # noqa: BLE001 (nor must one session: the caller refuses its sends)
+                    log.exception("could not look for an unfinished rewind of %s", base.name)
+                    unread.append(base.name)        # a store's folder is named for its session
+        return found, unread
 
     def matches_conversation(self, s: dict) -> bool:
         """Whether the workspace is exactly the checkpoint the recorded conversation is at: its files, HEAD and
