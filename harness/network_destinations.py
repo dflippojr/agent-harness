@@ -103,10 +103,13 @@ class _Options:
     long_values: frozenset[str] = frozenset()
     targets: frozenset[str] = frozenset()
 
-    def read(self, words: list[str], seen: set[str] | None = None) -> tuple[list[str], bool]:
+    def read(self, words: list[str], seen: set[str] | None = None,
+             values: dict[str, list[str]] | None = None) -> tuple[list[str], bool]:
         """(the operands of `words`, whether every option is one this knows). Each known flag given is added to
-        `seen` (`-g`, `--globoff`)."""
+        `seen` (`-g`, `--globoff`), and each value of an option that takes one to `values`, under the option's name
+        as given (`-i`, `--index-url`), in each form: `-iVALUE`, `-qi VALUE`, `--name=VALUE`, `--name VALUE`."""
         seen = set() if seen is None else seen
+        values = {} if values is None else values
         operands: list[str] = []
         known = True
         i = 0
@@ -122,6 +125,7 @@ class _Options:
                     operands.append(value if eq else (words[i] if i < len(words) else ""))
                     i += 0 if eq else 1
                 elif name in self.long_values:
+                    values.setdefault(name, []).append(value if eq else (words[i] if i < len(words) else ""))
                     i += 0 if eq else 1
                 elif name not in self.long_flags or eq:
                     known = False
@@ -130,7 +134,10 @@ class _Options:
             elif word.startswith("-") and len(word) > 1:
                 for j, letter in enumerate(word[1:], 1):
                     if letter in self.short_values:
-                        i += 1 if j == len(word) - 1 else 0
+                        last = j == len(word) - 1
+                        values.setdefault("-" + letter, []).append(
+                            (words[i] if i < len(words) else "") if last else word[j + 1:])
+                        i += 1 if last else 0
                         break
                     if letter not in self.short_flags:
                         known = False
@@ -242,7 +249,8 @@ def _url_hosts(token: str) -> list[str | None]:
 
 
 class _Word(str):
-    """A word with its quotes removed; `plain` is how many of its first characters were neither quoted nor escaped."""
+    """A word with its quotes removed; `plain` is how many of its first characters come before any quoting or
+    escaping (an empty quote, `''`, counts: sh then reads no assignment or file descriptor number in it)."""
     plain: int
 
 
@@ -260,15 +268,17 @@ def _lex(command: str) -> _Lexed | None:
     """`command` as `_Lexed`, or None when a quote is not closed."""
     out = _Lexed()
     word: str | None = None      # the word being read; None between words
-    plain = 0                    # how many of its first characters were neither quoted nor escaped
+    plain = 0                    # how many of its first characters come before any quoting or escaping
+    quoting = False              # whether any part of it was quoted or escaped, an empty quote (`''`) included
     redirection = False          # the next word is a redirection's target
     i, n = 0, len(command)
 
     def add(text: str, quoted: bool) -> None:
-        nonlocal word, plain
+        nonlocal word, plain, quoting
         if word is None:
-            word, plain = "", 0
-        if not quoted and plain == len(word):
+            word, plain, quoting = "", 0, False
+        quoting = quoting or quoted
+        if not quoting:
             plain += len(text)
         word += text
 
@@ -299,7 +309,7 @@ def _lex(command: str) -> _Lexed | None:
             i = end
         elif c in "<>":
             if word is not None and word.isdigit():
-                if plain == len(word) == 1 and word in "0123456789":
+                if not quoting and len(word) == 1 and word in "0123456789":
                     word = None      # a file descriptor number (`2>`), not an argument
                 else:
                     out.unread = True    # quoted, escaped, several or non-ASCII digits: shells read them apart
@@ -369,18 +379,6 @@ def _override(values: list[str]) -> tuple[list[str | None], bool]:
     return [h for h in hosts if h is not None], None in hosts
 
 
-def _option_value(words: list[str], names: tuple[str, ...]) -> list[str]:
-    """Each value of the long or short options `names` (`--name value`, `--name=value`, `-n value`)."""
-    values = []
-    for i, word in enumerate(words):
-        for name in names:
-            if word == name and i + 1 < len(words):
-                values.append(words[i + 1])
-            elif name.startswith("--") and word.startswith(name + "="):
-                values.append(word[len(name) + 1:])
-    return values
-
-
 # Each reader takes (program name, its words after the name, the variables set before it) and returns (the hosts it
 # adds, whether it read the call in full). The URLs in every word are added apart from these.
 _Reader = Callable[[str, list[str], dict[str, str]], tuple[list[str | None], bool]]
@@ -438,9 +436,10 @@ def _pip_operand(word: str) -> tuple[str | None, bool]:
 def _pip(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
     if not rest or rest[0] not in _PIP_INSTALLS:
         return [], False
-    operands, full = _PIP.read(rest[1:])
-    index = _option_value(rest, ("--index-url", "-i")) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
-    extra = _option_value(rest, ("--extra-index-url",)) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
+    values: dict[str, list[str]] = {}
+    operands, full = _PIP.read(rest[1:], values=values)
+    index = values.get("-i", []) + values.get("--index-url", []) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
+    extra = values.get("--extra-index-url", []) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
     named, unclear = _override(index + extra)
     hosts: list[str | None] = []
     for word in operands:
@@ -452,13 +451,14 @@ def _pip(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | No
 
 def _npm(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
     default: list[str | None] = [YARN_HOST if name == "yarn" else NPM_HOST]
-    operands, full = _NPM.read(rest)     # option values are taken first, so one is never read as the subcommand
+    values: dict[str, list[str]] = {}
+    operands, full = _NPM.read(rest, values=values)   # option values are taken first, never as the subcommand
     sub = operands[0] if operands else ""
     if name == "npx" or sub in _NPM_RUNS:
         return default, False
     if not (sub in _NPM_INSTALLS or (name == "yarn" and sub == "")):
         return [], False             # a script, or a command the list does not read
-    registry = _option_value(rest, ("--registry",)) + [
+    registry = values.get("--registry", []) + [
         env[k] for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY") if k in env]
     named, unclear = _override(registry)
     full = full and not unclear and all(_PACKAGE.fullmatch(w) for w in operands[1:])
