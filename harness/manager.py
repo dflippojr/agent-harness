@@ -2187,8 +2187,9 @@ class Manager:
         if s is None:
             return False
         scope = namespace_audit.namespace(s)
-        if not scope:
-            return await self._erase_session(sid)
+        if not scope:  # the owner's own session: no namespace, so no receipt, but held like any other
+            async with self._erase_claim(sid):
+                return await self._erase_session(sid)
         async with self.erase_locks.setdefault(scope, asyncio.Lock()):
             if self.db.sessions.get_session(sid) is None:
                 return False

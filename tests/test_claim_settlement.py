@@ -571,6 +571,32 @@ def test_a_cancelled_erase_whose_eraser_may_still_run_blocks_the_next_one(setup,
     assert m.db.sessions.get_session(sid) is not None
 
 
+@pytest.mark.parametrize("cancels", [1, 2])
+def test_a_cancelled_erase_of_an_owner_session_holds_it_until_its_files_are_gone(tmp_path, monkeypatch, cancels):
+    m = _manager(tmp_path, monkeypatch)
+
+    async def body():
+        ws = _expired(m, "one")
+        async with m._exclusive("one", "review", "busy"):
+            with pytest.raises(HarnessError) as refused:
+                await m.erase_session("one")
+            assert refused.value.status == 409 and ws.exists()
+        erasing = Blocked(m._erase_files)
+        monkeypatch.setattr(m, "_erase_files", erasing)
+        task = asyncio.create_task(m.erase_session("one"))
+        await asyncio.wait_for(erasing.started.wait(), WAIT)
+        await end_block(task, cancels)
+        assert m.operations == {"one": "erase"} and not task.done()
+        erasing.go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert m.operations == {} and not ws.exists()
+    try:
+        run(body)
+    finally:
+        m.db.close()
+
+
 def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
 
