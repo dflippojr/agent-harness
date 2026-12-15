@@ -774,15 +774,12 @@ def test_a_cancelled_compare_drop_keeps_its_claim_until_the_removal_settles(tmp_
         m.db.close()
 
 
-def test_no_claimed_operation_awaits_a_bare_thread():
-    """Class check: every thread a Manager method awaits while a session claim is held goes through
-    `_settled_thread`, so what follows a cancelled await (an undo, a release) never runs beside the thread. The claim
-    itself waits for its threads however they were started (`tests/test_claim_settlement.py`). Walks every Manager
-    method reachable from a claimed block, or from a method that enters a claim on an exit stack."""
+def _bare_threads(src: str) -> tuple[set[str], list[str]]:
+    """The methods of `Manager` (in `src`) that run while a session claim is held, and where one of them, or a
+    claimed block itself, starts a thread other than through `_settled_thread`: with `to_thread`, with
+    `run_in_executor` (whatever the pool) or by hand. Walks every method reachable from a claimed block, or from a
+    method that enters a claim on an exit stack."""
     import ast
-    import inspect
-    from harness import manager as manager_mod
-    src = inspect.getsource(manager_mod)
     tree = ast.parse(src)
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Manager")
     methods = {n.name: n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
@@ -816,11 +813,52 @@ def test_no_claimed_operation_awaits_a_bare_thread():
             continue
         seen.add(name)
         todo.extend(self_calls(methods[name]))
-    bare = []
+    bare = set()
     for node in roots + [methods[n] for n in seen if n != "_settled_thread"]:
         for c in ast.walk(node):
-            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in (
-                    "to_thread", "run_in_executor"):
-                bare.append(f"manager.py:{c.lineno}")
-    assert roots and "_review_local" in seen and "_erase_session" in seen and "_erase_app" in seen   # the walk reaches the claimed work
-    assert bare == [], f"claimed awaits of a bare thread: {sorted(set(bare))}"
+            called = getattr(c.func, "attr", getattr(c.func, "id", "")) if isinstance(c, ast.Call) else ""
+            if called in ("to_thread", "run_in_executor", "Thread"):
+                bare.add(f"manager.py:{c.lineno}")
+    return seen, sorted(bare)
+
+
+def test_no_claimed_operation_awaits_a_bare_thread():
+    """Class check: every thread a Manager method starts while a session claim is held goes through
+    `_settled_thread`, so what follows a cancelled await (an undo, a release) never runs beside the thread. The claim
+    itself waits for its threads on the loop's default pool however they were started, but not for a pool of its
+    own or a thread started by hand (`tests/test_claim_settlement.py`), so a Manager method may use neither. Other
+    modules are not read here."""
+    import inspect
+    from harness import manager as manager_mod
+    seen, bare = _bare_threads(inspect.getsource(manager_mod))
+    assert {"_review_local", "_erase_session", "_erase_app", "_rewind"} <= seen   # the walk reaches the claimed work
+    assert bare == [], f"claimed awaits of a bare thread: {bare}"
+
+
+@pytest.mark.parametrize("claimed", ["direct", "helper", "exit stack"])
+@pytest.mark.parametrize("start,bare", [
+    ("await asyncio.to_thread(work)", True),
+    ("await to_thread(work)", True),
+    ("await loop.run_in_executor(None, work)", True),
+    ("await loop.run_in_executor(POOL, work)", True),
+    ("threading.Thread(target=work).start()", True),
+    ("Thread(target=work).start()", True),
+    ("await self._settled_thread(work)", False),
+])
+def test_the_bare_thread_check_sees_each_way_to_start_one(claimed, start, bare):
+    block = {"direct": f"async with self._exclusive(sid, 'review', ''):\n            {start}",
+             "helper": "async with self._erase_claim(sid):\n            await self.helper()",
+             "exit stack": "async with AsyncExitStack() as stack:\n"
+                           "            await stack.enter_async_context(self._erase_claim(sid))\n"
+                           f"            {start}"}[claimed]
+    src = f"""class Manager:
+    async def _settled_thread(self, fn):
+        await asyncio.to_thread(fn)
+    async def unclaimed(self):
+        await asyncio.to_thread(print)
+    async def helper(self):
+        {start}
+    async def operation(self, sid):
+        {block}
+"""
+    assert len(_bare_threads(src)[1]) == int(bare)

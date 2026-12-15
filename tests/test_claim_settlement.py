@@ -2,8 +2,11 @@
 
 Each test blocks a worker thread started under a claim, ends the claimed block (one cancel, a second cancel, or an
 error raised beside the worker) and checks that `Manager.operations` still holds the session until the worker is let
-go. Nothing here sleeps: the worker signals the loop when it starts and waits on an event the test sets. All data is
-synthetic, under `tmp_path`.
+go. The worker signals the loop when it starts and waits on an event the test sets. `watch_releases` also notes any
+release that happens while a worker runs, whenever that is, and `end_block` gives an early one time to happen. All
+data is synthetic, under `tmp_path`.
+
+Three tests are controls: they pass with or without claims that wait for their work, and say so.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from test_namespace_audit import _hosted, create, setup  # noqa: F401 - `setup` 
 from test_phase3 import finished
 
 WAIT = 30
+GRACE = 0.05        # seconds an early release gets to show itself; too short can only miss one, never fail a test
 
 
 class Blocked:
@@ -72,18 +76,38 @@ def run(body) -> None:
     asyncio.run(then_let_go())
 
 
+class _Watched(dict):
+    """`Manager.operations`, noting each claim given up while a worker of the test runs."""
+
+    def __init__(self, held):
+        super().__init__(held)
+        self.early: list[str] = []
+
+    def pop(self, sid, *default):
+        if sid in self and any(w.started.is_set() and not w.ended.is_set() for w in Blocked.every):
+            self.early.append(sid)
+        return super().pop(sid, *default)
+
+
+def watch_releases(m) -> list[str]:
+    """The sessions whose claim `m` gives up while a worker still runs, from now on."""
+    m.operations = m.maintenance.operations = _Watched(m.operations)
+    return m.operations.early
+
+
 async def settle_loop() -> None:
-    """Let every callback and task that is ready now run: a release that does not wait for the worker has happened
-    by the end of this."""
+    """Let every callback and task that is ready now run."""
     for _ in range(50):
         await asyncio.sleep(0)
 
 
 async def end_block(task: asyncio.Task, cancels: int) -> None:
+    """Cancel `task` that often, then give it `GRACE` to end: if its claim did not wait for the worker, it ends at
+    once, and this comes back."""
     for _ in range(cancels):
         task.cancel()
         await settle_loop()
-    await settle_loop()
+    await asyncio.wait({task}, timeout=GRACE)
 
 
 def default_pool(worker):
@@ -128,7 +152,7 @@ def test_a_claim_is_held_until_the_thread_started_under_it_ends(tmp_path, monkey
     async def body():
         for sid in ("one", "two"):
             _expired(m, sid)
-        worker, held = Blocked(), {}
+        worker, held, early = Blocked(), {}, watch_releases(m)
 
         async def claimed():
             async with claim(m) as expected:
@@ -147,7 +171,7 @@ def test_a_claim_is_held_until_the_thread_started_under_it_ends(tmp_path, monkey
         worker.go.set()
         with pytest.raises(RuntimeError if ending == "error" else asyncio.CancelledError):
             await task
-        assert worker.ended.is_set() and m.operations == {}
+        assert worker.ended.is_set() and m.operations == {} and early == []
     try:
         run(body)
     finally:
@@ -155,13 +179,13 @@ def test_a_claim_is_held_until_the_thread_started_under_it_ends(tmp_path, monkey
 
 
 def test_the_check_above_can_fail(tmp_path, monkeypatch):
-    """Control for the test above: with a pool the test owns in place of the loop's, the same steps end the other
-    way round, so the check above is able to fail."""
+    """Control (passes without claims that wait for their work, too) for the test above: with a pool the test owns in
+    place of the loop's, the same steps end the other way round, so each check above is able to fail."""
     m = _manager(tmp_path, monkeypatch)
 
     async def body():
         _expired(m, "one")
-        worker = Blocked()
+        worker, early = Blocked(), watch_releases(m)
         with ThreadPoolExecutor(max_workers=1) as own:
             async def claimed():
                 async with m._exclusive("one", "review", "busy"):
@@ -170,7 +194,7 @@ def test_the_check_above_can_fail(tmp_path, monkeypatch):
             await asyncio.wait_for(worker.started.wait(), WAIT)
             await end_block(task, 1)
             assert not worker.ended.is_set()
-            assert m.operations == {} and task.cancelled()
+            assert m.operations == {} and task.cancelled() and early == ["one"]
             worker.go.set()
     try:
         run(body)
@@ -187,7 +211,7 @@ def test_a_cancelled_app_erase_holds_its_sessions_until_the_store_is_dropped(set
     m.db.credentials.revoke_api_key(scope)
 
     async def body():
-        dropping = Blocked(m.db.drop_app)
+        dropping, early = Blocked(m.db.drop_app), watch_releases(m)
         monkeypatch.setattr(m.db, "drop_app", dropping)
         task = asyncio.create_task(m.erase_app(scope))
         await asyncio.wait_for(dropping.started.wait(), WAIT)
@@ -198,7 +222,7 @@ def test_a_cancelled_app_erase_holds_its_sessions_until_the_store_is_dropped(set
         dropping.go.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert dropping.ended.is_set() and m.operations == {}
+        assert dropping.ended.is_set() and m.operations == {} and early == []
         assert not m.db.store_path(scope).exists()
     run(body)
 
@@ -220,7 +244,7 @@ def test_a_rewind_cancelled_while_restoring_is_recorded_or_undone(tmp_path, monk
         before = state()
         cp = m.runner.checkpointer
         cp._unreclaimed.clear()
-        restoring = Blocked(cp.restore)
+        restoring, early = Blocked(cp.restore), watch_releases(m)
         monkeypatch.setattr(cp, "restore", restoring)
 
         def failing_commit(*args):
@@ -241,7 +265,7 @@ def test_a_rewind_cancelled_while_restoring_is_recorded_or_undone(tmp_path, monk
         with pytest.raises(asyncio.CancelledError if outcome == "recorded" else HarnessError):
             await task
 
-        assert m.operations == {}
+        assert m.operations == {} and early == []
         assert undo_refs(m, sid) == ""
         row = m.db.sessions.get_session(sid)
         if outcome == "recorded":
@@ -436,7 +460,7 @@ def test_a_compare_rollback_holds_the_member_whose_workspace_it_removes(tmp_path
 
     async def body():
         ws = _expired(m, "one", compare_group="g")
-        removing = Blocked(m.maintenance.remove_workspace)
+        removing, early = Blocked(m.maintenance.remove_workspace), watch_releases(m)
         monkeypatch.setattr(m.maintenance, "remove_workspace", removing)
         task = asyncio.create_task(m._compare_rollback([{"id": "one"}]))
         await asyncio.wait_for(removing.started.wait(), WAIT)
@@ -448,7 +472,7 @@ def test_a_compare_rollback_holds_the_member_whose_workspace_it_removes(tmp_path
         removing.go.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert m.operations == {} and not ws.exists()
+        assert m.operations == {} and early == [] and not ws.exists()
     try:
         run(body)
     finally:
@@ -581,7 +605,7 @@ def test_a_cancelled_erase_of_an_owner_session_holds_it_until_its_files_are_gone
             with pytest.raises(HarnessError) as refused:
                 await m.erase_session("one")
             assert refused.value.status == 409 and ws.exists()
-        erasing = Blocked(m._erase_files)
+        erasing, early = Blocked(m._erase_files), watch_releases(m)
         monkeypatch.setattr(m, "_erase_files", erasing)
         task = asyncio.create_task(m.erase_session("one"))
         await asyncio.wait_for(erasing.started.wait(), WAIT)
@@ -590,7 +614,7 @@ def test_a_cancelled_erase_of_an_owner_session_holds_it_until_its_files_are_gone
         erasing.go.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert m.operations == {} and not ws.exists()
+        assert m.operations == {} and early == [] and not ws.exists()
     try:
         run(body)
     finally:
@@ -598,6 +622,7 @@ def test_a_cancelled_erase_of_an_owner_session_holds_it_until_its_files_are_gone
 
 
 def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_path, monkeypatch):
+    """Control (passes without claims that wait for their work, too): how a claim is refused did not change."""
     m = _manager(tmp_path, monkeypatch)
 
     async def body():
@@ -625,7 +650,8 @@ def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_
 
 def test_a_run_started_under_a_claim_is_not_work_the_claim_waits_for(tmp_path, monkeypatch):
     """A fork starts its child's run while it holds the parent: the parent is free again when the fork is done,
-    however long the child's threads go on."""
+    however long the child's threads go on. Control (passes without claims that wait for their work, too): it keeps
+    that waiting from reaching too far."""
     m = _manager(tmp_path, monkeypatch)
 
     async def body():
@@ -651,7 +677,7 @@ def test_a_cancel_is_raised_once_failing_work_under_the_claim_has_ended(tmp_path
 
         def fail():
             raise OSError("no space left")
-        worker = Blocked(fail)
+        worker, early = Blocked(fail), watch_releases(m)
 
         async def claimed():
             async with m._exclusive("one", "review", "busy"):
@@ -663,7 +689,7 @@ def test_a_cancel_is_raised_once_failing_work_under_the_claim_has_ended(tmp_path
         worker.go.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert m.operations == {}
+        assert m.operations == {} and early == []
     try:
         run(body)
     finally:
