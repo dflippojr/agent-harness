@@ -423,6 +423,61 @@ def test_unfinished_rewinds_are_found_for_every_account(tmp_path, monkeypatch):
         m.db.close()
 
 
+def failing_drop(m, monkeypatch) -> None:
+    async def drop(sid, context=None):
+        raise HarnessError(502, "the discard failed")
+    monkeypatch.setattr(m, "_compare_drop", drop)
+
+
+def test_a_compare_rollback_holds_the_member_whose_workspace_it_removes(tmp_path, monkeypatch):
+    m = _manager(tmp_path, monkeypatch)
+    failing_drop(m, monkeypatch)
+
+    async def body():
+        ws = _expired(m, "one", compare_group="g")
+        removing = Blocked(m.maintenance.remove_workspace)
+        monkeypatch.setattr(m.maintenance, "remove_workspace", removing)
+        task = asyncio.create_task(m._compare_rollback([{"id": "one"}]))
+        await asyncio.wait_for(removing.started.wait(), WAIT)
+        await end_block(task, 2)
+        assert m.operations == {"one": "review"} and not task.done()
+        with pytest.raises(HarnessError) as refused:
+            await m.send("one", "carry on")
+        assert refused.value.status == 409
+        removing.go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert m.operations == {} and not ws.exists()
+    try:
+        run(body)
+    finally:
+        m.db.close()
+
+
+@pytest.mark.parametrize("busy", ["held", "running"])
+def test_a_compare_rollback_keeps_a_member_that_is_busy(tmp_path, monkeypatch, busy):
+    m = _manager(tmp_path, monkeypatch)
+    failing_drop(m, monkeypatch)
+
+    async def body():
+        ws = _expired(m, "one", compare_group="g")
+        if busy == "held":
+            async with m._exclusive("one", "review", "busy"):
+                await m._compare_rollback([{"id": "one"}])
+                assert m.operations == {"one": "review"}
+        else:
+            m.db.sessions.update_session("one", status="running")
+            await m._compare_rollback([{"id": "one"}])
+        row = m.db.sessions.get_session("one")
+        assert ws.exists() and not row["workspace_removed"] and row["review"] == ""
+        assert row["compare_group"] == ""                       # reachable as a session of its own
+        assert m.operations == {}
+    try:
+        run(body)
+    finally:
+        m.db.close()
+
+
 def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
 

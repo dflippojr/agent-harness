@@ -1772,11 +1772,15 @@ class Manager:
             except Exception:
                 log.warning("compare rollback could not discard %s cleanly", sid, exc_info=True)
                 try:
-                    if not self.db.sessions.get_session(sid)["workspace_removed"]:
-                        await asyncio.to_thread(self.maintenance.remove_workspace, sid)
-                    self.db.sessions.update_session(sid, review="discarded", review_detail="compare group failed to start")
+                    # Claimed as review claims it. Refused while the member still runs or something else holds it:
+                    # it is kept then, as a session of its own.
+                    async with self._exclusive(sid, "review", REVIEW_BUSY):
+                        if not self.db.sessions.get_session(sid)["workspace_removed"]:
+                            await self._settled_thread(self.maintenance.remove_workspace, sid)
+                        self.db.sessions.update_session(sid, review="discarded",
+                                                        review_detail="compare group failed to start")
                 except Exception:
-                    log.warning("compare rollback could not remove %s", sid, exc_info=True)
+                    log.warning("compare rollback could not remove %s; it is kept", sid, exc_info=True)
             self.db.sessions.update_session(sid, compare_group="")
 
     def compare_view(self, group: str, owner_id: str = "owner") -> dict:
