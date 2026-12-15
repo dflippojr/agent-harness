@@ -1057,7 +1057,7 @@ EACH_RULE = {
     "a host the text names but cannot show": "curl https://a.example/ # see https://x@y@z.example/",
     "a URL whose authority parsers read apart": "echo 'https://u@a.example@b.example/'; curl https://c.example/",
     "a host a URL parser reads as a number": "echo http://0x7f000001/; curl https://a.example/",
-    "a bracketed IPv4 address": "curl -g 'http://[192.0.2.1]/'",
+    "a host the text names but cannot show, in brackets": "curl -g 'http://[192.0.2.1]/'",
     "nothing it can show": "echo hi",
 }
 

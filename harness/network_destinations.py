@@ -209,18 +209,16 @@ _NPM_RUNS = {"exec", "x", "dlx", "create", "init"}   # fetch a package and run i
 
 
 def _host(raw: str | None) -> str | None:
-    """`raw` as a lower-case host name or IP address (an IPv6 one in brackets or not), or None when it is neither."""
+    """`raw` as a lower-case host name or IP address, or None when it is neither."""
     if not raw:
         return None
     host = raw.strip().lower().removesuffix(".")
-    bracketed = host.startswith("[") and host.endswith("]")
-    host = host[1:-1] if bracketed else host
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
     try:
-        address = ipaddress.ip_address(host)
-        return address.compressed if address.version == 6 or not bracketed else None
+        return ipaddress.ip_address(host).compressed
     except ValueError:
-        if bracketed:
-            return None
+        pass
     if re.fullmatch(r"\d+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]):
         return None              # a URL parser reads it as an IPv4 number (`0x7f000001`, `1.2.3`), not as this name
     return host if _HOSTNAME.match(host) else None
