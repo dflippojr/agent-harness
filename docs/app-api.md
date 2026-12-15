@@ -800,20 +800,36 @@ deltas (`delta`) and queue moves have `seq: null` and aren't replayed. Types an 
 | `llm_retry` | `attempt`, `error`, `discard_partial`: a model call failed and is retried from the start |
 
 **Network commands.** A shell command with network access (`run_shell` with `network: true`, or a hosted backend's
-shell tool with it) carries `destinations` in its `tool_call`, `approval_requested`, `tool_result` and expired
-`approval_decided` events, and in its approval (`GET .../approvals`; absent for an approval of any other call). It
-lists the host names and IP addresses the command is expected to contact, read from the command text
+shell tool with it) carries `destinations` in its `tool_call`, `approval_requested`, `approval_decided` (approved,
+denied or expired) and `tool_result` events, and in its approval (`GET .../approvals`). An approval of any other call,
+and its events, have no `destinations`. The list an approval was asked with stays its list: its decision and the
+approvals API show the list from its `approval_requested` event, even when a newer daemon would read the command
+differently.
+
+The list holds the host names and IP addresses the command is expected to contact, read from the command text
 (`harness/network_destinations.py`): each URL, `git` remotes, the targets of the two common download tools, and the
 package indexes of installs (`pip`: `pypi.org` and `files.pythonhosted.org` unless `--index-url` names another, plus
 any `--extra-index-url`; `npm`, `npx`, `pnpm`: `registry.npmjs.org`; `yarn`: `registry.yarnpkg.com`; `--registry`
-replaces them; `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` and `npm_config_registry` set before the command count too). An entry `unknown` means some or all of the hosts could not be determined; the list is never empty.
-It is what the command says, not a limit: a script or a configured remote can connect elsewhere. Each entry is a
-lower-case host name, an IP address or `unknown`; show it as plain text.
+replaces them; `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL` and `npm_config_registry` set before the command count too).
+It holds `unknown` unless the list reads every part of the command in full, so it is never empty and never looks
+complete when it is not. A part is read in full only when its program is one the list models (those above, or a
+program that opens no connection, such as `cd`, `echo`, `ls`, `mkdir`, `cat`, `tar`, `cp`, `mv` or `rm`), every
+option and operand is one it knows, and the text holds no shell syntax it does not expand (variables, command
+substitution, globs, braces, parentheses, here-documents, line continuations). Even then it is what the command text
+says, not a limit: files the command reads (configuration such as `.gitconfig`, `.npmrc` or `pip.conf`, lock files,
+a repository's hooks), a server's redirect, and code an install runs can lead elsewhere; `network_connections` shows
+where it went. Each entry is a lower-case host name, an IP address or `unknown`; show it as plain text.
 
 When such a command ends in the session sandbox, a `network_connections` event records what the sandbox egress proxy
 saw it request: `connections` holds one entry per distinct `host`, `port`, `outcome` (`allowed`, `refused` or
-`failed`) and `detail` (the address connected to, or why not), with a `count`. `recorded: false` (with `error`) means
-the proxy's log could not be read, and `truncated: true` that there were more than 100 distinct entries.
+`failed`) and `detail` (the address connected to, or why not), with a `count`. The `host` is the destination the
+proxy was asked to reach, the `CONNECT` target or the host of a plain-HTTP request's absolute URL, which is the
+address the proxy checks and connects to; it is not the TLS server name or the plain-HTTP `Host` header the client
+sends inside the connection, which can name another site served at that address. `recorded: true` means the proxy's
+log was read up to a line written after the command ended, so it holds every request the command made. Otherwise
+`error` says why: `partial: true` means the log was read but that line did not show within a few seconds, so
+`connections` may lack the command's last requests, and `partial: false` that the log could not be read at all.
+`truncated: true` means there were more than 100 distinct entries.
 
 A model call that fails with a retryable error is called again, and the retry streams its answer from its start. When
 the failed attempt had already streamed some text, its `llm_retry` has `discard_partial: true`: drop all the `delta`

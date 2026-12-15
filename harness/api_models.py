@@ -44,7 +44,8 @@ class ApprovalResponse(BaseModel):
     reason: str = ""
     detail: str = ""
     status: str = "pending"
-    # A shell command with network access: the hosts it is expected to contact, or `unknown`; absent for other calls.
+    # A shell command with network access: the hosts it is expected to contact as its `approval_requested` event
+    # showed them, with `unknown` unless every part of the command was read in full; absent for other calls.
     destinations: list[str] | None = None
 
 
