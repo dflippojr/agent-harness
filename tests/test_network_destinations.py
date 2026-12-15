@@ -58,7 +58,7 @@ SAFE = re.compile(r"^(unknown|[a-z0-9._:-]+)$")
     ("npm install --registry=https://npm.example.com/ x", ["npm.example.com"]),
     ("curl http://93.184.216.34/file", ["93.184.216.34"]),
     ("wget -O x 93.184.216.34", ["93.184.216.34"]),
-    ("curl 'http://[2001:db8::1]:8080/'", ["2001:db8::1"]),
+    ("curl 'http://[2001:db8::1]:8080/'", ["2001:db8::1", "unknown"]),
     ("make deps", ["unknown"]),
     ("python fetch.py", ["unknown"]),
     ("", ["unknown"]),
@@ -679,6 +679,7 @@ NOW_INCOMPLETE = {
     "npx create-thing app": "npx runs the package it fetches",
     "curl https://api.example.com/v1 && python run.py": "python runs a script",
     "pip install x '#'; curl https://b.example/": "'#' is not a requirement the list can read",
+    "curl 'http://[2001:db8::1]:8080/'": "curl reads [ and ] in a URL as a pattern unless -g turns that off",
 }
 
 
@@ -789,3 +790,211 @@ def test_a_part_the_list_does_not_read_in_full_says_unknown(command, shown):
 ])
 def test_a_command_read_in_full_lists_its_hosts(command, expected):
     assert nd.destinations(command) == expected
+
+
+# -- an operand is read only when the whole word matches its program's grammar -------------------------------------
+
+@pytest.mark.parametrize("command,reached", [
+    # the host a URL parser takes from the whole word, after text a search for a URL stops at
+    ("git ls-remote 'https://github.com\"@other.example/a/b'", "other.example"),
+    ("pip download 'https://pypi.org\"@other.example/x-1.0-py3-none-any.whl'", "other.example"),
+    ("pip install 'https://pypi.org\"@other.example/x-1.0-py3-none-any.whl'", "other.example"),
+    ("curl 'https://pypi.org\"@other.example/'", "other.example"),
+    ("curl 'https://pypi.org<@other.example/'", "other.example"),
+    ("curl 'https://pypi.org>@other.example/'", "other.example"),
+    ("curl 'https://pypi.org`@other.example/'", "other.example"),
+    ("curl 'https://pypi.org\u3000.other.example/'", "other.example"),
+    # a word that only holds a URL further on
+    ("curl other.example/https://pypi.org", "other.example"),
+    ("curl -d @data other.example/https://pypi.org", "other.example"),
+    ("wget other.example/https://pypi.org", "other.example"),
+    ("curl 'other.example#https://pypi.org'", "other.example"),
+    ("curl 'user@other.example/https://pypi.org'", "other.example"),
+    ("pip install 'other.example/https://pypi.org/x.whl'", "other.example"),
+    # git transports and scp form
+    ("git ls-remote 'https::other.example/https://github.com/a/b'", "other.example"),
+    ("git clone 'ext::sh -c x https://github.com/a/b'", "ext"),
+    ("git clone 'other.example:/https://github.com/a/b'", "other.example"),
+    # index and registry values
+    ("pip install -i 'https://pypi.org\"@other.example/simple' x", "other.example"),
+    ("PIP_INDEX_URL='https://pypi.org\"@other.example/simple' pip install x", "other.example"),
+    ("npm install --registry 'https://registry.npmjs.org\"@other.example/' x", "other.example"),
+])
+def test_an_operand_is_read_only_when_the_whole_word_matches(command, reached):
+    found = nd.destinations(command)
+    assert "unknown" in found or reached in found, found
+    assert "ext" not in found and "sh" not in found
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl other.example/x?https://pypi.org", ["pypi.org", "other.example"]),
+    ("pip install 'x @ https://files.example.org/x-1.0.tar.gz'", PYPI + ["files.example.org"]),
+    ("pip install 'x[s] @ git+https://git.example.org/o/r.git@v1'", PYPI + ["git.example.org"]),
+    ("git clone ssh://git@gitlab.example.org:2222/o/r.git", ["gitlab.example.org"]),
+    ("git clone git://git.example.org/r.git", ["git.example.org"]),
+    ("curl https://user:token@a.example:8443/x", ["a.example"]),
+    ("wget https://a.example", ["a.example"]),
+    ("curl 'https://a.example?x=1'", ["a.example"]),
+])
+def test_a_word_that_matches_its_grammar_shows_its_host(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- curl's own URL globbing -----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl '{https://pypi.org/,https://other.example/}'", ["unknown"]),
+    ("curl 'https://pypi.org/{a,b}'", ["pypi.org", "unknown"]),
+    ("curl 'https://pypi.org/x[1-2]'", ["pypi.org", "unknown"]),
+    ("curl 'http://[2001:db8::1]:8080/'", ["2001:db8::1", "unknown"]),
+    ("curl -g 'https://pypi.org/{a,b}'", ["pypi.org"]),
+    ("curl --globoff 'https://pypi.org/x[1-2]'", ["pypi.org"]),
+    ("curl -sg 'http://[2001:db8::1]:8080/'", ["2001:db8::1"]),
+    ("wget 'https://pypi.org/{a,b}'", ["pypi.org"]),
+])
+def test_a_curl_url_with_braces_or_brackets_is_read_only_with_globbing_off(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- the shell the sandbox runs (`sh`) ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "curl https://pypi.org; echo &>x python3 -c 'print(1)'",
+    "curl https://pypi.org &>/dev/null",
+    "curl https://pypi.org &>>log",
+    'curl -H "2">/dev/null other.example https://pypi.org',
+    "curl -H '2'>/dev/null other.example https://pypi.org",
+    "curl -H \\2>/dev/null other.example https://pypi.org",
+    "curl -H \u00b2>/dev/null other.example https://pypi.org",
+    "curl -H \uff12>/dev/null other.example https://pypi.org",
+    "curl -H 12>/dev/null other.example https://pypi.org",
+    "'PIP_INDEX_URL=https://a.example/simple' pip install x",
+    "PIP_'INDEX_URL=https://a.example/simple' pip install x",
+    "cd ~ && curl https://pypi.org/",
+])
+def test_shell_syntax_sh_reads_otherwise_says_unknown(command):
+    assert "unknown" in nd.destinations(command)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("curl -s https://a.example/ 2>/dev/null", ["a.example"]),
+    ("curl https://a.example/ >out 2>&1", ["a.example"]),
+    ("curl https://a.example/x2>/dev/null", ["a.example"]),
+    ("PIP_INDEX_URL='https://a.example/simple' pip install x", ["a.example"]),
+    ("curl https://a.example/~user/", ["a.example"]),
+])
+def test_a_file_descriptor_number_or_a_quoted_value_sh_reads_alike_stays_read(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- what a program runs ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "npm --omit install test",
+    "npm --loglevel install exec otherpkg",
+    "npm --registry https://registry.npmjs.org/ run build",
+    "pip install other.tar.gz",
+    "pip install other-1.0-py3-none-any.whl",
+    "pip install other.zip",
+    "pip install other.tgz",
+    "pip install other.tar.bz2",
+    "pip install other.tar.xz",
+    "pip install other.tar",
+])
+def test_a_script_or_a_local_archive_says_unknown(command):
+    assert "unknown" in nd.destinations(command)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("npm --loglevel warn install left-pad", NPM),
+    ("npm install --omit dev", NPM),
+    ("pip install tar", PYPI),
+])
+def test_an_option_value_or_a_name_like_an_archive_is_not_taken_for_one(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- a request still being answered when the command ends ------------------------------------------------------------
+
+def _slow_proxy(log, delay: float):
+    """The real proxy, whose name lookups take `delay` seconds and which connects nowhere."""
+    from test_egress_proxy import COMMITTED, ep
+
+    async def resolve(host, port):
+        await asyncio.sleep(delay)
+        return ["203.0.113.7"]
+
+    async def connect(address, port):
+        raise OSError("connects nowhere")
+    return ep.EgressProxy(COMMITTED, log=log, resolver=resolve, connector=connect)
+
+
+def _closing(listen: int, port: int = 40123) -> int:
+    import subprocess
+    import sys
+    return subprocess.run([sys.executable, "-I", "-c", nd.CLOSING_REQUEST, str(port), str(listen)],
+                          capture_output=True, timeout=30).returncode
+
+
+def test_the_closing_line_comes_after_every_request_made_before_it():
+    """A request whose name is still being looked up when the command ends (its client already gone) is logged
+    before the closing request's line, so the window holds it."""
+    async def run():
+        logs: list[str] = []
+        server = await _slow_proxy(logs.append, 1.0).serve("127.0.0.1", 0)
+        listen = server.sockets[0].getsockname()[1]
+        _, writer = await asyncio.open_connection("127.0.0.1", listen)
+        writer.write(b"CONNECT slow.example:443 HTTP/1.1\r\n\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.1)
+        writer.close()
+        code = await asyncio.to_thread(_closing, listen)
+        server.close()
+        await server.wait_closed()
+        return code, logs
+    code, logs = asyncio.run(run())
+    assert code == 0
+    window = nd.before_closing("\n".join(logs), 40123)
+    assert window is not None and "slow.example" in window, logs
+
+
+def test_a_request_still_answered_when_the_command_ends_is_recorded_or_the_record_says_partial(monkeypatch):
+    """Through the sandbox: the command's last request is still being looked up by the proxy when the command ends.
+    The record holds it, or it does not claim to be complete."""
+    import socket
+    import threading
+
+    monkeypatch.setattr(sandbox, "BARRIER_WAIT", 0.05)
+    docker = install(monkeypatch)
+    _with_address(docker, "127.0.0.1")
+    entries: list[tuple[int, str]] = []
+    loop = asyncio.new_event_loop()
+    proxy = _slow_proxy(lambda line: entries.append((docker.clock(), line)), 1.0)
+    server = loop.run_until_complete(proxy.serve("127.0.0.1", 0))
+    listen = server.sockets[0].getsockname()[1]
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def exec_(args):
+        if args[args.index("-w") + 2] == PROXY:
+            return _closing(listen, int(args[-2])), "", ""
+        with socket.create_connection(("127.0.0.1", listen)) as s:
+            s.sendall(b"CONNECT slow.example:443 HTTP/1.1\r\n\r\n")
+            time.sleep(0.1)
+        return 0, "ok", ""
+
+    def hook(args):
+        if args[1] != "logs":
+            return None
+        seconds, _, nanos = args[args.index("--since") + 1].partition(".")
+        since = int(seconds) * 10**9 + int(nanos.ljust(9, "0"))
+        return 0, "".join(line + "\n" for ns, line in list(entries) if ns >= since), ""
+    docker.exec_result, docker.hook = exec_, hook
+    try:
+        record = _record("pip download six")
+    finally:
+        loop.call_soon_threadsafe(server.close)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+    hosts = [c["host"] for c in record.connections]
+    assert ("slow.example" in hosts and record.recorded) or (record.partial and not record.recorded), (record, entries)
