@@ -44,9 +44,12 @@ class ApprovalResponse(BaseModel):
     reason: str = ""
     detail: str = ""
     status: str = "pending"
-    # A shell command with network access: the hosts it is expected to contact as its `approval_requested` event
-    # showed them, with `unknown` unless every part of the command was read in full; absent for other calls.
-    destinations: list[str] | None = None
+    destinations: list[str] | None = Field(default=None, description=(
+        "Expected destinations (best effort) of a shell command with network access, as its approval_requested "
+        "event showed them: the hosts read from the command text, with `unknown` whenever the parser could not read "
+        "the command in full under its grammar. It assumes the container's programs, Python environment and "
+        "configuration are as built, which an earlier command can change. The network_connections event's record "
+        "of the hosts actually reached is the authoritative one. Absent for other calls."))
 
 
 class WebSessionResponse(BaseModel):

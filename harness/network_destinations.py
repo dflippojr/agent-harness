@@ -1,4 +1,4 @@
-"""The hosts a network shell command is expected to contact, and the hosts the sandbox egress proxy saw it reach.
+"""A network shell command's expected destinations (best effort), and the hosts the sandbox egress proxy saw it reach.
 
 `destinations(command)` reads them from the command text: every URL in it, `git` remotes (`clone`, `fetch`, `pull`,
 `push`, `ls-remote`), the targets of `curl` and `wget`, and the package indexes of installs: `pip` (`python -m pip`,
@@ -7,18 +7,25 @@
 unless `--registry` names another. The same overrides set as variables before the command (`PIP_INDEX_URL`,
 `PIP_EXTRA_INDEX_URL`, `npm_config_registry`) count too.
 
-The list holds `unknown` unless it reads every part of the command in full, so it is never empty and never looks
-complete when it is not. It reads a part in full only when:
+The list holds `unknown` whenever it cannot read the command in full under its grammar, and is never empty. It reads a
+part in full only when:
+- it reads the words as `sh` (the sandbox's shell) does, and the text holds no shell syntax it does not expand or that
+  shells read differently: a variable or command substitution, a backquote, a glob (`?`, `*`, `[`), a brace, a
+  parenthesis, a here-document or here-string, a line continuation, a control character, `&>`, a file descriptor
+  number other than one unquoted ASCII digit, a quoted `name=`, or a leading `~`;
 - its program is one it models: `curl`, `wget`, `git` with an explicit remote, `pip` installs, `npm`, `pnpm` and `yarn`
   installs, or a program that opens no connection (`cd`, `echo`, `ls`, `mkdir`, `cat`, `tar`, `cp`, `mv`, `rm` and a
   few more), run by its plain name;
-- every option is one it knows, and every operand is a host, URL or package it can show;
-- the text holds no shell syntax it does not expand: a variable or command substitution, a backquote, a glob (`?`, `*`,
-  `[`), a brace, a parenthesis, a here-document or here-string, a line continuation or a control character.
+- every option is one it knows, and every operand matches its program's grammar as a whole word (`_URL_WORD`, `_BARE`,
+  `_SCP`, `_REQUIREMENT`, `_NAMED_URL`, `_PACKAGE`): any `::` in a git remote, a curl URL holding `{}` or `[]` without
+  `-g`/`--globoff`, or a pip name ending like a local archive is not read. A search for URLs inside a word only adds
+  the hosts it finds; it never stands in for reading the word.
 
-It is what the command text says, not what files the command reads (configuration such as `.curlrc`, `.gitconfig`,
-`.npmrc` or `pip.conf`, lock files and manifests, a repository's hooks), nor where a server redirects it or what code an
-install runs. Every entry is a lower-case host name, an IP address, or `unknown`, so it carries no markup.
+It is best effort: it assumes the container's programs, Python environment and configuration are as built, and an
+earlier command can change them. It is what the command text says, not what files the command reads (configuration
+such as `.curlrc`, `.gitconfig`, `.npmrc` or `pip.conf`, lock files and manifests, a repository's hooks), nor where a
+server redirects it or what code an install runs. The proxy's record of the hosts reached is the authoritative one.
+Every entry is a lower-case host name, an IP address, or `unknown`, so it carries no markup.
 
 `proxy_connections(log, source)` turns the egress proxy's log lines (`harness/egress_proxy.py`) from one source
 address into connection records; the sandbox reads them for one network command into the `ConnectionLog` that

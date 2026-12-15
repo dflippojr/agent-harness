@@ -708,7 +708,8 @@ TLS server name or `Host` header sent inside the connection. After each network 
 command's lines (by its container's address on its own proxy network, from when the engine created that network)
 into the session's `network_connections` event, refusals included. To know it has every line, it first makes one
 request from inside the proxy's container (`docker exec`, a `CONNECT` to a random port on its own loopback, which the
-proxy refuses and logs) and reads the log until that line shows. Port 22 is refused,
+proxy refuses and logs only once every request it accepted earlier has its line) and reads the log until that line
+shows. Port 22 is refused,
 so clone over HTTPS. One session can have at most `MaxClientsPerSource` (8) requests open at once; one more gets
 429 at once. If every one of the `MaxClients` (64) slots is in use, a new request gets 503 after `SlotTimeout` (10)
 seconds instead of hanging. Change the policy only with a pull request the owner reviews; nothing changes it at runtime.

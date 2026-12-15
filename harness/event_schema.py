@@ -214,7 +214,8 @@ class QuotesEventData(TypedDict):
 @with_config(STRICT)
 class ToolCallEventData(TypedDict):
     """The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:
-    for a shell command with network access, the hosts it is expected to contact (`harness.network_destinations`)."""
+    for a shell command with network access, its expected destinations (best effort, `harness.network_destinations`);
+    `network_connections` records the hosts it actually reached."""
     id: str
     name: str
     args: AnyObject
@@ -243,8 +244,11 @@ class ToolResultEventData(TypedDict):
 @with_config(STRICT)
 class ApprovalRequestedEventData(TypedDict):
     """A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.
-    `destinations`: for a shell command with network access, the host names and addresses it is expected to contact,
-    or `unknown` (never an empty list); plain text to show as text."""
+    `destinations`: for a shell command with network access, its expected destinations (best effort): the host
+    names and addresses read from the command text, with `unknown` whenever the parser could not read the command in
+    full under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,
+    Python environment and configuration are as built, which an earlier command can change; the command's
+    `network_connections` event is the authoritative record of the hosts it reached."""
     id: str
     tool_call_id: str
     tool: str
@@ -462,10 +466,11 @@ class NetworkConnection(TypedDict):
 @with_config(STRICT)
 class NetworkConnectionsEventData(TypedDict):
     """What one shell command with network access reached through the sandbox egress proxy, at its end.
-    `destinations` are the hosts its approval showed; `recorded` is true only when the proxy's log was read up to a
-    line written after the command ended. Otherwise `error` says why: `partial` when the log was read but that line
-    was not seen, so `connections` may lack the command's last requests. `truncated` when there were more kinds of
-    request than the event keeps."""
+    This is the authoritative record of the hosts it reached; `destinations` are the expected destinations (best
+    effort) its approval showed. `recorded` is true only when the proxy's log was read up to a line the proxy writes
+    after every request it accepted before the command ended. Otherwise `error` says why: `partial` when the log was
+    read but that line was not seen, so `connections` may lack the command's last requests. `truncated` when there
+    were more kinds of request than the event keeps."""
     tool_call_id: str
     destinations: list[str]
     recorded: bool
