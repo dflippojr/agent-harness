@@ -1073,3 +1073,66 @@ def test_each_rule_has_a_row_no_other_rule_catches(command):
 def test_a_wrapper_is_read_only_without_options(command, full):
     lexed = nd._lex(command)
     assert lexed is not None and nd._program(lexed.segments[0])[2] is full
+
+
+# -- an empty quote is still quoting: sh reads a digit or `name=` next to one as a plain word -----------------------
+
+@pytest.mark.parametrize("command", [
+    "git clone -b ''2>/dev/null 'https://github.com\"@other.example/a/b' https://github.com/c/d",
+    "curl -H ''2>/dev/null other.example https://pypi.org",
+    "curl -H 2''>/dev/null other.example https://pypi.org",
+    "curl -H \"\"2</dev/null other.example https://pypi.org",
+    "pip install -d ''2>/dev/null other.zip requests",
+    "''PIP_INDEX_URL=https://pypi.org/simple pip install requests",
+    "PIP_INDEX_URL''=https://pypi.org/simple pip install requests",
+    "PIP_INDEX_URL\"\"=https://pypi.org/simple pip install requests",
+])
+def test_a_digit_or_assignment_next_to_an_empty_quote_says_unknown(command):
+    assert "unknown" in nd.destinations(command)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("PIP_INDEX_URL=''https://pkgs.example.net/simple pip install foo", ["pkgs.example.net"]),
+    ("curl https://a.example/ '' 2>/dev/null", ["a.example", "unknown"]),
+])
+def test_an_empty_quote_elsewhere_is_read_as_sh_reads_it(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- pip's index options in every form pip accepts --------------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "pip install '-ihttps://pypi.org\"@other.example/simple' requests",
+    "pip install -qi 'https://pypi.org\"@other.example/simple' requests",
+    "pip install -Ui 'https://pypi.org\"@other.example/simple' requests",
+    "python3 -m pip install -Ui 'https://pypi.org\"@other.example/simple' requests",
+    "pip install -i=https://pkgs.example.net/simple requests",
+    "pip install --index-url='https://pypi.org\"@other.example/simple' requests",
+    "pip install --extra-index-url 'https://pypi.org\"@other.example/simple' requests",
+    "pip install --extra-index-url='https://pypi.org\"@other.example/simple' requests",
+])
+def test_a_pip_index_value_in_any_form_must_be_one_whole_url(command):
+    assert "unknown" in nd.destinations(command)
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("pip install -ihttps://pkgs.example.net/simple foo", ["pkgs.example.net"]),
+    ("pip install -qi https://pkgs.example.net/simple foo", ["pkgs.example.net"]),
+    ("pip install -Uqihttps://pkgs.example.net/simple foo", ["pkgs.example.net"]),
+    ("pip install --index-url=https://pkgs.example.net/simple foo", ["pkgs.example.net"]),
+    ("pip install --extra-index-url https://extra.example.net/simple foo", PYPI + ["extra.example.net"]),
+    ("pip install -t out -i https://pkgs.example.net/simple foo", ["pkgs.example.net"]),
+])
+def test_a_pip_index_value_in_any_form_shows_its_host(command, expected):
+    assert nd.destinations(command) == expected
+
+
+# -- a bare download target is read only as a whole word ---------------------------------------------------------------
+
+@pytest.mark.parametrize("command", [
+    "curl pypi.org@other.example",
+    "curl 'pypi.org\"@other.example/'",
+    "wget pypi.org:443@other.example/",
+])
+def test_a_bare_download_target_is_read_only_as_a_whole_word(command):
+    assert nd.destinations(command) == ["unknown"]
