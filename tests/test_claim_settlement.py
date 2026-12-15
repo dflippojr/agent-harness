@@ -18,7 +18,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from harness import checkpointer, checkpoints
+from harness import checkpointer, checkpoints, cli_domains, namespace_audit
+from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 from harness.session_store import SessionStore
@@ -28,7 +29,7 @@ from test_checkpoints import later_work
 from test_daemon import Script, events
 from test_app_stores import _session
 from test_maintenance_workspace_errors import _expired, _manager
-from test_namespace_audit import create, setup  # noqa: F401 - `setup` is a fixture
+from test_namespace_audit import _hosted, create, setup  # noqa: F401 - `setup` is a fixture
 from test_phase3 import finished
 
 WAIT = 30
@@ -476,6 +477,98 @@ def test_a_compare_rollback_keeps_a_member_that_is_busy(tmp_path, monkeypatch, b
         run(body)
     finally:
         m.db.close()
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+@pytest.mark.parametrize("during", ["run", "version"])
+def test_a_cancelled_erase_holds_its_session_until_the_eraser_container_is_removed(setup, monkeypatch, cancels,  # noqa: F811
+                                                                                   during):
+    """Cancelled while its CLI history eraser runs, or while that eraser is being confirmed gone: ending the waiting
+    client does not end the container, so the claim lasts until it is removed. Its name is recorded, and the next
+    erase confirms that it is gone before it starts another."""
+    m, client, _, apps, headers = setup
+    scope, sid = apps[0][0]["id"], create(client, headers[0])
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    _hosted(m, sid)
+    calls = []
+
+    async def body():
+        reached, removing, removed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def docker(command, **_kwargs):
+            calls.append(command[1])
+            if command[1] == during and calls.count(during) == 1:
+                reached.set()
+                await asyncio.Event().wait()                    # until it is cancelled
+            if command[1] == "rm":
+                removing.set()
+                await removed.wait()
+            return {"run": (124, "", "timed out"), "version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+                command[1], (1, "", f"Error: No such container: {command[-1]}"))
+        monkeypatch.setattr(cli_domains, "run_cmd", docker)
+        task = asyncio.create_task(m.erase_session(sid))
+        await asyncio.wait_for(reached.wait(), WAIT)
+        task.cancel()
+        await settle_loop()
+        assert removing.is_set() and not task.done()            # red before: the erase is over, the container is not
+        await end_block(task, cancels - 1)
+        assert m.operations == {sid: "erase"} and not task.done()
+        with pytest.raises(HarnessError) as refused:
+            await m.send(sid, "carry on")
+        assert refused.value.status == 409
+        removed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert m.operations == {} and m.db.sessions.get_session(sid) is not None
+        assert calls[-3:] == ["version", "rm", "inspect"]
+        assert len(namespace_audit.pending_erasers(m.db, scope)) == 1
+    run(body)
+
+    async def erased(*args, **kwargs):
+        calls.append("erase")
+    monkeypatch.setattr(cli_domains, "erase_history", erased)
+    calls.clear()
+
+    async def docker_again(command, **_kwargs):
+        calls.append(command[1])
+        return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
+            command[1], (1, "", f"Error: No such container: {command[-1]}"))
+    monkeypatch.setattr(cli_domains, "run_cmd", docker_again)
+    assert asyncio.run(m.erase_session(sid))
+    assert calls == ["version", "rm", "inspect", "erase"] and m.db.sessions.get_session(sid) is None
+    assert namespace_audit.pending_erasers(m.db, scope) == []
+
+
+def test_a_cancelled_erase_whose_eraser_may_still_run_blocks_the_next_one(setup, monkeypatch):  # noqa: F811
+    """Docker cannot be reached when the erase is cancelled: the recorded name refuses every later erase of the
+    namespace until Docker answers."""
+    m, client, _, apps, headers = setup
+    scope, sid = apps[0][0]["id"], create(client, headers[0])
+    m.cfg.backends["claude"] = BackendConfig(enabled=True)
+    _hosted(m, sid)
+    started = []
+
+    async def body():
+        running = asyncio.Event()
+
+        async def docker(command, **_kwargs):
+            if command[1] == "run":
+                started.append(command[command.index("--name") + 1])
+                running.set()
+                await asyncio.Event().wait()
+            return 1, "", "Cannot connect to the Docker daemon"
+        monkeypatch.setattr(cli_domains, "run_cmd", docker)
+        task = asyncio.create_task(m.erase_session(sid))
+        await asyncio.wait_for(running.wait(), WAIT)
+        await end_block(task, 1)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [p["eraser"] for p in namespace_audit.pending_erasers(m.db, scope)] == started
+        with pytest.raises(HarnessError) as refused:
+            await m.erase_session(sid)
+        assert refused.value.code == "erase_unconfirmed" and len(started) == 1
+    run(body)
+    assert m.db.sessions.get_session(sid) is not None
 
 
 def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_path, monkeypatch):

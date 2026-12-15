@@ -2266,6 +2266,11 @@ class Manager:
         try:
             await cli_domains.erase_history(backend, self.cfg.backends[backend], s.get("app_id") or "",
                                             conversation, end_user=s.get("end_user") or "")
+        except cli_domains.EraseInterrupted as e:
+            receipt = _ERASE_RECEIPT.get()
+            if receipt is not None:
+                receipt["eraser"] = e.name  # `namespace_audit.erase_operation` records it with the interrupted erase
+            raise asyncio.CancelledError from None
         except cli_domains.EraseFailed as e:
             log.warning("could not erase a session's %s CLI history; the session is kept", backend)
             if not e.stopped:  # the eraser may still be writing: no other erase starts until it is confirmed gone
