@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 from .config import SandboxConfig
 from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
 from .fileops import CappedStream
-from .network_destinations import CONNECTIONS, ConnectionLog, proxy_connections
+from .network_destinations import CONNECTIONS, ConnectionLog, proxy_connections, unattributed
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -1153,6 +1153,9 @@ class Sandbox:
                                              proxy_container(self.cfg)], timeout=30)
             if code != 0:
                 record.error = "could not read the egress proxy log"
+                return
+            if unattributed(out):
+                record.error = "the egress proxy logs no source address; rebuild its image to record connections"
                 return
             for source in sources:
                 record.add(proxy_connections(out, str(source)))

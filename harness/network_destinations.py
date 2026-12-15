@@ -5,8 +5,9 @@
 (`python -m pip`, `uv pip`) uses `pypi.org` and `files.pythonhosted.org` unless `--index-url`/`-i` names another
 index, and `--extra-index-url` adds one; `npm`, `npx` and `pnpm` use `registry.npmjs.org` and `yarn`
 `registry.yarnpkg.com`, unless `--registry` names another. It is what the command text says, not a limit: a script
-or a configured remote can go elsewhere. When nothing can be determined, or a `git` remote or a download target
-can't be, the list holds `unknown`; it is never empty. Every entry is a lower-case host name, an IP address, or
+or a configured remote can go elsewhere. When nothing can be determined, when a `git` remote or a download target
+can't be, or when the text names a host the list can't show (a variable, a template, an authority parsers read
+differently), the list holds `unknown`; it is never empty. Every entry is a lower-case host name, an IP address, or
 `unknown`, so it carries no markup.
 
 `proxy_connections(log, source)` turns the egress proxy's log lines (`harness/egress_proxy.py`) from one source
@@ -36,7 +37,7 @@ _HOSTNAME = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
 _BARE = re.compile(r"^(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*\.?|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/\S*)?$")
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`]+")
 _SCP = re.compile(r"^(?:[A-Za-z0-9._-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//)\S")
-_OPERATORS = {"&&", "||", "|", ";", "&", "(", ")", "|&", ";;"}
+_PUNCTUATION = "();<>|&\n"
 _GIT_REMOTE = {"clone", "fetch", "pull", "push", "ls-remote", "submodule"}
 _GIT_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
 _CURL_VALUE = set("oHdeuAXFTxbcwmKrEYyzCQtP") | {
@@ -67,28 +68,49 @@ def _host(raw: str | None) -> str | None:
 
 
 def _url_hosts(token: str) -> list[str | None]:
-    """The host of each URL inside `token` (None for one whose host is not a plain name or address)."""
+    """The host of each URL inside `token`: None for one whose host is not a plain name or address (a variable, a
+    template), or whose authority parsers read differently (a backslash, more than one `@`)."""
     found: list[str | None] = []
     for match in _URL.finditer(token):
+        url = match.group(0)
+        authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0]
+        if "\\" in authority or authority.count("@") > 1:
+            found.append(None)
+            continue
         try:
-            found.append(_host(urlsplit(match.group(0)).hostname))
+            found.append(_host(urlsplit(url).hostname))
         except ValueError:
             found.append(None)
     return found
 
 
 def _segments(command: str) -> list[list[str]] | None:
-    """The simple commands of `command`, split at shell operators, or None when it does not tokenize."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    """The simple commands of `command`, split at shell operators and unquoted newlines, without redirection targets
+    and comments, or None when it does not tokenize. A `#` inside a word (a URL fragment) is part of the word."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=_PUNCTUATION)
+    lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
         tokens = list(lexer)
     except ValueError:
         return None
     segments: list[list[str]] = [[]]
+    skip = comment = False
     for token in tokens:
-        if token in _OPERATORS or (token and set(token) <= set("&|;()")):
-            segments.append([])
+        operator = bool(token) and set(token) <= set(_PUNCTUATION)
+        if comment and not (operator and "\n" in token):
+            continue
+        comment = False
+        if operator:
+            if "<" in token or ">" in token:
+                skip = True          # the next word is a redirection's file, not an argument
+            else:
+                segments.append([])
+        elif skip:
+            skip = False
+        elif token.startswith("#"):
+            comment = True
         else:
             segments[-1].append(token)
     return [s for s in segments if s]
@@ -188,7 +210,9 @@ def destinations(command: str) -> list[str]:
         hosts, unclear = _segment_hosts(words)
         unknown = unknown or unclear
         for host in hosts:
-            if host is not None and host not in found:
+            if host is None:
+                unknown = True       # the text names a host this list can't show
+            elif host not in found:
                 found.append(host)
     if len(found) > MAX_DESTINATIONS:
         found, unknown = found[:MAX_DESTINATIONS], True
@@ -216,6 +240,22 @@ def _detail(text: str) -> str:
     if text.startswith("(") and text.endswith(")"):
         text = text[1:-1]
     return "".join(c for c in text if " " <= c <= "~" and c not in "`<>")[:MAX_DETAIL]
+
+
+_STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def unattributed(log: str) -> bool:
+    """True when `log` holds request lines without a source address (a proxy older than the source field), whose
+    requests can't be told apart by session."""
+    for line in log.splitlines():
+        parts = line.strip().split(" ", 4)
+        if len(parts) == 5 and _STAMP.match(parts[0]) and parts[1] != "-":
+            try:
+                ipaddress.ip_address(parts[1])
+            except ValueError:
+                return True
+    return False
 
 
 def proxy_connections(log: str, source: str) -> list[dict]:

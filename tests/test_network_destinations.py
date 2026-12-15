@@ -129,6 +129,10 @@ LOG = "\n".join([
 ])
 
 
+# What a proxy that logs source addresses writes: LOG without its one line from an older proxy.
+ATTRIBUTED = "\n".join(line for line in LOG.splitlines() if " 10.9.0." in line)
+
+
 def test_proxy_log_lines_of_one_source_become_connection_records():
     records = nd.proxy_connections(LOG, "10.9.0.2")
     assert records == [
@@ -174,7 +178,7 @@ def test_a_network_command_records_the_proxy_lines_of_its_own_container(monkeypa
     def hook(args):
         if args[1] == "logs":
             asked.append(args)
-            return 0, LOG + "\n", ""
+            return 0, ATTRIBUTED + "\n", ""
         return None
     docker.hook = hook
     record = nd.ConnectionLog()
