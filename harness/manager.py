@@ -1204,6 +1204,9 @@ class Manager:
             try:
                 done = await self._settled_thread(cp.restore, sid, turn)
             except projects.GitError as e:
+                store = cp.store(s)
+                if await self._settled_thread(store.holds, sid) and await self._unsettle(sid):
+                    await self._settled_thread(store.release, sid)  # still held: it could not be put back
                 raise HarnessError(e.status, str(e)) from e
             # All or nothing: the files are restored; if recording that fails, they are put back before the hold
             # ends, so the next send never runs the later conversation against the earlier files.

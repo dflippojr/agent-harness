@@ -398,27 +398,42 @@ def test_a_cut_off_rewind_stays_held_until_it_is_recorded_as_unsettled(tmp_path,
     asyncio.run(restarted(m, sid, recorded))
 
 
+@pytest.mark.parametrize("recorded", [True, False])
 @needs_host_git
-def test_files_a_failed_rewind_could_not_put_back_are_settled_at_the_next_start(tmp_path, monkeypatch):
-    """The restore fails halfway and so does putting the workspace back: it stays held for the next start."""
+def test_files_a_failed_rewind_could_not_put_back_refuse_sends(tmp_path, monkeypatch, recorded):
+    """The restore fails halfway and so does putting the workspace back: sends are refused at once, and after a
+    restart, where the hold stands in for a mark that could not be recorded."""
     left = {}
+    patch_run = SessionStore.patch_run
 
     def failing(*args):
         raise checkpoints.GitError("index.lock exists", 500)
 
+    def failing_mark(self, sid, /, **fields):
+        if checkpoints.UNSETTLED in fields:
+            raise sqlite3.OperationalError("disk I/O error")
+        return patch_run(self, sid, **fields)
+
     async def body():
-        m, left["sid"], left["ws"], _ = await later_work(tmp_path)
-        left["m"] = m
+        m, sid, left["ws"], _ = await later_work(tmp_path)
+        left["m"], left["sid"] = m, sid
         remove = checkpoints.Store._remove
 
-        def remove_one(workspace, rel):
-            return [f"{rel}: in use"] if rel == "b.txt" else remove(workspace, rel)      # later than any checkpoint
+        def remove_one(workspace, rel):     # b.txt is later than any checkpoint
+            return [f"{rel}: in use"] if rel == "b.txt" else remove(workspace, rel)
         with monkeypatch.context() as broken:
             broken.setattr(checkpoints.Store, "_remove", staticmethod(remove_one))
             broken.setattr(checkpointer, "put_git_state", failing)
+            if not recorded:
+                broken.setattr(SessionStore, "patch_run", failing_mark)
             with pytest.raises(HarnessError) as failed:
-                await m.rewind(left["sid"], 1)
-        assert "could not be put back" in str(failed.value) and undo_refs(m, left["sid"])
+                await m.rewind(sid, 1)
+        assert "could not be put back" in str(failed.value)
+        with pytest.raises(HarnessError) as refused:
+            await m.send(sid, "on mismatched files")
+        assert refused.value.status == 409 and "rewind" in str(refused.value)
+        assert (undo_refs(m, sid) == "") is recorded
+        assert (checkpoints.UNSETTLED in m.db.sessions.get_session(sid)["run"]) is recorded
     run(body)
     left["m"].db.close()
 
