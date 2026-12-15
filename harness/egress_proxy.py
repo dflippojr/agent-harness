@@ -5,7 +5,9 @@ destination once, refuses it (403, no upstream connection) if any resolved addre
 connects to exactly an address that passed the check, so a second lookup can't rebind the name to the host, the LAN
 or the tailnet. One log line per request: source address, destination, port and decision; never headers or bodies.
 The source names the session container on its own proxy network, so the daemon can read one command's requests
-back (`harness.network_destinations.proxy_connections`).
+back (`harness.network_destinations.proxy_connections`). A `CONNECT` from the proxy's own loopback address to that
+same address is logged only once every request accepted before it has its line, so the daemon can make one after a
+command ends and know that the log holds every request the command made before then.
 
 Client slots (#788): a request holds one of `max_clients` global slots and one of its source address's
 `max_clients_per_source` slots from its parse until its tunnel ends. Each session's container reaches the proxy from
@@ -276,6 +278,9 @@ class EgressProxy:
         self.log = log
         self._slots = asyncio.Semaphore(policy.max_clients)
         self._per_source: Counter[str] = Counter()
+        self._accepted = 0
+        self._unlogged: dict[asyncio.StreamWriter, int] = {}   # accepted connections, by order, with no line yet
+        self._waiters: list[asyncio.Future] = []
 
     async def serve(self, host: str | None = None, port: int | None = None) -> asyncio.Server:
         return await asyncio.start_server(
@@ -285,13 +290,35 @@ class EgressProxy:
     def _record(self, writer: asyncio.StreamWriter, host: str, port: int | str, decision: str) -> None:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.log(f"{stamp} {_source(writer)} {host} {port} {decision}")
+        self._logged(writer)
+
+    def _logged(self, writer: asyncio.StreamWriter) -> None:
+        if self._unlogged.pop(writer, None) is not None:
+            for waiter in self._waiters:
+                if not waiter.done():
+                    waiter.set_result(None)
+            self._waiters.clear()
+
+    async def _after_earlier(self, number: int) -> None:
+        """Wait until every connection accepted before connection `number` has its line, or has ended without one."""
+        while any(n < number for n in self._unlogged.values()):
+            waiter = asyncio.get_running_loop().create_future()
+            self._waiters.append(waiter)
+            await waiter
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        number = self._accepted
+        self._accepted += 1
+        self._unlogged[writer] = number
         try:
             request = await self._read_request(reader, writer)
             if request is not None:
-                await self._slotted(request, _source(writer), reader, writer)
+                source = _source(writer)
+                if _closes_a_window(request, source):
+                    await self._after_earlier(number)
+                await self._slotted(request, source, reader, writer)
         finally:
+            self._logged(writer)
             writer.close()
 
     async def _read_request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Request | None:
@@ -373,6 +400,11 @@ class EgressProxy:
                 continue
             return up_reader, up_writer, address
         return None
+
+
+def _closes_a_window(request: Request, source: str) -> bool:
+    """A `CONNECT` from a loopback address to itself: only a process inside the proxy's own container makes one."""
+    return request.connect and request.host == source and _is_ip(source) and ipaddress.ip_address(source).is_loopback
 
 
 def _source(writer: asyncio.StreamWriter) -> str:

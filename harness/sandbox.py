@@ -1210,9 +1210,10 @@ class Sandbox:
 
     async def _close_window(self) -> int | None:
         """Make one request from inside the egress proxy's own container after the command ended: a CONNECT from and
-        to `CLOSING_SOURCE` on a random port, which the proxy refuses and logs. The proxy logs each request before it
-        answers and writes its log in order, so once that line shows in the engine's log, every line the command's
-        answered requests caused is there too. Its port, or None when the request could not be made."""
+        to `CLOSING_SOURCE` on a random port, which the proxy refuses and logs. The proxy writes that line only once
+        every request it accepted earlier has its line (`harness.egress_proxy`), and writes its log in order, so once
+        that line shows in the engine's log, every request the command made before it ended is there too. Its port, or
+        None when the request could not be made or was not answered in time (the record is then partial)."""
         listen = urlsplit(self.cfg.proxy).port or 8888
         port = listen
         while port == listen:
