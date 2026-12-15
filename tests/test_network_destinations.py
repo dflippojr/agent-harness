@@ -827,7 +827,7 @@ def test_an_operand_is_read_only_when_the_whole_word_matches(command, reached):
 
 
 @pytest.mark.parametrize("command,expected", [
-    ("curl other.example/x?https://pypi.org", ["pypi.org", "other.example"]),
+    ("curl 'other.example/x?https://pypi.org'", ["pypi.org", "other.example"]),
     ("pip install 'x @ https://files.example.org/x-1.0.tar.gz'", PYPI + ["files.example.org"]),
     ("pip install 'x[s] @ git+https://git.example.org/o/r.git@v1'", PYPI + ["git.example.org"]),
     ("git clone ssh://git@gitlab.example.org:2222/o/r.git", ["gitlab.example.org"]),
@@ -843,7 +843,7 @@ def test_a_word_that_matches_its_grammar_shows_its_host(command, expected):
 # -- curl's own URL globbing -----------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("command,expected", [
-    ("curl '{https://pypi.org/,https://other.example/}'", ["unknown"]),
+    ("curl '{https://pypi.org/,https://other.example/}'", ["pypi.org", "unknown"]),
     ("curl 'https://pypi.org/{a,b}'", ["pypi.org", "unknown"]),
     ("curl 'https://pypi.org/x[1-2]'", ["pypi.org", "unknown"]),
     ("curl 'http://[2001:db8::1]:8080/'", ["2001:db8::1", "unknown"]),
@@ -996,5 +996,6 @@ def test_a_request_still_answered_when_the_command_ends_is_recorded_or_the_recor
         loop.call_soon_threadsafe(server.close)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(5)
+        loop.close()
     hosts = [c["host"] for c in record.connections]
     assert ("slow.example" in hosts and record.recorded) or (record.partial and not record.recorded), (record, entries)

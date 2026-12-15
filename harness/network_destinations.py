@@ -43,22 +43,39 @@ YARN_HOST = "registry.yarnpkg.com"
 
 _LABEL = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
 _HOSTNAME = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
+# The grammars a word must match as a whole for the list to read it; each is matched with `fullmatch`, ASCII only.
+# A URL: an allowed scheme, `[user[:password]@]host[:port]`, then nothing or a path, query or fragment. The authority
+# holds no quote, angle bracket, backquote, backslash, percent sign, second `@` or space, so every URL parser takes
+# the same host from it.
+_AUTHORITY = (r"(?:[A-Za-z0-9._~-]+(?::[A-Za-z0-9._~-]*)?@)?(?P<host>[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])"
+              r"(?::[0-9]{1,5})?")
+_URL_WORD = re.compile(rf"(?P<scheme>[a-z][a-z0-9+.-]*)://{_AUTHORITY}(?P<rest>[/?#][\x21-\x7e]*)?", re.ASCII)
 # A bare download target (`curl example.com/x`): a dotted name ending in a letter label, or an IPv4 address.
-_BARE = re.compile(r"^(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*\.?|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/\S*)?$")
+_BARE = re.compile(r"(?P<host>(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*\.?|[0-9]{1,3}(?:\.[0-9]{1,3}){3})"
+                   r"(?::[0-9]{1,5})?(?:/[\x21-\x7e]*)?", re.ASCII)
+# Any URL inside a word: only to add the hosts a word names, never to read the word.
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>`]+")
-# A git remote in scp form (`user@host:path`); `transport::address` is a remote helper, not a host.
-_SCP = re.compile(r"^(?:[A-Za-z0-9._-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//|:)\S")
-_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# A pip requirement by name, with extras and version clauses; an npm package by name, with a version or tag.
-_REQUIREMENT = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._, -]*\])?"
-                          r"(?:\s*(?:~=|===|==|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)?"
-                          r"(?:\s*,\s*(?:~=|===|==|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)*$")
-_PACKAGE = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*(?:@[A-Za-z0-9._^~-]+)?$")
+# A git remote in scp form (`user@host:path`).
+_SCP = re.compile(r"(?:[A-Za-z0-9._-]+@)?(?P<host>[A-Za-z0-9.-]+):[\x21-\x7e]+", re.ASCII)
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
+# A pip requirement by name, with extras and version clauses, and one by name at a URL (`name @ url`); an npm
+# package by name, with a version or tag.
+_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._, -]*\])?"
+_REQUIREMENT = re.compile(rf"{_NAME}(?: *(?:~=|===|==|!=|<=|>=|<|>) *[A-Za-z0-9.*+!_-]+)?"
+                          r"(?: *, *(?:~=|===|==|!=|<=|>=|<|>) *[A-Za-z0-9.*+!_-]+)*", re.ASCII)
+_NAMED_URL = re.compile(rf"{_NAME} *@ *(?P<url>[\x21-\x7e]+)", re.ASCII)
+_PACKAGE = re.compile(r"(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*(?:@[A-Za-z0-9._^~-]+)?", re.ASCII)
+# pip installs a word ending in one of these from that local file, running its build.
+_ARCHIVES = (".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz", ".tlz", ".tar.lz",
+             ".tar.lzma", ".tar")
+_WEB = ("http", "https")
+_GIT_SCHEMES = ("http", "https", "ssh", "git")
+_PIP_SCHEMES = ("http", "https", "git+http", "git+https", "git+ssh")
 
 # Shell syntax the list does not expand, outside quotes; inside double quotes only `$` and the backquote expand.
 _UNQUOTED_SPECIAL = set("$`?*[]{}()")
 _SEPARATORS = ";&|\n"
-_REDIRECTIONS = ("<<<", "<<-", "<<", "&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<")
+_REDIRECTIONS = ("<<<", "<<-", "<<", ">>", ">&", "<&", ">|", "<>", ">", "<")
 # Variables a modelled program reads for its index or registry; any other assignment can change where it connects.
 _INDEX_VARIABLES = {"PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "npm_config_registry", "NPM_CONFIG_REGISTRY",
                     "YARN_REGISTRY"}
@@ -79,8 +96,10 @@ class _Options:
     long_values: frozenset[str] = frozenset()
     targets: frozenset[str] = frozenset()
 
-    def read(self, words: list[str]) -> tuple[list[str], bool]:
-        """(the operands of `words`, whether every option is one this knows)."""
+    def read(self, words: list[str], seen: set[str] | None = None) -> tuple[list[str], bool]:
+        """(the operands of `words`, whether every option is one this knows). Each known flag given is added to
+        `seen` (`-g`, `--globoff`)."""
+        seen = set() if seen is None else seen
         operands: list[str] = []
         known = True
         i = 0
@@ -99,6 +118,8 @@ class _Options:
                     i += 0 if eq else 1
                 elif name not in self.long_flags or eq:
                     known = False
+                else:
+                    seen.add(name)
             elif word.startswith("-") and len(word) > 1:
                 for j, letter in enumerate(word[1:], 1):
                     if letter in self.short_values:
@@ -107,6 +128,7 @@ class _Options:
                     if letter not in self.short_flags:
                         known = False
                         break
+                    seen.add("-" + letter)
             else:
                 operands.append(word)
         return operands, known
@@ -180,16 +202,18 @@ _NPM_RUNS = {"exec", "x", "dlx", "create", "init"}   # fetch a package and run i
 
 
 def _host(raw: str | None) -> str | None:
-    """`raw` as a lower-case host name or IP address, or None when it is neither."""
+    """`raw` as a lower-case host name or IP address (an IPv6 one in brackets or not), or None when it is neither."""
     if not raw:
         return None
     host = raw.strip().lower().removesuffix(".")
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1]
+    bracketed = host.startswith("[") and host.endswith("]")
+    host = host[1:-1] if bracketed else host
     try:
-        return ipaddress.ip_address(host).compressed
+        address = ipaddress.ip_address(host)
+        return address.compressed if address.version == 6 or not bracketed else None
     except ValueError:
-        pass
+        if bracketed:
+            return None
     if re.fullmatch(r"\d+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]):
         return None              # a URL parser reads it as an IPv4 number (`0x7f000001`, `1.2.3`), not as this name
     return host if _HOSTNAME.match(host) else None
@@ -212,11 +236,17 @@ def _url_hosts(token: str) -> list[str | None]:
     return found
 
 
+class _Word(str):
+    """A word with its quotes removed; `plain` is how many of its first characters were neither quoted nor escaped."""
+    plain: int
+
+
 @dataclass
 class _Lexed:
-    """A command read the way a POSIX shell splits it: its simple commands' words (quotes removed; redirections and
-    comments dropped), the text of its comments, and whether it holds shell syntax this list does not expand."""
-    segments: list[list[str]] = field(default_factory=lambda: [[]])
+    """A command read the way `sh` (the sandbox's shell) splits it: its simple commands' words (quotes removed;
+    redirections and comments dropped), the text of its comments, and whether it holds shell syntax this list does
+    not expand or that shells read differently."""
+    segments: list[list[_Word]] = field(default_factory=lambda: [[]])
     comments: list[str] = field(default_factory=list)
     unread: bool = False
 
@@ -225,8 +255,17 @@ def _lex(command: str) -> _Lexed | None:
     """`command` as `_Lexed`, or None when a quote is not closed."""
     out = _Lexed()
     word: str | None = None      # the word being read; None between words
+    plain = 0                    # how many of its first characters were neither quoted nor escaped
     redirection = False          # the next word is a redirection's target
     i, n = 0, len(command)
+
+    def add(text: str, quoted: bool) -> None:
+        nonlocal word, plain
+        if word is None:
+            word, plain = "", 0
+        if not quoted and plain == len(word):
+            plain += len(text)
+        word += text
 
     def end_word() -> None:
         nonlocal word, redirection
@@ -236,7 +275,9 @@ def _lex(command: str) -> _Lexed | None:
             out.unread = out.unread or "/dev/tcp" in word or "/dev/udp" in word
             redirection = False
         else:
-            out.segments[-1].append(word)
+            lexed = _Word(word)
+            lexed.plain = plain
+            out.segments[-1].append(lexed)
         word = None
 
     while i < n:
@@ -251,9 +292,12 @@ def _lex(command: str) -> _Lexed | None:
             end = n if end < 0 else end
             out.comments.append(command[i + 1:end])
             i = end
-        elif c in "<>" or (c == "&" and command[i + 1:i + 2] == ">"):
-            if c != "&" and word is not None and word.isdigit():
-                word = None          # a file descriptor number (`2>`), not an argument
+        elif c in "<>":
+            if word is not None and word.isdigit():
+                if plain == len(word) == 1 and word in "0123456789":
+                    word = None      # a file descriptor number (`2>`), not an argument
+                else:
+                    out.unread = True    # quoted, escaped, several or non-ASCII digits: shells read them apart
             end_word()
             operator = next(op for op in _REDIRECTIONS if command.startswith(op, i))
             out.unread = out.unread or redirection or operator.startswith("<<")
@@ -262,6 +306,7 @@ def _lex(command: str) -> _Lexed | None:
         elif c in _SEPARATORS:
             end_word()
             out.unread = out.unread or redirection
+            out.unread = out.unread or (c == "&" and command[i + 1:i + 2] == ">")   # `&>`: sh runs in the background
             redirection = False
             out.segments.append([])
             i += 1
@@ -270,13 +315,13 @@ def _lex(command: str) -> _Lexed | None:
                 out.unread = True    # a line continuation joins words the list would read apart
                 i += 2
                 continue
-            word = (word or "") + command[i + 1]
+            add(command[i + 1], True)
             i += 2
         elif c == "'":
             end = command.find("'", i + 1)
             if end < 0:
                 return None
-            word = (word or "") + command[i + 1:end]
+            add(command[i + 1:end], True)
             i = end + 1
         elif c == '"':
             j, text = i + 1, ""
@@ -293,11 +338,12 @@ def _lex(command: str) -> _Lexed | None:
                 j += 1
             if j >= n:
                 return None
-            word = (word or "") + text
+            add(text, True)
             i = j + 1
         else:
             out.unread = out.unread or c in _UNQUOTED_SPECIAL
-            word = (word or "") + c
+            out.unread = out.unread or (c == "~" and word is None)   # a home directory sh puts in its place
+            add(c, False)
             i += 1
     end_word()
     out.unread = out.unread or redirection
@@ -305,15 +351,17 @@ def _lex(command: str) -> _Lexed | None:
     return out
 
 
+def _url_host(word: str, schemes: tuple[str, ...]) -> str | None:
+    """The host of `word` when the whole word is a URL with one of `schemes` (see `_URL_WORD`), else None."""
+    match = _URL_WORD.fullmatch(word)
+    return _host(match.group("host")) if match and match.group("scheme") in schemes else None
+
+
 def _override(values: list[str]) -> tuple[list[str | None], bool]:
-    """(hosts of the index or registry URLs `values`, whether one of them shows no host: a variable, say)."""
-    hosts: list[str | None] = []
-    unclear = False
-    for value in values:
-        found = _url_hosts(value)
-        unclear = unclear or not found or None in found
-        hosts += found
-    return hosts, unclear
+    """(hosts of the index or registry URLs `values`, whether one of them is not a URL the list reads: a variable,
+    say, or more than one URL)."""
+    hosts = [_url_host(value, _WEB) for value in values]
+    return [h for h in hosts if h is not None], None in hosts
 
 
 def _option_value(words: list[str], names: tuple[str, ...]) -> list[str]:
@@ -328,27 +376,25 @@ def _option_value(words: list[str], names: tuple[str, ...]) -> list[str]:
     return values
 
 
-def _url_shown(word: str) -> bool:
-    """Whether `word` holds a URL and every URL in it has a host the list can show."""
-    found = _url_hosts(word)
-    return bool(found) and None not in found
-
-
 # Each reader takes (program name, its words after the name, the variables set before it) and returns (the hosts it
 # adds, whether it read the call in full). The URLs in every word are added apart from these.
 _Reader = Callable[[str, list[str], dict[str, str]], tuple[list[str | None], bool]]
 
 
 def _download(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
-    operands, full = (_CURL if name == "curl" else _WGET).read(rest)
+    seen: set[str] = set()
+    operands, full = (_CURL if name == "curl" else _WGET).read(rest, seen)
+    # curl reads `{}` and `[]` in a URL as a pattern of several URLs unless globbing is off (for every URL: `--next`
+    # starts options anew).
+    patterns = name == "curl" and not ({"-g", "--globoff"} & seen and "--next" not in seen)
     hosts: list[str | None] = []
     for word in operands:
-        if "://" in word:
-            full = full and _url_shown(word)
-        elif (match := _BARE.match(word)):
-            hosts.append(_host(match.group("host")))
-        else:
+        bare = _BARE.fullmatch(word)
+        host = _url_host(word.replace(" ", "%20"), _WEB) or (_host(bare.group("host")) if bare else None)
+        if host is None or (patterns and any(c in word for c in "{}[]")):
             full = False             # curl and wget read any other word as a host too
+        else:
+            hosts.append(host)
     return hosts, full and bool(operands)
 
 
@@ -364,12 +410,24 @@ def _git(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | No
     if not operands:
         return [], False             # a configured remote
     remote = operands[0]
+    if "::" in remote:
+        return [], False             # `transport::address` hands the address to a remote helper
     if "://" in remote:
-        return [], full and known and _url_shown(remote)
-    match = _SCP.match(remote)
-    if match is None or "::" in remote or "/" in remote.split(":")[0]:
-        return [], False             # a remote's name, a local path, or a remote helper
-    return [_host(match.group("host"))], full and known
+        host = _url_host(remote, _GIT_SCHEMES)
+    else:
+        match = _SCP.fullmatch(remote)
+        host = _host(match.group("host")) if match else None   # else a remote's name or a local path
+    return ([] if host is None else [host]), full and known and host is not None
+
+
+def _pip_operand(word: str) -> tuple[str | None, bool]:
+    """(the host a pip install operand names, whether the list reads it): a requirement by name, a URL, or a name at
+    a URL. A name ending like an archive is a local file, whose build runs."""
+    if _REQUIREMENT.fullmatch(word):
+        return None, not word.lower().endswith(_ARCHIVES)
+    named = _NAMED_URL.fullmatch(word)
+    host = _url_host(named.group("url") if named else word, _PIP_SCHEMES)
+    return host, host is not None
 
 
 def _pip(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
@@ -379,26 +437,26 @@ def _pip(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | No
     index = _option_value(rest, ("--index-url", "-i")) + [env[k] for k in ("PIP_INDEX_URL",) if k in env]
     extra = _option_value(rest, ("--extra-index-url",)) + [env[k] for k in ("PIP_EXTRA_INDEX_URL",) if k in env]
     named, unclear = _override(index + extra)
+    hosts: list[str | None] = []
     for word in operands:
-        full = full and (_url_shown(word) if "://" in word else bool(_REQUIREMENT.match(word)))
-    return ([] if index else list(PYPI_HOSTS)) + named, full and not unclear and bool(operands)
+        host, read = _pip_operand(word)
+        full = full and read
+        hosts += [] if host is None else [host]
+    return ([] if index else list(PYPI_HOSTS)) + named + hosts, full and not unclear and bool(operands)
 
 
 def _npm(name: str, rest: list[str], env: dict[str, str]) -> tuple[list[str | None], bool]:
     default: list[str | None] = [YARN_HOST if name == "yarn" else NPM_HOST]
-    sub = next((w for w in rest if not w.startswith("-")), "")
+    operands, full = _NPM.read(rest)     # option values are taken first, so one is never read as the subcommand
+    sub = operands[0] if operands else ""
     if name == "npx" or sub in _NPM_RUNS:
         return default, False
     if not (sub in _NPM_INSTALLS or (name == "yarn" and sub == "")):
         return [], False             # a script, or a command the list does not read
-    words = list(rest)
-    if sub:
-        words.remove(sub)
-    operands, full = _NPM.read(words)
     registry = _option_value(rest, ("--registry",)) + [
         env[k] for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY", "YARN_REGISTRY") if k in env]
     named, unclear = _override(registry)
-    full = full and not unclear and all(_PACKAGE.match(w) for w in operands)
+    full = full and not unclear and all(_PACKAGE.fullmatch(w) for w in operands[1:])
     return (named if registry else default), full
 
 
@@ -427,8 +485,8 @@ def _program(words: list[str]) -> tuple[dict[str, str], list[str], bool]:
     i = 0
     while i < len(words):
         word = words[i]
-        if _ASSIGNMENT.match(word):
-            key, _, value = word.partition("=")
+        if (match := _ASSIGNMENT.match(word)) and match.end() <= getattr(word, "plain", len(word)):
+            key, _, value = word.partition("=")   # sh reads a word as an assignment only when its `name=` is unquoted
             env[key] = value
             full = full and key in _INDEX_VARIABLES
         elif word in _WRAPPERS:
