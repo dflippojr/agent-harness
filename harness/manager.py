@@ -1203,11 +1203,11 @@ class Manager:
                                                    enabled=operation_audit.owner_session(s)):
             try:
                 done = await self._settled_thread(cp.restore, sid, turn)
-            except projects.GitError as e:
-                store = cp.store(s)
-                if await self._settled_thread(store.holds, sid) and await self._unsettle(sid):
-                    await self._settled_thread(store.release, sid)  # still held: it could not be put back
-                raise HarnessError(e.status, str(e)) from e
+            except Exception as e:  # noqa: BLE001 - whatever ended it, it may have left the files changed
+                await self._unsettle_if_held(cp, s)
+                if isinstance(e, projects.GitError):
+                    raise HarnessError(e.status, str(e)) from e
+                raise
             # All or nothing: the files are restored; if recording that fails, they are put back before the hold
             # ends, so the next send never runs the later conversation against the earlier files.
             def record() -> None:
@@ -1216,7 +1216,11 @@ class Manager:
             try:
                 await self.db.for_session(sid).awrite(record)
             except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
-                error, undone = await self._settled_thread(cp.undo_rewind, done, e)
+                try:
+                    error, undone = await self._settled_thread(cp.undo_rewind, done, e)
+                except Exception:  # noqa: BLE001 - as above
+                    await self._unsettle_if_held(cp, s)
+                    raise
                 if not undone and await self._unsettle(sid):
                     await self._settled_thread(cp.release, done)
                 raise HarnessError(error.status, str(error)) from e
@@ -1247,6 +1251,20 @@ class Manager:
             except Exception:  # noqa: BLE001 - one session's trouble must not keep the daemon from starting
                 self.unsettled.add(sid)
                 log.exception("could not settle the unfinished rewind of %s", sid)
+
+    async def _unsettle_if_held(self, cp, s: dict) -> None:
+        """After a rewind that failed: a workspace that is still held was not put back, so the session is unsettled.
+        So it is when the hold cannot be read, and then whatever is held stays for the next start."""
+        sid = s["id"]
+        try:
+            store = cp.store(s)
+            held = await self._settled_thread(store.holds, sid)
+        except Exception:  # noqa: BLE001 - not known to be put back
+            log.exception("could not tell whether the failed rewind of %s was undone", sid)
+            await self._unsettle(sid)
+            return
+        if held and await self._unsettle(sid):
+            await self._settled_thread(store.release, sid)
 
     async def _unsettle(self, sid: str) -> bool:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends

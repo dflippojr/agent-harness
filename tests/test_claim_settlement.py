@@ -444,6 +444,55 @@ def test_files_a_failed_rewind_could_not_put_back_refuse_sends(tmp_path, monkeyp
     asyncio.run(restarted(left["m"], left["sid"], check))
 
 
+@pytest.mark.parametrize("fault", ["restore", "undo", "undo after the record", "hold"])
+@needs_host_git
+def test_a_rewind_that_ends_in_an_unexpected_error_refuses_sends(tmp_path, monkeypatch, fault):
+    """Files are already changed when the restore, or putting them back, raises an error nobody planned for, or when
+    the hold cannot be read after both failed: sends are refused until a rewind succeeds."""
+    calls, restore = [], checkpoints.Store.restore
+
+    def unexpected() -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    def failing_restore(store, workspace, sha, plan=None):
+        calls.append(sha)
+        if fault == "undo after the record" and len(calls) == 1:
+            return restore(store, workspace, sha, plan)
+        (workspace / "b.txt").unlink(missing_ok=True)
+        if fault == "hold" or (fault == "undo" and len(calls) == 1):
+            return ["extra.txt: in use"]
+        return unexpected()
+
+    def failing_commit(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def unreadable(store, sid):
+        raise PermissionError(13, "Permission denied")
+
+    async def body():
+        m, sid, ws, _ = await later_work(tmp_path)
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpoints.Store, "restore", failing_restore)
+            if fault == "undo after the record":
+                broken.setattr(m.runner.checkpointer, "commit_rewind", failing_commit)
+            if fault == "hold":
+                broken.setattr(checkpoints.Store, "holds", unreadable)
+            with pytest.raises(HarnessError if fault == "hold" else UnicodeDecodeError) as failed:
+                await m.rewind(sid, 1)
+        assert fault != "hold" or "could not be put back" in str(failed.value)
+        assert len(calls) == (1 if fault == "restore" else 2)
+        row = m.db.sessions.get_session(sid)
+        assert not (ws / "b.txt").exists() and row["turn_seq"] == 2 and m.operations == {}       # half done
+        with pytest.raises(HarnessError) as refused:
+            await m.send(sid, "on mismatched files")
+        assert refused.value.status == 409 and "rewind" in str(refused.value)
+        assert checkpoints.UNSETTLED in row["run"]
+        assert (undo_refs(m, sid) != "") is (fault == "hold")       # released once recorded, if known to be held
+        await refuses_sends_until_a_rewind(m, sid, ws)
+        assert undo_refs(m, sid) == "" and not m.unsettled
+    run(body)
+
+
 @pytest.mark.parametrize("fault", ["lookup", "store"])
 @needs_host_git
 def test_a_start_up_scan_settles_the_other_sessions_when_one_cannot_be_read(tmp_path, monkeypatch, fault):
