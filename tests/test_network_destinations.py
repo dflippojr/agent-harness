@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 
 import pytest
 
@@ -197,6 +198,73 @@ def test_a_network_command_records_the_proxy_lines_of_its_own_container(monkeypa
     assert logs[-1] == PROXY and logs[2] == "--since" and re.fullmatch(r"\d+\.\d{9}", logs[3])
     # The log is read while the command's proxy network still exists: before it is taken down.
     assert docker.calls.index(logs) < max(i for i, c in enumerate(docker.calls) if c[1:3] == ["network", "rm"])
+
+
+class _EngineLog:
+    """The proxy's log as the fake engine keeps it: each line stamped by the engine's clock when the proxy writes it,
+    and `docker logs --since` answering the lines stamped from then on. The session command `command` writes `lines`;
+    a request made from inside the proxy container writes its refusal line. Lines written from the session command's
+    last line on are shown only from read `late_from` (counting from 1): the engine copies them late."""
+
+    def __init__(self, docker, command: str, lines: list[str], before: tuple[str, ...] = (), late: int = 0,
+                 late_from: int = 1, proxy_answers: bool = True):
+        self.docker, self.command, self.lines = docker, command, lines
+        self.entries = [(docker.clock() - 5 * 10**9, line, False) for line in before]
+        self.late, self.late_from, self.proxy_answers = late, late_from, proxy_answers
+        self.reads = 0
+        self.late_seen = False
+        docker.exec_result = self.exec
+        docker.hook = self.hook
+
+    def exec(self, args):
+        if args[args.index("-w") + 2] == PROXY:
+            if not self.proxy_answers:
+                return 1, "", "OCI runtime exec failed"
+            port = args[-2]
+            self.entries.append((self.docker.clock(), f"2026-12-15T10:00:09Z 127.0.0.1 127.0.0.1 {port} deny "
+                                 f"(port {port} is not allowed for CONNECT (allowed: 443))", self.late_seen))
+        elif args[-1] == self.command:
+            for i, line in enumerate(self.lines):
+                self.late_seen = self.late_seen or i >= len(self.lines) - self.late
+                self.entries.append((self.docker.clock(), line, self.late_seen))
+        return 0, "ok", ""
+
+    def hook(self, args):
+        if args[1] != "logs":
+            return None
+        self.reads += 1
+        seconds, _, nanos = args[args.index("--since") + 1].partition(".")
+        since = int(seconds) * 10**9 + int(nanos.ljust(9, "0"))
+        shown = [line for ns, line, late in self.entries if ns >= since and (not late or self.reads >= self.late_from)]
+        return 0, "".join(line + "\n" for line in shown), ""
+
+
+def _record(command: str = "pip download six") -> nd.ConnectionLog:
+    record = nd.ConnectionLog()
+
+    async def run():
+        token = nd.CONNECTIONS.set(record)
+        try:
+            return await make().exec(command, network=True)
+        finally:
+            nd.CONNECTIONS.reset(token)
+    assert asyncio.run(run())[0] == 0
+    return record
+
+
+@pytest.mark.parametrize("offset_seconds", [-3600, 3600], ids=["engine-behind", "engine-ahead"])
+def test_the_record_window_starts_on_the_engines_clock(monkeypatch, offset_seconds):
+    """The window opens when the engine created the command's proxy network, by the engine's clock: an engine clock
+    behind the daemon's loses none of the command's lines, and one ahead takes in no line from before the network."""
+    docker = install(monkeypatch)
+    docker.clock = lambda: time.time_ns() + offset_seconds * 10**9
+    _with_address(docker, "10.9.0.2")
+    earlier = "2026-12-15T09:59:00Z 10.9.0.2 earlier.example 443 allow 1.1.1.1"   # an earlier network, same address
+    _EngineLog(docker, "pip download six", ATTRIBUTED.splitlines(), before=(earlier,))
+    record = _record()
+    hosts = [c["host"] for c in record.connections]
+    assert record.recorded and "pypi.org" in hosts and "metadata.example" in hosts, record
+    assert "earlier.example" not in hosts
 
 
 def test_an_unreadable_proxy_log_is_reported_and_the_command_result_stands(monkeypatch):
