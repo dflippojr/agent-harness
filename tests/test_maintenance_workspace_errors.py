@@ -775,8 +775,10 @@ def test_a_cancelled_compare_drop_keeps_its_claim_until_the_removal_settles(tmp_
 
 
 def test_no_claimed_operation_awaits_a_bare_thread():
-    """Class check: every thread awaited while a session claim is held goes through `_settled_thread`, so a cancel
-    can't release the claim under a running thread. Walks every Manager method reachable from a claimed block."""
+    """Class check: every thread a Manager method awaits while a session claim is held goes through
+    `_settled_thread`, so what follows a cancelled await (an undo, a release) never runs beside the thread. The claim
+    itself waits for its threads however they were started (`tests/test_claim_settlement.py`). Walks every Manager
+    method reachable from a claimed block, or from a method that enters a claim on an exit stack."""
     import ast
     import inspect
     from harness import manager as manager_mod
@@ -789,12 +791,22 @@ def test_no_claimed_operation_awaits_a_bare_thread():
     def self_calls(node) -> set[str]:
         return {c.func.attr for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
                 and isinstance(c.func.value, ast.Name) and c.func.value.id == "self" and c.func.attr in methods}
+
+    def stacks_a_claim(node) -> bool:
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "enter_async_context" and any(
+                    isinstance(a, ast.Call) and isinstance(a.func, ast.Attribute) and a.func.attr in claims
+                    for a in node.args))
     roots: list[ast.AST] = []
     for fn in methods.values():
         for node in ast.walk(fn):
             if isinstance(node, (ast.With, ast.AsyncWith)) and any(
                     isinstance(i.context_expr, ast.Call) and isinstance(i.context_expr.func, ast.Attribute)
                     and i.context_expr.func.attr in claims for i in node.items):
+                roots.extend(node.body)
+            elif isinstance(node, (ast.With, ast.AsyncWith)) and any(      # the block of the exit stack itself
+                    not isinstance(stmt, (ast.With, ast.AsyncWith)) and any(stacks_a_claim(c) for c in ast.walk(stmt))
+                    for stmt in node.body):
                 roots.extend(node.body)
     seen: set[str] = set()
     todo = [name for r in roots for name in self_calls(r)]
@@ -807,7 +819,8 @@ def test_no_claimed_operation_awaits_a_bare_thread():
     bare = []
     for node in roots + [methods[n] for n in seen if n != "_settled_thread"]:
         for c in ast.walk(node):
-            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "to_thread":
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in (
+                    "to_thread", "run_in_executor"):
                 bare.append(f"manager.py:{c.lineno}")
-    assert roots and "_review_local" in seen and "_erase_session" in seen   # the walk reaches the claimed work
+    assert roots and "_review_local" in seen and "_erase_session" in seen and "_erase_app" in seen   # the walk reaches the claimed work
     assert bare == [], f"claimed awaits of a bare thread: {sorted(set(bare))}"

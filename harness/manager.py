@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bus import EventBus
-from . import cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
+from . import claims, cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
 from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
                       workspace_changes)
 from .maintenance import Maintenance, remove_tree
@@ -429,7 +429,8 @@ class Manager:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))
 
     def _spawn_task(self, sid: str, coro) -> None:
-        task = asyncio.create_task(coro, name=f"session-{sid}")
+        # A run outlives the operation that starts it (a fork holds its parent only until the child is made).
+        task = asyncio.create_task(coro, name=f"session-{sid}", context=claims.outside())
         self.tasks[sid] = task
         task.add_done_callback(lambda t, sid=sid: self.tasks.pop(sid, None) if self.tasks.get(sid) is t else None)
 
@@ -1131,31 +1132,40 @@ class Manager:
         """Hold `op` on an idle session for the block: refused (409, `busy`) while the session runs, and while it
         holds another operation; `send` refuses while it is held. Claimed in one write with the status check, so a
         send's write lands wholly before it (the claim then sees the run) or after it (the send sees the claim)."""
-        claimed = False
-
-        def claim() -> None:
-            nonlocal claimed
+        def refuse() -> None:
             s = self.db.sessions.get_session(sid)
             if s["status"] in ACTIVE:
                 raise HarnessError(409, busy)
             self._refuse_during_operation(sid)
             if op in ("rewind", "fork") and s["workspace_removed"]:  # a cleanup ran since `_idle_for_checkpoint`
                 raise HarnessError(409, "this session's workspace was cleaned up or discarded")
+        async with self._claim(sid, op, refuse):
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _claim(self, sid: str, op: str, refuse):
+        """The one way an awaiting block holds a session: `refuse()` and the claim are one write, and
+        `claims.held` gives the claim up only after every thread started under it has ended, however the block
+        ends and however the claim was entered. `tests/test_claim_settlement.py` checks each way."""
+        claimed = False
+
+        def claim() -> None:
+            nonlocal claimed
+            refuse()
             self.operations[sid] = op
             claimed = True
-        try:
-            await self.db.for_session(sid).awrite(claim)
-            yield
-        finally:
+
+        def release() -> None:
             if claimed:
                 self.operations.pop(sid, None)
+        async with claims.held(lambda: self.db.for_session(sid).awrite(claim), release):
+            yield
 
     @staticmethod
     async def _settled_thread(fn, /, *args, **kwargs):
-        """`asyncio.to_thread` for work under a session claim: a cancel of the awaiter waits for the thread to finish
-        before it propagates, so the claim (released by the cancelled block's `finally`) never ends while the thread
-        still acts on the session (#1066). `tests/test_maintenance_workspace_errors.py` checks no claimed block awaits
-        a bare thread."""
+        """`asyncio.to_thread` whose awaiter, when cancelled, goes on only after the thread has finished: what
+        follows the await (an undo, a release, a later step's cleanup) never runs beside the thread. The session
+        claim does not depend on it: `_claim` waits for its threads itself."""
         return await finish_then_cancel(asyncio.to_thread(fn, *args, **kwargs))
 
     async def _idle_for_checkpoint(self, sid: str) -> dict:
@@ -1180,28 +1190,34 @@ class Manager:
                                     "fork from a checkpoint instead")
         cp = self.runner.checkpointer
         async with self._exclusive(sid, "rewind", CHECKPOINT_IDLE):
-            async with operation_audit.async_operation(self.db, context, sid, "checkpoint.rewind",
-                                           {"session_id": sid, "turn": int(turn)},
-                                           enabled=operation_audit.owner_session(s)):
-                try:
-                    done = await self._settled_thread(cp.restore, sid, int(turn))
-                except projects.GitError as e:
-                    raise HarnessError(e.status, str(e)) from e
-                # All or nothing: the files are restored; if recording that fails, they are put back before the hold
-                # ends, so the next send never runs the later conversation against the earlier files.
-                def record() -> None:
-                    cp.commit_rewind(sid, int(turn), done.saved)
-                    self.db.after_commit(lambda: self.unsettled.discard(sid))
-                try:
-                    await self.db.for_session(sid).awrite(record)
-                except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
-                    error, undone = await self._settled_thread(cp.undo_rewind, done, e)
-                    if not undone:
-                        await self._unsettle(sid)
-                    raise HarnessError(error.status, str(error)) from e
-                finally:
-                    await self._settled_thread(cp.release, done)
+            # One unit, from the restore to the release: a cancel of the caller waits for all of it, so the rewind
+            # ends recorded or undone, never half done, and the cancel is raised after that.
+            await finish_then_cancel(self._rewind(cp, s, int(turn), context))
         return self.db.sessions.get_session(sid)
+
+    async def _rewind(self, cp, s: dict, turn: int, context) -> None:
+        sid = s["id"]
+        async with operation_audit.async_operation(self.db, context, sid, "checkpoint.rewind",
+                                                   {"session_id": sid, "turn": turn},
+                                                   enabled=operation_audit.owner_session(s)):
+            try:
+                done = await self._settled_thread(cp.restore, sid, turn)
+            except projects.GitError as e:
+                raise HarnessError(e.status, str(e)) from e
+            # All or nothing: the files are restored; if recording that fails, they are put back before the hold
+            # ends, so the next send never runs the later conversation against the earlier files.
+            def record() -> None:
+                cp.commit_rewind(sid, turn, done.saved)
+                self.db.after_commit(lambda: self.unsettled.discard(sid))
+            try:
+                await self.db.for_session(sid).awrite(record)
+            except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
+                error, undone = await self._settled_thread(cp.undo_rewind, done, e)
+                if not undone:
+                    await self._unsettle(sid)
+                raise HarnessError(error.status, str(error)) from e
+            finally:
+                await self._settled_thread(cp.release, done)
 
     async def _unsettle(self, sid: str) -> None:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends
@@ -2156,18 +2172,8 @@ class Manager:
 
     @contextlib.asynccontextmanager
     async def _erase_claim(self, sid):
-        claimed = False
-        def claim():
-            nonlocal claimed
-            self._refuse_during_operation(sid)
-            self.operations[sid] = "erase"
-            claimed = True
-        try:
-            await self.db.for_session(sid).awrite(claim)
+        async with self._claim(sid, "erase", lambda: self._refuse_during_operation(sid)):
             yield
-        finally:
-            if claimed:
-                self.operations.pop(sid, None)
 
     async def _recover_erasers(self, scope: str) -> None:
         """Settle the namespace's earlier erases that failed with their CLI history eraser unconfirmed, once Docker
@@ -2300,11 +2306,11 @@ class Manager:
                 await sandbox.remove()
         if self.cfg.backends:
             await cli_domains.drop_app_volumes(self.cfg.backends, app_id)
-        end_users = await asyncio.to_thread(self.db.for_app(app_id).sessions.end_users)
+        end_users = await self._settled_thread(self.db.for_app(app_id).sessions.end_users)
         if end_users:  # every end user's login and CLI state goes with the App (#365)
-            await asyncio.to_thread(self.end_user_logins.cancel_app, app_id)
+            await self._settled_thread(self.end_user_logins.cancel_app, app_id)
             await cli_domains.drop_end_user_volumes(app_id, end_users)
-        await asyncio.to_thread(self.db.drop_app, app_id)
+        await self._settled_thread(self.db.drop_app, app_id)
         self.db.apps.mark_app_erased(app_id)
 
     def restore_app(self, app_id: str) -> tuple[dict, str]:

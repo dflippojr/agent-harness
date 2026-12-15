@@ -281,6 +281,26 @@ def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_
         m.db.close()
 
 
+def test_a_run_started_under_a_claim_is_not_work_the_claim_waits_for(tmp_path, monkeypatch):
+    """A fork starts its child's run while it holds the parent: the parent is free again when the fork is done,
+    however long the child's threads go on."""
+    m = _manager(tmp_path, monkeypatch)
+
+    async def body():
+        _expired(m, "one")
+        worker = Blocked()
+        async with m._exclusive("one", "fork", "busy"):
+            m._spawn_task("child", asyncio.to_thread(worker))
+            await asyncio.wait_for(worker.started.wait(), WAIT)
+        assert m.operations == {} and not worker.ended.is_set()
+        worker.go.set()
+        await m.tasks["child"]
+    try:
+        run(body)
+    finally:
+        m.db.close()
+
+
 def test_a_cancel_is_raised_once_failing_work_under_the_claim_has_ended(tmp_path, monkeypatch):
     m = _manager(tmp_path, monkeypatch)
 
