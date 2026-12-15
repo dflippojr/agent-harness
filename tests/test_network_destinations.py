@@ -333,3 +333,48 @@ def test_the_new_fields_are_plain_json_strings():
             "error": "the sandbox did not report its connections", "connections": [], "truncated": False}
     _valid("network_connections", data)
     assert json.loads(json.dumps(data)) == data
+
+
+# -- hosts the text names but the list can't show, and the separators a shell reads -----------------------------
+
+@pytest.mark.parametrize("command,expected", [
+    ('curl https://a.example/ "https://$H/x"', ["a.example", "unknown"]),
+    ("curl https://a.example/x#y https://b.example/", ["a.example", "b.example"]),
+    ("pip install x\nnpm ci", PYPI + NPM),
+    ("pip install x\ngit pull", PYPI + ["unknown"]),
+    ("curl https://a.example/ > out.html", ["a.example"]),
+    ("curl 'https://a.example\\@b.example/'", ["unknown"]),
+    ("curl 'https://u@a.example@b.example/'", ["unknown"]),
+    ("curl https://a.example/  # fetch the page", ["a.example"]),
+])
+def test_a_host_the_text_names_but_cannot_show_says_unknown(command, expected):
+    assert nd.destinations(command) == expected
+
+
+def test_the_real_proxys_lines_become_connection_records():
+    net = Net({"pkg.example": [["8.8.8.8"]]})
+    _, allowed = asyncio.run(proxied(net, b"CONNECT pkg.example:443 HTTP/1.1\r\n\r\n", then=b"x"))
+    _, refused = asyncio.run(proxied(Net({"host.docker.internal": [["172.17.0.1"]]}),
+                                     b"CONNECT host.docker.internal:443 HTTP/1.1\r\n\r\n"))
+    records = nd.proxy_connections("\n".join(allowed + refused), "127.0.0.1")
+    assert [(r["host"], r["port"], r["outcome"]) for r in records] == [
+        ("pkg.example", 443, "allowed"), ("host.docker.internal", 443, "refused")]
+    assert records[0]["detail"] == "8.8.8.8" and records[1]["detail"]
+
+
+def test_a_proxy_log_without_source_addresses_is_not_recorded_as_no_connections(monkeypatch):
+    docker = install(monkeypatch)
+    _with_address(docker, "10.9.0.2")
+    old = "2026-12-15T10:00:00Z pypi.org 443 allow 151.101.0.223\n"
+    docker.hook = lambda args: (0, old, "") if args[1] == "logs" else None
+    record = nd.ConnectionLog()
+
+    async def run():
+        token = nd.CONNECTIONS.set(record)
+        try:
+            return await make().exec("pip download six", network=True)
+        finally:
+            nd.CONNECTIONS.reset(token)
+    assert asyncio.run(run())[0] == 0
+    assert not record.recorded and record.connections == []
+    assert "source address" in record.error
