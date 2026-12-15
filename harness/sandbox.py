@@ -11,6 +11,7 @@ Both kinds of network give the bridge no address on the Docker host (`NO_HOST_AD
 from __future__ import annotations
 
 import asyncio
+import calendar
 import codecs
 import hashlib
 import json
@@ -399,6 +400,23 @@ async def ensure_engine() -> None:
     if problem:
         raise SandboxUnavailable(f"{problem}: the sandbox networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}")
     _engine_checked = True
+
+
+_ENGINE_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$")
+
+
+def engine_time_ns(text: str) -> int | None:
+    """An engine time stamp (`Created`: RFC 3339 with up to nine fraction digits and a `Z` or an offset) as
+    nanoseconds since the epoch, or None when it is not one."""
+    match = _ENGINE_TIME.match(text.strip())
+    if match is None:
+        return None
+    seconds = calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S"))
+    zone = match.group(3)
+    if zone != "Z":
+        hours, minutes = int(zone[1:3]), int(zone[4:6])
+        seconds -= (1 if zone[0] == "+" else -1) * (hours * 3600 + minutes * 60)
+    return seconds * 10**9 + int((match.group(2) or "").ljust(9, "0"))
 
 
 async def inspect_network(net: str) -> dict | None:
@@ -1133,20 +1151,25 @@ class Sandbox:
         record = CONNECTIONS.get()
         if record is None:
             return await self._run_in(env, command, timeout, egress)
-        since = time.time_ns()
         result = await self._run_in(env, command, timeout, egress)
-        await self._read_connections(record, egress[0], since)
+        await self._read_connections(record, *egress)
         return result
 
-    async def _read_connections(self, record: ConnectionLog, net: str, since_ns: int) -> None:
-        """Add the proxy's log lines since `since_ns` whose source is this container's address on `net`. A failure
-        is noted in `record`; it never changes the command's own result."""
+    async def _read_connections(self, record: ConnectionLog, net: str, net_id: str) -> None:
+        """Add the proxy's log lines whose source is this container's address on `net` (ID `net_id`), from when the
+        engine created that network, by the engine's own clock: the daemon's clock can be ahead of or behind it, and
+        no other container held that address on a network of this engine since then. A failure is noted in `record`;
+        it never changes the command's own result."""
         try:
             info = await inspect_container(self.container_id) if self.container_id else None
             settings = (((info or {}).get("NetworkSettings") or {}).get("Networks") or {}).get(net) or {}
             sources = [a for a in (settings.get("IPAddress"), settings.get("GlobalIPv6Address")) if a]
             if not sources:
                 record.error = "the session container has no address on its proxy network"
+                return
+            since_ns = engine_time_ns(str((await inspect_network(net_id) or {}).get("Created") or ""))
+            if since_ns is None:
+                record.error = "could not read when the command's proxy network was created"
                 return
             seconds, nanos = divmod(since_ns, 10**9)
             code, out, _err = await run_cmd(["docker", "logs", "--since", f"{seconds}.{nanos:09d}",

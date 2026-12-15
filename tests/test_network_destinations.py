@@ -14,6 +14,7 @@ from test_daemon import Script, call, events, make_cfg, wait_status
 from test_egress_proxy import Net, proxied
 
 from harness import network_destinations as nd
+from harness import sandbox
 from harness.event_schema import mismatch
 from harness.llm import Completion
 from harness.manager import Manager, public_approval
@@ -265,6 +266,18 @@ def test_the_record_window_starts_on_the_engines_clock(monkeypatch, offset_secon
     hosts = [c["host"] for c in record.connections]
     assert record.recorded and "pypi.org" in hosts and "metadata.example" in hosts, record
     assert "earlier.example" not in hosts
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("2026-12-15T10:00:00.123456789Z", 1797328800123456789),
+    ("2026-12-15T11:00:00.123456789+01:00", 1797328800123456789),
+    ("2026-12-15T04:30:00.5-05:30", 1797328800500000000),
+    ("2026-12-15T10:00:00Z", 1797328800000000000),
+    ("2026-12-15 10:00:00", None),
+    ("", None),
+])
+def test_an_engine_time_stamp_is_read_to_the_nanosecond(text, expected):
+    assert sandbox.engine_time_ns(text) == expected
 
 
 def test_an_unreadable_proxy_log_is_reported_and_the_command_result_stands(monkeypatch):
