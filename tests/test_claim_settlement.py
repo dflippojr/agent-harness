@@ -19,13 +19,17 @@ from unittest.mock import AsyncMock
 import pytest
 
 from harness import checkpointer, checkpoints
-from harness.manager import HarnessError
+from harness.llm import Completion
+from harness.manager import HarnessError, Manager
+from harness.session_store import SessionStore
 
 from host_git import needs_host_git
 from test_checkpoints import later_work
-from test_daemon import events
+from test_daemon import Script, events
+from test_app_stores import _session
 from test_maintenance_workspace_errors import _expired, _manager
 from test_namespace_audit import create, setup  # noqa: F401 - `setup` is a fixture
+from test_phase3 import finished
 
 WAIT = 30
 
@@ -253,6 +257,170 @@ def test_a_rewind_cancelled_while_restoring_is_recorded_or_undone(tmp_path, monk
                 await m.send(sid, "on mismatched files")
             assert refused.value.status == 409 and "rewind" in str(refused.value)
     run(body)
+
+
+async def cut_off_while_restoring(tmp_path, monkeypatch):
+    """Start a rewind and come back while its files are being restored: the loop then ends around it."""
+    m, sid, ws, _ = await later_work(tmp_path)
+    cp = m.runner.checkpointer
+    cp._unreclaimed.clear()
+    restoring = Blocked(cp.restore)
+    monkeypatch.setattr(cp, "restore", restoring)
+    rewinding = asyncio.create_task(m.rewind(sid, 1))
+    await asyncio.wait_for(restoring.started.wait(), WAIT)
+    return m, sid, ws, rewinding                    # the caller keeps the task, so that it is not collected
+
+
+async def restarted(old, sid: str, check) -> None:
+    """A daemon started on the data `old` left, for `check`."""
+    m = Manager(old.cfg, chat=Script([Completion(content="done")] * 4))
+    await m.start(maintenance=False)
+    try:
+        await check(m, m.db.sessions.get_session(sid))
+    finally:
+        await m.stop()
+        m.db.close()
+
+
+async def refuses_sends_until_a_rewind(m, sid: str, ws) -> None:
+    with pytest.raises(HarnessError) as refused:
+        await m.send(sid, "on mismatched files")
+    assert refused.value.status == 409 and "rewind" in str(refused.value)
+    await m.rewind(sid, 1)
+    assert (ws / "app.py").read_text() == "VALUE = 2\n" and not (ws / "b.txt").exists()
+    await m.send(sid, "after the rewind")
+    assert {"role": "user", "content": "after the rewind"} in (await finished(m, sid))["context"]
+
+
+@needs_host_git
+def test_a_rewind_cut_off_by_shutdown_is_settled_at_the_next_start(tmp_path, monkeypatch):
+    """The loop ends while the files are being restored, so nothing records or undoes the rewind: the next start
+    finds files and conversation apart, and refuses sends until a rewind succeeds."""
+    left = {}
+
+    async def body():
+        left["m"], left["sid"], left["ws"], left["rewinding"] = await cut_off_while_restoring(tmp_path, monkeypatch)
+    run(body)
+    m, sid, ws = left["m"], left["sid"], left["ws"]
+    row = m.db.sessions.get_session(sid)
+    assert not (ws / "b.txt").exists() and row["turn_seq"] == 2 and not events(m, sid, "rewound")    # half done
+    assert undo_refs(m, sid) and checkpoints.UNSETTLED not in row["run"]
+    m.db.close()
+
+    async def check(m, row):
+        assert undo_refs(m, sid) == ""
+        assert checkpoints.UNSETTLED in row["run"] and m.operations == {}
+        await refuses_sends_until_a_rewind(m, sid, ws)
+    asyncio.run(restarted(m, sid, check))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@needs_host_git
+def test_a_rewind_recorded_but_not_released_goes_on_at_the_next_start(tmp_path, monkeypatch, packed):
+    """The daemon ends between the record and the release: files and conversation agree, so nothing is refused."""
+    left = {}
+
+    async def body():
+        m, sid, _, _ = await later_work(tmp_path)
+        monkeypatch.setattr(m.runner.checkpointer, "release", lambda done: None)
+        left["m"], left["sid"] = m, sid
+        await m.rewind(sid, 1)
+        assert undo_refs(m, sid)
+        if packed:
+            m.runner.checkpointer.store(m.db.sessions.get_session(sid))._git(None, None, "pack-refs", "--all")
+    run(body)
+    m, sid = left["m"], left["sid"]
+    m.db.close()
+
+    async def check(m, row):
+        assert undo_refs(m, sid) == ""
+        assert not m.unsettled and checkpoints.UNSETTLED not in row["run"] and row["turn_seq"] == 1
+        await m.send(sid, "after the restart")
+        assert {"role": "user", "content": "after the restart"} in (await finished(m, sid))["context"]
+    asyncio.run(restarted(m, sid, check))
+
+
+@needs_host_git
+def test_a_cut_off_rewind_stays_held_until_it_is_recorded_as_unsettled(tmp_path, monkeypatch):
+    """While the mark cannot be written, sends are refused from memory and the hold is kept, so a later start still
+    finds the session."""
+    left = {}
+
+    async def body():
+        left["m"], left["sid"], left["ws"], left["rewinding"] = await cut_off_while_restoring(tmp_path, monkeypatch)
+    run(body)
+    m, sid, ws = left["m"], left["sid"], left["ws"]
+    m.db.close()
+    patch_run = SessionStore.patch_run
+
+    def failing_mark(self, sid, /, **fields):
+        if checkpoints.UNSETTLED in fields:
+            raise sqlite3.OperationalError("disk I/O error")
+        return patch_run(self, sid, **fields)
+
+    async def unrecorded(m, row):
+        assert checkpoints.UNSETTLED not in row["run"] and undo_refs(m, sid)
+        with pytest.raises(HarnessError) as refused:
+            await m.send(sid, "on mismatched files")
+        assert refused.value.status == 409
+    with monkeypatch.context() as failing:
+        failing.setattr(SessionStore, "patch_run", failing_mark)
+        asyncio.run(restarted(m, sid, unrecorded))
+
+    async def recorded(m, row):
+        assert checkpoints.UNSETTLED in row["run"] and undo_refs(m, sid) == ""
+        await refuses_sends_until_a_rewind(m, sid, ws)
+    asyncio.run(restarted(m, sid, recorded))
+
+
+@needs_host_git
+def test_files_a_failed_rewind_could_not_put_back_are_settled_at_the_next_start(tmp_path, monkeypatch):
+    """The restore fails halfway and so does putting the workspace back: it stays held for the next start."""
+    left = {}
+
+    def failing(*args):
+        raise checkpoints.GitError("index.lock exists", 500)
+
+    async def body():
+        m, left["sid"], left["ws"], _ = await later_work(tmp_path)
+        left["m"] = m
+        remove = checkpoints.Store._remove
+
+        def remove_one(workspace, rel):
+            return [f"{rel}: in use"] if rel == "extra.txt" else remove(workspace, rel)
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpoints.Store, "_remove", staticmethod(remove_one))
+            broken.setattr(checkpointer, "put_git_state", failing)
+            with pytest.raises(HarnessError) as failed:
+                await m.rewind(left["sid"], 1)
+        assert "could not be put back" in str(failed.value) and undo_refs(m, left["sid"])
+    run(body)
+    left["m"].db.close()
+
+    async def check(m, row):
+        assert checkpoints.UNSETTLED in row["run"] and undo_refs(m, left["sid"]) == ""
+        await refuses_sends_until_a_rewind(m, left["sid"], left["ws"])
+    asyncio.run(restarted(left["m"], left["sid"], check))
+
+
+def test_unfinished_rewinds_are_found_for_every_account(tmp_path, monkeypatch):
+    """The owner's, a member's and an App's checkpoint folders are all looked through."""
+    m = _manager(tmp_path, monkeypatch)
+    cp = m.runner.checkpointer
+    try:
+        rows = {"own": {}, "member": {"owner_id": "u-1"}, "app": {"app_id": "ha-test"}}
+        for sid, extra in rows.items():
+            m.db.sessions.insert_session(_session(sid, workspace=str(tmp_path / sid), **extra))
+            store = cp.store(m.db.sessions.get_session(sid))
+            store.init()
+            store.hold(sid, store._git(None, None, "mktree", input_="").out.strip())
+        assert len({cp.store(m.db.sessions.get_session(sid)).base.parent for sid in rows}) == 3
+        assert {s["id"] for s, _ in cp.unfinished_rewinds()} == set(rows)
+        for s, store in cp.unfinished_rewinds():
+            store.release(s["id"])
+        assert cp.unfinished_rewinds() == []
+    finally:
+        m.db.close()
 
 
 def test_a_claim_refused_or_cancelled_while_it_is_taken_leaves_nothing_held(tmp_path, monkeypatch):

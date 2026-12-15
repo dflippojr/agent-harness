@@ -354,6 +354,7 @@ class Manager:
         self._scanner_boot = asyncio.create_task(self._bootstrap_scanner(), name="secret-scanner")
         if maintenance:
             self.maintenance.start()
+        await self._settle_unfinished_rewinds()  # before anything can send to a session or resume one
         self.modules.start()
         self._end_interrupted_canary()
         for s in self.db.sessions.sessions_with_run_flag(END_PENDING):
@@ -1213,15 +1214,41 @@ class Manager:
                 await self.db.for_session(sid).awrite(record)
             except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
                 error, undone = await self._settled_thread(cp.undo_rewind, done, e)
-                if not undone:
-                    await self._unsettle(sid)
+                if not undone and await self._unsettle(sid):
+                    await self._settled_thread(cp.release, done)
                 raise HarnessError(error.status, str(error)) from e
-            finally:
-                await self._settled_thread(cp.release, done)
+            await self._settled_thread(cp.release, done)
 
-    async def _unsettle(self, sid: str) -> None:
+    async def _settle_unfinished_rewinds(self) -> None:
+        """Settle the rewinds that the daemon's last end cut off (`_rewind` ran neither its record nor its undo, or
+        not its release): the workspace is held until then, so the hold is what is left of one. If the files are not
+        those of the recorded conversation, the session is unsettled, as after a rewind that could not be undone. The
+        branch and index of before are gone with the daemon, so the held files alone cannot undo it."""
+        cp = self.runner.checkpointer
+        try:
+            unfinished = await asyncio.to_thread(cp.unfinished_rewinds)
+        except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
+            log.exception("could not look for rewinds that the last daemon left unfinished")
+            return
+        for s, store in unfinished:
+            sid = s["id"]
+            try:
+                # A session that runs, or whose workspace is gone, went on after that rewind: nothing to compare.
+                if s["status"] not in ACTIVE and not s["workspace_removed"] \
+                        and not await asyncio.to_thread(cp.matches_conversation, s):
+                    log.warning("the last rewind of %s was cut off; sends are refused until a rewind succeeds", sid)
+                    if not await self._unsettle(sid):
+                        continue  # still held: the next start finds it again
+                await asyncio.to_thread(store.release, sid)
+            except Exception:  # noqa: BLE001 - one session's trouble must not keep the daemon from starting
+                self.unsettled.add(sid)
+                log.exception("could not settle the unfinished rewind of %s", sid)
+
+    async def _unsettle(self, sid: str) -> bool:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends
-        until a rewind succeeds. Kept in memory first, so a failing database cannot lose it while the daemon runs."""
+        until a rewind succeeds. Kept in memory first, so a failing database cannot lose it while the daemon runs.
+        Returns whether it is recorded too; if not, the caller keeps the workspace held, for the next start to
+        find."""
         self.unsettled.add(sid)
 
         def mark() -> None:
@@ -1230,6 +1257,8 @@ class Manager:
             await self.db.for_session(sid).awrite(mark)
         except Exception:  # noqa: BLE001 - the in-memory mark still refuses sends
             log.exception("could not record the failed rewind of %s", sid)
+            return False
+        return True
 
     async def fork(self, ref: str, turn: int, prompt: str, *, backend: str | None = None, model: str | None = None,
                    context=None) -> dict:

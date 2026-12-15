@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import projects
+from . import projects, storage
 from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Store, eligible, git_state, head_and_branch,
                           put_git_state, ref_name, reset_branch)
 from .projects import GitError
@@ -53,7 +53,6 @@ class Checkpointer:
         self._unreclaimed: dict[str, int] = {}      # checkpoints taken per session since its last reclaim
 
     def store(self, s: dict) -> Store:
-        from . import storage
         from .principal import session_user_id
         return Store(storage.checkpoints_dir(self.cfg, session_user_id(s), s.get("app_id") or "") / s["id"])
 
@@ -259,33 +258,59 @@ class Checkpointer:
                                + "; ".join(locked)[:600], 409)
             before = git_state(workspace, ckpt["branch"]) if host_git else None
             store.hold(sid, plan.current)
-            restored = False
             try:
                 reset_branch(workspace, ckpt["head"], ckpt["branch"])
                 failures = store.restore(workspace, ckpt["sha"], plan)
                 if failures:
                     raise GitError("; ".join(failures)[:600], 409)
-                restored = True
             except (GitError, OSError, subprocess.SubprocessError) as e:
                 status = e.status if isinstance(e, GitError) and e.status != 500 else 409
-                raise self._undo(sid, store, workspace, plan.current, before, e, status)[0] from e
-            finally:
-                if not restored:
+                error, undone = self._undo(sid, store, workspace, plan.current, before, e, status)
+                if undone:                  # else it stays held, so the next start finds the session unsettled
                     store.release(sid)
+                raise error from e
         return Restored(sid, saved, store, workspace, plan.current, before)
 
     def undo_rewind(self, done: Restored, error: Exception) -> tuple[GitError, bool]:
         """After `restore`, when its rewind could not be recorded: put the workspace back as it was before and
-        release it. Returns the error to raise and whether the workspace was put back."""
-        try:
-            return self._undo(done.sid, done.store, done.workspace, done.tree, done.before, error, 500)
-        finally:
-            done.store.release(done.sid)
+        release it. Returns the error to raise and whether the workspace was put back; if it was not, it stays held
+        until the caller has marked the session unsettled and calls `release`."""
+        error, undone = self._undo(done.sid, done.store, done.workspace, done.tree, done.before, error, 500)
+        if undone:
+            self.release(done)
+        return error, undone
 
     @staticmethod
     def release(done: Restored) -> None:
-        """End a recorded rewind: the workspace as it was before may now be reclaimed."""
+        """End a rewind that is recorded or marked unsettled: the workspace as it was before may now be reclaimed."""
         done.store.release(done.sid)
+
+    def unfinished_rewinds(self) -> list[tuple[dict, Store]]:
+        """The sessions whose last rewind never reached its `release` (the daemon ended first), each with its store.
+        For start-up, before anything can rewind."""
+        found = []
+        for root in storage.checkpoint_roots(self.cfg):
+            for base in sorted(root.iterdir()) if root.is_dir() else []:
+                store = Store(base)
+                if store.holds(base.name):
+                    s = self.db.sessions.get_session(base.name)
+                    if s is not None and self.store(s).base == base:
+                        found.append((s, store))
+        return found
+
+    def matches_conversation(self, s: dict) -> bool:
+        """Whether the workspace is exactly the checkpoint the recorded conversation is at: its files, HEAD and
+        branch. So it is after a rewind that was recorded, or one that changed nothing. False when that cannot be
+        told."""
+        workspace = Path(s["workspace"])
+        try:
+            ckpt = self.checkpoint(s["id"], int(s.get("turn_seq") or 0))
+            with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
+                plan = self.store(s).plan(workspace, ckpt["sha"], Path(tmp))
+            return plan.current == plan.tree and head_and_branch(workspace) == (ckpt["head"], ckpt["branch"])
+        except (GitError, OSError, subprocess.SubprocessError) as e:
+            log.warning("could not compare the workspace of %s with its last checkpoint: %s", s["id"], e)
+            return False
 
     @staticmethod
     def _undo(sid: str, store: Store, workspace: Path, tree: str, before: dict | None, error: Exception,
