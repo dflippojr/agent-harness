@@ -702,7 +702,9 @@ plain `http://` to port 80. It resolves the destination once and refuses it with
 address it resolves to is not public: loopback, RFC 1918, the tailnet's 100.64.0.0/10 and `fc00::/7`, link-local,
 multicast, reserved, Docker's host gateway and `host.docker.internal`, and their IPv4-mapped and NAT64 forms. It then
 connects to the address it checked, so a second DNS answer cannot redirect it. It logs one line per request
-(destination, port, decision), never headers or bodies: `docker logs harness-egress-sandbox`. Port 22 is refused,
+(source address, destination, port, decision), never headers or bodies: `docker logs harness-egress-sandbox`. After
+each network command the daemon reads that command's lines (by its container's address on its own proxy network)
+into the session's `network_connections` event, refusals included. Port 22 is refused,
 so clone over HTTPS. One session can have at most `MaxClientsPerSource` (8) requests open at once; one more gets
 429 at once. If every one of the `MaxClients` (64) slots is in use, a new request gets 503 after `SlotTimeout` (10)
 seconds instead of hanging. Change the policy only with a pull request the owner reviews; nothing changes it at runtime.

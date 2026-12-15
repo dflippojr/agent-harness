@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from .config import SandboxConfig
 from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
 from .fileops import CappedStream
+from .network_destinations import CONNECTIONS, ConnectionLog, proxy_connections
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -1116,13 +1117,49 @@ class Sandbox:
             env = self._proxy_env() if network else []
             # Admitted again here, after any setup: an offline command runs only on exactly the sandbox network.
             if network:
-                code, out, err = await self._with_egress(lambda egress: self._run_in(env, command, timeout, egress))
+                code, out, err = await self._with_egress(lambda egress: self._run_network(env, command, timeout, egress))
             else:
                 code, out, err = await self._run_in(env, command, timeout)
         output = notice + out + (("\n" + err) if err else "")
         if code == 124:
             output += f"\n[command timed out after {timeout}s]"
         return code, output
+
+    async def _run_network(self, env: list[str], command: str, timeout: int,
+                           egress: tuple[str, str]) -> tuple[int, str, str]:
+        """Run a network command; when its caller holds a ConnectionLog (`CONNECTIONS`), fill it with what the egress
+        proxy logged for this container while the command ran, read before its proxy network is taken down. A command
+        that raises (a disk limit, a cancel) leaves the record unread."""
+        record = CONNECTIONS.get()
+        if record is None:
+            return await self._run_in(env, command, timeout, egress)
+        since = time.time_ns()
+        result = await self._run_in(env, command, timeout, egress)
+        await self._read_connections(record, egress[0], since)
+        return result
+
+    async def _read_connections(self, record: ConnectionLog, net: str, since_ns: int) -> None:
+        """Add the proxy's log lines since `since_ns` whose source is this container's address on `net`. A failure
+        is noted in `record`; it never changes the command's own result."""
+        try:
+            info = await inspect_container(self.container_id) if self.container_id else None
+            settings = (((info or {}).get("NetworkSettings") or {}).get("Networks") or {}).get(net) or {}
+            sources = [a for a in (settings.get("IPAddress"), settings.get("GlobalIPv6Address")) if a]
+            if not sources:
+                record.error = "the session container has no address on its proxy network"
+                return
+            seconds, nanos = divmod(since_ns, 10**9)
+            code, out, _err = await run_cmd(["docker", "logs", "--since", f"{seconds}.{nanos:09d}",
+                                             proxy_container(self.cfg)], timeout=30)
+            if code != 0:
+                record.error = "could not read the egress proxy log"
+                return
+            for source in sources:
+                record.add(proxy_connections(out, str(source)))
+            record.recorded = True
+        except Exception as e:   # noqa: BLE001 - the record is best effort; the command already ran
+            log.warning("could not read the egress proxy log for %s: %s", self.session_id, e)
+            record.error = "could not read the egress proxy log"
 
     async def _watched(self, args: list[str], timeout: float, cid: str) -> tuple[int, str, str]:
         """The exec client under the disk watchdog (#525). Once the command passes a limit, or the watchdog itself

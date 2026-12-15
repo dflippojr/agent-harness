@@ -791,12 +791,29 @@ deltas (`delta`) and queue moves have `seq: null` and aren't replayed. Types an 
 | `app_tool_call` | `call_id`, `name`, `args`, `timeout_seconds`: run your tool and post the result |
 | `assistant` | `content`, `reasoning`, `tool_calls`, token counts |
 | `tool_result` | `name`, `ok`, `output` (built-in and app tools) |
-| `approval_requested` | `id`, `tool`, `args`, `reason`: the user (or an app with `approvals`) must decide |
+| `approval_requested` | `id`, `tool`, `args`, `reason`: the user (or an app with `approvals`) must decide; `destinations` for a network command (below) |
+| `network_connections` | `tool_call_id`, `destinations`, `recorded`, `connections`, `truncated`, `error`: what a network command reached (below) |
 | `status` | `status`, and for the end `stop_reason`, `answer` |
 | `stuck` | `reason` (`stuck_repeat` or `stuck_invalid`), `tool`, `count`: a stuck cap is ending the run |
 | `run_finished` | the run ended; the session may continue if you send a message |
 | `delta` | `kind` (`content` or `reasoning`), `text`: streamed text of the model call in progress (ephemeral) |
 | `llm_retry` | `attempt`, `error`, `discard_partial`: a model call failed and is retried from the start |
+
+**Network commands.** A shell command with network access (`run_shell` with `network: true`, or a hosted backend's
+shell tool with it) carries `destinations` in its `tool_call`, `approval_requested`, `tool_result` and expired
+`approval_decided` events, and in its approval (`GET .../approvals`; absent for an approval of any other call). It
+lists the host names and IP addresses the command is expected to contact, read from the command text
+(`harness/network_destinations.py`): each URL, `git` remotes, the targets of the two common download tools, and the
+package indexes of installs (`pip`: `pypi.org` and `files.pythonhosted.org` unless `--index-url` names another, plus
+any `--extra-index-url`; `npm`, `npx`, `pnpm`: `registry.npmjs.org`; `yarn`: `registry.yarnpkg.com`; `--registry`
+replaces them). An entry `unknown` means some or all of the hosts could not be determined; the list is never empty.
+It is what the command says, not a limit: a script or a configured remote can connect elsewhere. Each entry is a
+lower-case host name, an IP address or `unknown`; show it as plain text.
+
+When such a command ends in the session sandbox, a `network_connections` event records what the sandbox egress proxy
+saw it request: `connections` holds one entry per distinct `host`, `port`, `outcome` (`allowed`, `refused` or
+`failed`) and `detail` (the address connected to, or why not), with a `count`. `recorded: false` (with `error`) means
+the proxy's log could not be read, and `truncated: true` that there were more than 100 distinct entries.
 
 A model call that fails with a retryable error is called again, and the retry streams its answer from its start. When
 the failed attempt had already streamed some text, its `llm_retry` has `discard_partial: true`: drop all the `delta`

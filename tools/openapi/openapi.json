@@ -1367,8 +1367,15 @@
       },
       "ApprovalDecidedEventData": {
         "additionalProperties": false,
-        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.",
+        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.\n`destinations`: the approval's, when it has them.",
         "properties": {
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
           "expired": {
             "title": "Expired",
             "type": "boolean"
@@ -1438,12 +1445,19 @@
       },
       "ApprovalRequestedEventData": {
         "additionalProperties": false,
-        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.",
+        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.\n`destinations`: for a shell command with network access, the host names and addresses it is expected to contact,\nor `unknown` (never an empty list); plain text to show as text.",
         "properties": {
           "args": {
             "additionalProperties": true,
             "title": "Args",
             "type": "object"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "detail": {
             "title": "Detail",
@@ -1489,6 +1503,20 @@
             "additionalProperties": true,
             "title": "Args",
             "type": "object"
+          },
+          "destinations": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Destinations"
           },
           "detail": {
             "default": "",
@@ -6101,6 +6129,135 @@
         "title": "ModelWakingEventData",
         "type": "object"
       },
+      "NetworkConnection": {
+        "additionalProperties": false,
+        "description": "One kind of request the sandbox egress proxy got from a network command: `outcome` is `allowed` (`detail` is\nthe address it connected to), `refused` or `failed` (`detail` says why); `count` how many such requests. `host`\nis `-` for a request without a valid host, and `port` null then.",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port"
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "outcome",
+          "detail",
+          "count"
+        ],
+        "title": "NetworkConnection",
+        "type": "object"
+      },
+      "NetworkConnectionsEvent": {
+        "additionalProperties": false,
+        "description": "A `network_connections` event. `seq` is its place in the session's stored events (null on the session-list streams); `ts` is when it happened, in epoch seconds.",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/NetworkConnectionsEventData"
+          },
+          "seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seq"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "number"
+          },
+          "type": {
+            "const": "network_connections",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "session_id",
+          "ts",
+          "type",
+          "data"
+        ],
+        "title": "NetworkConnectionsEvent",
+        "type": "object"
+      },
+      "NetworkConnectionsEventData": {
+        "additionalProperties": false,
+        "description": "What one shell command with network access reached through the sandbox egress proxy, at its end.\n`destinations` are the hosts its approval showed; `recorded` is false when the proxy's log could not be read\n(`error` says why), and `truncated` when there were more kinds of request than the event keeps.",
+        "properties": {
+          "connections": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkConnection"
+            },
+            "title": "Connections",
+            "type": "array"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "recorded": {
+            "title": "Recorded",
+            "type": "boolean"
+          },
+          "tool_call_id": {
+            "title": "Tool Call Id",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tool_call_id",
+          "destinations",
+          "recorded",
+          "connections",
+          "truncated"
+        ],
+        "title": "NetworkConnectionsEventData",
+        "type": "object"
+      },
       "NotesEvent": {
         "additionalProperties": false,
         "description": "A `notes` event. `seq` is its place in the session's stored events (null on the session-list streams); `ts` is when it happened, in epoch seconds.",
@@ -8232,6 +8389,7 @@
             "memory_recovered": "#/components/schemas/MemoryRecoveredEvent",
             "model_ready": "#/components/schemas/ModelReadyEvent",
             "model_waking": "#/components/schemas/ModelWakingEvent",
+            "network_connections": "#/components/schemas/NetworkConnectionsEvent",
             "notes": "#/components/schemas/NotesEvent",
             "prompt_progress": "#/components/schemas/PromptProgressEvent",
             "queue": "#/components/schemas/QueueEvent",
@@ -8384,6 +8542,9 @@
           },
           {
             "$ref": "#/components/schemas/SandboxSetupEvent"
+          },
+          {
+            "$ref": "#/components/schemas/NetworkConnectionsEvent"
           },
           {
             "$ref": "#/components/schemas/SandboxDiskLimitEvent"
@@ -10374,7 +10535,7 @@
       },
       "ToolCallEventData": {
         "additionalProperties": false,
-        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why.",
+        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:\nfor a shell command with network access, the hosts it is expected to contact (`harness.network_destinations`).",
         "properties": {
           "args": {
             "additionalProperties": true,
@@ -10384,6 +10545,13 @@
           "decision": {
             "title": "Decision",
             "type": "string"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "id": {
             "title": "Id",
@@ -10470,7 +10638,7 @@
       },
       "ToolResultEventData": {
         "additionalProperties": false,
-        "description": "A tool's result. `output` keeps the middle of a long result out (`output_chars` is the full length);\n`artifact_id` names the stored full result when there is one. `tainted` marks a result from untrusted content;\n`verify` is the project's verify checks' report, after an edit.",
+        "description": "A tool's result. `output` keeps the middle of a long result out (`output_chars` is the full length);\n`artifact_id` names the stored full result when there is one. `tainted` marks a result from untrusted content;\n`verify` is the project's verify checks' report, after an edit. `destinations`: as in `tool_call`.",
         "properties": {
           "artifact_id": {
             "anyOf": [
@@ -10482,6 +10650,13 @@
               }
             ],
             "title": "Artifact Id"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "id": {
             "title": "Id",

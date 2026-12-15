@@ -44,6 +44,8 @@ class ApprovalResponse(BaseModel):
     reason: str = ""
     detail: str = ""
     status: str = "pending"
+    # A shell command with network access: the hosts it is expected to contact, or `unknown`; absent for other calls.
+    destinations: list[str] | None = None
 
 
 class WebSessionResponse(BaseModel):

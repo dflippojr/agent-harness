@@ -25,6 +25,7 @@ from typing import cast
 from .db import (AND_APP, AND_JOIN, AND_KIND, AND_OWNER, JSON_COLUMNS, CoreStore, _reads, _row, _rows, _writes,
                  merge_newest_first)
 from .digests import sha256_hex
+from .network_destinations import for_call as network_destinations
 from .policy import canonical_args
 
 
@@ -40,6 +41,20 @@ def approval_link_digest(token: str) -> str:
         return sha256_hex(token) if token else ""
     except UnicodeEncodeError:
         return ""
+
+
+def _approval(row: dict | None) -> dict | None:
+    """An approval row as the store returns it: with `destinations` for a shell call with network access, read from
+    its stored tool and arguments (`harness.network_destinations`), as its `approval_requested` event showed them."""
+    if row is not None:
+        hosts = network_destinations(str(row.get("tool") or ""), row["args"] if isinstance(row.get("args"), dict) else {})
+        if hosts is not None:
+            row["destinations"] = hosts
+    return row
+
+
+def _approvals(rows) -> list[dict]:
+    return [cast(dict, _approval(row)) for row in _rows(rows)]
 
 
 def _like_prefix(prefix: str) -> str:
@@ -568,12 +583,12 @@ class SessionStore(CoreStore):
         if not digest:
             return None
         with self.lock:
-            return _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone())
+            return _approval(_row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone()))
 
     @_reads
     def get_approval(self, aid: str) -> dict | None:
         with self.lock:
-            return _row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone())
+            return _approval(_row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()))
 
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
@@ -591,7 +606,7 @@ class SessionStore(CoreStore):
                 "ORDER BY created_at DESC, rowid DESC",
                 (sid, call_id, *tools, sid),
             ).fetchall())
-        return next((row for row in rows if canonical_args(row["args"]) == wanted), None)
+        return _approval(next((row for row in rows if canonical_args(row["args"]) == wanted), None))
 
     @_reads
     def pending_approvals(self, sid: str | None = None, user_id: str | None = None) -> list[dict]:
@@ -607,14 +622,14 @@ class SessionStore(CoreStore):
             params.append(user_id)
         query += " WHERE " + AND_JOIN.join(where)
         with self.lock:
-            return _rows(self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
+            return _approvals(self.conn.execute(query + " ORDER BY a.created_at", params).fetchall())
 
     @_reads
     def approvals(self, sid: str) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT * FROM approvals WHERE session_id = ? ORDER BY created_at", (sid,)).fetchall()
-        return _rows(rows)
+        return _approvals(rows)
 
     # a scheduled job's sessions (the job rows themselves: harness_modules/jobs/store.py) and the retention sweep's
     # view of every session

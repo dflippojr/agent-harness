@@ -95,6 +95,21 @@
       "session_id": "session1",
       "ts": 1795061861.666879,
       "type": "approval_decided"
+    },
+    {
+      "data": {
+        "destinations": [
+          "registry.npmjs.org"
+        ],
+        "expired": true,
+        "id": "a-311a8d31",
+        "note": "Expired: nobody decided it in time.",
+        "status": "denied"
+      },
+      "seq": 8,
+      "session_id": "ae2bd5d420",
+      "ts": 1797344749.560012,
+      "type": "approval_decided"
     }
   ],
   "approval_requested": [
@@ -139,6 +154,26 @@
       "seq": 10,
       "session_id": "0bda97c5fa",
       "ts": 1795061988.139759,
+      "type": "approval_requested"
+    },
+    {
+      "data": {
+        "args": {
+          "command": "make deps",
+          "network": true
+        },
+        "destinations": [
+          "unknown"
+        ],
+        "detail": "",
+        "id": "a-2c60b95b",
+        "reason": "command needs network access",
+        "tool": "run_shell",
+        "tool_call_id": "c0-run_shell"
+      },
+      "seq": 7,
+      "session_id": "5ff7f75347",
+      "ts": 1797344749.2673616,
       "type": "approval_requested"
     }
   ],
@@ -532,6 +567,75 @@
       "session_id": "6a46ba4893",
       "ts": 1795061769.4334326,
       "type": "model_waking"
+    }
+  ],
+  "network_connections": [
+    {
+      "data": {
+        "connections": [
+          {
+            "count": 1,
+            "detail": "151.101.0.223",
+            "host": "pypi.org",
+            "outcome": "allowed",
+            "port": 443
+          },
+          {
+            "count": 2,
+            "detail": "151.101.64.223",
+            "host": "pypi.org",
+            "outcome": "allowed",
+            "port": 443
+          },
+          {
+            "count": 1,
+            "detail": "169.254.169.254 is not a public address",
+            "host": "metadata.example",
+            "outcome": "refused",
+            "port": 443
+          },
+          {
+            "count": 1,
+            "detail": "93.184.216.34",
+            "host": "plain.example",
+            "outcome": "allowed",
+            "port": 80
+          },
+          {
+            "count": 1,
+            "detail": "could not resolve",
+            "host": "nowhere.example",
+            "outcome": "failed",
+            "port": 443
+          },
+          {
+            "count": 1,
+            "detail": "invalid host",
+            "host": "-",
+            "outcome": "refused",
+            "port": null
+          },
+          {
+            "count": 1,
+            "detail": "1.2.3.4",
+            "host": "-",
+            "outcome": "allowed",
+            "port": 443
+          }
+        ],
+        "destinations": [
+          "pypi.org",
+          "files.pythonhosted.org",
+          "api.example.com"
+        ],
+        "recorded": true,
+        "tool_call_id": "c0-run_shell",
+        "truncated": false
+      },
+      "seq": 12,
+      "session_id": "b5255ffc31",
+      "ts": 1797344748.9571984,
+      "type": "network_connections"
     }
   ],
   "notes": [
@@ -1028,6 +1132,25 @@
       "session_id": "9039378db1",
       "ts": 1795062015.2461996,
       "type": "tool_call"
+    },
+    {
+      "data": {
+        "args": {
+          "command": "make deps",
+          "network": true
+        },
+        "decision": "ask",
+        "destinations": [
+          "unknown"
+        ],
+        "id": "c0-run_shell",
+        "name": "run_shell",
+        "reason": "command needs network access"
+      },
+      "seq": 5,
+      "session_id": "5ff7f75347",
+      "ts": 1797344749.266075,
+      "type": "tool_call"
     }
   ],
   "tool_result": [
@@ -1112,6 +1235,26 @@
       "seq": 8,
       "session_id": "54ff6ad861",
       "ts": 1795061990.203997,
+      "type": "tool_result"
+    },
+    {
+      "data": {
+        "artifact_id": null,
+        "destinations": [
+          "pypi.org",
+          "files.pythonhosted.org",
+          "api.example.com"
+        ],
+        "id": "c0-run_shell",
+        "name": "run_shell",
+        "ok": true,
+        "output": "exit code 0\ninstalled\n",
+        "output_chars": 22,
+        "seconds": 0.0
+      },
+      "seq": 11,
+      "session_id": "b5255ffc31",
+      "ts": 1797344748.9562988,
       "type": "tool_result"
     }
   ],

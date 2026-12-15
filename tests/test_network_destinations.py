@@ -10,7 +10,7 @@ import pytest
 
 from sandbox_engine import PROXY, install, make
 from test_daemon import Script, call, events, make_cfg, wait_status
-from test_egress_proxy import COMMITTED, Net, proxied
+from test_egress_proxy import Net, proxied
 
 from harness import network_destinations as nd
 from harness.event_schema import mismatch
@@ -72,14 +72,14 @@ def test_destinations_are_parsed_from_the_command(command, expected):
 @pytest.mark.parametrize("command", [
     "curl 'https://<img src=x onerror=alert(1)>.example/'",
     "curl https://ex%41mple.com/",
-    "curl 'https://a‮b.example/'",
+    "curl 'https://a\u202eb.example/'",
     "wget '<b>bold</b>'",
     "git clone 'git@<i>x</i>:o/r.git'",
 ])
 def test_a_crafted_host_never_reaches_the_list(command):
     found = nd.destinations(command)
     assert found and all(SAFE.match(host) for host in found), found
-    assert not any(c in "".join(found) for c in "<>\"'&%/ ‮")
+    assert not any(c in "".join(found) for c in "<>\"'&%/ \u202e")
 
 
 def test_the_list_is_capped_and_then_says_unknown():
@@ -97,7 +97,7 @@ def test_the_list_is_capped_and_then_says_unknown():
     ("mcp__harness__run_shell", {"command": "npm ci", "network": True}, NPM),
     ("run_shell", {"command": "pip install x"}, None),
     ("run_shell", {"command": "pip install x", "network": False}, None),
-    ("run_shell", {"command": "pip install x", "network": "false"}, None),
+    ("run_shell", {"command": "pip install x", "network": "false"}, PYPI),   # as truthy as the policy reads it
     ("read_file", {"path": "x", "network": True}, None),
 ])
 def test_only_a_network_shell_call_has_destinations(name, args, expected):

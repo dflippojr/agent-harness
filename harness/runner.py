@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
+from . import audit_context, operation_audit, namespace_audit, network_destinations, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -666,7 +666,8 @@ class Runner(HostedRuns):
         existing["smart"] = extra.get("smart") or {}
         if extra.get("note"):
             existing["note"] = extra["note"]
-        public = {k: existing[k] for k in ("id", "tool_call_id", "tool", "args", "reason", "detail") if k in existing}
+        public = {k: existing[k] for k in ("id", "tool_call_id", "tool", "args", "reason", "detail", "destinations")
+                  if k in existing}
         if existing.get("smart"):
             public["smart"] = existing["smart"]
 
@@ -1780,8 +1781,10 @@ class Runner(HostedRuns):
         if existing is None:
             decision = self._decide(s, name, args)
             telemetry.annotate({"harness.policy_decision": decision.action})
+            destinations = network_destinations.for_call(name, args)
+            hosts = {} if destinations is None else {"destinations": destinations}
             await self.bus.aemit(sid, "tool_call", {"id": call["id"], "name": name, "args": args,
-                                             "decision": decision.action, "reason": decision.reason})
+                                             "decision": decision.action, "reason": decision.reason, **hosts})
             if decision.action == ALLOW:
                 return None
             if decision.action != ASK:
@@ -1793,7 +1796,7 @@ class Runner(HostedRuns):
                 await self._record_result(sid, call, name, error, ok=False)
                 return error
             existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call["id"],
-                        "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
+                        "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding, **hosts}
             extra = await self._review_ask(s, name, args, decision)
             existing = self._persist_ask(sid, existing, extra)
 
@@ -1991,7 +1994,9 @@ class Runner(HostedRuns):
         def expire() -> bool:
             if not self.db.sessions.decide_approval(aid, "denied", note):
                 return False
-            self.bus.emit(sid, "approval_decided", {"id": aid, "status": "denied", "note": note, "expired": True})
+            hosts = {} if approval.get("destinations") is None else {"destinations": approval["destinations"]}
+            self.bus.emit(sid, "approval_decided", {"id": aid, "status": "denied", "note": note, "expired": True,
+                                                    **hosts})
             return True
         return await self.db.for_session(sid).awrite(expire)
 
@@ -2007,6 +2012,9 @@ class Runner(HostedRuns):
         self.db.sessions.update_session(sid, run=run)
         started = time.monotonic()
         ok = True
+        destinations = network_destinations.for_call(name, args)
+        connections = network_destinations.ConnectionLog() if destinations is not None else None
+        recording = network_destinations.CONNECTIONS.set(connections)
         try:
             kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names), None)
             gate = self._module_gate(kit)
@@ -2015,6 +2023,8 @@ class Runner(HostedRuns):
         except (ToolError, OSError, UnicodeError) as e:
             ok = False
             output = self._error_result(s, name, args, e)
+        finally:
+            network_destinations.CONNECTIONS.reset(recording)
         if ok:
             self._taint_from_result(s, name, args, output)
         extra = {}
@@ -2026,6 +2036,8 @@ class Runner(HostedRuns):
             if output.taint:  # the event says so, for the banner of a read_artifact range of it (#798)
                 tainted = extra["tainted"] = True
             output = output.text
+        if destinations is not None:
+            extra["destinations"] = destinations
         # The tool-result boundary (#777): a lone surrogate (an MCP JSON "\ud800", say) becomes U+FFFD here, so the
         # digest, the artifact store, the session database and the model request below all get valid UTF-8.
         output = utf8_text(output)
@@ -2079,6 +2091,9 @@ class Runner(HostedRuns):
                                       max_chars)
         await self._record_result(sid, call, name, output, ok=ok, seconds=time.monotonic() - started,
                             artifact_content=artifact_content, extra=extra, output_chars=output_chars, banner=banner)
+        if connections is not None and destinations is not None:
+            # What the sandbox egress proxy saw this command reach, refusals included.
+            await self.bus.aemit(sid, "network_connections", connections.event(call["id"], destinations))
         return banner + output
 
     @staticmethod

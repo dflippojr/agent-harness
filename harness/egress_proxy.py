@@ -3,7 +3,9 @@
 A small HTTP forward proxy. It accepts `CONNECT host:443` and plain `http://` requests to port 80, resolves the
 destination once, refuses it (403, no upstream connection) if any resolved address is not public, and otherwise
 connects to exactly an address that passed the check, so a second lookup can't rebind the name to the host, the LAN
-or the tailnet. One log line per request: destination, port and decision; never headers or bodies.
+or the tailnet. One log line per request: source address, destination, port and decision; never headers or bodies.
+The source names the session container on its own proxy network, so the daemon can read one command's requests
+back (`harness.network_destinations.proxy_connections`).
 
 Client slots (#788): a request holds one of `max_clients` global slots and one of its source address's
 `max_clients_per_source` slots from its parse until its tunnel ends. Each session's container reaches the proxy from
@@ -280,9 +282,9 @@ class EgressProxy:
             self.handle, self.policy.listen if host is None else host, self.policy.port if port is None else port,
             limit=HEADER_LIMIT)
 
-    def _record(self, host: str, port: int | str, decision: str) -> None:
+    def _record(self, writer: asyncio.StreamWriter, host: str, port: int | str, decision: str) -> None:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        self.log(f"{stamp} {host} {port} {decision}")
+        self.log(f"{stamp} {_source(writer)} {host} {port} {decision}")
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -299,7 +301,7 @@ class EgressProxy:
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, ConnectionError):
             return None
         except BadRequest as e:
-            self._record("-", "-", f"deny ({e})")
+            self._record(writer, "-", "-", f"deny ({e})")
             await _answer(writer, 400, "Bad Request", str(e))
             return None
 
@@ -309,7 +311,7 @@ class EgressProxy:
         cap = self.policy.max_clients_per_source
         if self._per_source[source] >= cap:
             refusal = f"{source} has {cap} requests open, the most one address may have"
-            self._record(request.host, request.port, f"deny ({refusal})")
+            self._record(writer, request.host, request.port, f"deny ({refusal})")
             await _answer(writer, 429, "Too Many Requests", f"sandbox egress proxy: {refusal}")
             return
         self._per_source[source] += 1
@@ -318,7 +320,7 @@ class EgressProxy:
                 await asyncio.wait_for(self._slots.acquire(), self.policy.slot_timeout)
             except TimeoutError:
                 reason = f"no free client slot within {self.policy.slot_timeout:g} s"
-                self._record(request.host, request.port, f"fail ({reason})")
+                self._record(writer, request.host, request.port, f"fail ({reason})")
                 await _answer(writer, 503, "Service Unavailable", f"sandbox egress proxy: {reason}")
                 return
             try:
@@ -337,21 +339,21 @@ class EgressProxy:
             try:
                 addresses = [request.host] if _is_ip(request.host) else await self.resolver(request.host, request.port)
             except OSError:
-                self._record(request.host, request.port, "fail (could not resolve)")
+                self._record(writer, request.host, request.port, "fail (could not resolve)")
                 await _answer(writer, 502, "Bad Gateway", "could not resolve the destination")
                 return
             refusal = decide(self.policy, request.connect, request.port, addresses)
         if refusal:
-            self._record(request.host, request.port, f"deny ({refusal})")
+            self._record(writer, request.host, request.port, f"deny ({refusal})")
             await _answer(writer, 403, "Forbidden", f"blocked by the sandbox egress policy: {refusal}")
             return
         upstream = await self._connect(addresses, request.port)
         if upstream is None:
-            self._record(request.host, request.port, "fail (could not connect)")
+            self._record(writer, request.host, request.port, "fail (could not connect)")
             await _answer(writer, 502, "Bad Gateway", "could not connect to the destination")
             return
         up_reader, up_writer, address = upstream
-        self._record(request.host, request.port, f"allow {address}")
+        self._record(writer, request.host, request.port, f"allow {address}")
         try:
             if request.connect:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
