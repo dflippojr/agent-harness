@@ -333,6 +333,40 @@ def test_an_expired_network_approval_is_decided_with_its_destinations(tmp_path):
     asyncio.run(body())
 
 
+def test_a_decided_approval_carries_the_list_its_request_showed(tmp_path, monkeypatch):
+    """The list shown when the approval was asked for stays the list of record, even when the daemon would now read
+    the command differently (an upgrade between the request and the decision)."""
+    async def body():
+        m, _ = _session(tmp_path, "npm i left-pad")
+        await m.start()
+        sid = m.create("install")["id"]
+        await wait_status(m, sid, "waiting_approval")
+        assert events(m, sid, "approval_requested")[0]["destinations"] == NPM
+        monkeypatch.setattr(nd, "destinations", lambda command: ["changed.example"])
+        assert m.db.sessions.pending_approvals(sid)[0]["destinations"] == NPM
+        assert [public_approval(a)["destinations"] for a in m.db.sessions.approvals(sid)] == [NPM]
+        m.decide(sid, None, approve=False)
+        (decided,) = events(m, sid, "approval_decided")
+        assert decided["status"] == "denied" and decided["destinations"] == NPM
+        assert m.db.sessions.approvals(sid)[0]["destinations"] == NPM
+        await wait_status(m, sid, "done")
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_an_approval_without_its_request_event_reads_the_command_again(tmp_path):
+    async def body():
+        m, _ = _session(tmp_path, "pytest -q", network=False)
+        await m.start()
+        sid = m.create("test")["id"]
+        await wait_status(m, sid, "done")
+        m.db.sessions.insert_approval({"id": "a-old", "session_id": sid, "tool_call_id": "c9", "tool": "run_shell",
+                                       "args": {"command": "pnpm add zod", "network": True}, "reason": "network"})
+        assert m.db.sessions.get_approval("a-old")["destinations"] == NPM
+        await m.stop()
+    asyncio.run(body())
+
+
 def test_an_offline_command_has_no_destinations_or_connection_record(tmp_path):
     async def body():
         m, box = _session(tmp_path, "pytest -q", network=False)
