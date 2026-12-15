@@ -175,27 +175,12 @@ def _with_address(docker, address: str):
 def test_a_network_command_records_the_proxy_lines_of_its_own_container(monkeypatch):
     docker = install(monkeypatch)
     _with_address(docker, "10.9.0.2")
-    asked = []
-
-    def hook(args):
-        if args[1] == "logs":
-            asked.append(args)
-            return 0, ATTRIBUTED + "\n", ""
-        return None
-    docker.hook = hook
-    record = nd.ConnectionLog()
-
-    async def run():
-        token = nd.CONNECTIONS.set(record)
-        try:
-            return await make().exec("pip download six", network=True)
-        finally:
-            nd.CONNECTIONS.reset(token)
-    assert asyncio.run(run())[0] == 0
+    _EngineLog(docker, "pip download six", ATTRIBUTED.splitlines())
+    record = _record()
     assert record.recorded and not record.error
     assert [(c["host"], c["outcome"]) for c in record.connections][:3] == [
         ("pypi.org", "allowed"), ("pypi.org", "allowed"), ("metadata.example", "refused")]
-    (logs,) = asked
+    (logs,) = [c for c in docker.calls if c[1] == "logs"]
     assert logs[-1] == PROXY and logs[2] == "--since" and re.fullmatch(r"\d+\.\d{9}", logs[3])
     # The log is read while the command's proxy network still exists: before it is taken down.
     assert docker.calls.index(logs) < max(i for i, c in enumerate(docker.calls) if c[1:3] == ["network", "rm"])
@@ -266,6 +251,40 @@ def test_the_record_window_starts_on_the_engines_clock(monkeypatch, offset_secon
     hosts = [c["host"] for c in record.connections]
     assert record.recorded and "pypi.org" in hosts and "metadata.example" in hosts, record
     assert "earlier.example" not in hosts
+
+
+LATE = "2026-12-15T10:00:05Z 10.9.0.2 late.example 443 deny (169.254.169.254 is not a public address)"
+
+
+def test_a_line_the_engine_shows_late_is_still_recorded(monkeypatch):
+    """The command's last request is refused and it exits; the engine copies that line to its log a moment later.
+    The window is closed only once a request made after the command, from inside the proxy, shows in the log."""
+    monkeypatch.setattr(sandbox, "BARRIER_WAIT", 0, raising=False)
+    docker = install(monkeypatch)
+    _with_address(docker, "10.9.0.2")
+    log = _EngineLog(docker, "pip download six", [*ATTRIBUTED.splitlines(), LATE], late=1, late_from=3)
+    record = _record()
+    assert ("late.example", "refused") in [(c["host"], c["outcome"]) for c in record.connections]
+    assert record.recorded and not getattr(record, "partial", True) and not record.error, record
+    assert log.reads == 3
+    assert not [c for c in record.connections if c["host"] == "127.0.0.1"]   # the closing request is not the command's
+
+
+@pytest.mark.parametrize("proxy_answers", [True, False], ids=["never-shown", "proxy-unreachable"])
+def test_a_window_that_is_not_seen_closed_is_recorded_as_partial(monkeypatch, proxy_answers):
+    monkeypatch.setattr(sandbox, "BARRIER_WAIT", 0, raising=False)
+    docker = install(monkeypatch)
+    _with_address(docker, "10.9.0.2")
+    log = _EngineLog(docker, "pip download six", [*ATTRIBUTED.splitlines(), LATE], late=1, late_from=10**6,
+                     proxy_answers=proxy_answers)
+    record = _record()
+    assert not record.recorded and getattr(record, "partial", None) is True, record
+    assert "complete" in record.error
+    assert "pypi.org" in [c["host"] for c in record.connections]           # what was read is kept
+    assert 1 <= log.reads <= getattr(sandbox, "BARRIER_READS", 1)          # a bounded wait
+    event = record.event("c1", ["unknown"])
+    assert event["recorded"] is False and event["partial"] is True
+    _valid("network_connections", event)
 
 
 @pytest.mark.parametrize("text,expected", [
