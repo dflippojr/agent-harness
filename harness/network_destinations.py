@@ -190,6 +190,8 @@ def _host(raw: str | None) -> str | None:
         return ipaddress.ip_address(host).compressed
     except ValueError:
         pass
+    if re.fullmatch(r"\d+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]):
+        return None              # a URL parser reads it as an IPv4 number (`0x7f000001`, `1.2.3`), not as this name
     return host if _HOSTNAME.match(host) else None
 
 
