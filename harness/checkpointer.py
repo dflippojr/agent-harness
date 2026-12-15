@@ -292,7 +292,12 @@ class Checkpointer:
         for root in storage.checkpoint_roots(self.cfg):
             for base in sorted(root.iterdir()) if root.is_dir() else []:
                 store = Store(base)
-                if store.holds(base.name):
+                try:
+                    held = store.holds(base.name)
+                except OSError as e:        # one unreadable store must not hide the others
+                    log.warning("could not look for an unfinished rewind of %s: %s", base.name, e)
+                    continue
+                if held:
                     s = self.db.sessions.get_session(base.name)
                     if s is not None and self.store(s).base == base:
                         found.append((s, store))

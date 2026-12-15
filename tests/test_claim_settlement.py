@@ -441,6 +441,15 @@ def test_unfinished_rewinds_are_found_for_every_account(tmp_path, monkeypatch):
             store.hold(sid, store._git(None, None, "mktree", input_="").out.strip())
         assert len({cp.store(m.db.sessions.get_session(sid)).base.parent for sid in rows}) == 3
         assert {s["id"] for s, _ in cp.unfinished_rewinds()} == set(rows)
+        holds = checkpoints.Store.holds
+
+        def unreadable(store, sid):
+            if sid == "own":
+                raise PermissionError(13, "Permission denied")
+            return holds(store, sid)
+        with monkeypatch.context() as broken:                   # one that cannot be read does not hide the others
+            broken.setattr(checkpoints.Store, "holds", unreadable)
+            assert {s["id"] for s, _ in cp.unfinished_rewinds()} == {"member", "app"}
         for s, store in cp.unfinished_rewinds():
             store.release(s["id"])
         assert cp.unfinished_rewinds() == []
