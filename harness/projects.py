@@ -38,7 +38,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -991,9 +991,10 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
         changed.remove(ref)
     _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
-    attempt(_delete_packed, root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
+    kept = _delete_packed(root, packed, {ref: before.refs[ref] for ref in gone}, deadline, conflicts)
     for ref in gone:  # deletions first: `a/b` must go before `a` can be a ref
-        attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
+        if ref not in kept:  # a ref whose lock another git process holds is left as it is
+            attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
     for ref in sorted(changed - set(gone)):
         attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref),
                 deadline)
@@ -1071,21 +1072,42 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
         lock.commit(new)
 
 
-def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> None:
+def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float,
+                   conflicts: list[str]) -> set[str]:
     """Drop the refs in `gone` (with the value the host read) from packed-refs, in one rewrite. A ref whose value is
-    another by now stays. Where a loose file holds that value, the packed entry is hidden under it and may go too; the
-    loose file is then `_delete_ref`'s, which checks it again under the ref's own lock."""
-    if not packed.read().keys() & gone.keys():
-        return
-    with _entry_lock(root, "packed-refs", deadline) as lock:
-        data = lock.current() or b""
-        values, drop = _packed_refs(data), set()
-        for ref in values.keys() & gone.keys():
-            loose = _read_if_file(root, ref)
-            if (values[ref] if loose is None else loose.strip()) == gone[ref]:
-                drop.add(ref)
-        if drop:
-            lock.commit(_without_packed(data, drop))
+    another by now stays. As git does, each such ref's own lock is taken before its entry is dropped: a ref whose lock
+    another git process holds stays, and the set returned names those refs; their messages go to `conflicts`. Where a
+    loose file holds that value, the packed entry is hidden under it and may go too; the loose file is then
+    `_delete_ref`'s, which checks it again under the ref's own lock."""
+    kept: set[str] = set()
+    candidates = sorted(packed.read().keys() & gone.keys())
+    if not candidates:
+        return kept
+    locked: list[str] = []
+    with ExitStack() as held:
+        for ref in candidates:
+            try:
+                held.enter_context(_entry_lock(root, ref, deadline))
+            except _RefConflict as e:
+                conflicts.append(str(e))
+                kept.add(ref)
+            else:
+                locked.append(ref)
+        try:
+            with _entry_lock(root, "packed-refs", deadline) as lock:
+                data = lock.current() or b""
+                values, drop = _packed_refs(data), set()
+                for ref in values.keys() & set(locked):
+                    loose = _read_if_file(root, ref)
+                    if (values[ref] if loose is None else loose.strip()) == gone[ref]:
+                        drop.add(ref)
+                if drop:
+                    lock.commit(_without_packed(data, drop))
+        except _RefConflict as e:
+            conflicts.append(str(e))
+    for ref in locked:  # the directories the ref's lock needed, if they are empty now
+        _remove_empty_parents(root, ref)
+    return kept
 
 
 def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes, deadline: float) -> None:
