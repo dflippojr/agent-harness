@@ -63,8 +63,8 @@ _SAFE_REMOTE_KEYS = {"fetch", "mirror", "prune", "tagopt", "partialclonefilter"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
-# How long a host write waits for a ref another git process holds locked (git itself waits 0.1 s for a ref and 1 s for
-# packed-refs).
+# How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
+# 1 s for packed-refs).
 _REF_LOCK_WAIT = 2.0
 _sleep = time.sleep  # its own name: subprocess calls time.sleep too, so a test could not replace that one alone
 # threading.Lock supports weak references since Python 3.2; idle workspace locks can be reclaimed.
