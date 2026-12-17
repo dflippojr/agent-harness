@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import projects
+from harness import checkpoints, projects, repomap, state
 from harness.changes import workspace_changes
 from harness.config import Project
 from harness.projects import GitError, git, prepare, refresh_origin, snapshot
@@ -142,6 +142,23 @@ def test_loading_changes_writes_no_ref_state_and_no_index(ws):
     before = state_files(ws)
     assert workspace_changes(ws)["repos"]
     assert state_files(ws) == before
+
+
+@needs_host_git
+@pytest.mark.parametrize("read", [
+    state.git_porcelain, state._rev_parse_head, repomap.list_source_files, projects.head, checkpoints.head_and_branch,
+    lambda ws: projects.commits_ahead(ws, "main"), lambda ws: checkpoints.git_state(ws, "agent/refs01"),
+], ids=["git_porcelain", "rev_parse_head", "list_source_files", "head", "head_and_branch", "commits_ahead", "git_state"])
+def test_every_other_reader_writes_no_ref_state_and_no_index(ws, monkeypatch, read):
+    monkeypatch.setattr(checkpoints, "_read_head", lambda *_: None)  # make head_and_branch ask git
+    sh(ws, "tag", "a-tag")
+    commit(ws, "second")
+    (ws / "new.txt").write_bytes(b"untracked\n")
+    os.utime(ws / "app.py", ns=(1, 1))
+    made = during(monkeypatch, "--git-dir", lambda: state_files(ws))
+    assert read(ws)
+    assert made, "the reader ran no host git"
+    assert state_files(ws) == made[0]
 
 
 # ---------------------------------------------------------------- both sides change refs
@@ -317,7 +334,7 @@ def test_a_host_write_waits_for_the_containers_lock_on_the_ref(ws, monkeypatch, 
         if freed:
             lock.unlink()
 
-    monkeypatch.setattr(projects.time, "sleep", sleep)
+    monkeypatch.setattr(projects, "_sleep", sleep)
     if freed:
         git(ws, "update-ref", "refs/heads/main", sha)
         assert waits == [True]
@@ -361,6 +378,22 @@ def test_a_ref_packed_during_the_copy_in_is_still_read(ws, monkeypatch):
     monkeypatch.setattr(projects._StateDir, "names", names)
     assert git(ws, "rev-parse", "refs/tags/t", read_only=True).out.strip() == sh(ws, "rev-parse", "HEAD")
     assert done
+
+
+@needs_host_git
+def test_a_ref_directory_removed_during_the_copy_in_is_skipped(ws, monkeypatch):
+    """The container deletes the last ref of a directory between the copy's look at that directory and its open."""
+    sh(ws, "update-ref", "refs/heads/dir/last", "HEAD")
+    real, done = projects._StateDir.subdir, []
+
+    def subdir(self, name):
+        if name == "dir" and not done:
+            done.append(sh(ws, "update-ref", "-d", "refs/heads/dir/last"))
+        return real(self, name)
+
+    monkeypatch.setattr(projects._StateDir, "subdir", subdir)
+    assert git(ws, "rev-parse", "HEAD", read_only=True).out.strip() == sh(ws, "rev-parse", "HEAD")
+    assert done and not (ws / ".git" / "refs" / "heads" / "dir").exists()
 
 
 # ---------------------------------------------------------------- failed calls
@@ -424,6 +457,34 @@ def test_a_link_at_an_entry_the_host_changes_is_refused(ws, tmp_path, monkeypatc
     with pytest.raises(GitError, match="refusing|could not"):
         git(ws, *command.format(sha=sha).split())
     assert made[0] and content() == made[0], "the write went through the link"
+
+
+@needs_host_git
+@pytest.mark.parametrize("call", ["open", "replace"])
+@pytest.mark.parametrize("swapped", [".git/refs/heads", ".git/refs", ".git", "."])
+def test_a_directory_swapped_for_a_link_during_the_write_back_is_not_followed(ws, tmp_path, monkeypatch, swapped, call):
+    """A directory on the ref's path becomes a link right before the write-back locks the ref or renames the new value
+    over it: the write goes on in the directory it holds open, and nothing lands where the link points."""
+    sha = commit(ws, "newer")
+    outside, below = tmp_path / "outside", Path(".git/refs/heads").relative_to(swapped)
+    (outside / below).mkdir(parents=True)
+    (outside / below / "main").write_bytes(b"outside\n")
+    path, moved = ws / swapped, tmp_path / "moved"
+    real, done = getattr(os, call), []
+
+    def patched(name, *args, **kwargs):
+        if name == "main.lock" and not done:
+            done.append(True)
+            path.rename(moved)
+            path.symlink_to(outside, target_is_directory=True)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, call, patched)
+    git(ws, "update-ref", "refs/heads/main", sha)
+    assert done
+    assert {p.relative_to(outside): p.read_bytes() for p in outside.rglob("*") if p.is_file()} == {
+        below / "main": b"outside\n"}
+    assert (moved / below / "main").read_text().strip() == sha
 
 
 @needs_host_git

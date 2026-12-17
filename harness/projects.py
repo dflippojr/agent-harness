@@ -65,6 +65,7 @@ _STATE_DIRS = ("refs", "logs")
 # How long a host write waits for a ref another git process holds locked (git itself waits 0.1 s for a ref and 1 s for
 # packed-refs).
 _REF_LOCK_WAIT = 2.0
+_sleep = time.sleep  # its own name: subprocess calls time.sleep too, so a test could not replace that one alone
 # threading.Lock supports weak references since Python 3.2; idle workspace locks can be reclaimed.
 # https://docs.python.org/3.12/library/weakref.html
 _GIT_STATE_LOCKS: WeakValueDictionary = WeakValueDictionary()
@@ -648,7 +649,12 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
             continue
         seen.add(name)
         if kind == _DIR:
-            with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
+            try:
+                sub = src.subdir(name)
+            except FileNotFoundError:  # git removes a ref directory its last ref left
+                seen.discard(name)
+                continue
+            with sub as sub_src, dst.ensure_subdir(name) as sub_dst:
                 _mirror_tree(sub_src, sub_dst)
         elif kind == _FILE:
             _copy_state_file(src, dst, name, in_ref_tree=True)
@@ -793,7 +799,7 @@ def _entry_lock(root: _StateDir, path: str):
             except (FileExistsError, FileNotFoundError) as e:  # locked, or git removed an empty directory under us
                 if time.monotonic() >= deadline:
                     raise _RefConflict(f"{path} is locked by another git process") from e
-                time.sleep(0.02)
+                _sleep(0.02)
                 continue
             lock = _EntryLock(at, name, fd)
             try:
