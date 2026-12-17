@@ -440,6 +440,102 @@ def test_a_branch_created_during_the_copy_in_never_leaves_head_unborn(ws, monkey
     assert done
 
 
+def before_copying(monkeypatch, ws: Path, name: str, action) -> list:
+    """Run `action` once, when a copy-in is about to copy top-level state file `name`."""
+    real, done = projects._copy_top_file, []
+
+    def copy(src, dst, copied):
+        if src.path == ws / ".git" and copied == name and not done:
+            done.append(None)
+            action()
+        real(src, dst, copied)
+
+    monkeypatch.setattr(projects, "_copy_top_file", copy)
+    return done
+
+
+def after_head_is_read(monkeypatch, ws: Path, action) -> list:
+    real, done = projects._copy_top_file, []
+
+    def copy(src, dst, copied):
+        real(src, dst, copied)
+        if src.path == ws / ".git" and copied == "HEAD" and not done:
+            done.append(None)
+            action()
+
+    monkeypatch.setattr(projects, "_copy_top_file", copy)
+    return done
+
+
+def after_the_refs_are_copied(monkeypatch, ws: Path, action) -> list:
+    return before_copying(monkeypatch, ws, "packed-refs", action)  # the first file copied after the ref directories
+
+
+def delete_current_branch(ws: Path) -> None:
+    sh(ws, "checkout", "-q", "main")
+    sh(ws, "branch", "-D", "agent/refs01")
+
+
+def rename_current_branch(ws: Path) -> None:
+    sh(ws, "branch", "-m", "renamed")
+
+
+def head_branch(ws: Path) -> str:
+    """The branch HEAD names, read by host git; empty when HEAD does not resolve."""
+    return git(ws, "rev-parse", "--verify", "--symbolic-full-name", "HEAD", check=False, read_only=True).out.strip()
+
+
+def changed_files(ws: Path) -> list:
+    return [f for repo in workspace_changes(ws)["repos"] for f in repo["files"]]
+
+
+@needs_host_git
+@pytest.mark.parametrize("read", [head_branch, changed_files])
+@pytest.mark.parametrize("stored", ["loose", "packed"])
+@pytest.mark.parametrize("point", [after_head_is_read, after_the_refs_are_copied])
+@pytest.mark.parametrize("action, now", [(delete_current_branch, "main"), (rename_current_branch, "renamed")],
+                         ids=["deleted", "renamed"])
+def test_a_branch_deleted_or_renamed_during_the_copy_in_never_leaves_head_unborn(ws, monkeypatch, action, now, point,
+                                                                                stored, read):
+    if stored == "packed":
+        sh(ws, "pack-refs", "--all", "--prune")
+    done = point(monkeypatch, ws, lambda: action(ws))
+    assert read(ws) == (f"refs/heads/{now}" if read is head_branch else [])
+    assert done, "the container's git never ran during the copy-in"
+
+
+@needs_host_git
+def test_a_head_that_moves_in_every_copy_in_is_an_error_not_an_unborn_branch(ws, monkeypatch):
+    """Each copy finds HEAD's branch gone and HEAD on a new one: after three the call fails, and runs no git."""
+    real, done = projects._copy_top_file, []
+
+    def copy(src, dst, name):
+        real(src, dst, name)
+        if src.path == ws / ".git" and name == "HEAD":
+            old = sh(ws, "symbolic-ref", "--short", "HEAD")
+            sh(ws, "checkout", "-q", "-b", f"fresh{len(done)}")
+            sh(ws, "branch", "-D", old)
+            done.append(old)
+
+    monkeypatch.setattr(projects, "_copy_top_file", copy)
+    with pytest.raises(GitError, match="HEAD kept changing"):
+        git(ws, "log", "-1", read_only=True)
+    assert done == ["agent/refs01", "fresh0", "fresh1"]
+
+
+@needs_host_git
+def test_a_second_copy_in_keeps_nothing_the_container_removed_since_the_first(ws, monkeypatch):
+    (ws / ".git" / "ORIG_HEAD").write_text(sh(ws, "rev-parse", "HEAD") + "\n")
+
+    def work() -> None:
+        sh(ws, "checkout", "-q", "main")
+        (ws / ".git" / "ORIG_HEAD").unlink()
+
+    done = before_copying(monkeypatch, ws, "shallow", work)  # the last file copied
+    assert git(ws, "rev-parse", "--verify", "-q", "ORIG_HEAD", check=False, read_only=True).code == 1
+    assert done
+
+
 @needs_host_git
 def test_a_ref_directory_removed_during_the_copy_in_is_skipped(ws, monkeypatch):
     """The container deletes the last ref of a directory between the copy's look at that directory and its open."""
@@ -603,3 +699,29 @@ def test_only_names_under_refs_are_written_back(ws):
             for name in ("other/name", "refs-outside/x", "refs/../other-name", "refs/host/./x", "refs/host/new"):
                 packed.write(f"{sha} {name}\n".encode())
     assert {str(p.relative_to(git_dir)) for p in set(git_dir.rglob("*")) - before} == {"refs/host", "refs/host/new"}
+
+
+@needs_host_git
+@pytest.mark.parametrize("name", ["refs/heads/main.lock", "refs/heads/main.lock/x", "refs/heads/.x", "refs/.x/y",
+                                  "refs/heads/a\x01b", "refs/heads/a\x7fb"],
+                         ids=["lock", "lock-directory", "dot", "dot-directory", "control", "delete"])
+def test_ref_names_that_git_itself_would_refuse_are_not_written_back(ws, name):
+    sha, git_dir = sh(ws, "rev-parse", "HEAD"), ws / ".git"
+    before = {p for p in git_dir.rglob("*")}
+    with projects.isolated_git_dir(ws, projects._isolate_env()) as (_flags, _env, copy):
+        with (copy / "packed-refs").open("ab") as packed:
+            packed.write(f"{sha} {name}\n{sha} refs/host/new\n".encode())
+    assert {str(p.relative_to(git_dir)) for p in set(git_dir.rglob("*")) - before} == {"refs/host", "refs/host/new"}
+    assert not list(git_dir.rglob("*.lock"))
+
+
+@needs_host_git
+def test_a_ref_name_with_a_nul_is_a_git_error_and_is_not_written_back(ws):
+    """Ref names that git itself would refuse are not written back."""
+    sha, git_dir = sh(ws, "rev-parse", "HEAD"), ws / ".git"
+    before = {p for p in git_dir.rglob("*")}
+    with pytest.raises(GitError, match="ref name"):
+        with projects.isolated_git_dir(ws, projects._isolate_env()) as (_flags, _env, copy):
+            with (copy / "packed-refs").open("ab") as packed:
+                packed.write(f"{sha} refs/heads/a\0b\n".encode())
+    assert {p for p in git_dir.rglob("*")} == before
