@@ -452,3 +452,21 @@ def test_a_call_that_packs_its_copy_changes_nothing_in_the_workspace(ws):
     before = state_files(ws)
     git(ws, "pack-refs", "--all", "--prune")
     assert state_files(ws) == before
+
+
+@needs_host_git
+def test_a_lock_the_container_takes_right_after_the_hosts_write_is_left_alone(ws, monkeypatch):
+    """Renaming its lock file over the ref ends the host's lock; a lock file there afterwards is someone else's."""
+    lock = ws / ".git" / "refs" / "heads" / "main.lock"
+    sha = commit(ws, "newer")
+    real = os.replace
+
+    def replace(source, target, **kwargs):
+        real(source, target, **kwargs)
+        if source == "main.lock":
+            lock.write_bytes(b"the container's")
+
+    monkeypatch.setattr(os, "replace", replace)
+    git(ws, "update-ref", "refs/heads/main", sha)
+    assert lock.read_bytes() == b"the container's"
+    assert refs(ws)["refs/heads/main"] == sha
