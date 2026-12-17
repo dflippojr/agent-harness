@@ -945,6 +945,9 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
         except _RefConflict as e:
             conflicts.append(str(e))
 
+    for ref in sorted(_moved_under_another_head(call, after, root) & changed):
+        conflicts.append(f"{ref}: HEAD changed")
+        changed.remove(ref)
     _write_state_file(call, after, root, "shallow")  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
     attempt(_delete_packed, root, packed, {ref: before.refs[ref] for ref in gone})
@@ -962,6 +965,16 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     if conflicts:
         raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not "
                            "saved: " + "; ".join(conflicts))
+
+
+def _moved_under_another_head(call: _HostCall, after: _RefState, root: _StateDir) -> set[str]:
+    """The branches the host's git reached through HEAD (its HEAD reflog grew), if the workspace's HEAD is another by
+    now. The index is the workspace's own, so after a checkout there a host commit may hold the other branch's files;
+    git itself refuses to finish a commit whose HEAD changed."""
+    if not _new_log(call, after, "HEAD") or _read_if_file(root, "HEAD") == call.before.files.get("HEAD"):
+        return set()
+    heads = (state.files.get("HEAD", b"") for state in (call.before, after))
+    return {os.fsdecode(head.removeprefix(b"ref:").strip()) for head in heads if head.startswith(b"ref:")}
 
 
 def _new_log(call: _HostCall, after: _RefState, ref: str) -> bytes:
