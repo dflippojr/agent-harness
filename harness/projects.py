@@ -22,7 +22,8 @@ pointers that escape the workspace are refused rather than followed (checked as 
 are links in the ref state the host copies in and out (HEAD, refs, logs and the other state files) and in the HEAD
 and index a checkpoint rewind puts back (`put_state_file`). The agent's git may change refs during a host call, and
 no harness lock orders it: a read-only host call writes nothing back, and a writing one changes only the refs its own
-git command changed, under git's lock files, never one the agent moved meanwhile (`_write_back`). Platforms without descriptor-relative calls refuse.
+git command changed, under git's lock files, never one the agent moved meanwhile (`_write_back`).
+Platforms without descriptor-relative calls refuse.
 Windows refuses every host git operation on a workspace for now (`require_host_git`, #973).
 """
 
@@ -675,7 +676,7 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
     Fails closed with GitError on a link or special file in `src`, or a state entry of the wrong type.
     """
     try:
-        if isinstance(src, _HostCall):
+        if isinstance(src, _HostCall):  # here, so that both directions of the copy go through one function (#426)
             with _StateDir.open(dst) as d:
                 _write_back(src, d)
             return
@@ -725,6 +726,9 @@ class _RefState:
                 elif not name.endswith(".lock"):
                     visit(directory, name, prefix + name)
 
+        def ref(directory: _StateDir, name: str, full: str) -> None:
+            refs[full] = directory.read_bytes(name).strip()
+
         def log(directory: _StateDir, name: str, full: str) -> None:
             st = os.stat(directory._at(name), dir_fd=directory.fd, follow_symlinks=False)
             logs[full] = (st.st_ino, st.st_size)
@@ -732,11 +736,12 @@ class _RefState:
         with _StateDir.open(git_dir) as d:
             files = {name: d.read_bytes(name) for name in _STATE_FILES if d.kind(name) != _MISSING}
             refs.update(_packed_refs(files.get("packed-refs", b"")))
-            for top, prefix, visit in (("refs", "refs/", lambda at, name, full: refs.update(
-                    {full: at.read_bytes(name).strip()})), ("logs", "", log)):
-                if d.kind(top) == _DIR:
-                    with d.subdir(top) as sub:
-                        walk(sub, prefix, visit)
+            if d.kind("refs") == _DIR:
+                with d.subdir("refs") as sub:
+                    walk(sub, "refs/", ref)
+            if d.kind("logs") == _DIR:
+                with d.subdir("logs") as sub:
+                    walk(sub, "", log)
         return cls(refs, files, logs)
 
 
@@ -947,8 +952,8 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
         with suppress(_RefConflict):  # scratch notes of the last command: the container's newer one stays
             _write_state_file(call, after, root, name)
     if conflicts:
-        raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not saved: "
-                           + "; ".join(conflicts))
+        raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not "
+                           "saved: " + "; ".join(conflicts))
 
 
 def _new_log(call: _HostCall, after: _RefState, ref: str) -> bytes:
