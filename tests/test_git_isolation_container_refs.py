@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -208,14 +209,23 @@ def test_refs_the_container_deleted_moved_or_packed_stay_that_way(ws, monkeypatc
 
 
 @needs_host_git
-def test_a_host_commit_keeps_the_branch_the_container_switched_to(ws, monkeypatch):
-    (ws / "app.py").write_bytes(b"VALUE = 2\n")
-    during(monkeypatch, "commit", lambda: sh(ws, "symbolic-ref", "HEAD", "refs/heads/main"))
-    assert snapshot(ws, "saved by the host") is True
-    assert sh(ws, "symbolic-ref", "HEAD") == "refs/heads/main"
-    assert sh(ws, "log", "-1", "--format=%s", BRANCH) == "saved by the host"
-    assert "saved by the host" in sh(ws, "reflog", "show", BRANCH)
-    assert "saved by the host" not in (ws / ".git" / "logs" / "HEAD").read_text()  # HEAD is elsewhere
+def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypatch):
+    """The index is the workspace's own, so after a checkout there the host's commit holds the other branch's files."""
+    sh(ws, "branch", "other")
+    (ws / "agent.txt").write_bytes(b"agent\n")
+    sh(ws, "add", "agent.txt")
+    commit(ws, "agent")
+    before = refs(ws)
+    (ws / "app.py").write_bytes(b"VALUE = 2\n")  # the same in both branches, so the checkout carries it along
+    made = during(monkeypatch, "commit", lambda: sh(ws, "checkout", "-q", "other"))
+    with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH}: HEAD changed"):
+        snapshot(ws, "saved by the host")
+    assert made, "the container's git never ran inside the host call"
+    assert refs(ws) == before, "a branch got a commit with the other branch's files"
+    assert sh(ws, "symbolic-ref", "HEAD") == "refs/heads/other"
+    assert "saved by the host" not in sh(ws, "reflog", "show", "HEAD") + sh(ws, "reflog", "show", BRANCH)
+    assert snapshot(ws, "saved by the host") is True  # nothing was lost: the next save commits it where HEAD is now
+    assert sh(ws, "diff", "--name-only", before["refs/heads/other"], "refs/heads/other") == "app.py"
 
 
 @needs_host_git
@@ -347,6 +357,31 @@ def test_a_host_write_waits_for_the_containers_lock_on_the_ref(ws, monkeypatch, 
 
 
 @needs_host_git
+def test_many_locked_refs_share_one_wait(ws, monkeypatch):
+    """A killed git can leave a lock file on every ref it was updating. The wait is for the whole write-back, and a
+    ref that is free is still written after it has passed."""
+    sha, wait = commit(ws, "agent"), 1.0
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", wait)
+    locked = [f"refs/host/{n}" for n in range(8)]
+    locks = [ws / ".git" / f"{ref}.lock" for ref in locked]
+
+    def leave_locks() -> None:
+        locks[0].parent.mkdir(parents=True)
+        for lock in locks:
+            lock.write_bytes(b"")
+
+    during(monkeypatch, "update-ref", leave_locks)
+    started = time.monotonic()
+    with pytest.raises(GitError) as error:
+        git(ws, "update-ref", "--stdin", input_="".join(f"create {ref} {sha}\n" for ref in [*locked, "refs/host/free"]))
+    took = time.monotonic() - started
+    assert all(f"{ref} is locked by another git process" in str(error.value) for ref in locked)
+    assert wait <= took < len(locked) * wait / 2, f"took {took:.1f} s"
+    assert all(lock.exists() for lock in locks), "another process's lock was removed"
+    assert {ref for ref in refs(ws) if ref.startswith("refs/host/")} == {"refs/host/free"}
+
+
+@needs_host_git
 def test_a_lock_the_container_holds_is_never_copied_in_or_back(ws):
     """The lock file exists only while the host takes its copy. It must not stop the host's git, nor come back."""
     lock = ws / ".git" / "refs" / "heads" / "main.lock"
@@ -377,6 +412,26 @@ def test_a_ref_packed_during_the_copy_in_is_still_read(ws, monkeypatch):
 
     monkeypatch.setattr(projects._StateDir, "names", names)
     assert git(ws, "rev-parse", "refs/tags/t", read_only=True).out.strip() == sh(ws, "rev-parse", "HEAD")
+    assert done
+
+
+@needs_host_git
+@pytest.mark.parametrize("read, expected", [
+    (lambda ws: git(ws, "log", "--format=%s", check=False, read_only=True).out, "init\n"),
+    (lambda ws: [f for repo in workspace_changes(ws)["repos"] for f in repo["files"]], []),
+], ids=["log", "changes"])
+def test_a_branch_created_during_the_copy_in_never_leaves_head_unborn(ws, monkeypatch, read, expected):
+    """The container creates and checks out a branch between the listing of the loose branches and their copy."""
+    real, done = projects._StateDir.names, []
+
+    def names(self):
+        listed = real(self)
+        if self.path == ws / ".git" / "refs" / "heads":  # in every host call: Changes makes several
+            done.append(sh(ws, "checkout", "-q", "-b", f"fresh{len(done)}"))
+        return listed
+
+    monkeypatch.setattr(projects._StateDir, "names", names)
+    assert read(ws) == expected
     assert done
 
 
@@ -531,3 +586,15 @@ def test_a_lock_the_container_takes_right_after_the_hosts_write_is_left_alone(ws
     git(ws, "update-ref", "refs/heads/main", sha)
     assert lock.read_bytes() == b"the container's"
     assert refs(ws)["refs/heads/main"] == sha
+
+
+@needs_host_git
+def test_only_names_under_refs_are_written_back(ws):
+    """Write-back accepts ref names outside refs/; now only names under refs/ are written back."""
+    sha, git_dir = sh(ws, "rev-parse", "HEAD"), ws / ".git"
+    before = {p for p in git_dir.rglob("*")}
+    with projects.isolated_git_dir(ws, projects._isolate_env()) as (_flags, _env, copy):
+        with (copy / "packed-refs").open("ab") as packed:
+            for name in ("other/name", "refs-outside/x", "refs/../other-name", "refs/host/./x", "refs/host/new"):
+                packed.write(f"{sha} {name}\n".encode())
+    assert {str(p.relative_to(git_dir)) for p in set(git_dir.rglob("*")) - before} == {"refs/host", "refs/host/new"}
