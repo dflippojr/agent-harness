@@ -835,6 +835,12 @@ def _packed_refs(data: bytes) -> dict[str, bytes]:
     return refs
 
 
+def _under_refs(name: str) -> bool:
+    """Whether `name` is a ref name under refs/: only those are written back."""
+    top, *rest = name.split("/")
+    return top == "refs" and bool(rest) and not {"", ".", ".."} & set(rest)
+
+
 def _without_packed(data: bytes, drop: set[str]) -> bytes:
     """`data` (a packed-refs file) without the refs in `drop` and their peeled lines."""
     kept, dropping = [], False
@@ -938,7 +944,8 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     packed = _Packed(root)
     deadline = time.monotonic() + _REF_LOCK_WAIT  # one for all locks: many left by a killed git must not add up
     conflicts: list[str] = []
-    changed = {ref for ref in before.refs.keys() | after.refs.keys() if before.refs.get(ref) != after.refs.get(ref)}
+    changed = {ref for ref in before.refs.keys() | after.refs.keys()
+               if _under_refs(ref) and before.refs.get(ref) != after.refs.get(ref)}
 
     def attempt(write, *args) -> None:
         try:
