@@ -864,9 +864,12 @@ def _packed_refs(data: bytes) -> dict[str, bytes]:
 
 
 def _under_refs(name: str) -> bool:
-    """Whether `name` is a ref name under refs/: only those are written back."""
+    """Whether `name` is a ref name under refs/: only those are written back. Ref names that git itself would refuse
+    are not written back: a component that is empty, starts with `.` or ends in `.lock`, or a control character."""
     top, *rest = name.split("/")
-    return top == "refs" and bool(rest) and not {"", ".", ".."} & set(rest)
+    return (top == "refs" and bool(rest)
+            and not any(not part or part.startswith(".") or part.endswith(".lock") for part in rest)
+            and not any(ord(char) < 32 or ord(char) == 127 for char in name))
 
 
 def _without_packed(data: bytes, drop: set[str]) -> bytes:
@@ -972,8 +975,10 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     packed = _Packed(root)
     deadline = time.monotonic() + _REF_LOCK_WAIT  # one for all locks: many left by a killed git must not add up
     conflicts: list[str] = []
-    changed = {ref for ref in before.refs.keys() | after.refs.keys()
-               if _under_refs(ref) and before.refs.get(ref) != after.refs.get(ref)}
+    changed = {ref for ref in before.refs.keys() | after.refs.keys() if before.refs.get(ref) != after.refs.get(ref)}
+    if bad := sorted(ref for ref in changed if "\0" in ref):
+        raise GitError(f"refusing ref name {bad[0]!r}")
+    changed = {ref for ref in changed if _under_refs(ref)}
 
     def attempt(write, *args) -> None:
         try:
