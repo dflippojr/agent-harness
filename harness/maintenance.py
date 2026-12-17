@@ -353,7 +353,8 @@ class Maintenance:
             return ""
         try:
             if s["review"] in ("pushed", "discarded"):
-                unpushed = projects.git(ws, "log", "--oneline", f"origin/{s['branch']}..HEAD", check=False)
+                unpushed = projects.git(ws, "log", "--oneline", f"origin/{s['branch']}..HEAD", check=False,
+                                        read_only=True)
                 return ("" if unpushed.code == 0 and not unpushed.out.strip()
                         else "branch has commits that weren't pushed")
             return "" if not projects.commits_ahead(ws, s["base_commit"]) else "branch was never pushed"

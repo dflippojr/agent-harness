@@ -147,7 +147,7 @@ def _git_files(root: Path) -> list[str] | None:
         return None
     projects.require_host_git()  # outside the try below: a refusal must not fall back to the walk
     try:
-        result = projects.git(root, "ls-files", "-z", timeout=30)
+        result = projects.git(root, "ls-files", "-z", timeout=30, read_only=True)
     except (OSError, subprocess.SubprocessError, projects.GitError):
         return None
     return [n for n in result.out.split("\0") if n]

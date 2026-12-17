@@ -327,7 +327,7 @@ def _member_origin_allowed(origin: str, root: Path) -> bool:
 
 
 def _ref_state_size(git_dir: Path) -> int:
-    """Bytes in the refs, reflogs and ref files that `isolated_git_dir` copies back."""
+    """Bytes in the refs, reflogs and ref files that `isolated_git_dir` writes back."""
     from .fileops import dir_size
     from .projects import _STATE_DIRS, _STATE_FILES
 

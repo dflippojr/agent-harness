@@ -74,7 +74,7 @@ class Submodules:
 
 def _git(repo: Path, *args: str, strict: bool = False, within: Path | None = None) -> str:
     # Isolated host Git: workspace config/hooks/filters must not run. See harness.projects.
-    return git(repo, *args, timeout=60, check=strict, within=within).out
+    return git(repo, *args, timeout=60, check=strict, within=within, read_only=True).out
 
 
 def find_repos(root: Path, depth: int = 2) -> list[Path]:
@@ -121,7 +121,8 @@ def _base_commit(repo: Path, workspace: Path, base_commit: str | None) -> str:
 
 def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | None, *, whole: bool = False):
     extra = (f"--src-prefix=a/{prefix}", f"--dst-prefix=b/{prefix}") + ((WHOLE_FILE,) if whole else ())
-    return git(repo, "diff", *DIFF_FLAGS, *extra, *args, timeout=60, check=False, within=within, lossless=True)
+    return git(repo, "diff", *DIFF_FLAGS, *extra, *args, timeout=60, check=False, within=within, lossless=True,
+               read_only=True)
 
 
 def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, strict: bool = False,
@@ -352,7 +353,8 @@ def _checked_out(repo: Path, path: str) -> bool:
 
 
 def _has_commit(repo: Path, sha: str, within: Path) -> bool:
-    return git(repo, "cat-file", "-e", f"{sha}^{{commit}}", timeout=60, check=False, within=within).code == 0
+    return git(repo, "cat-file", "-e", f"{sha}^{{commit}}", timeout=60, check=False, within=within,
+               read_only=True).code == 0
 
 
 @dataclass
@@ -475,7 +477,8 @@ def published(repo: Path, commit: str, tips: list[str]) -> bool:
             if tip.startswith("refs/"):
                 continue  # no such remote branch
             return True
-        if git(repo, "merge-base", "--is-ancestor", commit, tip, timeout=60, check=False).code == 0:
+        if git(repo, "merge-base", "--is-ancestor", commit, tip, timeout=60, check=False,
+               read_only=True).code == 0:
             return True
     return False
 

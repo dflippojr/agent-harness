@@ -544,7 +544,8 @@ class Executor:
                 projects.snapshot(ws, f"Uncommitted work before cleanup (session {sid})")
                 projects.publish_local(project, ws, p["branch"])
             elif p.get("review") in ("pushed", "discarded"):
-                unpushed = projects.git(ws, "log", "--oneline", f"origin/{p['branch']}..HEAD", check=False)
+                unpushed = projects.git(ws, "log", "--oneline", f"origin/{p['branch']}..HEAD", check=False,
+                                        read_only=True)
                 if unpushed.code != 0 or unpushed.out.strip():
                     return {"removed": False, "reason": "branch has commits that weren't pushed"}
             elif projects.commits_ahead(ws, p["base_commit"]):
