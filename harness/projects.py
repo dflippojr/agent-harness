@@ -792,11 +792,11 @@ class _EntryLock:
 
 
 @contextmanager
-def _entry_lock(root: _StateDir, path: str):
+def _entry_lock(root: _StateDir, path: str, deadline: float):
     """Hold the `_EntryLock` on `path` below `root`, creating its directories through held handles that refuse links.
-    Raises `_RefConflict` when another process keeps it locked, or when a ref sits where a directory must be."""
+    Raises `_RefConflict` when another process keeps it locked until `deadline` (tried once if that has passed), or
+    when a ref sits where a directory must be."""
     *parents, name = path.split("/")
-    deadline = time.monotonic() + _REF_LOCK_WAIT
     while True:
         opened: list[_StateDir] = []
         try:
@@ -936,6 +936,7 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     """
     before, after = call.before, _RefState.read(call.git_dir)
     packed = _Packed(root)
+    deadline = time.monotonic() + _REF_LOCK_WAIT  # one for all locks: many left by a killed git must not add up
     conflicts: list[str] = []
     changed = {ref for ref in before.refs.keys() | after.refs.keys() if before.refs.get(ref) != after.refs.get(ref)}
 
@@ -948,20 +949,21 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     for ref in sorted(_moved_under_another_head(call, after, root) & changed):
         conflicts.append(f"{ref}: HEAD changed")
         changed.remove(ref)
-    _write_state_file(call, after, root, "shallow")  # first: refs may name commits whose parents it cuts off
+    _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
-    attempt(_delete_packed, root, packed, {ref: before.refs[ref] for ref in gone})
+    attempt(_delete_packed, root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
     for ref in gone:  # deletions first: `a/b` must go before `a` can be a ref
-        attempt(_delete_ref, root, packed, ref, before.refs[ref])
+        attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
     for ref in sorted(changed - set(gone)):
-        attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref))
+        attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref),
+                deadline)
     if not conflicts:  # HEAD follows the refs it names, and its log records their changes
-        attempt(_write_state_file, call, after, root, "HEAD")
+        attempt(_write_state_file, call, after, root, "HEAD", deadline)
     if not conflicts and _read_if_file(root, "HEAD") == after.files.get("HEAD"):  # not switched in the container
         _append_log(root, "HEAD", _new_log(call, after, "HEAD"))
     for name in ("FETCH_HEAD", "ORIG_HEAD"):
         with suppress(_RefConflict):  # scratch notes of the last command: the container's newer one stays
-            _write_state_file(call, after, root, name)
+            _write_state_file(call, after, root, name, deadline)
     if conflicts:
         raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not "
                            "saved: " + "; ".join(conflicts))
@@ -1011,12 +1013,12 @@ def _append_log(root: _StateDir, ref: str, lines: bytes) -> None:
             state.close()
 
 
-def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: str) -> None:
+def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: str, deadline: float) -> None:
     """Write top-level state file `name` if the host's git changed it and the workspace's is still the one it read."""
     old, new = call.before.files.get(name), after.files.get(name)
     if new is None or new == old:
         return
-    with _entry_lock(root, name) as lock:
+    with _entry_lock(root, name, deadline) as lock:
         if root.kind(name) == _DIR:
             raise GitError(f"refusing git state {name}: a directory where a file belongs")
         current = lock.current()
@@ -1027,13 +1029,13 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
         lock.commit(new)
 
 
-def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes]) -> None:
+def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> None:
     """Drop the refs in `gone` (with the value the host read) from packed-refs, in one rewrite. A ref whose value is
     another by now stays. Where a loose file holds that value, the packed entry is hidden under it and may go too; the
     loose file is then `_delete_ref`'s, which checks it again under the ref's own lock."""
     if not packed.read().keys() & gone.keys():
         return
-    with _entry_lock(root, "packed-refs") as lock:
+    with _entry_lock(root, "packed-refs", deadline) as lock:
         data = lock.current() or b""
         values, drop = _packed_refs(data), set()
         for ref in values.keys() & gone.keys():
@@ -1044,8 +1046,8 @@ def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes]) -> 
             lock.commit(_without_packed(data, drop))
 
 
-def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> None:
-    with _entry_lock(root, ref) as lock:
+def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes, deadline: float) -> None:
+    with _entry_lock(root, ref, deadline) as lock:
         loose = lock.current()
         # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would
         # read the packed value.
@@ -1060,8 +1062,9 @@ def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> None:
     _remove_empty_parents(root, f"logs/{ref}")
 
 
-def _update_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes | None, new: bytes, log: bytes) -> None:
-    with _entry_lock(root, ref) as lock:
+def _update_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes | None, new: bytes, log: bytes,
+                deadline: float) -> None:
+    with _entry_lock(root, ref, deadline) as lock:
         loose = lock.current()
         value = packed.read().get(ref) if loose is None else loose.strip()
         if value == new:
