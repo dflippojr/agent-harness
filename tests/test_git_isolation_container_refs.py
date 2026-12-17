@@ -302,6 +302,23 @@ def test_a_locked_packed_refs_keeps_the_whole_ref(ws, monkeypatch):
 
 
 @needs_host_git
+def test_a_host_delete_of_a_packed_ref_waits_for_its_lock(ws, monkeypatch):
+    """Plain git keeps a ref whose lock another process holds. The write-back does the same, so the ref is still there
+    and the error says why it was not deleted."""
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
+    sha = sh(ws, "rev-parse", "HEAD")
+    sh(ws, "update-ref", "refs/heads/topic", sha)
+    sh(ws, "pack-refs", "--all", "--prune")
+    lock = ws / ".git" / "refs" / "heads" / "topic.lock"
+    lock.write_bytes(b"")
+    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process"):
+        git(ws, "update-ref", "-d", "refs/heads/topic")
+    assert lock.exists(), "another process's lock was removed"
+    lock.unlink()
+    assert refs(ws)["refs/heads/topic"] == sha
+
+
+@needs_host_git
 def test_a_ref_name_turns_from_directory_to_file_and_back(ws):
     sha = sh(ws, "rev-parse", "HEAD")
     for old, new in (("refs/heads/a/b/c", "refs/heads/a"), ("refs/heads/a", "refs/heads/a/b")):
