@@ -302,7 +302,7 @@ def test_a_locked_packed_refs_keeps_the_whole_ref(ws, monkeypatch):
 
 
 @needs_host_git
-def test_a_host_delete_of_a_packed_ref_waits_for_its_lock(ws, monkeypatch):
+def test_a_host_delete_of_a_packed_ref_keeps_it_while_its_lock_is_held(ws, monkeypatch):
     """Plain git keeps a ref whose lock another process holds. The write-back does the same, so the ref is still there
     and the error says why it was not deleted."""
     monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
@@ -320,6 +320,7 @@ def test_a_host_delete_of_a_packed_ref_waits_for_its_lock(ws, monkeypatch):
 
 @needs_host_git
 def test_a_locked_packed_ref_does_not_hold_back_the_others(ws, monkeypatch):
+    """A packed ref whose lock is held stays; the other refs in the same call are still deleted."""
     monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
     sha = sh(ws, "rev-parse", "HEAD")
     sh(ws, "update-ref", "refs/heads/topic", sha)
