@@ -977,10 +977,12 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
 
 
 def _moved_under_another_head(call: _HostCall, after: _RefState, root: _StateDir) -> set[str]:
-    """The branches the host's git reached through HEAD (its HEAD reflog grew), if the workspace's HEAD is another by
-    now. The index is the workspace's own, so after a checkout there a host commit may hold the other branch's files;
-    git itself refuses to finish a commit whose HEAD changed."""
-    if not _new_log(call, after, "HEAD") or _read_if_file(root, "HEAD") == call.before.files.get("HEAD"):
+    """The branches the host's git reached through HEAD (its HEAD reflog grew, or the workspace keeps none), if the
+    workspace's HEAD is another by now. The index is the workspace's own, so after a checkout there a host commit may
+    hold the other branch's files; git itself refuses to finish a commit whose HEAD changed."""
+    if _read_if_file(root, "HEAD") == call.before.files.get("HEAD"):
+        return set()
+    if "HEAD" in after.logs and not _new_log(call, after, "HEAD"):
         return set()
     heads = (state.files.get("HEAD", b"") for state in (call.before, after))
     return {os.fsdecode(head.removeprefix(b"ref:").strip()) for head in heads if head.startswith(b"ref:")}

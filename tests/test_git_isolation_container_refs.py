@@ -7,6 +7,7 @@ it finishes with them. No thread or sleep decides the timing.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -209,8 +210,12 @@ def test_refs_the_container_deleted_moved_or_packed_stay_that_way(ws, monkeypatc
 
 
 @needs_host_git
-def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypatch):
+@pytest.mark.parametrize("reflogs", [True, False])
+def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypatch, reflogs):
     """The index is the workspace's own, so after a checkout there the host's commit holds the other branch's files."""
+    if not reflogs:
+        sh(ws, "config", "core.logAllRefUpdates", "false")
+        shutil.rmtree(ws / ".git" / "logs")
     sh(ws, "branch", "other")
     (ws / "agent.txt").write_bytes(b"agent\n")
     sh(ws, "add", "agent.txt")
