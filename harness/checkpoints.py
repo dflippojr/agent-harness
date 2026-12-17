@@ -428,7 +428,7 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     detached then: detach it at that commit again and leave every branch where it is."""
     if not head or not (workspace / ".git").exists():
         return
-    if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False).code != 0:
+    if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True).code != 0:
         raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
         projects.git(workspace, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
@@ -444,7 +444,7 @@ def git_state(workspace: Path, branch: str) -> dict | None:
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
     index = index_dir / "index"
     tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}",
-                       check=False).out.strip() if branch else ""
+                       check=False, read_only=True).out.strip() if branch else ""
     return {"head": (metadata / "HEAD").read_bytes(), "index": index.read_bytes() if index.is_file() else None,
             "branch": branch, "tip": tip}
 
@@ -472,7 +472,7 @@ def head_and_branch(workspace: Path) -> tuple[str, str]:
     quick = _read_head(workspace)
     if quick is not None:
         return quick
-    result = projects.git(workspace, "rev-parse", "HEAD", "--abbrev-ref", "HEAD", check=False)
+    result = projects.git(workspace, "rev-parse", "HEAD", "--abbrev-ref", "HEAD", check=False, read_only=True)
     lines = result.out.split()
     if result.code != 0 or len(lines) != 2:
         return "", ""

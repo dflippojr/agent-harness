@@ -15,7 +15,7 @@ import pytest
 from harness import projects
 from harness.changes import workspace_changes
 from harness.config import Project
-from harness.projects import prepare, refresh_origin, snapshot
+from harness.projects import GitError, git, prepare, refresh_origin, snapshot
 from host_git import needs_host_git
 
 STATE = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow", "index")
@@ -141,4 +141,314 @@ def test_loading_changes_writes_no_ref_state_and_no_index(ws):
     os.utime(ws / "app.py", ns=(1, 1))  # a stale index entry: a status or diff that may take the lock rewrites it
     before = state_files(ws)
     assert workspace_changes(ws)["repos"]
+    assert state_files(ws) == before
+
+
+# ---------------------------------------------------------------- both sides change refs
+
+def refs(ws: Path) -> dict[str, str]:
+    lines = sh(ws, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+    return dict(line.split(" ") for line in lines)
+
+
+@needs_host_git
+def test_a_branch_both_sides_moved_keeps_the_containers_commit_and_reports_it(ws, monkeypatch):
+    (ws / "app.py").write_bytes(b"VALUE = 2\n")
+    made = during(monkeypatch, "commit", lambda: sh(ws, "commit", "-q", "--allow-empty", "--only", "-m", "agent") or
+                  sh(ws, "rev-parse", "HEAD"))
+    with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH} changed"):
+        snapshot(ws, "saved by the host")
+    assert sh(ws, "rev-parse", BRANCH) == made[0]
+    assert "saved by the host" not in sh(ws, "reflog", "show", "HEAD")
+    assert snapshot(ws, "saved by the host") is True  # nothing was lost: the next save commits it on top
+    assert sh(ws, "log", "-1", "--format=%s %P") == f"saved by the host {made[0]}"
+
+
+@needs_host_git
+@pytest.mark.parametrize("command", ["status", "update-ref"], ids=["read", "write"])
+def test_refs_the_container_deleted_moved_or_packed_stay_that_way(ws, monkeypatch, command):
+    sh(ws, "tag", "deleted")
+    sh(ws, "branch", "moved")
+    sh(ws, "tag", "packed")
+
+    def work() -> str:
+        sh(ws, "tag", "-d", "deleted")
+        sh(ws, "checkout", "-q", "moved")
+        sha = commit(ws, "on another branch")
+        sh(ws, "pack-refs", "--all", "--prune")
+        return sha
+
+    made = during(monkeypatch, command, work)
+    if command == "status":
+        workspace_changes(ws)
+    else:
+        git(ws, "update-ref", "refs/host/new", "HEAD")
+    after = refs(ws)
+    assert "refs/tags/deleted" not in after and "refs/tags/packed" in after
+    assert after["refs/heads/moved"] == made[0] != after[BRANCH]
+    assert sh(ws, "symbolic-ref", "HEAD") == "refs/heads/moved"
+    assert after.get("refs/host/new") == (None if command == "status" else after[BRANCH])
+
+
+@needs_host_git
+def test_a_host_commit_keeps_the_branch_the_container_switched_to(ws, monkeypatch):
+    (ws / "app.py").write_bytes(b"VALUE = 2\n")
+    during(monkeypatch, "commit", lambda: sh(ws, "symbolic-ref", "HEAD", "refs/heads/main"))
+    assert snapshot(ws, "saved by the host") is True
+    assert sh(ws, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert sh(ws, "log", "-1", "--format=%s", BRANCH) == "saved by the host"
+    assert "saved by the host" in sh(ws, "reflog", "show", BRANCH)
+    assert "saved by the host" not in (ws / ".git" / "logs" / "HEAD").read_text()  # HEAD is elsewhere
+
+
+@needs_host_git
+def test_both_sides_fetching_the_same_update_is_no_conflict(ws, source, monkeypatch):
+    new_base = commit(source, "new upstream commit")
+    during(monkeypatch, "fetch", lambda: sh(ws, "fetch", "-q", "origin"))
+    assert refresh_origin(Project(name="proj", repo=str(source)), ws) == ""
+    assert refs(ws)["refs/remotes/origin/main"] == new_base
+    log = (ws / ".git" / "logs" / "refs" / "remotes" / "origin" / "main").read_text()
+    assert log.count(new_base) == 1
+
+
+# ---------------------------------------------------------------- deletions
+
+@needs_host_git
+@pytest.mark.parametrize("stored", ["loose", "packed", "both"])
+def test_fetch_prune_deletes_the_ref_however_it_is_stored(ws, source, stored):
+    sh(ws, "tag", "-a", "annotated", "-m", "a peeled line in packed-refs")
+    sh(ws, "tag", "zz-last")
+    if stored != "loose":
+        sh(ws, "pack-refs", "--all", "--prune")
+    if stored != "packed":
+        sha = sh(ws, "rev-parse", "refs/remotes/origin/gone")
+        path = ws / ".git" / "refs" / "remotes" / "origin" / "gone"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"{sha}\n".encode())
+    before = refs(ws)
+    sh(source, "branch", "-D", "gone")
+    assert refresh_origin(Project(name="proj", repo=str(source)), ws) == ""
+    before.pop("refs/remotes/origin/gone")
+    assert refs(ws) == before
+    assert sh(ws, "rev-parse", "annotated^{commit}") == sh(ws, "rev-parse", "zz-last")
+    assert "origin/gone" not in (ws / ".git" / "packed-refs").read_text()
+    sh(ws, "fsck", "--strict")
+
+
+@needs_host_git
+@pytest.mark.parametrize("packed", [False, True], ids=["loose", "packed"])
+def test_a_ref_the_container_moved_is_not_pruned(ws, source, monkeypatch, packed):
+    def work() -> str:
+        sha = commit(ws, "agent")
+        sh(ws, "update-ref", "refs/remotes/origin/gone", sha)
+        if packed:
+            sh(ws, "pack-refs", "--all", "--prune")
+        return sha
+
+    sh(source, "branch", "-D", "gone")
+    made = during(monkeypatch, "fetch", work)
+    with pytest.raises(GitError, match="refs/remotes/origin/gone changed"):
+        git(ws, "fetch", "-q", "--prune", str(source), "+refs/heads/*:refs/remotes/origin/*")
+    assert refs(ws)["refs/remotes/origin/gone"] == made[0]
+
+
+@needs_host_git
+def test_a_locked_packed_refs_keeps_the_whole_ref(ws, monkeypatch):
+    """Deleting only the loose file would bring back the older packed value."""
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
+    sh(ws, "update-ref", "refs/heads/topic", "HEAD")
+    sh(ws, "pack-refs", "--all", "--prune")
+    new = commit(ws, "newer")
+    sh(ws, "update-ref", "refs/heads/topic", new)
+    lock = ws / ".git" / "packed-refs.lock"
+    during(monkeypatch, "update-ref", lambda: lock.write_bytes(b""))
+    with pytest.raises(GitError, match="packed-refs is locked by another git process"):
+        git(ws, "update-ref", "-d", "refs/heads/topic")
+    assert lock.exists(), "another process's lock was removed"
+    lock.unlink()
+    assert refs(ws)["refs/heads/topic"] == new
+
+
+@needs_host_git
+def test_a_ref_name_turns_from_directory_to_file_and_back(ws):
+    sha = sh(ws, "rev-parse", "HEAD")
+    for old, new in (("refs/heads/a/b/c", "refs/heads/a"), ("refs/heads/a", "refs/heads/a/b")):
+        sh(ws, "update-ref", "--create-reflog", old, sha)
+        git(ws, "update-ref", "--stdin", input_=f"delete {old}\n")
+        assert old not in refs(ws)
+        git(ws, "update-ref", new, sha)
+        assert refs(ws)[new] == sha
+        sh(ws, "update-ref", "-d", new)
+    # Git may leave empty directories where a ref is to go.
+    (ws / ".git" / "refs" / "heads" / "x" / "y").mkdir(parents=True)
+    (ws / ".git" / "logs" / "refs" / "heads" / "x" / "y").mkdir(parents=True)
+    git(ws, "update-ref", "refs/heads/x", sha)
+    assert refs(ws)["refs/heads/x"] == sha
+
+
+@needs_host_git
+@pytest.mark.parametrize("packed", [False, True], ids=["loose", "packed"])
+@pytest.mark.parametrize("host, agent", [("refs/heads/a", "refs/heads/a/b"), ("refs/heads/a/b", "refs/heads/a")])
+def test_a_new_ref_never_clashes_with_one_the_container_made(ws, monkeypatch, host, agent, packed):
+    def work() -> None:
+        sh(ws, "update-ref", agent, "HEAD")
+        if packed:
+            sh(ws, "pack-refs", "--all", "--prune")
+
+    during(monkeypatch, "update-ref", work)
+    with pytest.raises(GitError, match="refs changed during this operation"):
+        git(ws, "update-ref", host, "HEAD")
+    after = refs(ws)
+    assert agent in after and host not in after
+
+
+# ---------------------------------------------------------------- locks
+
+@needs_host_git
+@pytest.mark.parametrize("freed", [True, False])
+def test_a_host_write_waits_for_the_containers_lock_on_the_ref(ws, monkeypatch, freed):
+    sha, old = commit(ws, "agent"), sh(ws, "rev-parse", "main")
+    lock = ws / ".git" / "refs" / "heads" / "main.lock"
+    during(monkeypatch, "update-ref", lambda: lock.write_bytes(b""))
+    waits = []
+
+    def sleep(_seconds) -> None:
+        waits.append(lock.exists())
+        if freed:
+            lock.unlink()
+
+    monkeypatch.setattr(projects.time, "sleep", sleep)
+    if freed:
+        git(ws, "update-ref", "refs/heads/main", sha)
+        assert waits == [True]
+    else:
+        monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
+        with pytest.raises(GitError, match="refs/heads/main is locked by another git process"):
+            git(ws, "update-ref", "refs/heads/main", sha)
+        assert lock.exists(), "another process's lock was removed"
+    assert refs(ws)["refs/heads/main"] == (sha if freed else old)
+
+
+@needs_host_git
+def test_a_lock_the_container_holds_is_never_copied_in_or_back(ws):
+    """The lock file exists only while the host takes its copy. It must not stop the host's git, nor come back."""
+    lock = ws / ".git" / "refs" / "heads" / "main.lock"
+    real = projects._copy_git_state
+    lock.write_bytes(b"")
+
+    def copy_state(src, dst):
+        real(src, dst)
+        lock.unlink(missing_ok=True)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(projects, "_copy_git_state", copy_state)
+        git(ws, "update-ref", "refs/heads/main", "HEAD")
+    assert not list((ws / ".git").rglob("*.lock"))
+
+
+@needs_host_git
+def test_a_ref_packed_during_the_copy_in_is_still_read(ws, monkeypatch):
+    """The container packs its refs between the listing of the loose ones and their copy."""
+    sh(ws, "update-ref", "refs/tags/t", "HEAD")
+    real, done = projects._StateDir.names, []
+
+    def names(self):
+        listed = real(self)
+        if self.path == ws / ".git" / "refs" / "tags" and not done:
+            done.append(sh(ws, "pack-refs", "--all", "--prune"))
+        return listed
+
+    monkeypatch.setattr(projects._StateDir, "names", names)
+    assert git(ws, "rev-parse", "refs/tags/t", read_only=True).out.strip() == sh(ws, "rev-parse", "HEAD")
+    assert done
+
+
+# ---------------------------------------------------------------- failed calls
+
+@needs_host_git
+@pytest.mark.parametrize("keep", [True, False])
+def test_a_failed_call_writes_back_its_own_changes_only_if_kept(ws, keep):
+    sha = sh(ws, "rev-parse", "HEAD")
+    with pytest.raises(RuntimeError, match="stopped"):
+        with projects.isolated_git_dir(ws, projects._isolate_env(), keep_on_error=keep) as (flags, env, _):
+            projects._run([*flags, "update-ref", "refs/host/new", sha], env=env)
+            made = agent_work(ws)()
+            raise RuntimeError("stopped")
+    assert_agent_work_kept(ws, made)
+    assert ("refs/host/new" in refs(ws)) is keep
+
+
+@needs_host_git
+def test_a_failed_call_reports_its_own_error_over_a_conflict(ws):
+    with pytest.raises(RuntimeError, match="stopped"):
+        with projects.isolated_git_dir(ws, projects._isolate_env()) as (flags, env, _):
+            projects._run([*flags, "commit", "-q", "--allow-empty", "-m", "host"], env=env)
+            made = commit(ws, "agent")
+            raise RuntimeError("stopped")
+    assert refs(ws)[BRANCH] == made
+
+
+# ---------------------------------------------------------------- links raced in before the write-back
+
+@needs_host_git
+@pytest.mark.parametrize("entry, command", [
+    ("refs/heads/main", "update-ref refs/heads/main {sha}"),
+    ("refs/heads", "update-ref refs/heads/main {sha}"),
+    ("logs/refs/heads/main", "update-ref refs/heads/main {sha}"),
+    ("logs/refs/heads", "update-ref refs/heads/main {sha}"),
+    ("logs", "update-ref refs/heads/main {sha}"),
+    ("packed-refs", "update-ref -d refs/tags/t"),
+    ("refs/tags", "update-ref -d refs/tags/t"),
+    ("HEAD", "symbolic-ref HEAD refs/heads/main"),
+    ("logs/HEAD", "symbolic-ref -m why HEAD refs/heads/main"),
+    ("ORIG_HEAD", "update-ref ORIG_HEAD {sha}"),
+])
+def test_a_link_at_an_entry_the_host_changes_is_refused(ws, tmp_path, monkeypatch, entry, command):
+    sha = commit(ws, "newer")
+    sh(ws, "tag", "t")
+    sh(ws, "pack-refs", "--all", "--prune")
+    (ws / ".git" / "refs" / "heads" / "main").write_text(sh(ws, "rev-parse", "main") + "\n")  # loose again
+    sh(ws, "tag", "loose")
+    path, outside = ws / ".git" / entry, tmp_path / "outside"
+    git(ws, "update-ref", "ORIG_HEAD", "main")
+
+    def swap() -> None:
+        path.rename(outside)
+        path.symlink_to(outside, target_is_directory=outside.is_dir())
+
+    def content() -> dict:
+        files = [p for p in outside.rglob("*") if p.is_file()] if outside.is_dir() else [outside]
+        return {str(p): (p.read_bytes(), p.stat().st_ino) for p in files}
+
+    made = during(monkeypatch, command.split()[0], lambda: swap() or content())
+    with pytest.raises(GitError, match="refusing|could not"):
+        git(ws, *command.format(sha=sha).split())
+    assert made[0] and content() == made[0], "the write went through the link"
+
+
+@needs_host_git
+def test_a_reflog_with_another_hard_link_is_replaced_not_written_in_place(ws, tmp_path):
+    outside = tmp_path / "outside"
+    log = ws / ".git" / "logs" / "HEAD"
+    os.link(log, outside)
+    before = outside.read_bytes()
+    (ws / "app.py").write_bytes(b"VALUE = 2\n")
+    assert snapshot(ws, "saved by the host") is True
+    assert outside.read_bytes() == before
+    assert log.read_bytes().startswith(before) and b"saved by the host" in log.read_bytes()
+
+
+@needs_host_git
+def test_a_read_refuses_a_linked_index(ws, tmp_path):
+    index = ws / ".git" / "index"
+    index.rename(tmp_path / "outside")
+    index.symlink_to(tmp_path / "outside")
+    with pytest.raises(GitError, match="index"):
+        git(ws, "status", "--porcelain", read_only=True)
+
+
+@needs_host_git
+def test_a_call_that_packs_its_copy_changes_nothing_in_the_workspace(ws):
+    before = state_files(ws)
+    git(ws, "pack-refs", "--all", "--prune")
     assert state_files(ws) == before

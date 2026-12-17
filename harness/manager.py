@@ -2026,7 +2026,7 @@ class Manager:
         def checked_out() -> None:
             if not (ws / ".git").exists():
                 raise projects.GitError(f"{action} refused: the workspace is not a git repository")
-            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False).out.strip()
+            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True).out.strip()
             if ref != f"refs/heads/{s['branch']}":
                 raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
                                         f"ask the agent to switch back to it")
