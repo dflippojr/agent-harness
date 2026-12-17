@@ -26,6 +26,8 @@ volumes all run in throwaway containers. Findings per CLI version are in docs/ph
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -34,7 +36,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .sandbox import run_cmd
+from .sandbox import CLIENT_DRAIN, run_cmd
 
 log = logging.getLogger("harness.cli_domains")
 
@@ -283,6 +285,15 @@ class EraseFailed(RuntimeError):
         self.stopped, self.name = stopped, name
 
 
+class EraseInterrupted(asyncio.CancelledError):
+    """`erase_history` was cancelled. Its container `name` has been asked to go, but was not confirmed to have erased
+    anything: the caller records the name, so that a retry confirms that it is gone first."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.name = name
+
+
 ERASER_NAME = re.compile(r"harness-erase-[0-9a-f]{16}")
 
 
@@ -304,18 +315,33 @@ async def container_gone(name: str) -> bool:
     return bool(lines) and all(gone.fullmatch(line) for line in lines)
 
 
+async def _end_eraser(name: str) -> None:
+    """`container_gone`, carried through to its end however often the waiting task is cancelled."""
+    check = asyncio.ensure_future(container_gone(name))
+    while not check.done():
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.shield(check)
+    if check.cancelled() or check.exception() is not None or not check.result():
+        log.warning("the eraser container %s of a cancelled erase may still be running", name)
+
+
 async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
     """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
-    volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not."""
+    volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not. A cancel ends only
+    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too."""
     from . import cli_erase
     source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
     name = f"harness-erase-{uuid.uuid4().hex[:16]}"
-    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id, end_user, name),
-                                   timeout=120, input_=source)
-    if code == 0:
-        log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
-        return
-    stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
+    command = erase_command(backend, cfg, app_id, conversation_id, end_user, name)
+    try:
+        code, out, err = await run_cmd(command, timeout=120, input_=source, drain=CLIENT_DRAIN)
+        if code == 0:
+            log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+            return
+        stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
+    except asyncio.CancelledError:
+        await _end_eraser(name)
+        raise EraseInterrupted(name) from None
     if stopped and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):

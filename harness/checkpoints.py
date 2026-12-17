@@ -363,6 +363,19 @@ class Store:
     def release(self, sid: str) -> None:
         self._git(None, None, "update-ref", "-d", f"{UNDO_PREFIX}/{sid}", check=False)
 
+    def holds(self, sid: str) -> bool:
+        """Whether `hold` still keeps a tree: the rewind it was for never reached its `release`. Read from the
+        repository's files, so a look through every store runs no git process (but for a repository that keeps its
+        refs in a reftable)."""
+        ref = f"{UNDO_PREFIX}/{sid}"
+        if (self.repo / ref).is_file():
+            return True
+        if (self.repo / "reftable").is_dir():
+            return self._git(None, None, "rev-parse", "--verify", "-q", ref, check=False).code == 0
+        packed = self.repo / "packed-refs"          # `reclaim` packs loose refs
+        return packed.is_file() and any(line.endswith(b" " + ref.encode("utf-8"))
+                                        for line in packed.read_bytes().splitlines())
+
     @staticmethod
     def _names(raw: str) -> list[str]:
         return [n for n in raw.split("\0") if n]

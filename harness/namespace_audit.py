@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import contextlib
 import functools
 import inspect
 import re
 from contextvars import ContextVar
 
 from . import audit_context, operation_audit
+from .db import finish_then_cancel
 
 log = logging.getLogger(__name__)
 ERASER = re.compile(r"harness-erase-[0-9a-f]{16}")  # an eraser container name (cli_domains.ERASER_NAME)
@@ -160,11 +162,25 @@ def login_operation(db, app_id, end_user, context, action, target="", backend=""
                                            context or audit_context.SYSTEM, target, action)
 
 
-def erase_operation(db, scope, context, category, reason, count):
+@contextlib.asynccontextmanager
+async def erase_operation(db, scope, context, category, reason, count):
+    """The receipt of one erase. A cancelled one stays unresolved, as any interrupted operation does; if it was
+    cancelled while its CLI history eraser ran, the eraser's name is recorded too (`pending_erasers`), so that a
+    retry settles it once that container is confirmed gone."""
     if reason not in REASONS:
         raise ValueError("invalid erasure reason")
-    return operation_audit.async_operation(ReceiptStore(db, category, reason, count),
-                                           context or audit_context.SYSTEM, scope, "namespace.erase")
+    store, context = ReceiptStore(db, category, reason, count), context or audit_context.SYSTEM
+    async with operation_audit.async_operation(store, context, scope, "namespace.erase") as receipt:
+        try:
+            yield receipt
+        except asyncio.CancelledError:
+            if receipt.get("eraser"):
+                try:
+                    await finish_then_cancel(asyncio.to_thread(operation_audit.append, store, context, scope,
+                                                               "namespace.erase", "unknown", receipt))
+                except Exception:  # noqa: BLE001 - the cancel goes on; the erase stays unresolved without the name
+                    log.warning("could not record the eraser of an interrupted erase: %s", receipt["operation_id"])
+            raise
 
 
 def _erase_rows(db, scope):
