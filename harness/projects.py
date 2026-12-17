@@ -669,6 +669,15 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
                 dst.remove(name)
 
 
+def _copy_top_file(src: _StateDir, dst: _StateDir, name: str) -> None:
+    """Copy top-level state file `name` if there is one; a link or anything but a regular file is refused."""
+    kind = src.kind(name)
+    if kind == _FILE:
+        _copy_state_file(src, dst, name, in_ref_tree=False)
+    elif kind != _MISSING:
+        raise GitError(f"refusing symlinked or special git state {name}")
+
+
 def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
     """Copy the ref state (`_STATE_FILES`, `_STATE_DIRS`) from git dir `src` to git dir `dst`, both canonical paths.
     For a finished host call (`_HostCall`), only what its git changed is written to `dst` (`_write_back`).
@@ -683,8 +692,10 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
         # `dst` is created, if missing, under its checked parent, so a link swapped onto its path creates nothing.
         with _StateDir.open(src) as s, _StateDir.open(dst.parent) as parent, \
                 parent.open_or_create_subdir(dst.name) as d:
-            # Loose refs before packed-refs, the order git reads them in: a ref the container packs in between is
-            # then found in one or the other.
+            # The order git reads them in. HEAD before the refs: a branch the container creates and checks out in
+            # between is then not yet HEAD's, rather than missing. Loose refs before packed-refs: a ref it packs in
+            # between is then found in one or the other.
+            _copy_top_file(s, d, "HEAD")
             for name in _STATE_DIRS:
                 kind = s.kind(name)
                 if kind == _DIR:
@@ -693,11 +704,8 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
                 elif kind != _MISSING:
                     raise GitError(f"refusing symlinked or special git state {name}")
             for name in _STATE_FILES:
-                kind = s.kind(name)
-                if kind == _FILE:
-                    _copy_state_file(s, d, name, in_ref_tree=False)
-                elif kind != _MISSING:
-                    raise GitError(f"refusing symlinked or special git state {name}")
+                if name != "HEAD":
+                    _copy_top_file(s, d, name)
     except GitError:
         raise
     except OSError as e:  # a link or a type change raced in after a check (ELOOP, ENOTDIR, ...): fail closed
