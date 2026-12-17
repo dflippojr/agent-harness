@@ -63,6 +63,7 @@ _SAFE_REMOTE_KEYS = {"fetch", "mirror", "prune", "tagopt", "partialclonefilter"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
+_COPY_TRIES = 3  # copies of that state in one host call, while the container keeps changing HEAD
 # How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
 # 1 s for packed-refs).
 _REF_LOCK_WAIT = 2.0
@@ -678,9 +679,43 @@ def _copy_top_file(src: _StateDir, dst: _StateDir, name: str) -> None:
         raise GitError(f"refusing symlinked or special git state {name}")
 
 
+def _copy_state_once(src: _StateDir, dst: _StateDir) -> None:
+    """Copy the ref state from `src` to `dst`, in the order git reads it.
+
+    HEAD before the refs: a branch the container creates and checks out in between is then not yet HEAD's, rather than
+    missing. Loose refs before packed-refs: a ref it packs in between is then found in one or the other.
+    """
+    _copy_top_file(src, dst, "HEAD")
+    for name in _STATE_DIRS:
+        kind = src.kind(name)
+        if kind == _DIR:
+            with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
+                _mirror_tree(sub_src, sub_dst)
+        elif kind != _MISSING:
+            raise GitError(f"refusing symlinked or special git state {name}")
+    for name in _STATE_FILES:
+        if name != "HEAD":
+            if src.kind(name) == _MISSING and dst.kind(name) == _FILE:  # left by an earlier try
+                dst.remove(name)
+            _copy_top_file(src, dst, name)
+
+
+def _head_resolves(git_dir: _StateDir) -> bool:
+    """Whether HEAD in `git_dir` is a commit id or names a branch that is there."""
+    head = (_read_if_file(git_dir, "HEAD") or b"").strip()
+    if not head.startswith(b"ref:"):
+        return bool(head)
+    ref = os.fsdecode(head.removeprefix(b"ref:").strip())
+    return _under_refs(ref) and (_read_if_file(git_dir, ref) is not None
+                                 or ref in _packed_refs(_read_if_file(git_dir, "packed-refs") or b""))
+
+
 def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
     """Copy the ref state (`_STATE_FILES`, `_STATE_DIRS`) from git dir `src` to git dir `dst`, both canonical paths.
     For a finished host call (`_HostCall`), only what its git changed is written to `dst` (`_write_back`).
+
+    If HEAD in `src` changed during the copy, the copy is made again, `_COPY_TRIES` times in all. If it changed during
+    the last one too, that copy is kept when its HEAD resolves in it, and is a GitError otherwise.
 
     Fails closed with GitError on a link or special file in `src`, or a state entry of the wrong type.
     """
@@ -692,20 +727,13 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
         # `dst` is created, if missing, under its checked parent, so a link swapped onto its path creates nothing.
         with _StateDir.open(src) as s, _StateDir.open(dst.parent) as parent, \
                 parent.open_or_create_subdir(dst.name) as d:
-            # The order git reads them in. HEAD before the refs: a branch the container creates and checks out in
-            # between is then not yet HEAD's, rather than missing. Loose refs before packed-refs: a ref it packs in
-            # between is then found in one or the other.
-            _copy_top_file(s, d, "HEAD")
-            for name in _STATE_DIRS:
-                kind = s.kind(name)
-                if kind == _DIR:
-                    with s.subdir(name) as sub_src, d.ensure_subdir(name) as sub_dst:
-                        _mirror_tree(sub_src, sub_dst)
-                elif kind != _MISSING:
-                    raise GitError(f"refusing symlinked or special git state {name}")
-            for name in _STATE_FILES:
-                if name != "HEAD":
-                    _copy_top_file(s, d, name)
+            for _ in range(_COPY_TRIES):
+                _copy_state_once(s, d)
+                if _read_if_file(s, "HEAD") == _read_if_file(d, "HEAD"):
+                    return
+                # The container switched, deleted or renamed the branch meanwhile: the copied HEAD's may be missing.
+            if not _head_resolves(d):
+                raise GitError("could not copy git state: the workspace's HEAD kept changing")
     except GitError:
         raise
     except OSError as e:  # a link or a type change raced in after a check (ELOOP, ENOTDIR, ...): fail closed
