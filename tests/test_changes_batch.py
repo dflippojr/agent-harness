@@ -62,16 +62,22 @@ def utf16(lines: list[str]) -> bytes:
     return b"\xff\xfe" + "".join(f"{line}\n" for line in lines).encode("utf-16-le")
 
 
-def build(tmp_path: Path, untracked: int = 0, commits: int = 0) -> tuple[Path, str]:
-    """A workspace with a checked-out submodule, history since `base` and untracked files of every kind."""
-    clock = Clock()
+def with_submodule(clock: Clock, tmp_path: Path) -> Path:
+    """A new workspace repository with a library added as a submodule at vendor/lib (not committed yet)."""
     lib = clock.init(tmp_path / "lib")
     (lib / "lib.py").write_text("LIB = 1\n")
     clock.commit(lib, "lib")
     ws = clock.init(tmp_path / "ws")
+    clock.sh(ws, "submodule", "add", "-q", str(lib), "vendor/lib")
+    return ws
+
+
+def build(tmp_path: Path, untracked: int = 0, commits: int = 0) -> tuple[Path, str]:
+    """A workspace with a checked-out submodule, history since `base` and untracked files of every kind."""
+    clock = Clock()
+    ws = with_submodule(clock, tmp_path)
     (ws / "app.py").write_text("".join(f"line {i}\n" for i in range(20)))
     (ws / "notes.txt").write_bytes(utf16([f"note {i}" for i in range(20)]))
-    clock.sh(ws, "submodule", "add", "-q", str(lib), "vendor/lib")
     (ws / ".gitmodules").write_text('[submodule "vendor/lib"]\n\tpath = vendor/lib\n\turl = ../lib\n')
     base = clock.commit(ws, "base")
 
@@ -280,11 +286,7 @@ def test_a_failed_history_read_fails_a_strict_read(tmp_path, monkeypatch):
 @needs_host_git
 def test_a_file_name_like_a_commit_line_does_not_hide_a_submodule_move(tmp_path):
     clock = Clock()
-    lib = clock.init(tmp_path / "lib")
-    (lib / "lib.py").write_text("LIB = 1\n")
-    clock.commit(lib, "lib")
-    ws = clock.init(tmp_path / "ws")
-    clock.sh(ws, "submodule", "add", "-q", str(lib), "vendor/lib")
+    ws = with_submodule(clock, tmp_path)
     base = clock.commit(ws, "base")
     sub = ws / "vendor" / "lib"
     (sub / "more.py").write_text("MORE = 'from the submodule'\n")
@@ -336,3 +338,17 @@ def test_only_the_commits_that_need_it_are_read_again_whole(tmp_path, monkeypatc
     [args] = whole_reads
     assert [a for a in args if len(a) == 40 and a != changes.EMPTY_TREE] == [edited]
     assert "-note 10\n+changed\n" in commits[1]["diff"]
+
+
+@needs_host_git
+def test_a_root_commit_in_the_range_is_listed_with_its_whole_content(tmp_path):
+    ws, base, clock = plain_repo(tmp_path)
+    clock.sh(ws, "checkout", "-q", "--orphan", "fresh")
+    (ws / "secret.txt").write_text("from the orphan root\n")
+    root = clock.commit(ws, "orphan root")
+    (ws / "after.txt").write_text("after\n")
+    child = clock.commit(ws, "child")
+    commits = changes.commit_diffs(ws, base, strict=True)
+    assert [c["sha"] for c in commits] == [root, child]
+    assert "+from the orphan root\n" in commits[0]["diff"] and "+VALUE = 1\n" in commits[0]["diff"]
+    assert "secret.txt" not in commits[1]["diff"]

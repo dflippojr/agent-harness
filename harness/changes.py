@@ -47,10 +47,14 @@ UNTRACKED = ("-c", "core.filemode=true", "-c", "core.symlinks=true", "--literal-
 # The history since the base is read in one `git log` (#1165): every commit in base..head, oldest first, each diffed
 # against its first parent as `git diff <parent> <commit>` would, under a line that names it and its parents. A diff
 # line never starts with \x01 (content lines start with a sign, and git quotes a file name with control characters).
-HISTORY = ("--root", "--no-show-signature", "--diff-merges=first-parent", "--format=%x01commit %H %P")
+HISTORY = ("--root", "--no-show-signature", "--diff-merges=first-parent")
+COMMIT_LINE = "--format=%x01commit %H %P"
 # A batched read does the work of many single ones, each of which had a minute.
 BATCH_TIMEOUT = 600
-COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+)((?: [0-9a-f]+)*)\n")
+# A root commit has no parents: its line ends in the space before them.
+COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+) ?([0-9a-f ]*)\n")
+# The submodule pointer changes of a diff, one `:<modes> <ids> <status>` field and one path field per file.
+RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
 
@@ -159,19 +163,19 @@ def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, 
     return _decoded_diff(result.out, whole)
 
 
-def _decoded_diff(out: str, read_whole: Callable[[], list[str]]) -> Diff:
-    """Lossless `git diff` output `out` with each UTF-16 or UTF-32 file replaced by a diff of its decoded text.
+def _decoded_diff(output: str, read_whole: Callable[[], list[str]]) -> Diff:
+    """Lossless `git diff` output `output` with each UTF-16 or UTF-32 file replaced by a diff of its decoded text.
     `read_whole` gives the same diff's sections with every line as context, for a file whose sections don't hold it
     all; it is called at most once."""
-    sections = SECTION.split(out)
+    sections = SECTION.split(output)
     candidates = [i for i, s in enumerate(sections) if _maybe_encoded(s)]
     if not candidates:
-        return Diff(_text(out))
+        return Diff(_text(output))
     whole: list[str] | None = None
-    out_diff = Diff()
+    out = Diff()
     for i, section in enumerate(sections):
         if i not in candidates:
-            out_diff.text += _text(section)
+            out.text += _text(section)
             continue
         complete = section if _one_side(section) else None
         if complete is None:
@@ -180,18 +184,18 @@ def _decoded_diff(out: str, read_whole: Callable[[], list[str]]) -> Diff:
             complete = whole[i] if i < len(whole) and _header(whole[i]) == _header(section) else None
         decoded = _decoded(section, complete)
         if decoded is not None:
-            out_diff.text += decoded
-            out_diff.raw += _text(section)
+            out.text += decoded
+            out.raw += _text(section)
         elif complete is None or _claims_bom(complete):
             # Its new side doesn't decode: show as much of it as does (masked like any text), and scan the
             # as-written lines too.
-            out_diff.undecoded.append(_name(section))
+            out.undecoded.append(_name(section))
             shown = _decoded(section, complete, lenient=True)
-            out_diff.text += _text(section) if shown is None else shown
-            out_diff.raw += "" if shown is None else _text(section)
+            out.text += _text(section) if shown is None else shown
+            out.raw += "" if shown is None else _text(section)
         else:
-            out_diff.text += _text(section)
-    return out_diff
+            out.text += _text(section)
+    return out
 
 
 def _text(raw: str) -> str:
@@ -380,9 +384,6 @@ def _gitlinks(repo: Path, treeish: str | None, within: Path | None) -> dict[str,
     return out
 
 
-RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none")
-
-
 def _gitlink_changes(repo: Path, old: str, new: str, within: Path | None) -> list[tuple[str, str, str]]:
     """(path, old commit or '', new commit or '') for each submodule pointer that differs between two trees."""
     raw = _git(repo, "diff", *RAW, old, new, strict=True, within=within)
@@ -403,18 +404,18 @@ def _gitlinks_in(fields: list[str]) -> list[tuple[str, str, str]]:
 def _history_gitlinks(repo: Path, revisions: str, strict: bool) -> dict[str, list[tuple[str, str, str]]]:
     """{commit: its submodule pointer changes against its first parent} for the commits in `revisions`, in one run.
     Read field by field: a path is always the field after its `:` field, so no file name is read as a commit line."""
-    raw = git(repo, "log", *RAW, "--reverse", *HISTORY[:-1], "--format=%x01commit %H", revisions,
+    raw = git(repo, "log", *RAW, "--reverse", *HISTORY, "--format=%x01commit %H", revisions,
               timeout=BATCH_TIMEOUT, check=strict, read_only=True).out
-    out: dict[str, list[str]] = {}
-    listed: list[str] = []
+    by_commit: dict[str, list[str]] = {}
+    current: list[str] = []
     fields = iter(raw.split("\0"))
     for item in fields:
         item = item.lstrip("\n")
         if item.startswith("\x01commit "):
-            listed = out.setdefault(item.removeprefix("\x01commit ").strip(), [])
+            current = by_commit.setdefault(item.removeprefix("\x01commit ").strip(), [])
         elif item.startswith(":"):
-            listed += [item, next(fields, "")]
-    return {sha: _gitlinks_in(listed) for sha, listed in out.items()}
+            current += [item, next(fields, "")]
+    return {sha: _gitlinks_in(commit_fields) for sha, commit_fields in by_commit.items()}
 
 
 def _checked_out(repo: Path, path: str) -> bool:
@@ -550,7 +551,7 @@ def commit_diffs(repo: Path, base: str, strict: bool = False, head: str = "HEAD"
 
 def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, Diff]]:
     """(commit, first parent or the empty tree, its diff) for each commit in `revisions`, oldest first."""
-    result = _run_diff(repo, ("--reverse", *HISTORY, revisions), "", None, command=("log", "-p"),
+    result = _run_diff(repo, ("--reverse", *HISTORY, COMMIT_LINE, revisions), "", None, command=("log", "-p"),
                        timeout=BATCH_TIMEOUT)
     if result.code != 0:
         if strict:
@@ -563,7 +564,7 @@ def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, D
              if any(_maybe_encoded(s) and not _one_side(s) for s in SECTION.split(body))]
     whole: dict[str, list[str]] = {}
     if again:
-        reread = _run_diff(repo, ("--no-walk=unsorted", *HISTORY, *again), "", None, whole=True,
+        reread = _run_diff(repo, ("--no-walk=unsorted", *HISTORY, COMMIT_LINE, *again), "", None, whole=True,
                            command=("log", "-p"), timeout=BATCH_TIMEOUT)
         if reread.code == 0:
             whole = {sha: SECTION.split(body) for sha, _, body in _commits(reread.out)}
@@ -573,7 +574,7 @@ def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, D
 
 
 def _commits(out: str) -> list[tuple[str, str, str]]:
-    """(commit, parents, diff) for each commit in `git log -p` output written with `HISTORY`'s format."""
+    """(commit, parents, diff) for each commit in `git log -p` output written with `COMMIT_LINE`."""
     parts = COMMIT.split(out)  # [before, sha, parents, body, sha, parents, body, ...]
     return [(sha, parents, body.removeprefix("\n"))
             for sha, parents, body in zip(parts[1::3], parts[2::3], parts[3::3], strict=True)]
