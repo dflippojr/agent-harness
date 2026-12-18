@@ -219,6 +219,20 @@ def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_l
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
 
+def test_a_long_set_is_worked_out_once_per_preparation(monkeypatch):
+    """A set too long for the shared cache is still worked out only once while its pattern is prepared, though both
+    the line form and the whole-text form hold it."""
+    from harness import pattern_search
+    _clear_compiled()
+    worked_out: list[str] = []
+    real = pattern_search._scan
+    monkeypatch.setattr(pattern_search, "_scan", lambda *args: worked_out.append(args[0]) or real(*args))
+    pattern = "[\\d" + "".join(chr(0x10000 + 2 * i) for i in range(60)) + "]"
+    compiled = pattern_search.compile_pattern(pattern)
+    assert compiled.whole is not None, "both forms are written for this pattern"
+    assert len(worked_out) == 1 and len(worked_out[0]) > pattern_search._CACHED_SET_TEXT
+
+
 def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_two(tmp_path, monkeypatch):
     """file search and memory_search may scan a whole workspace or library line by line; the loop stays free either
     way, and the larger budget only bounds how long their worker thread is busy. Every other caller keeps 2 s."""
