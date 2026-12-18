@@ -187,6 +187,38 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
 
+# Character sets that are slow to prepare: re must say which code points the first holds, and its single scan over
+# every code point compares each with thousands of non-BMP members; the second's ranges span about a hundred million
+# code points, which re.compile visits one by one.
+NON_BMP_SET = "[\\d" + "".join(chr(0x10000 + 2 * i) for i in range(4096)) + "]"
+WIDE_RANGES = "[\\d" + "".join(chr(0x100 + i) + "-" + chr(0xFFFF - i) for i in range(1600)) + "]"
+PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when it runs out
+
+
+def _clear_compiled():
+    from harness import pattern_search
+    re.purge()  # re keeps compiled patterns too
+    pattern_search._COMPILED.clear()
+    for cache in (pattern_search._scanned, pattern_search._scanned_literal):
+        cache.cache_clear()
+
+
+@pytest.mark.parametrize("pattern", [NON_BMP_SET, WIDE_RANGES], ids=["non-BMP set", "wide ranges"])
+@pytest.mark.parametrize("tool", list(TOOLS))
+def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_loop_free(tool, pattern, tmp_path,
+                                                                                          short_limit):
+    """Preparing a pattern counts against the same time limit as matching it: working out a large set ends by then,
+    in a plain error or an answer, and the event loop keeps running meanwhile."""
+    _clear_compiled()
+    run = TOOLS[tool]("small dummy page", tmp_path)
+    started = time.perf_counter()
+    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(pattern)))
+    elapsed = time.perf_counter() - started
+    assert isinstance(outcome, (str, ToolError)), outcome
+    assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
+    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+
+
 def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_two(tmp_path, monkeypatch):
     """file search and memory_search may scan a whole workspace or library line by line; the loop stays free either
     way, and the larger budget only bounds how long their worker thread is busy. Every other caller keeps 2 s."""
