@@ -583,7 +583,7 @@ def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = Fal
     try:
         return _compile_pattern(pattern, ignore_case, escaped)
     except (OverflowError, RecursionError) as e:
-        raise _bad_pattern(e) from None
+        raise _bad_pattern(e) from e
 
 
 def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled:
@@ -622,7 +622,7 @@ def compile_file_pattern(pattern: str) -> Compiled:
     try:
         return _compile_file_pattern(pattern)
     except (OverflowError, RecursionError) as e:
-        raise _bad_pattern(e) from None
+        raise _bad_pattern(e) from e
 
 
 def _compile_file_pattern(pattern: str) -> Compiled:
