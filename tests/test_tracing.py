@@ -360,13 +360,12 @@ def test_scripted_session_produces_one_covering_trace(tmp_path, work_clock):
 
 
 @pytest.mark.parametrize("delay_resume", [False, True], ids=["normal", "delayed-resume"])
-@needs_pinned_dirs
 def test_recovered_pending_calls_run_under_a_resumed_turn(tmp_path, monkeypatch, delay_resume, work_clock):
     """A daemon restart mid-approval resolves the pending call under a `turn`, not straight under `session`."""
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "x"}])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "path": "secret/*", "action": "ask", "reason": "x"}])
     script = Script([
-        Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x")]),
-        Completion(content="done writing"),
+        Completion(tool_calls=[call("read_file", 0, path="secret/a.txt")]),
+        Completion(content="done reading"),
     ])
 
     async def slow_chat(*args, **kwargs):
@@ -401,7 +400,7 @@ def test_recovered_pending_calls_run_under_a_resumed_turn(tmp_path, monkeypatch,
     async def first():
         m, exporter = daemon()
         async with _running_manager(m):
-            s = m.create("write the secret", project="guarded")
+            s = m.create("read the secret", project="guarded")
             await wait_status(m, s["id"], "waiting_approval")
             await _wait_for_approval(m, s["id"])
             work_clock.advance()  # time parked on approval, before daemon shutdown

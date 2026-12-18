@@ -183,6 +183,53 @@ def check_sandbox_network(r: Report, cfg) -> None:
         r.ok("Sandbox network", f"{net}: internal, no host address")
 
 
+def check_cli_networks(r: Report, cfg) -> None:
+    """The CLI backends' internal networks and the sandbox proxy's network (`sandbox.CLI_NETWORKS`) give containers
+    no host address: internal, both gateway options, no gateway address. One Docker positively reports as missing is
+    OK (compose creates it with the options) while its compose container does not exist either; any other failed
+    inspection, or a network without the options, fails
+    the check. An enabled backend's `network`, or `sandbox.proxy_network`, that names another network fails it too:
+    nothing checks or migrates that one, and the daemon refuses it."""
+    import json
+    from .sandbox import (CLI_COMPOSE_FILES, CLI_MIGRATE_COMMAND, CLI_NETWORKS, cli_network_problems,
+                          container_not_found, network_not_found, proxy_network_problem, unknown_network)
+    backends = getattr(cfg, "backends", None) or {}
+    for name, backend in sorted(backends.items()):
+        unknown = unknown_network(f"backends.{name}.network", backend.network, CLI_NETWORKS) if backend.enabled \
+            else None
+        if unknown:
+            r.fail("CLI network", unknown)
+    sandbox_cfg = getattr(cfg, "sandbox", None)
+    unknown = proxy_network_problem(sandbox_cfg) if sandbox_cfg is not None else None
+    if unknown:
+        r.fail("CLI network", unknown)
+    for net in CLI_NETWORKS:
+        code, out = run(["docker", "network", "inspect", net])
+        if code != 0:
+            if network_not_found(out, net):
+                project, _service, container = CLI_NETWORKS[net]
+                code, out = run(["docker", "container", "inspect", container])
+                if code == 0:
+                    r.fail("CLI network", f"{net} does not exist, but {container} does: run docker compose -f "
+                                          f"{CLI_COMPOSE_FILES[project]} up -d to make it again")
+                elif container_not_found(out, container):
+                    r.ok("CLI network", f"{net} not created here")
+                else:
+                    r.fail("CLI network", f"could not inspect {container}: {out.strip()[:300] or f'exit {code}'}")
+            else:
+                r.fail("CLI network", f"could not inspect {net}: {out.strip()[:300] or f'exit {code}'}")
+            continue
+        try:
+            problems = cli_network_problems(net, json.loads(out)[0])
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+            r.fail("CLI network", f"could not read the inspection of {net}")
+            continue
+        if problems:
+            r.fail("CLI network", f"{net}: {'; '.join(problems)}. Stop the daemon and run: {CLI_MIGRATE_COMMAND}")
+        else:
+            r.ok("CLI network", f"{net}: internal, no host address")
+
+
 def check_docker(r: Report, cfg) -> None:
     code, out = run(["docker", "version", "--format", "{{.Server.Version}}"])
     if code != 0:
@@ -207,6 +254,7 @@ def check_docker(r: Report, cfg) -> None:
     else:
         r.ok("Chat snippet runner", ", ".join(lang.tag for lang in LANGUAGES.values()))
     check_sandbox_network(r, cfg)
+    check_cli_networks(r, cfg)
     check_sandbox_proxy(r, cfg)
     if cfg.profile == "service":
         check_provider_containers(r, cfg)

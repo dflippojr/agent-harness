@@ -223,7 +223,7 @@ bearer token, the owner, an App or a guest) and carry no user id, so nobody mana
 | `GET /api/v1/me/api-keys` | `{keys: [{backend, provider, env, configured, last4, updated_at}], billing_warning, usage}`: `last4` is all that is ever shown; `usage` is the member's session and token counts per backend |
 | `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it) |
 | `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key |
-| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume |
+| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume |
 
 Each set, replace, delete and test writes one owner-reviewable audit row (`member_key.*`: member id, backend, configured/replaced and the outcome only; never the key, ciphertext, last four or provider response) in the same transaction as the stored change. See [admin-api.md](admin-api.md#credential-pairing-and-provider-grant-history-468).
 
@@ -850,8 +850,60 @@ is still in the commit a push sends, so it is reported with that commit's short 
 fingerprint). No workspace `.gitleaks.toml`, `.gitleaksignore`, baseline, or `gitleaks:allow`
 comment changes the result.
 
+UTF-16 and UTF-32 text files are decoded before the scan. A file whose old or new content starts with a byte order
+mark (`FF FE 00 00` UTF-32 little-endian, `00 00 FE FF` UTF-32 big-endian, checked first, then `FF FE` UTF-16
+little-endian and `FE FF` UTF-16 big-endian) is diffed on its decoded text, so findings carry its decoded line numbers
+and the Changes diff shows that text, with flagged values masked as for any other file. Files without a byte order mark
+are not detected as UTF-16 or UTF-32, so a file whose new version drops its byte order mark stops being decoded and is
+read as written. The lines as written are scanned too, so decoding never hides a value the raw
+bytes held; a value found in both at the same line is reported once. An old version that does not decode is read as far
+as it decodes. A new version that claims UTF-16 or UTF-32 but does not decode (a trailing partial character, an
+unpaired surrogate) is shown as far as it decodes, with flagged values masked, and scanned both that way and as
+written, and `secret_scan.undecoded` names the file: `[{"repo", "file"}]`, plus `"commit"` for one found in a commit's
+own diff. A file counts when its new version starts with the mark, not when the bytes appear later in it. While
+`undecoded` lists a file without a `"commit"`, Merge and Push return 409 `secret_scan_undecoded` naming it; saving it
+in a valid encoding, or without the byte order mark, clears it. An entry with a `"commit"` blocks Push only, until that
+commit is rewritten: Merge squashes, so it ignores such entries, as it does findings with a `"commit"`. Files stored
+with a `working-tree-encoding` attribute are already UTF-8 in the repository and are scanned once.
+
+Content changed inside a checked-out submodule is scanned and shown with its parent repository, under its path from
+there (`vendor/lib/config.py`), nested submodules too. The harness reads each submodule with its own isolated Git
+(`git diff` in the submodule, not `git diff --submodule=diff` in the parent). The working diff covers the commit the base records for the submodule (all of its files for a new one)
+up to the submodule's working tree, untracked files included. When the commit the parent records for the submodule, or
+the submodule's checked-out commit, differs from that working tree, the content from the base's commit up to it is
+scanned too (a missing one makes the scan `unavailable`). Each commit that moves a submodule's pointer also carries
+the submodule's diff from the old commit to the new one. Workspace settings such as `diff.ignoreSubmodules`,
+`submodule.<name>.ignore` or `ignore = all` in `.gitmodules` do not change what is scanned. A submodule that is not
+checked out (never initialized, as in member clones) has no content in the workspace. Only its pointer line is read,
+with no error and no finding, and the repo in the Changes response lists it under `submodules_not_checked_out`. If
+a checked-out submodule is missing the old or new commit it needs, or its Git directory or path leads outside the
+repository or through a link, the scan returns `unavailable` and names it. Submodules are read up to eight levels
+deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pushing the parent repository sends only
+a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
+is not scanned with it.
+
+Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
+would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
+`secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is
+checked out and whatever its `ignore` setting. A change inside a nested submodule reaches the branch as a pointer
+change of the submodule that holds it, so it is refused the same way. The message says what to do next: for a URL
+project, push the submodule first, then push the branch; for a local project, where Push is not offered, ask the agent
+to put the pointer back, or merge the session branch (already in the project's repository) yourself with git once the
+submodule commit is there. Push is not affected: it scans every commit, submodules included, as above. Each repo in the scan input lists these
+submodules in `submodule_pointers`. A value found only in the lines as written (for example on a line the decoded diff
+shows as unchanged) is masked in the Changes diff on each line that holds it, or on every added line of the file
+when no shown line does. A value over several lines (a private key) is masked on each shown line that holds any of
+its lines, or on every shown line of the file, unchanged lines included, when none does.
+
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
-Merge and Push use the default snapshotting mode before applying the gate.
+Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
+was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
+checked out, and 503 `secret_scan_unavailable` when the scan can't read the workspace's git history.
+While a container of the session (its sandbox or its provider CLI) is still running, paused or restarting, they
+answer 409 `session_container_running`: send the session a message, since its next run stops or removes the
+container, or retry once it has stopped. When Docker can't be asked, they answer 503 `session_container_unknown`.
+A member's GitHub Push publishes the scanned commit by SHA and answers 409 ("the session branch changed; review again")
+when the managed branch is no longer at that commit.
 
 ```json
 "secret_scan": {"status": "ok", "message": "", "scanner": "gitleaks 8.30.1", "cached": false, "elapsed_ms": 140.2,
@@ -859,8 +911,12 @@ Merge and Push use the default snapshotting mode before applying the gate.
   "fingerprint": "64e5b1561387016aa53e", "preview": "AK…7Q", "dismissed": false}]}
 ```
 
-`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version), `error` (it failed to run), or
-`unsupported` (a runner older than protocol 3). Remote input is bounded to 400,000 UTF-8 bytes including metadata
+`status` is `ok`, `unavailable` (the pinned binary is missing or the wrong version, or a checked-out submodule could
+not be read), `error` (it failed to run), or
+`unsupported` (a runner older than protocol 3, or one whose `scan_input` does not list `covers`: `submodules`,
+`utf-16`, `utf-32`, `submodule-pointers` and `merge-head-tree`, meaning a build from before submodules, these encodings
+and the head commit's tree diff for Merge were read; update it with
+`harness update`, and until then Merge and Push return 503 `secret_scan_unavailable`). Remote input is bounded to 400,000 UTF-8 bytes including metadata
 and commit diffs, and 1,000 commits. Exceeding either cap returns `unavailable`; partial input never passes.
 `preview` shows at most the first and last two characters. The value is never returned, logged, or stored, and the
 diff in the same response shows each flagged value as `[secret AK…7Q]`. A dismissed finding has
@@ -872,7 +928,9 @@ Review `merge` and `push` on tower and Mac Runner sessions scan after committing
 `push` sends every commit, so it counts every
 finding; `merge` squashes, so it ignores findings with a `"commit"` (values no longer in the net diff). They return
 **409** `secret_findings` (`details: {findings, rules: {rule: count}}`) while any such finding is not dismissed, and
-**503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
+**409** `secret_scan_undecoded` (`details: {files}`) while a file listed in `undecoded` counts for that action (see
+above), **409** `secret_scan_submodule_pointer` (`details: {submodules}`, Merge only) when a submodule pointer changed
+in the session, and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
 fixed (`python -m harness.doctor` reports it; the daemon fetches the pinned release at start).
 An offline, timed-out or older runner also returns **503** `secret_scan_unavailable`: update or reconnect it.
 The runner checks `expect_head` after its own snapshot and publishes that immutable scanned commit. A changed
@@ -904,7 +962,21 @@ and the response waits for its run to end, including a run that just reached `do
 and transcript, so nothing of it is written after the erase. Then its sandbox container, working directory, checkpoint
 snapshots, transcript and its `agent/<session id>` branch in a local project's repository are removed, and last its rows:
 the session, its events, tool calls and results, approvals, artifacts, checkpoints, review drafts and search entries.
-It is idempotent: deleting a session that is already gone returns `204` again. A create retried with the
+A hosted-CLI session's own copy of the conversation, in the CLI's state, is erased too: the conversation's own files
+in the CLI's known state layouts, its lines in the CLI's prompt indexes and its rows in the CLI's thread tables. That
+is what an erase guarantees. It does not guarantee that copies the session made of its conversation inside its own
+writable state volume are gone (a file copied or hard-linked under another name there), nor anything that other
+sessions or processes writing to the same volume change while the erase runs (a folder replaced by a link mid-erase,
+or another session's open prompt index written after the erase replaced it). The erase checks for links and extra
+hard links it can see when it runs, but those checks do not widen the guarantee. When the erase of the
+conversation's own files cannot be confirmed (part of it could not be removed, or the session's backend is no
+longer configured) the answer is `503 erase_incomplete` (retryable) and the session is kept; retry, after
+configuring the backend again in the second case. When the erase of that copy timed out and the server cannot confirm
+that it has stopped, the answer is `503 erase_unconfirmed`: the session is kept, and every later delete in the same
+App (and erasing the App) also answers `503 erase_unconfirmed` while that stays unconfirmed. To recover, retry the
+delete once Docker is reachable again: the server first force-removes the earlier eraser container by its recorded
+name and confirms it is gone, and only then erases again; the other deletes in the App work again too. It is idempotent: deleting a session that is already gone returns
+`204` again. A create retried with the
 `Idempotency-Key` that made the session gets `410 idempotency_session_erased` until the key expires. Usage counters (tokens, cost) stay
 with the owner as metadata. Older nightly backups keep the session until they rotate out (see Backups above). A
 session that ran on a runner (the Mac) has its branch and working directory there removed too when the runner is
@@ -913,6 +985,49 @@ awake; otherwise they stay until that runner's own cleanup.
 ### `GET /api/v1/sessions/{id}/approvals`, `POST /api/v1/sessions/{id}/approvals/{approval_id}`  (scope `approvals` to decide)
 `{"decision": "approve" | "deny", "note": "..."}`. The note is recorded with your app's name. The owner's Web doesn't
 list your sessions' approvals (#330), so an App whose sessions can ask for approval needs this scope.
+
+#### What an approved file change is checked against
+
+An approval of a file change (`write_file`, `edit_file`, an applied delegated edit, a memory library write) is for the
+diff on its card, and the change is made only while each file is still in the state that diff was worked out from:
+the same bytes, the same permission bits, and still present or still missing. The session's host (the Server, or the
+runner that holds the workspace) checks and writes in one step:
+
+1. Under the lock every harness write to those files takes, each file is read again through directories opened one
+   at a time from the workspace root, without following a link, and compared with the approved state. A new file's
+   missing parent directories are made on the way, one at a time. An edit is worked out again from the bytes this
+   read returned.
+2. The new contents are written to a new file beside each target.
+3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
+   then (or must still be missing), and each new file must hold exactly the bytes that were written to it and the
+   permission bits it was given (the target's, or, for a target that was missing, those it was created with).
+4. Each new file is checked again and renamed over its target.
+
+A directory stays open even after it is moved, so before step 1 makes or opens each directory below the one it has
+open, and each time a file is read, written, looked at or renamed through its directory, the directories opened so
+far must still be where the file's path names them: walked again from the workspace root without following a link,
+each directory on the way must be the one step 1 opened. A directory moved since then (out of the workspace or within
+it), replaced, or swapped for a link stops the change, and gets nothing made in it.
+
+Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
+changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
+renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be. Each
+is put back as it was changed: the bytes and mode step 1 read go to a new file beside it, which must still hold
+exactly those bytes and that mode, under no other name, before it is renamed in (a file that was missing is removed
+again only while it is still the file step 4 renamed in). A copy another writer changed is not renamed in, and that
+file is named as not put back.
+
+**The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
+Another process with write access to the same workspace (a shell command the session started, or another tool
+outside the harness) is not excluded. A change it makes to a target between step 3's look at that target and the
+target's rename, or to a new file or a directory between that file's last check and its rename, is not seen. For a
+target that time covers reading the new file back and, in a change of several files, the renames before its own; each
+new file's last check, and the last look at its directories, come immediately before its rename. A change made at any
+time before step 3's look is refused. In step 1, each look at the directories comes immediately before the next
+directory is made or opened, or the file read, through them: a directory moved in the moment between that look and
+that step can still get the one directory made then, and the next look stops the change. Where the
+platform can't open directories without following links (no `dir_fd` support, as on Windows), approved file changes
+are refused rather than made without these checks.
 
 ### `POST /api/v1/images`, `GET /api/v1/images/{id}`, `GET /api/v1/images/{id}.png`, `POST /api/v1/images/{id}/upscale`  (scope `images`)
 `{"prompt": "...", "model": "fast" | "quality" | "quality-fast" | "flux-fast", "aspect_ratio": "1:1", "upscale": "none" | "2x" | "4x"}`

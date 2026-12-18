@@ -61,7 +61,7 @@ def test_ruff_selects_the_small_rule_set_without_formatting_or_per_file_ignores(
 
 def test_pyright_checks_the_shipped_packages_and_tools_in_basic_mode():
     config = json.loads((ROOT / "pyrightconfig.json").read_text(encoding="utf-8"))
-    assert config["include"] == ["harness", "harness_modules", "sdk", "macrunner", "tools"]
+    assert config["include"] == ["harness", "harness_modules", "sdk", "macrunner", "tools", "ops/review"]
     assert config["typeCheckingMode"] == "basic"
 
 

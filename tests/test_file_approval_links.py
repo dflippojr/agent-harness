@@ -16,7 +16,7 @@ from harness.manager import Manager
 from harness.tools import Workspace
 from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 
-pytestmark = [pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="needs POSIX symlinks"), needs_pinned_dirs]
+pytestmark = needs_pinned_dirs  # so never on Windows, whose links and junctions these tests don't model either
 
 RULES = [{"tool": name, "action": "ask", "reason": "test"} for name in ("write_file", "edit_file")]
 SAME = "value=old\n"

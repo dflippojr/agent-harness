@@ -213,10 +213,10 @@ def scenario_accounts(tmp: Path, monkeypatch):
 
 
 def scenario_sessions(tmp: Path, monkeypatch):
-    rules = [{"tool": "write_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]
+    rules = [{"tool": "read_file", "path": "secret/*", "action": "ask", "reason": "sensitive"}]  # asked everywhere
     cfg = make_cfg(tmp, rules=rules)
     cfg.allowed_logins = [OWNER]
-    ask = Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x")])
+    ask = Completion(tool_calls=[call("read_file", 0, path="secret/a.txt")])
     m = Manager(cfg, chat=Script([ask, Completion(content="done"), Completion(content="again"),
                                   Completion(content="more")]))
 
@@ -224,7 +224,7 @@ def scenario_sessions(tmp: Path, monkeypatch):
         return _wait(lambda: client.get(f"/sessions/{sid}").json()["status"] in wanted)
 
     with TestClient(create_app(m)) as client:
-        sid = _ok(client.post("/sessions", json={"prompt": "write secret", "project": "guarded"}), 201)["id"]
+        sid = _ok(client.post("/sessions", json={"prompt": "read secret", "project": "guarded"}), 201)["id"]
         status(client, sid, "waiting_approval")
         pending = _owner(client, "GET", f"{ADMIN}/sessions/{sid}/approvals")
         assert len(pending) == 1
@@ -239,7 +239,7 @@ def scenario_sessions(tmp: Path, monkeypatch):
         if client.get(f"/sessions/{other}").json()["status"] == "waiting_approval":
             _owner(client, "POST", f"{ADMIN}/sessions/{other}/cancel")
         else:  # the rerun finished first: cancel one that waits instead
-            third = _ok(client.post("/sessions", json={"prompt": "write secret", "project": "guarded"}), 201)["id"]
+            third = _ok(client.post("/sessions", json={"prompt": "read secret", "project": "guarded"}), 201)["id"]
             status(client, third, "waiting_approval")
             _owner(client, "POST", f"{ADMIN}/sessions/{third}/cancel")
     m.db.close()

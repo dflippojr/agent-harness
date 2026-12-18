@@ -122,7 +122,8 @@ class Notifier:
             while True:
                 event = await self.queue.get()
                 try:
-                    payload = event.get("payload") or self.build(event)
+                    # off the loop: building an approval's notification writes its one-tap link
+                    payload = event.get("payload") or await asyncio.to_thread(self.build, event)
                     if payload:
                         await self.publish(client, payload)
                 except DeliveryError as e:
@@ -184,12 +185,14 @@ class Notifier:
             "tags": ["warning"],
             "click": self.link(f"/#/s/{sid}/approval/{approval['id']}"),
         }
-        if self.cfg.public_url and approval["token"]:
+        # Issued once, here: the store keeps only its digest, so a second notification has no buttons.
+        token = self.db.sessions.issue_approval_link(approval["id"]) if self.cfg.public_url else None
+        if token:
             payload["actions"] = [
                 {"action": "http", "label": "Approve", "method": "POST", "clear": True,
-                 "url": self.link(f"/a/{approval['token']}/approve")},
+                 "url": self.link(f"/a/{token}/approve")},
                 {"action": "http", "label": "Deny", "method": "POST", "clear": True,
-                 "url": self.link(f"/a/{approval['token']}/deny")},
+                 "url": self.link(f"/a/{token}/deny")},
             ]
         return payload
 

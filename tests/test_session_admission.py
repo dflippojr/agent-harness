@@ -22,7 +22,7 @@ from harness.runner import HOLDS_PLACE, RUN_SECONDS, WAITING, CliLimitError, Run
 from harness.storage import workspaces_dir
 
 from test_app_stores import _key
-from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
+from test_daemon import Script, call, make_cfg, wait_status
 from test_household import ALICE, OWNER, H, create_member, household
 from test_phase6 import wait_for
 from test_phase8 import FAKE_CLAUDE, _claude_manager
@@ -175,13 +175,12 @@ def test_concurrent_restarts_of_an_apps_finished_sessions_respect_max_queued(tmp
     asyncio.run(body())
 
 
-@needs_pinned_dirs
 def test_local_parked_sessions_over_a_lowered_cap_get_the_gpu_back_once_approved(tmp_path):
     """Two of an App's local sessions wait on approvals and the owner lowers its cap to one: approving either lets
     it take the idle GPU back (it held its place all along), though the other is still parked."""
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
-                     Completion(content="wrote it")])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
+                     Completion(content="read it")])
 
     async def body():
         m = Manager(cfg, chat=script)
@@ -193,7 +192,7 @@ def test_local_parked_sessions_over_a_lowered_cap_get_the_gpu_back_once_approved
         assert m.db.apps.set_app_limits(app["id"], {"max_running": 1})
         m.decide(first, None, approve=True)
         s = await wait_status(m, first, "done", timeout=10)
-        assert s["answer"] == "wrote it"
+        assert s["answer"] == "read it"
         assert m.get(second)["status"] == "waiting_approval"
         m.decide(second, None, approve=True)
         await wait_status(m, second, "done", timeout=10)
@@ -806,11 +805,10 @@ def test_a_hosted_approval_past_its_deadline_is_denied_and_the_run_ends(tmp_path
     asyncio.run(body())
 
 
-@needs_pinned_dirs
 def test_a_local_approval_past_its_deadline_is_denied_and_the_run_ends(tmp_path):
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
     cfg.approval_timeout_seconds = 0.5
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
                      Completion(content="never reached")])
 
     async def body():
@@ -852,13 +850,12 @@ def test_an_approval_expires_while_its_recovered_run_waits_for_an_offline_mac(tm
         await m.stop()
     asyncio.run(body())
 
-@needs_pinned_dirs
 def test_an_expired_approvals_run_ends_even_if_cancelled_while_it_ends(tmp_path):
     """A daemon stop arriving while an expired approval's run closes its tool calls still leaves it ended with
     approval_expired, not active to resume after the restart."""
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
     cfg.approval_timeout_seconds = 0.5
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
                      Completion(content="never reached")])
 
     async def body():
@@ -1193,12 +1190,11 @@ async def _slow_compaction(s):
     return s
 
 
-@needs_pinned_dirs
 def test_a_run_ended_on_its_budget_while_parked_leaves_no_approval_pending(tmp_path):
     """The owner lowers the time budget below what a run parked on an approval has spent: it ends `budget_time`, and
     its approval is closed with it rather than left to decide."""
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
                      Completion(content="never reached")])
 
     async def slow_script(*args, **kwargs):
@@ -1209,7 +1205,7 @@ def test_a_run_ended_on_its_budget_while_parked_leaves_no_approval_pending(tmp_p
         m = Manager(cfg, chat=slow_script)
         await m.start()
         app = m.db.credentials.get_api_key(m.db.credentials.create_api_key("shop", "sessions", kind="app")[0]["id"])
-        sid = m.create("write", project="guarded", app=app)["id"]
+        sid = m.create("read", project="guarded", app=app)["id"]
         await wait_status(m, sid, "waiting_approval")
         assert m.runner._run_seconds(sid) > 0.2
         m.settings.patch_admin({"sessions.max_run_seconds": 0.1}, m.settings.admin_view()["revision"])

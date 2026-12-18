@@ -41,6 +41,7 @@ ATTEMPT_RETAIN = 120
 STOP_GRACE = 3
 _CODE = re.compile(r"^[A-Z0-9]{4}-[A-Z0-9]{4}$")
 _BRANCH = re.compile(r"^agent/[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 PERSISTED = ("disconnected", "connected", "reconnect_required")
 # last_error marking a credential erase that failed and is still owed (retried by reconcile()).
 ERASE_FAILED = "erase_failed"
@@ -563,6 +564,14 @@ class MemberGitHub:
         if proc.returncode != 0:
             raise self._failed(user_id, (out or "") + (err or ""))
 
+    def _ref_commit(self, user_id: str, repo: Path, ref: str) -> str:
+        """The commit `ref` names in the managed repository, or '' when it names none."""
+        cmd = [ga.git_executable(self.cfg), *ga.git_config_args(self.cfg, user_id), "-C", str(repo),
+               "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                              env=ga.broker_env(self.cfg, user_id), stdin=subprocess.DEVNULL, **ga._popen_kwargs())
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
     def clone(self, user_id: str, url: str, dest: Path, root: Path, max_bytes: int | None = None) -> str:
         """Credentialed clone of a canonical GitHub URL into the member's repository root. Returns the origin."""
         from . import clone as clone_mod
@@ -647,16 +656,23 @@ class MemberGitHub:
         finally:
             lock.release()
 
-    def push(self, user_id: str, canonical: str, repo: Path, root: Path, branch: str) -> str:
-        """Push exactly `refs/heads/<branch>` (a session branch) to the stored origin. No force, tags, deletes."""
+    def push(self, user_id: str, canonical: str, repo: Path, root: Path, branch: str,
+             commit: str | None = None) -> str:
+        """Push exactly `refs/heads/<branch>` (a session branch) to the stored origin. No force, tags, deletes.
+
+        With `commit`, the managed branch must be at that commit, and that commit is what gets pushed."""
         if not _BRANCH.match(branch or "") or ".." in branch or branch.endswith((".lock", ".")):
+            raise GitHubAuthError("policy_rejected", 400)
+        if commit is not None and not _COMMIT.match(commit):
             raise GitHubAuthError("policy_rejected", 400)
         lock, generation = self._begin(user_id)
         try:
             canonical, _ = self._managed(user_id, canonical, repo, root)
             ref = f"refs/heads/{branch}"
+            if commit is not None and self._ref_commit(user_id, repo, ref) != commit:
+                raise GitHubAuthError("policy_rejected", 409, "the session branch changed; review again")
             self._git(user_id, ["-C", str(repo), "push", "--quiet", "--no-verify", "--recurse-submodules=no",
-                                "--", canonical, f"{ref}:{ref}"], timeout=300, generation=generation)
+                                "--", canonical, f"{commit or ref}:{ref}"], timeout=300, generation=generation)
             self._used(user_id)
             return f"pushed {branch} to {ga.display_repo(canonical)}"
         finally:

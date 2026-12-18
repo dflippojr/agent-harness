@@ -109,23 +109,22 @@ def test_a_failed_run_cancels_its_pending_approval(tmp_path, monkeypatch):
     async def crash(self, aid):
         raise RuntimeError("approval store went away")
     monkeypatch.setattr(Runner, "_wait_approval", crash)
-    cfg = make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}])
-    script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]),
+    cfg = make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}])
+    script = Script([Completion(tool_calls=[call("read_file", 0, path="a.txt")]),
                      Completion(content="ok")])
 
     async def body():
         m = Manager(cfg, chat=script)
         await m.start()
         try:
-            sid = m.create("write it", project="guarded")["id"]
+            sid = m.create("read it", project="guarded")["id"]
             s = await wait_status(m, sid, "failed")
             assert s["run"]["failure"]["code"] == "internal_error"
             assert m.db.sessions.pending_approvals(sid) == []
-            approval = m.db.sessions.approval_for_exact_call(sid, "c0-write_file", "write_file",
-                                                              {"path": "a.txt", "content": "x"})
+            approval = m.db.sessions.approval_for_exact_call(sid, "c0-read_file", "read_file", {"path": "a.txt"})
             assert approval is not None and approval["status"] == "cancelled"
             results = {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}
-            assert results == {"c0-write_file": NOT_RUN}
+            assert results == {"c0-read_file": NOT_RUN}
         finally:
             await m.stop()
     asyncio.run(body())

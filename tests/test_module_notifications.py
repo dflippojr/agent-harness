@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 
 import httpx
 import pytest
@@ -33,6 +34,40 @@ def enabled_manager(tmp_path, token_file="") -> Manager:
     m.cfg.notify.topic = "t"
     m.cfg.notify.token_file = token_file
     return m
+
+
+class ForeignPoller:
+    """A poller another test left running: a thread with its own event loop that calls asyncio.sleep(0.01) until
+    told to stop, the way TestClient and daemon threads from earlier tests do in the same xdist worker (#1132)."""
+
+    def __init__(self):
+        self.ticks = 0
+        self.ticked = threading.Condition()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=asyncio.run, args=(self.poll(),), daemon=True)
+
+    async def poll(self):
+        while not self.done.is_set():
+            await asyncio.sleep(0.01)  # looked up on each call, as a real poller does
+            with self.ticked:
+                self.ticks += 1
+                self.ticked.notify_all()
+
+    def wait_ticks(self, more: int) -> None:
+        """Block until the poller has slept `more` more times, so its next calls see the current asyncio.sleep."""
+        with self.ticked:
+            target = self.ticks + more
+            assert self.ticked.wait_for(lambda: self.ticks >= target, timeout=10)
+
+
+@pytest.fixture
+def foreign_poller():
+    poller = ForeignPoller()
+    poller.thread.start()
+    yield poller
+    poller.done.set()
+    poller.thread.join(timeout=10)
+    assert not poller.thread.is_alive()
 
 
 def test_notify_test_route_publishes_or_refuses(tmp_path):
@@ -103,14 +138,21 @@ def test_service_token_queue_and_lifecycle(tmp_path):
     ([httpx.ConnectError("refused")], "ntfy unreachable after 3 attempts", 3, [2, 4]),
 ])
 def test_publish_reports_delivery_and_retries_only_server_and_network_errors(
-        tmp_path, monkeypatch, answers, reason, attempts, sleeps):
+        tmp_path, monkeypatch, foreign_poller, answers, reason, attempts, sleeps):
     (tmp_path / "token").write_text("secret", encoding="utf-8")
     n = enabled_manager(tmp_path, token_file=str(tmp_path / "token")).notifier
     slept, calls = [], []
+    real_sleep, publishing = asyncio.sleep, []
 
-    async def no_sleep(seconds):
-        slept.append(seconds)
+    async def no_sleep(seconds, *args, **kwargs):
+        # The patch is process-wide: pollers other tests left running in this worker call it too (#1132). Record
+        # only the publish task's back-off; every other caller sleeps for real.
+        if asyncio.current_task() in publishing:
+            slept.append(seconds)
+            return
+        await real_sleep(seconds, *args, **kwargs)
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    foreign_poller.wait_ticks(2)  # another thread's sleeps now go through the patch too
 
     def handler(request: httpx.Request) -> httpx.Response:
         answer = answers[min(len(calls), len(answers) - 1)]
@@ -120,6 +162,7 @@ def test_publish_reports_delivery_and_retries_only_server_and_network_errors(
         return httpx.Response(answer)
 
     async def go():
+        publishing.append(asyncio.current_task())
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             await n.publish(client, {"title": "p"})
     if reason is None:

@@ -475,6 +475,7 @@ def test_doctor_reports_a_sandbox_network_without_the_option(monkeypatch, capsys
 def test_doctor_needs_docker_28(monkeypatch, capsys, version, ok):
     monkeypatch.setattr(doctor, "run", lambda args, timeout=20: (0, version) if args[1] == "version" else (0, "x"))
     monkeypatch.setattr(doctor, "check_sandbox_network", lambda r, cfg: None)
+    monkeypatch.setattr(doctor, "check_cli_networks", lambda r, cfg: None)
     monkeypatch.setattr(doctor, "check_sandbox_proxy", lambda r, cfg: None)
     monkeypatch.setattr("harness.snippets.LANGUAGES", {})
     report = doctor.Report()
@@ -487,9 +488,10 @@ def test_doctor_checks_the_sandbox_network(monkeypatch):
     checked = []
     monkeypatch.setattr(doctor, "run", lambda args, timeout=20: (0, "29.7.1"))
     monkeypatch.setattr(doctor, "check_sandbox_network", lambda r, cfg: checked.append("network"))
+    monkeypatch.setattr(doctor, "check_cli_networks", lambda r, cfg: checked.append("cli networks"))
     monkeypatch.setattr(doctor, "check_sandbox_proxy", lambda r, cfg: checked.append("proxy"))
     doctor.check_docker(doctor.Report(), SimpleNamespace(sandbox=SandboxConfig(), profile="full"))
-    assert checked == ["network", "proxy"]
+    assert checked == ["network", "cli networks", "proxy"]
 
 
 # A container's own attachments decide whether it may run a command, on every use.
@@ -1293,6 +1295,7 @@ def test_the_daemon_and_doctor_refuse_the_same_malformed_versions(docker, monkey
     assert sandbox._engine_checked is False
     monkeypatch.setattr(doctor, "run", lambda args, timeout=20: (0, version) if args[1] == "version" else (0, "x"))
     monkeypatch.setattr(doctor, "check_sandbox_network", lambda r, cfg: None)
+    monkeypatch.setattr(doctor, "check_cli_networks", lambda r, cfg: None)
     monkeypatch.setattr(doctor, "check_sandbox_proxy", lambda r, cfg: None)
     monkeypatch.setattr("harness.snippets.LANGUAGES", {})
     report = doctor.Report()

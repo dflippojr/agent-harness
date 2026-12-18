@@ -75,6 +75,12 @@ def checkpoints_dir(cfg, user_id: str, app_id: str = "") -> Path:
     return user_root(cfg, user_id) / "checkpoints"
 
 
+def checkpoint_roots(cfg) -> list[Path]:
+    """Every `checkpoints_dir` there can be on this host: the owner's, each member's and each App's."""
+    data = Path(cfg.data_dir)
+    return [data / "checkpoints", *sorted(data.glob("users/*/checkpoints")), *sorted(data.glob("apps/*/checkpoints"))]
+
+
 def artifacts_dir(cfg, user_id: str, app_id: str = "") -> Path:
     if app_id:
         return app_root(cfg, app_id) / "artifacts"

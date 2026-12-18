@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import secrets
@@ -16,8 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bus import EventBus
-from . import cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
-from .changes import MAX_DIFF_CHARS, MAX_SCAN_COMMITS, changes_from_diffs, published, repo_diffs, workspace_changes
+from . import claims, cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
+from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
+                      workspace_changes)
 from .maintenance import Maintenance, remove_tree
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
@@ -31,6 +33,8 @@ from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
 from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import sandbox as sandbox_mod
+from .sandbox import install_identity
 
 log = logging.getLogger("harness.manager")
 
@@ -112,6 +116,15 @@ def _secret_rewrite_message(findings: list[dict], bases: dict[str, str]) -> str:
             "still adds it.")
 
 
+def _scan_extras_valid(entry: dict) -> bool:
+    """A runner's optional scan fields (see `harness.changes.repo_diffs`) have the types the scanner reads."""
+    lists = ("undecoded", "net_undecoded", "submodules_unavailable", "submodules_not_checked_out",
+             "submodule_pointers")
+    return (isinstance(entry.get("raw", ""), str) and isinstance(entry.get("net_raw", ""), str)
+            and all(isinstance(entry.get(k, []), list) and all(isinstance(v, str) for v in entry.get(k, []))
+                    for k in lists))
+
+
 def _secret_fix_summary(drafted: int, already: int, rewrite: int, pushed: int) -> str:
     """What Ask agent to fix did, for the toast and API clients."""
     parts = []
@@ -144,6 +157,24 @@ class HarnessError(Exception):
                              429: "rate_limited"}.get(status, "server_error" if status >= 500 else "http_error")
         self.keys = keys or {}
         self.details = details or {}
+
+
+class _OlderRunnerScan(HarnessError):
+    """A runner whose scan input doesn't state that it reads everything `SCAN_COVERS` names: a build from before
+    then. Push and Merge are blocked as for any scan that could not run; Changes reports the scan unsupported."""
+
+
+# The namespace erase receipt of the session erase running in this task (its audit metadata), if any.
+_ERASE_RECEIPT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("erase_receipt", default=None)
+
+
+class EraseIncomplete(HarnessError):
+    """An erase step could not confirm that it removed everything, so the record it erases is kept: a retry repeats
+    only removals. The erase audit settles this as a failure, so it does not block the next erase."""
+    settles_audit = True
+
+    def __init__(self, message: str):
+        super().__init__(503, message, code="erase_incomplete")
 
 
 class NoNotifier:
@@ -323,6 +354,7 @@ class Manager:
         self._scanner_boot = asyncio.create_task(self._bootstrap_scanner(), name="secret-scanner")
         if maintenance:
             self.maintenance.start()
+        await self._settle_unfinished_rewinds()  # before anything can send to a session or resume one
         self.modules.start()
         self._end_interrupted_canary()
         for s in self.db.sessions.sessions_with_run_flag(END_PENDING):
@@ -398,7 +430,8 @@ class Manager:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))
 
     def _spawn_task(self, sid: str, coro) -> None:
-        task = asyncio.create_task(coro, name=f"session-{sid}")
+        # A run outlives the operation that starts it (a fork holds its parent only until the child is made).
+        task = asyncio.create_task(coro, name=f"session-{sid}", context=claims.outside())
         self.tasks[sid] = task
         task.add_done_callback(lambda t, sid=sid: self.tasks.pop(sid, None) if self.tasks.get(sid) is t else None)
 
@@ -690,10 +723,13 @@ class Manager:
             await asyncio.to_thread(self.member_keys.delete, user_id, backend, ctx)
         except member_keys.MemberKeyError as e:
             raise self._key_error(e) from e
-        await self._stop_member_sessions(user_id, (backend,))
+        if not await self._stop_member_sessions(user_id, (backend,)):
+            raise HarnessError(503, f"the key is removed, but the {backend} CLI state could not be deleted; retry",
+                               code="member_state_unavailable")
         return self.member_keys_status(user_id)
 
-    async def _stop_member_sessions(self, user_id: str, backends) -> None:
+    async def _stop_member_sessions(self, user_id: str, backends) -> bool:
+        """Stop the member's sessions on `backends` and delete their CLI state there; False when the state stays."""
         end_user = member_keys.end_user_id(user_id)
         for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
             if s.get("end_user") == end_user and s["backend"] in backends:
@@ -702,6 +738,8 @@ class Manager:
             await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
         except RuntimeError:
             log.warning("could not remove a member's CLI state volumes")
+            return False
+        return True
 
     async def purge_member_keys(self, user_id: str) -> None:
         """The member's keys are deleted and their hosted sessions stop (the account is cut off)."""
@@ -1095,31 +1133,40 @@ class Manager:
         """Hold `op` on an idle session for the block: refused (409, `busy`) while the session runs, and while it
         holds another operation; `send` refuses while it is held. Claimed in one write with the status check, so a
         send's write lands wholly before it (the claim then sees the run) or after it (the send sees the claim)."""
-        claimed = False
-
-        def claim() -> None:
-            nonlocal claimed
+        def refuse() -> None:
             s = self.db.sessions.get_session(sid)
             if s["status"] in ACTIVE:
                 raise HarnessError(409, busy)
             self._refuse_during_operation(sid)
             if op in ("rewind", "fork") and s["workspace_removed"]:  # a cleanup ran since `_idle_for_checkpoint`
                 raise HarnessError(409, "this session's workspace was cleaned up or discarded")
+        async with self._claim(sid, op, refuse):
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _claim(self, sid: str, op: str, refuse):
+        """The one way an awaiting block holds a session: `refuse()` and the claim are one write, and
+        `claims.held` gives the claim up only after every thread started under it has ended, however the block
+        ends and however the claim was entered. `tests/test_claim_settlement.py` checks each way."""
+        claimed = False
+
+        def claim() -> None:
+            nonlocal claimed
+            refuse()
             self.operations[sid] = op
             claimed = True
-        try:
-            await self.db.for_session(sid).awrite(claim)
-            yield
-        finally:
+
+        def release() -> None:
             if claimed:
                 self.operations.pop(sid, None)
+        async with claims.held(lambda: self.db.for_session(sid).awrite(claim), release):
+            yield
 
     @staticmethod
     async def _settled_thread(fn, /, *args, **kwargs):
-        """`asyncio.to_thread` for work under a session claim: a cancel of the awaiter waits for the thread to finish
-        before it propagates, so the claim (released by the cancelled block's `finally`) never ends while the thread
-        still acts on the session (#1066). `tests/test_maintenance_workspace_errors.py` checks no claimed block awaits
-        a bare thread."""
+        """`asyncio.to_thread` whose awaiter, when cancelled, goes on only after the thread has finished: what
+        follows the await (an undo, a release, a later step's cleanup) never runs beside the thread. The session
+        claim does not depend on it: `_claim` waits for its threads itself."""
         return await finish_then_cancel(asyncio.to_thread(fn, *args, **kwargs))
 
     async def _idle_for_checkpoint(self, sid: str) -> dict:
@@ -1144,32 +1191,86 @@ class Manager:
                                     "fork from a checkpoint instead")
         cp = self.runner.checkpointer
         async with self._exclusive(sid, "rewind", CHECKPOINT_IDLE):
-            async with operation_audit.async_operation(self.db, context, sid, "checkpoint.rewind",
-                                           {"session_id": sid, "turn": int(turn)},
-                                           enabled=operation_audit.owner_session(s)):
-                try:
-                    done = await self._settled_thread(cp.restore, sid, int(turn))
-                except projects.GitError as e:
-                    raise HarnessError(e.status, str(e)) from e
-                # All or nothing: the files are restored; if recording that fails, they are put back before the hold
-                # ends, so the next send never runs the later conversation against the earlier files.
-                def record() -> None:
-                    cp.commit_rewind(sid, int(turn), done.saved)
-                    self.db.after_commit(lambda: self.unsettled.discard(sid))
-                try:
-                    await self.db.for_session(sid).awrite(record)
-                except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
-                    error, undone = await self._settled_thread(cp.undo_rewind, done, e)
-                    if not undone:
-                        await self._unsettle(sid)
-                    raise HarnessError(error.status, str(error)) from e
-                finally:
-                    await self._settled_thread(cp.release, done)
+            # One unit, from the restore to the release: a cancel of the caller waits for all of it, so the rewind
+            # ends recorded or undone, never half done, and the cancel is raised after that.
+            await finish_then_cancel(self._rewind(cp, s, int(turn), context))
         return self.db.sessions.get_session(sid)
 
-    async def _unsettle(self, sid: str) -> None:
+    async def _rewind(self, cp, s: dict, turn: int, context) -> None:
+        sid = s["id"]
+        async with operation_audit.async_operation(self.db, context, sid, "checkpoint.rewind",
+                                                   {"session_id": sid, "turn": turn},
+                                                   enabled=operation_audit.owner_session(s)):
+            try:
+                done = await self._settled_thread(cp.restore, sid, turn)
+            except Exception as e:  # noqa: BLE001 - whatever ended it, it may have left the files changed
+                await self._unsettle_if_held(cp, s)
+                if isinstance(e, projects.GitError):
+                    raise HarnessError(e.status, str(e)) from e
+                raise
+            # All or nothing: the files are restored; if recording that fails, they are put back before the hold
+            # ends, so the next send never runs the later conversation against the earlier files.
+            def record() -> None:
+                cp.commit_rewind(sid, turn, done.saved)
+                self.db.after_commit(lambda: self.unsettled.discard(sid))
+            try:
+                await self.db.for_session(sid).awrite(record)
+            except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
+                try:
+                    error, undone = await self._settled_thread(cp.undo_rewind, done, e)
+                except Exception:  # noqa: BLE001 - as above
+                    await self._unsettle_if_held(cp, s)
+                    raise
+                if not undone and await self._unsettle(sid):
+                    await self._settled_thread(cp.release, done)
+                raise HarnessError(error.status, str(error)) from e
+            await self._settled_thread(cp.release, done)
+
+    async def _settle_unfinished_rewinds(self) -> None:
+        """Settle the rewinds that the daemon's last end cut off (`_rewind` ran neither its record nor its undo, or
+        not its release): the workspace is held until then, so the hold is what is left of one. If the files are not
+        those of the recorded conversation, the session is unsettled, as after a rewind that could not be undone. The
+        branch and index of before are gone with the daemon, so the held files alone cannot undo it."""
+        cp = self.runner.checkpointer
+        try:
+            unfinished, unread = await asyncio.to_thread(cp.unfinished_rewinds)
+        except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
+            log.exception("could not look for rewinds that the last daemon left unfinished")
+            return
+        self.unsettled.update(unread)  # in memory only: the next start looks at them again
+        for s, store in unfinished:
+            sid = s["id"]
+            try:
+                # A session that runs, or whose workspace is gone, went on after that rewind: nothing to compare.
+                if s["status"] not in ACTIVE and not s["workspace_removed"] \
+                        and not await asyncio.to_thread(cp.matches_conversation, s):
+                    log.warning("the last rewind of %s was cut off; sends are refused until a rewind succeeds", sid)
+                    if not await self._unsettle(sid):
+                        continue  # still held: the next start finds it again
+                await asyncio.to_thread(store.release, sid)
+            except Exception:  # noqa: BLE001 - one session's trouble must not keep the daemon from starting
+                self.unsettled.add(sid)
+                log.exception("could not settle the unfinished rewind of %s", sid)
+
+    async def _unsettle_if_held(self, cp, s: dict) -> None:
+        """After a rewind that failed: a workspace that is still held was not put back, so the session is unsettled.
+        So it is when the hold cannot be read, and then whatever is held stays for the next start."""
+        sid = s["id"]
+        try:
+            store = cp.store(s)
+            held = await self._settled_thread(store.holds, sid)
+        except Exception:  # noqa: BLE001 - not known to be put back
+            log.exception("could not tell whether the failed rewind of %s was undone", sid)
+            await self._unsettle(sid)
+            return
+        if held and await self._unsettle(sid):
+            await self._settled_thread(store.release, sid)
+
+    async def _unsettle(self, sid: str) -> bool:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends
-        until a rewind succeeds. Kept in memory first, so a failing database cannot lose it while the daemon runs."""
+        until a rewind succeeds. Kept in memory first, so a failing database cannot lose it while the daemon runs.
+        Returns whether it is recorded too; if not, the caller keeps the workspace held, for the next start to
+        find."""
         self.unsettled.add(sid)
 
         def mark() -> None:
@@ -1178,6 +1279,8 @@ class Manager:
             await self.db.for_session(sid).awrite(mark)
         except Exception:  # noqa: BLE001 - the in-memory mark still refuses sends
             log.exception("could not record the failed rewind of %s", sid)
+            return False
+        return True
 
     async def fork(self, ref: str, turn: int, prompt: str, *, backend: str | None = None, model: str | None = None,
                    context=None) -> dict:
@@ -1390,11 +1493,7 @@ class Manager:
             return {"repos": [], "removed": True}
         sid = s["id"]
         if s["target"] != "tower" and not self._remote_scan_supported(s):
-            data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
-            return {**data, "secret_scan": {
-                "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
-                "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
-                           "are blocked; update the runner with harness update"}}
+            return await self._unsupported_changes(s)
 
         def scan(diffs: list[dict]) -> tuple[dict, list[str]]:
             result = self.secret_scanner.scan(diffs, sid)
@@ -1405,6 +1504,8 @@ class Manager:
         if s["target"] != "tower":
             try:
                 data = await self._remote_scan_input(s, snapshot=False)
+            except _OlderRunnerScan:
+                return await self._unsupported_changes(s)
             except HarnessError as e:
                 return {"repos": [], "secret_scan": {"status": "unavailable", "scanner": secret_scan.SCANNER,
                                                      "findings": [], "open": 0, "message": str(e)}}
@@ -1414,18 +1515,25 @@ class Manager:
         except projects.GitError as e:  # the Windows refusal among them (#973): an error, never an empty diff
             raise HarnessError(e.status, str(e)) from e
 
+    async def _unsupported_changes(self, s: dict) -> dict:
+        data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
+        return {**data, "secret_scan": {
+            "status": "unsupported", "scanner": secret_scan.SCANNER, "findings": [], "open": 0,
+            "message": f"the secret scan is not available for the {s['target']} target, so Merge and Push "
+                       "are blocked; update the runner with harness update"}}
+
     def _remote_scan_supported(self, s: dict) -> bool:
         state = self.hub.state.get(s["target"])
         return bool(state and state.info.get("protocol") == 3)
 
-    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True) -> dict:
+    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True, net: bool = False) -> dict:
         """Never pass incomplete or older-runner input to the scanner."""
         message = "the secret scan could not run; update or reconnect the runner and review again"
         if not self._remote_scan_supported(s):
             raise HarnessError(503, message, code="secret_scan_unavailable")
         try:
             data = await asyncio.wait_for(self.remote(s, "scan_input", {"base_commit": s["base_commit"],
-                                                                       "snapshot": snapshot},
+                                                                       "snapshot": snapshot, "net": net},
                                                       timeout=120), timeout=120)
         except HarnessError as e:
             if e.code == "secret_scan_head_changed":
@@ -1440,13 +1548,19 @@ class Manager:
                      and len(json.dumps(data).encode("utf-8")) <= MAX_DIFF_CHARS
                      and sum(len(d["commits"]) for d in diffs) <= MAX_SCAN_COMMITS
                      and any(d["path"] == "." and d["head"] == data["head"] for d in diffs)
-                     and all(isinstance(d["diff"], str) and not d.get("truncated")
+                     and all(isinstance(d["diff"], str) and isinstance(d.get("net", ""), str)
+                             and not d.get("truncated") and _scan_extras_valid(d)
                              and all(isinstance(c["diff"], str) and c["sha"] and not c.get("truncated")
-                                     for c in d["commits"]) for d in diffs))
+                                     and _scan_extras_valid(c) for c in d["commits"]) for d in diffs))
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
             raise HarnessError(503, message, code="secret_scan_unavailable")
+        covers: object = data.get("covers")
+        if not (isinstance(covers, list) and all(isinstance(c, str) for c in covers)
+                and set(SCAN_COVERS) <= set(covers)):
+            raise _OlderRunnerScan(503, "the secret scan could not run on this runner's build; update the runner "
+                                        "with harness update and review again", code="secret_scan_unavailable")
         return data
 
     # secret scanning before push/merge (issue #263)
@@ -1494,16 +1608,49 @@ class Manager:
         out["open"] = sum(not f["dismissed"] for f in out["findings"])
         return out
 
-    async def _secret_gate(self, sid: str, diffs: list[dict], action: str) -> None:
-        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed)."""
+    async def _secret_gate(self, sid: str, diffs: list[dict], action: str, *, can_push: bool = True) -> None:
+        """Block push/merge while an undismissed finding exists, or when the scanner can't run (fail closed).
+
+        Merge also refuses any submodule pointer change: it would carry the pointer to the base branch whether or
+        not the submodule's content could be read here. It is checked last, so a finding or a scan that could not
+        run is reported first. Its advice depends on `can_push`: a project that can Push sends the submodule first
+        and pushes the branch; a local project, where Push is not offered, merges its branch itself."""
         await self._scanner_waited()
-        result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, diffs, sid))
-        if result["status"] != "ok":
-            raise HarnessError(503, f"{action} is blocked: the secret scan could not run ({result['message']}). "
-                                    "Fix the gitleaks install (python -m harness.doctor) and retry.",
-                               code="secret_scan_unavailable")
+        inputs = [diffs]
+        if action == "merge":  # a merge squashes the head commit: scan its tree where it differs from the working tree
+            squashed = [{"path": d["path"], "head": d["head"], "diff": d["net"], "raw": d.get("net_raw", ""),
+                         "undecoded": d.get("net_undecoded", []), "commits": []}
+                        for d in diffs if d.get("net")]
+            inputs += [squashed] if squashed else []
+        findings: dict[str, dict] = {}
+        undecoded: list[dict] = []
+        for repos in inputs:
+            result = self._public_scan(sid, await self._settled_thread(self.secret_scanner.scan, repos, sid))
+            if result["status"] != "ok":
+                fix = ("Fetch or check out the commits that submodule records"
+                       if result["message"].startswith(secret_scan.UNREADABLE)
+                       else "Fix the gitleaks install (python -m harness.doctor)")
+                raise HarnessError(503, f"{action} is blocked: the secret scan could not run "
+                                        f"({result['message']}). {fix} and retry.", code="secret_scan_unavailable")
+            for f in result["findings"]:
+                findings.setdefault(f["fingerprint"], f)
+            undecoded += [u for u in result.get("undecoded", ()) if u not in undecoded]
+        # As for findings: a merge squashes, so a file only an earlier commit held doesn't reach the base branch.
+        undecoded = [u for u in undecoded if action == "push" or "commit" not in u]
+        if undecoded:
+            names = sorted({u["file"] if u["repo"] == "." else f"{u['repo']}/{u['file']}" for u in undecoded})
+            n = len(names)
+            in_commit = any("commit" in u for u in undecoded)
+            raise HarnessError(409, f"{action} is blocked: {_plural(n, 'file')} with a UTF-16 or UTF-32 byte order "
+                                    f"mark did not decode as text ({', '.join(names)}). Save "
+                                    f"{'it' if n == 1 else 'them'} in a valid encoding, or without the byte order "
+                                    "mark, and retry"
+                                    + ("; one found in an earlier commit also needs that commit rewritten."
+                                       if in_commit else "."),
+                               code="secret_scan_undecoded", details={"files": names})
         # A push sends every commit since the base; a merge squashes, so only the net diff reaches the base branch.
-        blocking = [f for f in result["findings"] if not f["dismissed"] and (action == "push" or "commit" not in f)]
+        blocking = [f for f in findings.values()
+                    if not f["dismissed"] and (action == "push" or "commit" not in f)]
         if blocking:
             rules: dict[str, int] = {}
             for f in blocking:
@@ -1514,6 +1661,18 @@ class Manager:
                                     f"{'' if n == 1 else 's'} ({counts}). On the Changes tab, ask the agent to "
                                     "fix them or dismiss each with a reason.",
                                code="secret_findings", details={"findings": n, "rules": rules})
+        if action == "merge":
+            moved = sorted({p if d["path"] == "." else f"{d['path']}/{p}"
+                            for d in diffs for p in d.get("submodule_pointers", ())})
+            if moved:
+                if can_push:
+                    advice = "push the submodule first, then push this branch instead of merging it."
+                else:
+                    branch = (self.db.sessions.get_session(sid) or {}).get("branch") or projects.branch_name(sid)
+                    advice = (f"ask the agent to put the pointer back, or merge the branch {branch} in the project's "
+                              "repository yourself with git once the submodule commit is there.")
+                raise HarnessError(409, f"merge is blocked: a submodule pointer changed ({', '.join(moved)}): {advice}",
+                                   code="secret_scan_submodule_pointer", details={"submodules": moved})
 
     async def _on_remote(self, s: dict, repos: list[dict], finding: dict) -> bool:
         """Whether a commit-only finding's commit is at or before the remote branch's tip: its remote-tracking ref,
@@ -1635,11 +1794,15 @@ class Manager:
             except Exception:
                 log.warning("compare rollback could not discard %s cleanly", sid, exc_info=True)
                 try:
-                    if not self.db.sessions.get_session(sid)["workspace_removed"]:
-                        await asyncio.to_thread(self.maintenance.remove_workspace, sid)
-                    self.db.sessions.update_session(sid, review="discarded", review_detail="compare group failed to start")
+                    # Claimed as review claims it. Refused while the member still runs or something else holds it:
+                    # it is kept then, as a session of its own.
+                    async with self._exclusive(sid, "review", REVIEW_BUSY):
+                        if not self.db.sessions.get_session(sid)["workspace_removed"]:
+                            await self._settled_thread(self.maintenance.remove_workspace, sid)
+                        self.db.sessions.update_session(sid, review="discarded",
+                                                        review_detail="compare group failed to start")
                 except Exception:
-                    log.warning("compare rollback could not remove %s", sid, exc_info=True)
+                    log.warning("compare rollback could not remove %s; it is kept", sid, exc_info=True)
             self.db.sessions.update_session(sid, compare_group="")
 
     def compare_view(self, group: str, owner_id: str = "owner") -> dict:
@@ -1817,11 +1980,10 @@ class Manager:
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
         try:
-            state, detail = await self._review_local(sid, s, project, ws, action)
+            state, detail, head = await self._review_local(sid, s, project, ws, action)
         except projects.GitError as e:
             await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
             raise HarnessError(e.status, str(e)) from e
-        head = "" if action == "discard" else await self._settled_thread(projects.head, ws)
 
         def record_review() -> None:
             self.db.sessions.update_session(sid, review=state, review_detail=detail)
@@ -1830,29 +1992,83 @@ class Manager:
         await self.db.for_session(sid).awrite(record_review)
         return self.db.sessions.get_session(sid)
 
-    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str]:
-        """Run a review action on the tower; returns the resulting review state and detail."""
+    async def _review_local(self, sid: str, s: dict, project, ws: Path, action: str) -> tuple[str, str, str]:
+        """Run a review action on the tower; returns the resulting review state, detail and the published head."""
+        scanned = ""
         if action in ("merge", "push"):
-            # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
-            await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
-            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None)
-            await self._secret_gate(sid, diffs, action)
+            scanned = await self._scanned_head(sid, s, project, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
-                                             s["title"])
-            return ("merged" if result["merged"] else ""), result["message"]
+                                             s["title"], source_ref=scanned)
+            return ("merged" if result["merged"] else ""), result["message"], scanned
         if action == "push":
             github = self._member_github_project(s, project)
             if github is not None:
-                return "pushed", await self._push_member_github(s, project, ws, github)
-            return "pushed", await self._settled_thread(projects.push, project, ws, s["branch"])
+                return "pushed", await self._push_member_github(s, project, ws, github, scanned), scanned
+            return ("pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned),
+                    scanned)
         if action == "discard":
             await self._settled_thread(projects.discard, project, s["branch"])
             await self.runner.sandbox(s).remove()
             if not s["workspace_removed"]:
                 await self._settled_thread(self.maintenance.remove_workspace, sid)
-            return "discarded", "branch deleted and workspace removed"
+            return "discarded", "branch deleted and workspace removed", ""
         raise HarnessError(404, f"unknown review action {action!r}")
+
+    async def _scanned_head(self, sid: str, s: dict, project, ws: Path, action: str) -> str:
+        """Snapshot and gate the session branch; return the commit that was scanned, the one Merge and Push publish.
+
+        Refused unless the workspace root is a repository with the session branch checked out, so the scan reads
+        the branch that gets published.
+        """
+        await self._container_stopped(sid, s, action)
+
+        def checked_out() -> None:
+            if not (ws / ".git").exists():
+                raise projects.GitError(f"{action} refused: the workspace is not a git repository")
+            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True).out.strip()
+            if ref != f"refs/heads/{s['branch']}":
+                raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
+                                        f"ask the agent to switch back to it")
+        await self._settled_thread(checked_out)
+        # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
+        await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
+        try:
+            diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True,
+                                               net=action == "merge")
+        except projects.GitError:  # git's output may quote the diff; none of it belongs in events or logs
+            raise HarnessError(503, f"{action} is blocked: the secret scan could not read the workspace's git "
+                                    "history; ask the agent to repair the repository and retry",
+                               code="secret_scan_unavailable") from None
+        root = next((d for d in diffs if d["path"] == "."), None)
+        head = root["head"] if root else ""
+        if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
+            raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
+        can_push = project is not None and (projects.is_url(project.repo)
+                                             or self._member_github_project(s, project) is not None)
+        await self._secret_gate(sid, diffs, action, can_push=can_push)
+        return head
+
+    async def _container_stopped(self, sid: str, s: dict, action: str) -> None:
+        """Refuse while a container of the session may still be running (409), or when Docker can't say (503). One
+        that Docker lists is removed by the session's next run, even a run that never touches the sandbox."""
+        running = HarnessError(409, f"{action} refused: a container of this session is still running; send the "
+                                    "session a message (its next run stops or removes the container) or retry once "
+                                    "it has stopped", code="session_container_running")
+        sandbox = self.runner._sandboxes.get(sid)
+        if sandbox is not None and sandbox.stop_failed:
+            raise running
+        if self.cfg.fake_model is not None:  # fake-model sessions never touch the Docker engine
+            return
+        try:
+            found = await sandbox_mod.running_session_containers(sid, install_identity(self.cfg.data_dir))
+        except (sandbox_mod.SandboxUnavailable, OSError):
+            raise HarnessError(503, f"{action} is blocked: could not ask Docker whether a container of this session "
+                                    "is still running; retry when Docker answers",
+                               code="session_container_unknown") from None
+        if found:
+            self.runner.sandbox(s).mark_left_running()
+            raise running
 
     def _member_github_project(self, s: dict, project) -> dict | None:
         """The member project row when this session's project uses the member's GitHub connection."""
@@ -1862,17 +2078,17 @@ class Manager:
         row = self.db.accounts.get_member_project(uid, project.name)
         return row if row and row.get("source_auth") == "github" else None
 
-    async def _push_member_github(self, s: dict, project, ws: Path, row: dict) -> str:
+    async def _push_member_github(self, s: dict, project, ws: Path, row: dict, source_ref: str | None = None) -> str:
         """Issue #63: copy the session branch into the daemon-owned managed repository, then push exactly that
         branch to the stored canonical origin host-side. The agent-writable workspace's remotes, config, and
         hooks are never used for the credentialed push."""
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        await self._settled_thread(projects.publish_local, project, ws, s["branch"])
+        await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref)
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
-                                           storage.repos_dir(self.cfg, uid), s["branch"])
+                                           storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
         except GitHubAuthError as e:
             raise projects.GitError(str(e), e.status) from None
 
@@ -1881,8 +2097,8 @@ class Manager:
             raise HarnessError(404, f"unknown review action {action!r}")
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
         if action in ("merge", "push"):
-            data = await self._remote_scan_input(s)
-            await self._secret_gate(sid, data["diffs"], action)
+            data = await self._remote_scan_input(s, net=action == "merge")
+            await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
             params["expect_head"] = data["head"]
         try:
             result = await self.remote(s, action, params, timeout=600)
@@ -1993,31 +2209,38 @@ class Manager:
         if s is None:
             return False
         scope = namespace_audit.namespace(s)
-        if not scope:
-            return await self._erase_session(sid)
+        if not scope:  # the owner's own session: no namespace, so no receipt, but held like any other
+            async with self._erase_claim(sid):
+                return await self._erase_session(sid)
         async with self.erase_locks.setdefault(scope, asyncio.Lock()):
             if self.db.sessions.get_session(sid) is None:
                 return False
+            await self._recover_erasers(scope)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, scope)
             async with namespace_audit.erase_operation(self.db, scope, context,
-                                                      "app" if s.get("app_id") else "account", reason, 1):
+                                                      "app" if s.get("app_id") else "account", reason, 1) as receipt:
                 async with self._erase_claim(sid):
-                    return await self._erase_session(sid)
+                    token = _ERASE_RECEIPT.set(receipt)
+                    try:
+                        return await self._erase_session(sid)
+                    finally:
+                        _ERASE_RECEIPT.reset(token)
 
     @contextlib.asynccontextmanager
     async def _erase_claim(self, sid):
-        claimed = False
-        def claim():
-            nonlocal claimed
-            self._refuse_during_operation(sid)
-            self.operations[sid] = "erase"
-            claimed = True
-        try:
-            await self.db.for_session(sid).awrite(claim)
+        async with self._claim(sid, "erase", lambda: self._refuse_during_operation(sid)):
             yield
-        finally:
-            if claimed:
-                self.operations.pop(sid, None)
+
+    async def _recover_erasers(self, scope: str) -> None:
+        """Settle the namespace's earlier erases that failed with their CLI history eraser unconfirmed, once Docker
+        confirms that eraser container is gone (`erase_unconfirmed` is recovered by a retry). Call under the
+        namespace's erase lock, before `refuse_unresolved_erase`."""
+        from . import cli_domains
+        for pending in await asyncio.to_thread(namespace_audit.pending_erasers, self.db, scope):
+            if not await cli_domains.container_gone(pending["eraser"]):
+                raise HarnessError(503, "an earlier erase's CLI history eraser may still be running; retry once "
+                                        "Docker is reachable", code="erase_unconfirmed")
+            await asyncio.to_thread(namespace_audit.settle_eraser, self.db, scope, pending)
 
     async def _erase_session(self, sid: str) -> bool:
         """Erase session `sid` and everything tied to it: stop it if it runs, remove its sandbox, its hosted CLI's own
@@ -2050,14 +2273,38 @@ class Manager:
             await asyncio.gather(task, return_exceptions=True)
 
     async def _erase_cli_history(self, s: dict) -> None:
-        """Delete the hosted CLI's history of session `s` from its domain's state volume, in a throwaway container."""
+        """Delete the hosted CLI's history of session `s` from the volume it ran on (its end user's own volume, if it
+        had one, else its domain's state volume), in a throwaway container. `EraseIncomplete` when that cannot be
+        confirmed: the eraser failed, or the session's backend is no longer configured."""
         from . import cli_domains
         backend = s.get("backend") or "local"
         conversation = str((s.get("run") or {}).get("backend_session_id") or "")
-        if backend not in self.cfg.backends or not cli_domains.has_state(backend, self.cfg.backends[backend]) \
-                or not conversation:
+        if not conversation:
             return
-        await cli_domains.erase_history(backend, self.cfg.backends[backend], s.get("app_id") or "", conversation)
+        if backend not in self.cfg.backends:
+            raise EraseIncomplete(f"the {backend} CLI history of this session could not be erased: the backend is "
+                                  "not configured; configure it again and retry")
+        if not cli_domains.has_state(backend, self.cfg.backends[backend]):
+            return
+        try:
+            await cli_domains.erase_history(backend, self.cfg.backends[backend], s.get("app_id") or "",
+                                            conversation, end_user=s.get("end_user") or "")
+        except cli_domains.EraseInterrupted as e:
+            receipt = _ERASE_RECEIPT.get()
+            if receipt is not None:
+                receipt["eraser"] = e.name  # `namespace_audit.erase_operation` records it with the interrupted erase
+            raise asyncio.CancelledError from None
+        except cli_domains.EraseFailed as e:
+            log.warning("could not erase a session's %s CLI history; the session is kept", backend)
+            if not e.stopped:  # the eraser may still be writing: no other erase starts until it is confirmed gone
+                receipt = _ERASE_RECEIPT.get()
+                if receipt is not None:
+                    receipt["eraser"] = e.name  # kept in the unresolved receipt, so a retry can confirm it
+                raise HarnessError(503, f"the {backend} CLI history eraser of this session may still be running; "
+                                        "the session is kept; retry once Docker is reachable",
+                                   code="erase_unconfirmed") from None
+            raise EraseIncomplete(f"the {backend} CLI history of this session could not be erased; the session is "
+                                  "kept, retry") from None
 
     def _erase_files(self, s: dict) -> None:
         from . import storage
@@ -2100,6 +2347,7 @@ class Manager:
 
     async def erase_app(self, app_id: str, *, context=None, reason="revoked_app") -> None:
         async with self.erase_locks.setdefault(app_id, asyncio.Lock()):
+            await self._recover_erasers(app_id)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, app_id)
             async with namespace_audit.erase_operation(self.db, app_id, context, "app", reason,
                                                       len(self.db.app_session_ids(app_id))):
@@ -2119,11 +2367,11 @@ class Manager:
                 await sandbox.remove()
         if self.cfg.backends:
             await cli_domains.drop_app_volumes(self.cfg.backends, app_id)
-        end_users = await asyncio.to_thread(self.db.for_app(app_id).sessions.end_users)
+        end_users = await self._settled_thread(self.db.for_app(app_id).sessions.end_users)
         if end_users:  # every end user's login and CLI state goes with the App (#365)
-            await asyncio.to_thread(self.end_user_logins.cancel_app, app_id)
+            await self._settled_thread(self.end_user_logins.cancel_app, app_id)
             await cli_domains.drop_end_user_volumes(app_id, end_users)
-        await asyncio.to_thread(self.db.drop_app, app_id)
+        await self._settled_thread(self.db.drop_app, app_id)
         self.db.apps.mark_app_erased(app_id)
 
     def restore_app(self, app_id: str) -> tuple[dict, str]:
