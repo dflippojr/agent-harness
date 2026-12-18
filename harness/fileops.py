@@ -16,6 +16,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -68,16 +69,42 @@ def pattern_too_long() -> re.error:
     return re.error(f"the pattern is longer than {MAX_PATTERN_CHARS} characters; use a shorter pattern")
 
 
-# The child process ProcessLineSearch runs: the pattern on the first line (re's meaning, or its text as written when
-# re refuses it, as file search has always done), then one JSON list of lines per request, answered with the indexes
-# of the lines re.search matches. Standard library only, and the Mac's own Python 3.9.
+# The child process ProcessLineSearch runs: the pattern and the seconds of the time limit on the first line (re's
+# meaning, or its text as written when re refuses it, as file search has always done), then one JSON list of lines
+# per request, answered with the indexes of the lines re.search matches. Standard library only, and the Mac's own
+# Python 3.9.
+#
+# The child bounds its own time as well as the parent's watcher does, so it ends even when the process that started
+# it has gone: a SIGALRM timer, armed for each request at what is left of the limit and disarmed once it is answered,
+# and a CPU time limit (SIGXCPU) for its whole life. Both end it by their default action, in the middle of a match
+# too. Neither exists on Windows, where the Mac runner never runs; there the parent's watcher is the only bound.
 _LINE_SEARCH_CHILD = """
-import json, re, sys
+import json, math, re, signal, sys, time
 source, sink = sys.stdin.buffer, sys.stdout.buffer
 def answer(value):
     sink.write(json.dumps(value).encode("ascii") + b"\\n")
     sink.flush()
-pattern = json.loads(source.readline())
+pattern, left = json.loads(source.readline())
+try:
+    import resource
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    cpu = math.ceil(left) + 1
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu if hard == resource.RLIM_INFINITY else min(cpu, hard), hard))
+    timer = signal.setitimer
+except (ImportError, AttributeError, OSError, ValueError):
+    timer = None
+def arm():
+    if timer is not None:
+        timer(signal.ITIMER_REAL, max(left, 0.001))
+def disarm(started):
+    global left
+    if timer is not None:
+        timer(signal.ITIMER_REAL, 0)
+    left -= time.monotonic() - started
+started = time.monotonic()
+arm()
 try:
     try:
         rx = re.compile(pattern)
@@ -87,9 +114,15 @@ except Exception as e:
     answer({"error": str(e) or type(e).__name__})
     sys.exit(0)
 answer({"ready": True})
+disarm(started)
 for request in source:
+    started = time.monotonic()
+    arm()
     answer([i for i, line in enumerate(json.loads(request)) if rx.search(line)])
+    disarm(started)
 """
+# How the child ends when its own time limit stops it (_LINE_SEARCH_CHILD); not on Windows.
+_CHILD_TIME_LIMIT_CODES = {-getattr(signal, name) for name in ("SIGALRM", "SIGXCPU") if hasattr(signal, name)}
 
 
 class ProcessLineSearch:
@@ -110,7 +143,7 @@ class ProcessLineSearch:
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         threading.Thread(target=self._watch, name="line-search-watch", daemon=True).start()
         try:
-            ready = self._ask(pattern)
+            ready = self._ask([pattern, self.left])
         except BaseException:
             self.close()
             raise
@@ -150,10 +183,17 @@ class ProcessLineSearch:
                 self.stop_at = None
             self.left -= time.monotonic() - started
         if not reply:
-            if self.left <= 0:
+            if self.left <= 0 or self._ended() in _CHILD_TIME_LIMIT_CODES:  # the child's own bound can stop it first
                 raise search_time_limit(self.seconds)
             raise ToolError("the search stopped before it finished")
         return json.loads(reply)
+
+    def _ended(self) -> int | None:
+        """The child's exit code once it has closed its output, or None if it is still running a moment later."""
+        try:
+            return self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            return None
 
     def lines(self, lines: list[str]) -> Iterator[int]:
         """The indexes of the lines re.search(pattern, line) matches, in order."""
