@@ -60,3 +60,23 @@ def run_search(bundle, tmp_path, files: dict, args: dict, settings: dict | None 
 def test_the_runner_bundle_searches_files_on_the_standard_library_alone(bundle, tmp_path):
     outcome = run_search(bundle, tmp_path, {"notes.txt": "a needle here\nnothing\nNeedle\n"}, {"pattern": "needle"})
     assert outcome.get("result") == "notes.txt:1: a needle here", outcome
+
+
+SLOW_PATTERN, SLOW_TEXT = r"(a|aa)+$", "a" * 40 + "b"  # re would take minutes on this line
+
+
+def test_a_slow_pattern_on_the_runner_ends_in_the_time_limit_error_and_its_threads_keep_running(bundle, tmp_path):
+    """The match runs in a child process the runner stops at the time limit (set short here), so the search ends in
+    the same plain error as on the Server."""
+    outcome = run_search(bundle, tmp_path, {"slow.txt": SLOW_TEXT + "\n"}, {"pattern": SLOW_PATTERN},
+                         {"FILE_SEARCH_SECONDS": 0.3})
+    assert outcome.get("kind") == "tool" and "time limit (0.3 seconds of matching)" in outcome["error"], outcome
+    assert outcome["seconds"] < 5, outcome
+
+
+def test_the_runner_searches_a_pattern_re_refuses_as_its_text_and_refuses_a_long_one(bundle, tmp_path):
+    files = {"notes.txt": "call(unclosed\nother\n"}
+    assert run_search(bundle, tmp_path, files, {"pattern": "(unclosed"})["result"] == "notes.txt:1: call(unclosed"
+    outcome = run_search(bundle, tmp_path, files, {"pattern": "x" * 8193})
+    assert outcome.get("kind") == "tool" and outcome["error"].startswith("bad search pattern: the pattern is longer "
+                                                                         "than 8192 characters"), outcome

@@ -49,7 +49,8 @@ from itertools import accumulate
 
 import regex
 
-from .fileops import ToolError
+from .fileops import FILE_SEARCH_SECONDS, MAX_PATTERN_CHARS, pattern_too_long, search_time_limit
+from .fileops import SearchTimeLimit as SearchTimeLimit  # the error a match past its time limit raises
 
 # re's own parser and the case test its compiler uses: the meaning re gives a pattern (private, stable since 3.11)
 C = importlib.import_module("re._constants")
@@ -61,13 +62,13 @@ SEARCH_SECONDS = 2.0
 # per-line path costs a few microseconds a line, so 2 s runs out on a workspace of a few hundred thousand lines. The
 # event loop stays free either way (the match releases the interpreter lock); this budget only bounds how long their
 # worker thread is busy. Past it they give the same time limit error, which asks for a narrower pattern.
-FILE_SEARCH_SECONDS = 10.0
+# FILE_SEARCH_SECONDS (10 s) comes from harness/fileops.py, which the Mac runner's file search shares.
 # The longest a pattern may be once written out (line and whole-text forms together). Each \\b or \\w carries re's
 # whole word set (a few thousand characters), and regex.compile takes time and memory in proportion to the text, so
 # the cap bounds both; it is checked as each piece is written, before the text is joined.
 MAX_WRITTEN_CHARS = 128 * 1024
-# The longest pattern a tool takes, checked before re.compile sees it: the parse and the writing out are linear in it.
-MAX_PATTERN_CHARS = 8192
+# The longest pattern a tool takes, MAX_PATTERN_CHARS (8192, from harness/fileops.py), is checked before re.compile
+# sees it: the parse and the writing out are linear in it.
 # The most code points the ranges of a pattern's sets may span together (the part below U+10000, which re.compile
 # visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern.
 MAX_RANGE_POINTS = 1 << 22
@@ -95,13 +96,7 @@ def _combine_flags(flags: int, add: int, delete: int) -> int:
     return (flags | add) & ~delete
 
 
-class SearchTimeLimit(ToolError):
-    """A match ran past its time limit."""
-
-
-def _expired(seconds: float) -> SearchTimeLimit:
-    return SearchTimeLimit(f"the pattern ran past its time limit ({seconds:g} seconds of matching); "
-                           "use a simpler or more specific pattern")
+_expired = search_time_limit
 
 
 class Compiled:
@@ -478,7 +473,7 @@ def check_length(pattern: str, limit: int | None = None) -> None:
     """re.error for a pattern longer than MAX_PATTERN_CHARS (or `limit`), before anything compiles it."""
     limit = MAX_PATTERN_CHARS if limit is None else limit
     if len(pattern) > limit:
-        raise re.error(f"the pattern is longer than {MAX_PATTERN_CHARS} characters; use a shorter pattern")
+        raise pattern_too_long()
 
 
 def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
@@ -532,6 +527,21 @@ def compile_file_pattern(pattern: str) -> Compiled:
     except re.error:
         return compile_pattern(re.escape(pattern), escaped=True)
     return compile_pattern(pattern)
+
+
+class LineSearch:
+    """File search's matcher on the Server (harness.fileops.FileOps takes it by default): compile_file_pattern, then
+    matching_lines under one Budget.for_files for the whole search."""
+
+    def __init__(self, pattern: str):
+        self.compiled = compile_file_pattern(pattern)
+        self.budget = Budget.for_files()
+
+    def lines(self, lines: list[str]) -> Iterator[int]:
+        return matching_lines(self.compiled, lines, self.budget)
+
+    def close(self) -> None:
+        """Nothing to release."""
 
 
 class Budget:

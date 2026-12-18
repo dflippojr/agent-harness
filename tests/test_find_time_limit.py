@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from harness.config import WebConfig
+from harness import fileops
 from harness.fileops import FileOps, ToolError
 from harness.web_tools import WebTools
 from harness_modules.memory_library import service as memory_service
@@ -43,6 +44,7 @@ def short_limit(monkeypatch):
         return
     monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", LIMIT_SECONDS)
     monkeypatch.setattr(pattern_search, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
+    monkeypatch.setattr(fileops, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
 
 
 async def _beside_heartbeat(work):
@@ -96,11 +98,20 @@ def _file_search(text, tmp_path):
     return lambda pattern: asyncio.to_thread(files.search, pattern)
 
 
+def _runner_file_search(text, tmp_path):
+    """File search as the Mac runner runs it, without the regex engine (tests/test_mac_runner_search.py runs the
+    bundle itself)."""
+    (tmp_path / "notes.txt").write_text(text + "\n", encoding="utf-8")
+    files = FileOps(tmp_path, context_tokens=32000, line_search=fileops.ProcessLineSearch)
+    return lambda pattern: asyncio.to_thread(files.search, pattern)
+
+
 TOOLS = {
     "web_fetch find": lambda text, tmp_path: _web_fetch(text),
     "session_read find": lambda text, tmp_path: _session_read(text),
     "memory_search": _memory_search,
     "file search": _file_search,
+    "file search on the runner": _runner_file_search,
 }
 
 
@@ -257,7 +268,7 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
     way, and the larger budget only bounds how long their worker thread is busy. Every other caller keeps 2 s."""
     from harness import pattern_search
     assert pattern_search.SEARCH_SECONDS == 2.0
-    assert pattern_search.FILE_SEARCH_SECONDS == 10.0
+    assert pattern_search.FILE_SEARCH_SECONDS == fileops.FILE_SEARCH_SECONDS == 10.0
     seen: list[float] = []
     real_init = pattern_search.Budget.__init__
 
@@ -274,4 +285,4 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
         asyncio.run(make("some text", folder)("text"))
         budgets[tool] = set(seen)
     assert budgets == {"web_fetch find": {2.0}, "session_read find": {2.0}, "memory_search": {10.0},
-                       "file search": {10.0}}
+                       "file search": {10.0}, "file search on the runner": set()}  # it reads FILE_SEARCH_SECONDS
