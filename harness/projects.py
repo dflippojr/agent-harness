@@ -67,6 +67,9 @@ _COPY_TRIES = 3  # copies of that state in one host call, while the container ke
 # How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
 # 1 s for packed-refs).
 _REF_LOCK_WAIT = 2.0
+# Git's own wait for one ref's lock and for packed-refs.lock: while the write-back holds the locks of refs it deletes,
+# it waits for another of them, or for packed-refs, no longer than git would, within that one wait.
+_ONE_REF_LOCK_WAIT, _PACKED_REFS_LOCK_WAIT = 0.1, 1.0
 _sleep = time.sleep  # its own name: subprocess calls time.sleep too, so a test could not replace that one alone
 # threading.Lock supports weak references since Python 3.2; idle workspace locks can be reclaimed.
 # https://docs.python.org/3.12/library/weakref.html
@@ -991,10 +994,10 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
         changed.remove(ref)
     _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
-    held_back = _delete_packed(root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
-    conflicts.extend(dict.fromkeys(held_back.values()))  # one message per reason, not per ref
+    done = _delete_packed(root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
+    conflicts.extend(dict.fromkeys(reason for reason in done.values() if reason))  # one message per reason
     for ref in gone:  # deletions first: `a/b` must go before `a` can be a ref
-        if ref not in held_back:  # left as it is: its entry stays, so `_delete_ref` would only refuse it
+        if ref not in done:  # a ref packed-refs held is deleted already, or stays for the reason given
             attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
     for ref in sorted(changed - set(gone)):
         attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref),
@@ -1073,10 +1076,12 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
         lock.commit(new)
 
 
-def _hold_lock_file(root: _StateDir, path: str, deadline: float) -> None:
+def _hold_lock_file(root: _StateDir, path: str, deadline: float, locked: list[str]) -> None:
     """Create `<path>.lock`, git's lock on that ref, and keep only the file: its existence is the lock. No descriptor
-    stays open, so many refs can be locked at once. `_drop_lock_file` removes it."""
+    stays open, so many refs can be locked at once. `path` joins `locked` before the file can outlive this call, so
+    the holder of that list always knows to remove it (`_drop_lock_files`)."""
     with _entry_lock(root, path, deadline) as lock:
+        locked.append(path)
         lock.held = False  # the file stays; only the descriptor closes when this block ends
 
 
@@ -1086,28 +1091,42 @@ def _drop_lock_file(root: _StateDir, path: str) -> None:
         directory.unlink_file(f"{name}.lock")
 
 
-def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> dict[str, str]:
-    """Drop the refs in `gone` (with the value the host read) from packed-refs, in one rewrite. A ref whose value is
-    another by now stays. As git does, each such ref's own lock is taken before its entry is dropped, and held until
-    the rewrite is done. Returns the refs that stay, each with the reason: a ref whose lock another git process holds,
-    or every ref locked here when packed-refs itself is locked. Where a loose file holds that value, the packed entry
-    is hidden under it and may go too; the loose file is then `_delete_ref`'s, which checks it again under the ref's
-    own lock."""
-    held_back: dict[str, str] = {}
+def _drop_lock_files(root: _StateDir, locked: list[str]) -> Exception | None:
+    """Remove the lock file of each ref in `locked`, going on past a failure, so one failure leaves no other lock
+    behind. Returns the first failure."""
+    first: Exception | None = None
+    for path in locked:
+        try:
+            _drop_lock_file(root, path)
+        except (OSError, GitError) as e:
+            first = first or e
+    return first
+
+
+def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> dict[str, str | None]:
+    """Delete the refs in `gone` (with the value the host read) that packed-refs holds, the way git deletes them: take
+    each ref's own lock, drop their entries from packed-refs in one rewrite, remove each ref's loose file and reflog,
+    and only then free its lock. No other git process can change a ref between those steps.
+
+    Each lock is waited for no longer than git itself waits (`_ONE_REF_LOCK_WAIT`, `_PACKED_REFS_LOCK_WAIT`), and
+    never past `deadline`, so a ref with a leftover lock keeps the free refs locked no longer than git would.
+
+    Returns each of those refs with None once it is deleted, or with the reason it stays: its value is another by now,
+    another git process holds its lock, or packed-refs is locked. A loose file that holds the host's value hides the
+    packed entry, so both go."""
+    result: dict[str, str | None] = {}
     candidates = sorted(packed.read().keys() & gone.keys())
     if not candidates:
-        return held_back
+        return result
     locked: list[str] = []
     try:
         for ref in candidates:
             try:
-                _hold_lock_file(root, ref, deadline)
+                _hold_lock_file(root, ref, min(deadline, time.monotonic() + _ONE_REF_LOCK_WAIT), locked)
             except _RefConflict as e:
-                held_back[ref] = str(e)
-            else:
-                locked.append(ref)
+                result[ref] = str(e)
         try:
-            with _entry_lock(root, "packed-refs", deadline) as lock:
+            with _entry_lock(root, "packed-refs", min(deadline, time.monotonic() + _PACKED_REFS_LOCK_WAIT)) as lock:
                 data = lock.current() or b""
                 values, drop = _packed_refs(data), set()
                 for ref in values.keys() & set(locked):
@@ -1117,27 +1136,44 @@ def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], dea
                 if drop:
                     lock.commit(_without_packed(data, drop))
         except _RefConflict as e:
-            held_back.update(dict.fromkeys(locked, str(e)))
-    finally:
-        for ref in locked:
-            _drop_lock_file(root, ref)
-    for ref in locked:  # the directories the ref's lock needed, if they are empty now
+            result.update(dict.fromkeys(locked, str(e)))
+        else:
+            for ref in locked:  # still under the ref's lock
+                try:
+                    _delete_loose(root, packed, ref, gone[ref])
+                    result[ref] = None
+                except _RefConflict as e:
+                    result[ref] = str(e)
+    except BaseException:
+        _drop_lock_files(root, locked)  # the error already on its way out is the one to report
+        raise
+    if error := _drop_lock_files(root, locked):
+        raise error
+    for ref in locked:  # the directories the ref's lock and log needed, if they are empty now
         _remove_empty_parents(root, ref)
-    return held_back
+        _remove_empty_parents(root, f"logs/{ref}")
+    return result
+
+
+def _delete_loose(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> None:
+    """Remove the loose file of `ref`, if it still holds `old`, and its reflog. The caller holds the ref's lock."""
+    loose = _read_if_file(root, ref)
+    # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would read
+    # the packed value.
+    if ref in packed.read() or loose is not None and loose.strip() != old:
+        raise _RefConflict(f"{ref} changed")
+    if loose is not None:
+        *parents, name = ref.split("/")
+        with _open_parts(root, tuple(parents), "refs") as directory:
+            directory.unlink_file(name)
+    *parents, name = ("logs", *ref.split("/"))
+    with suppress(OSError, GitError), _open_parts(root, tuple(parents), "logs") as logs:
+        logs.unlink_file(name)
 
 
 def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes, deadline: float) -> None:
-    with _entry_lock(root, ref, deadline) as lock:
-        loose = lock.current()
-        # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would
-        # read the packed value.
-        if ref in packed.read() or loose is not None and loose.strip() != old:
-            raise _RefConflict(f"{ref} changed")
-        if loose is not None:
-            lock.directory.unlink_file(lock.name)
-        *parents, name = ("logs", *ref.split("/"))
-        with suppress(OSError, GitError), _open_parts(root, tuple(parents), "logs") as logs:
-            logs.unlink_file(name)
+    with _entry_lock(root, ref, deadline):
+        _delete_loose(root, packed, ref, old)
     _remove_empty_parents(root, ref)
     _remove_empty_parents(root, f"logs/{ref}")
 
