@@ -431,6 +431,67 @@ def test_one_locked_packed_ref_does_not_keep_the_others_locked_for_the_whole_wai
 
 
 @needs_host_git
+def test_many_locked_packed_refs_keep_the_others_locked_no_longer_than_one(ws, monkeypatch):
+    """A killed git leaves a lock on every ref of its transaction. Git gives up at the first ref it cannot lock, so the
+    write-back waits git's 0.1 s once for all of them, not once per ref, while it holds the free refs' locks."""
+    stuck = [f"stuck{n:02}" for n in range(30)]
+    packed_branches(ws, "a", *stuck)
+    heads = ws / ".git" / "refs" / "heads"
+    for name in stuck:
+        (heads / f"{name}.lock").write_bytes(b"")
+    real, polls = projects._sleep, []
+
+    def sleep(seconds) -> None:
+        polls.append((time.monotonic(), (heads / "a.lock").exists()))
+        real(seconds)
+
+    monkeypatch.setattr(projects, "_sleep", sleep)
+    with pytest.raises(GitError, match="refs/heads/stuck00 is locked by another git process"):
+        git(ws, "update-ref", "--stdin", input_="".join(f"delete refs/heads/{n}\n" for n in ["a", *stuck]))
+    held = [at for at, locked in polls if locked]
+    assert not held or held[-1] - held[0] < 0.5, f"refs/heads/a stayed locked {held[-1] - held[0]:.2f} s"
+    for name in stuck:
+        (heads / f"{name}.lock").unlink()
+    assert "refs/heads/a" not in refs(ws)
+    assert all(f"refs/heads/{name}" in refs(ws) for name in stuck)
+
+
+@needs_host_git
+def test_a_lock_freed_on_the_way_out_is_not_removed_again(ws, monkeypatch):
+    """When taking a ref's lock is cut short after the lock file was made, that file is removed once. A lock another
+    git process takes right afterwards under the same name is that process's and stays."""
+    packed_branches(ws, "topic")
+    lock = ws / ".git" / "refs" / "heads" / "topic.lock"
+    stopped, taken = [], []
+
+    class StoppedLock(projects._EntryLock):
+        @property
+        def held(self) -> bool:
+            return self.__dict__.get("_held", True)
+
+        @held.setter
+        def held(self, value: bool) -> None:
+            if not value and self.name == "topic" and not stopped:
+                stopped.append(True)
+                raise RuntimeError("stopped while taking the lock")
+            self.__dict__["_held"] = value
+
+        def release(self) -> None:
+            super().release()
+            if stopped and self.name == "topic" and not taken:
+                taken.append(True)
+                lock.write_bytes(b"")  # another git process takes the free lock
+
+    monkeypatch.setattr(projects, "_EntryLock", StoppedLock)
+    with pytest.raises(RuntimeError, match="stopped while taking the lock"):
+        git(ws, "update-ref", "-d", "refs/heads/topic")
+    assert taken, "the write-back did not free its lock"
+    assert lock.exists(), "another process's lock was removed"
+    lock.unlink()
+    assert "refs/heads/topic" in refs(ws)
+
+
+@needs_host_git
 def test_a_ref_name_turns_from_directory_to_file_and_back(ws):
     sha = sh(ws, "rev-parse", "HEAD")
     for old, new in (("refs/heads/a/b/c", "refs/heads/a"), ("refs/heads/a", "refs/heads/a/b")):
