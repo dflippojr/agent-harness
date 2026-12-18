@@ -1078,11 +1078,12 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
 
 def _hold_lock_file(root: _StateDir, path: str, deadline: float, locked: list[str]) -> None:
     """Create `<path>.lock`, git's lock on that ref, and keep only the file: its existence is the lock. No descriptor
-    stays open, so many refs can be locked at once. `path` joins `locked` before the file can outlive this call, so
-    the holder of that list always knows to remove it (`_drop_lock_files`)."""
+    stays open, so many refs can be locked at once. `path` joins `locked`, whose holder removes the file
+    (`_drop_lock_files`), only once the lock no longer removes it itself, so the file is never removed twice: the
+    second time by name, it could be another git process's new lock."""
     with _entry_lock(root, path, deadline) as lock:
-        locked.append(path)
         lock.held = False  # the file stays; only the descriptor closes when this block ends
+        locked.append(path)
 
 
 def _drop_lock_file(root: _StateDir, path: str) -> None:
@@ -1108,8 +1109,9 @@ def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], dea
     each ref's own lock, drop their entries from packed-refs in one rewrite, remove each ref's loose file and reflog,
     and only then free its lock. No other git process can change a ref between those steps.
 
-    Each lock is waited for no longer than git itself waits (`_ONE_REF_LOCK_WAIT`, `_PACKED_REFS_LOCK_WAIT`), and
-    never past `deadline`, so a ref with a leftover lock keeps the free refs locked no longer than git would.
+    The ref locks share one wait as long as git's own for one ref (`_ONE_REF_LOCK_WAIT`): once it has passed, each
+    further ref is tried once, so however many refs have a leftover lock, the free refs stay locked about as long as
+    git would hold them. packed-refs gets git's wait for it (`_PACKED_REFS_LOCK_WAIT`). No wait goes past `deadline`.
 
     Returns each of those refs with None once it is deleted, or with the reason it stays: its value is another by now,
     another git process holds its lock, or packed-refs is locked. A loose file that holds the host's value hides the
@@ -1120,9 +1122,10 @@ def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], dea
         return result
     locked: list[str] = []
     try:
+        refs_deadline = min(deadline, time.monotonic() + _ONE_REF_LOCK_WAIT)
         for ref in candidates:
             try:
-                _hold_lock_file(root, ref, min(deadline, time.monotonic() + _ONE_REF_LOCK_WAIT), locked)
+                _hold_lock_file(root, ref, refs_deadline, locked)
             except _RefConflict as e:
                 result[ref] = str(e)
         try:
