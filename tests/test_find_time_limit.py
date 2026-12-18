@@ -23,10 +23,10 @@ from harness_modules.memory_library import service as memory_service
 from harness_modules.search.service import find_passages
 from test_daemon import make_cfg
 
-# On the standard library engine this pattern takes most of a second over this text; a time-limited engine runs past
-# the short limit the tests set.
+# The standard library engine (which the Mac runner matches with, in its child process) takes minutes over this text,
+# and the time-limited engine on the Server runs past the short limit the tests set as well.
 SLOW_PATTERN = r"(a|aa)+$"
-SLOW_TEXT = "a" * 30 + "b"
+SLOW_TEXT = "a" * 40 + "b"
 LIMIT_SECONDS = 0.3
 HEARTBEAT_SECONDS = 0.005
 MAX_GAP_SECONDS = 0.1
