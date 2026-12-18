@@ -155,6 +155,39 @@ def test_the_prepared_patterns_are_held_up_to_a_total_size_as_well_as_a_count(mo
     assert pattern_search._compiled_size == 0 and not pattern_search._COMPILED
 
 
+
+def test_many_large_patterns_in_turn_are_not_all_kept():
+    """Thirty different patterns near the size limit, prepared one after another, fit under an address-space ceiling
+    that holds only a few of them: neither the prepared-pattern cache nor the regex engine's own cache keeps them all."""
+    script = """
+import re, sys
+sys.path.insert(0, sys.argv[1])
+from harness import pattern_search
+pattern_search.compile_pattern(r"\\w")
+try:
+    import resource
+    pages = int(open("/proc/self/statm").read().split()[0])
+    ceiling = pages * resource.getpagesize() + 256 * 2**20
+    resource.setrlimit(resource.RLIMIT_AS, (ceiling, resource.getrlimit(resource.RLIMIT_AS)[1]))
+except (ImportError, OSError, ValueError):
+    pass  # Windows has no such ceiling, and macOS no /proc
+for i in range(30):
+    try:
+        pattern_search.compile_pattern("a{%d}" % (99990 - i))
+    except BaseException as e:
+        print("pattern", i, type(e).__name__, str(e))
+        break
+else:
+    print("all prepared")
+"""
+    root = str(Path(__file__).resolve().parents[1])
+    try:
+        done = subprocess.run([sys.executable, "-c", script, root], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.fail("preparing the patterns ran for more than 120 seconds")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip().splitlines()[-1] == "all prepared", done.stdout
+
 # A count past what re takes, and nesting deeper than re's parser can recurse.
 BAD_COUNT = "a{99999999999999999999}"
 DEEP_NESTING = "(" * 1500 + "a" + ")" * 1500
