@@ -74,8 +74,11 @@ MAX_WRITTEN_CHARS = 128 * 1024
 MAX_RANGE_POINTS = 1 << 22
 _BMP_END = 0xFFFF
 # re builds a set by matching it over all code points, a C call that holds the interpreter lock; it does so a slice at
-# a time, sized as it goes so that each slice takes about _SLICE_SECONDS whatever the set.
+# a time. A code point the set does not hold is compared with each of its items (about 0.5 ns each), so a slice holds at
+# most _SLICE_WORK item comparisons, whatever the slices before it cost; within that bound the size follows how long
+# the last slice took, aiming at _SLICE_SECONDS.
 _SLICE_FIRST, _SLICE_MOST = 256, 1 << 16
+_SLICE_WORK = 2_000_000
 _SLICE_SECONDS = 0.002
 _CACHED_SET_TEXT = 512  # longer set texts are written out each time rather than kept in the cache
 _INLINE_CLASS = 64  # a longer class is defined once per pattern, (?(DEFINE)...) at the end, and called by name
@@ -136,10 +139,13 @@ def _all_code_points() -> str:
 
 def _scan(set_text: str, flags: int, tick: Callable[[], None]) -> str:
     """The class holding exactly the code points re's `[set_text]` matches under `flags`. re matches it over all code
-    points a slice at a time (_SLICE_SECONDS each, whatever the set), and `tick` checks the deadline before each."""
+    points a slice at a time (a bounded amount of work each, whatever the set), and `tick` checks the deadline before
+    each."""
     rx = re.compile(f"[{set_text}]+", flags)
     points = _all_code_points()
     runs: list[list[int]] = []
+    items = set_text.count("\\") + 1  # _set_text escapes each item: at least one backslash per item
+    most = min(_SLICE_MOST, max(_SLICE_FIRST, _SLICE_WORK // items))
     pos, size = 0, _SLICE_FIRST
     while pos < len(points):
         tick()
@@ -153,7 +159,7 @@ def _scan(set_text: str, flags: int, tick: Callable[[], None]) -> str:
         took = time.perf_counter() - started
         pos = end
         if took < _SLICE_SECONDS / 2:
-            size = min(size * 2, _SLICE_MOST)
+            size = min(size * 2, most)
         elif took > _SLICE_SECONDS * 2:
             size = max(size // 2, _SLICE_FIRST)
     return _class([(lo, hi) for lo, hi in runs])
