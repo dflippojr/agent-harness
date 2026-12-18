@@ -38,7 +38,8 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -1290,11 +1291,13 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
 
 def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool = True,
         input_: str | None = None, trusted: bool = False, within: Path | None = None,
-        lossless: bool = False, read_only: bool = False) -> GitResult:
+        lossless: bool = False, read_only: bool = False, index: Path | None = None) -> GitResult:
     """Run git. Workspace repositories are isolated unless `trusted=True` (owner source repos only).
 
     Pass `read_only=True` for a command that only reads: its git leaves the workspace's index alone and nothing is
-    written back to the workspace (see `isolated_git_dir`).
+    written back to the workspace (see `isolated_git_dir`). Inside `shared_reads`, such commands on one repository
+    share one throwaway git dir. With `read_only`, `index` names an index file of the caller's own (`scratch_index`)
+    that git uses instead of the copy of the workspace's.
 
     `within` is the outer workspace repository when `repo` is a submodule checked out inside it (its git dir lives
     under the outer `.git/modules`). `lossless=True` keeps the output's bytes recoverable (see `_run`).
@@ -1312,10 +1315,19 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
+    if index is not None and not read_only:
+        raise GitError("a scratch index is for read-only git commands only")
+    shared = _SHARED_READS.get() if read_only else None
     try:
-        with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as (flags, env, _tmp):
-            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_, env=env,
-                          lossless=lossless)
+        if shared is not None:
+            flags, env = shared.enter(Path(repo), within)
+            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                          env=_with_index(env, index), lossless=lossless)
+        else:
+            with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
+                    (flags, env, _tmp):
+                result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                              env=_with_index(env, index), lossless=lossless)
     except GitError as e:
         if check:
             raise
@@ -1323,6 +1335,57 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
     if check and result.code != 0:
         raise GitError(f"git {' '.join(args[:3])} failed: {result.text[-1500:]}")
     return result
+
+
+def _with_index(env: dict, index: Path | None) -> dict:
+    return env if index is None else {**env, "GIT_INDEX_FILE": str(index)}
+
+
+class _SharedReads:
+    """The throwaway git dirs that `shared_reads` keeps open, one per repository, made by the first read of each."""
+
+    def __init__(self, stack: ExitStack):
+        self.stack = stack
+        self.dirs: dict[tuple[str, str], tuple[list[str], dict]] = {}
+
+    def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
+        key = (str(repo), "" if within is None else str(within))
+        if key not in self.dirs:  # a GitError here is the call's own, as without sharing; the next read tries again
+            flags, env, _tmp = self.stack.enter_context(
+                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True))
+            self.dirs[key] = (flags, env)
+        return self.dirs[key]
+
+
+_SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_reads", default=None)
+
+
+@contextmanager
+def shared_reads():
+    """Inside this block, read-only git calls (`git(..., read_only=True)`) on one workspace repository share one
+    throwaway git dir: its ref state, config and index are copied once, by the first of them, rather than once per
+    call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
+
+    Each repository's state lock is held from its first read to the end of the block, so make no other host git call
+    on those repositories inside it. A block inside another adds nothing.
+    """
+    if _SHARED_READS.get() is not None:
+        yield
+        return
+    with ExitStack() as stack:
+        token = _SHARED_READS.set(_SharedReads(stack))
+        try:
+            yield
+        finally:
+            _SHARED_READS.reset(token)
+
+
+@contextmanager
+def scratch_index():
+    """The path of an index file that doesn't exist yet, in a private temp directory removed afterwards: for
+    read-only git commands that build an index of their own (`git(..., index=...)`)."""
+    with tempfile.TemporaryDirectory(prefix="harness-index-", dir=_temp_dir()) as raw_tmp:
+        yield _resolve(Path(raw_tmp)) / "index"
 
 
 @contextmanager

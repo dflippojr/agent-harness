@@ -10,11 +10,13 @@ checked-out submodule is shown with its parent repository, under its path from t
 from __future__ import annotations
 
 import difflib
+import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .projects import GitError, git
+from .projects import GitError, git, scratch_index, shared_reads
 from .review_comments import parse_diff
 
 MAX_DIFF_CHARS = 400_000
@@ -38,6 +40,15 @@ CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-b
 # that doesn't list "merge-head-tree" may leave out `net` when a Merge asks for it, so its input is not scanned.
 SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers", "merge-head-tree")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
+# Untracked files are read in one run: added with intent to add (`add -N`) to an index that holds nothing else, then
+# diffed against the working tree, which gives each the text `git diff --no-index /dev/null <file>` gives. The
+# executable bit and links come from the disk, as with --no-index, whatever the workspace's config says.
+UNTRACKED = ("-c", "core.filemode=true", "-c", "core.symlinks=true", "--literal-pathspecs")
+# The history since the base is read in one `git log` (#1165): every commit in base..head, oldest first, each diffed
+# against its first parent as `git diff <parent> <commit>` would, under a line that names it and its parents. A diff
+# line never starts with \x01 (content lines start with a sign, and git quotes a file name with control characters).
+HISTORY = ("--reverse", "--root", "--no-show-signature", "--diff-merges=first-parent", "--format=%x01commit %H %P")
+COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+)((?: [0-9a-f]+)*)\n")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
 
@@ -119,54 +130,66 @@ def _base_commit(repo: Path, workspace: Path, base_commit: str | None) -> str:
 
 # ---------------------------------------------------------------- reading a diff (UTF-16 and UTF-32 text decoded)
 
-def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | None, *, whole: bool = False):
+def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | None, *, whole: bool = False,
+              command: tuple[str, ...] = ("diff",), index: Path | None = None):
     extra = (f"--src-prefix=a/{prefix}", f"--dst-prefix=b/{prefix}") + ((WHOLE_FILE,) if whole else ())
-    return git(repo, "diff", *DIFF_FLAGS, *extra, *args, timeout=60, check=False, within=within, lossless=True,
-               read_only=True)
+    return git(repo, *command, *DIFF_FLAGS, *extra, *args, timeout=60, check=False, within=within, lossless=True,
+               read_only=True, index=index)
 
 
 def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, strict: bool = False,
-          ok: tuple[int, ...] = (0,), what: str = "") -> Diff:
+          ok: tuple[int, ...] = (0,), what: str = "", command: tuple[str, ...] = ("diff",),
+          index: Path | None = None) -> Diff:
     """One `git diff`, with each UTF-16 or UTF-32 file (byte order mark on either side) replaced by a diff of its
     decoded text.
 
     The output is read losslessly (surrogate escapes) so the files' bytes can be rebuilt, and turned into the usual
     text at the end (`_text`)."""
-    result = _run_diff(repo, args, prefix, within)
+    result = _run_diff(repo, args, prefix, within, command=command, index=index)
     if result.code not in ok:
         if strict:
             raise GitError(what or f"git diff {' '.join(args[:2])} failed for the secret scan")
         return Diff()
-    sections = SECTION.split(result.out)
+
+    def whole() -> list[str]:  # one more run with every line as context, only when some file needs it
+        again = _run_diff(repo, args, prefix, within, whole=True, command=command, index=index)
+        return SECTION.split(again.out) if again.code in ok else []
+    return _decoded_diff(result.out, whole)
+
+
+def _decoded_diff(out: str, read_whole: Callable[[], list[str]]) -> Diff:
+    """Lossless `git diff` output `out` with each UTF-16 or UTF-32 file replaced by a diff of its decoded text.
+    `read_whole` gives the same diff's sections with every line as context, for a file whose sections don't hold it
+    all; it is called at most once."""
+    sections = SECTION.split(out)
     candidates = [i for i, s in enumerate(sections) if _maybe_encoded(s)]
     if not candidates:
-        return Diff(_text(result.out))
+        return Diff(_text(out))
     whole: list[str] | None = None
-    out = Diff()
+    out_diff = Diff()
     for i, section in enumerate(sections):
         if i not in candidates:
-            out.text += _text(section)
+            out_diff.text += _text(section)
             continue
         complete = section if _one_side(section) else None
         if complete is None:
-            if whole is None:  # one more run with every line as context, only when some file needs it
-                again = _run_diff(repo, args, prefix, within, whole=True)
-                whole = SECTION.split(again.out) if again.code in ok else []
+            if whole is None:
+                whole = read_whole()
             complete = whole[i] if i < len(whole) and _header(whole[i]) == _header(section) else None
         decoded = _decoded(section, complete)
         if decoded is not None:
-            out.text += decoded
-            out.raw += _text(section)
+            out_diff.text += decoded
+            out_diff.raw += _text(section)
         elif complete is None or _claims_bom(complete):
             # Its new side doesn't decode: show as much of it as does (masked like any text), and scan the
             # as-written lines too.
-            out.undecoded.append(_name(section))
+            out_diff.undecoded.append(_name(section))
             shown = _decoded(section, complete, lenient=True)
-            out.text += _text(section) if shown is None else shown
-            out.raw += "" if shown is None else _text(section)
+            out_diff.text += _text(section) if shown is None else shown
+            out_diff.raw += "" if shown is None else _text(section)
         else:
-            out.text += _text(section)
-    return out
+            out_diff.text += _text(section)
+    return out_diff
 
 
 def _text(raw: str) -> str:
@@ -310,7 +333,27 @@ def _hunks(old: list[tuple[str, bool]], new: list[tuple[str, bool]]) -> list[str
 def _repo_diff(repo: Path, base: str, untracked: list[str], strict: bool = False, *, prefix: str = "",
                within: Path | None = None) -> Diff:
     diff = _diff(repo, base, prefix=prefix, within=within, strict=strict) if base else Diff()
-    for path in untracked:
+    return diff.add(_untracked_diff(repo, untracked, strict, prefix, within))
+
+
+def _untracked_diff(repo: Path, untracked: list[str], strict: bool, prefix: str, within: Path | None) -> Diff:
+    """Each untracked file as a new file, in one run (`UNTRACKED`). A nested repository (listed as `dir/`) and a
+    path gone since the listing add nothing, as `git diff --no-index` gives nothing for them. If the run fails, each
+    file is read on its own, so one that can't be read fails a strict read and is left out otherwise."""
+    paths = [path for path in untracked if not path.endswith("/") and os.path.lexists(repo / path)]
+    if not paths:
+        return Diff()
+    with scratch_index() as index:
+        added = git(repo, *UNTRACKED, "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul",
+                    input_="\0".join(paths), timeout=60, check=False, within=within, read_only=True, index=index)
+        if added.code == 0:
+            try:
+                return _diff(repo, prefix=prefix, within=within, strict=True, command=(*UNTRACKED, "diff"),
+                             index=index)
+            except GitError:
+                pass
+    diff = Diff()
+    for path in paths:
         # Git for Windows maps /dev/null for --no-index too.
         diff.add(_diff(repo, "--no-index", "--", "/dev/null", path, prefix=prefix, within=within, strict=strict,
                        ok=(0, 1), what="could not read an untracked file for the secret scan"))
@@ -334,11 +377,17 @@ def _gitlinks(repo: Path, treeish: str | None, within: Path | None) -> dict[str,
     return out
 
 
+RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none")
+
+
 def _gitlink_changes(repo: Path, old: str, new: str, within: Path | None) -> list[tuple[str, str, str]]:
     """(path, old commit or '', new commit or '') for each submodule pointer that differs between two trees."""
-    raw = _git(repo, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none", old, new,
-               strict=True, within=within)
-    fields = raw.split("\0")
+    raw = _git(repo, "diff", *RAW, old, new, strict=True, within=within)
+    return _gitlinks_in(raw.split("\0"))
+
+
+def _gitlinks_in(fields: list[str]) -> list[tuple[str, str, str]]:
+    """The submodule pointer changes in `--raw -z` fields: a `:<modes> <ids> <status>` field, then its path."""
     out = []
     for meta, path in zip(fields[::2], fields[1::2], strict=False):
         parts = meta.lstrip(":").split()
@@ -346,6 +395,22 @@ def _gitlink_changes(repo: Path, old: str, new: str, within: Path | None) -> lis
             continue
         out.append((path, parts[2] if parts[0] == GITLINK else "", parts[3] if parts[1] == GITLINK else ""))
     return out
+
+
+def _history_gitlinks(repo: Path, revisions: str, strict: bool) -> dict[str, list[tuple[str, str, str]]]:
+    """{commit: its submodule pointer changes against its first parent} for the commits in `revisions`, in one run.
+    Read field by field: a path is always the field after its `:` field, so no file name is read as a commit line."""
+    raw = _git(repo, "log", *RAW, *HISTORY[:-1], "--format=%x01commit %H", revisions, strict=strict)
+    out: dict[str, list[str]] = {}
+    listed: list[str] = []
+    fields = iter(raw.split("\0"))
+    for item in fields:
+        item = item.lstrip("\n")
+        if item.startswith("\x01commit "):
+            listed = out.setdefault(item.removeprefix("\x01commit ").strip(), [])
+        elif item.startswith(":"):
+            listed += [item, next(fields, "")]
+    return {sha: _gitlinks_in(listed) for sha, listed in out.items()}
 
 
 def _checked_out(repo: Path, path: str) -> bool:
@@ -423,12 +488,15 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
     return out
 
 
-def _range_submodules(walk: _Walk, repo: Path, old: str, new: str, prefix: str, depth: int) -> Diff:
-    """Content added inside each submodule whose pointer moves between trees `old` and `new` of `repo`."""
+def _range_submodules(walk: _Walk, repo: Path, old: str, new: str, prefix: str, depth: int,
+                      changes: list[tuple[str, str, str]] | None = None) -> Diff:
+    """Content added inside each submodule whose pointer moves between trees `old` and `new` of `repo` (`changes`
+    when the caller has read them)."""
     out = Diff()
     within = walk.outer if repo != walk.outer else None
     try:
-        changes = _gitlink_changes(repo, old, new, within)
+        if changes is None:
+            changes = _gitlink_changes(repo, old, new, within)
     except GitError:
         walk.found.note(walk.found.unavailable, prefix.rstrip("/") or ".")
         return out
@@ -454,19 +522,53 @@ def commit_diffs(repo: Path, base: str, strict: bool = False, head: str = "HEAD"
                  found: Submodules | None = None) -> list[dict]:
     """Each commit in base..head, oldest first, with its own diff against its first parent: what a push sends.
 
-    A commit that moves a checked-out submodule's pointer also carries what the submodule's commits added."""
+    A commit that moves a checked-out submodule's pointer also carries what the submodule's commits added. The
+    history is read in two `git log` runs, whatever its length (`HISTORY`, `_history_gitlinks`)."""
     walk = _Walk(repo, found if found is not None else Submodules())
     out = []
-    for sha in _git(repo, "rev-list", "--reverse", f"{base}..{head}", strict=strict).split() if base else ():
-        parent = _git(repo, "rev-parse", "--verify", "-q", f"{sha}^").strip() or EMPTY_TREE
-        diff = _diff(repo, parent, sha, strict=strict).add(_range_submodules(walk, repo, parent, sha, "", 0))
-        commit: dict = {"sha": sha, "diff": diff.text}
-        if diff.raw:
-            commit["raw"] = diff.raw
-        if diff.undecoded:
-            commit["undecoded"] = diff.undecoded
-        out.append(commit)
+    if not base:
+        return out
+    with shared_reads():
+        revisions = f"{base}..{head}"
+        history = _history(repo, revisions, strict)
+        moves = _history_gitlinks(repo, revisions, strict) if history else {}
+        for sha, parent, diff in history:
+            # A commit the second run didn't list (it failed, outside a strict read) is read on its own.
+            diff.add(_range_submodules(walk, repo, parent, sha, "", 0, moves.get(sha)))
+            commit: dict = {"sha": sha, "diff": diff.text}
+            if diff.raw:
+                commit["raw"] = diff.raw
+            if diff.undecoded:
+                commit["undecoded"] = diff.undecoded
+            out.append(commit)
     return out
+
+
+def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, Diff]]:
+    """(commit, first parent or the empty tree, its diff) for each commit in `revisions`, oldest first."""
+    result = _run_diff(repo, (*HISTORY, revisions), "", None, command=("log", "-p"))
+    if result.code != 0:
+        if strict:
+            raise GitError(f"git log {revisions} failed for the secret scan")
+        return []
+    whole: dict[str, list[str]] | None = None
+
+    def read_whole(sha: str) -> list[str]:
+        nonlocal whole
+        if whole is None:  # one more run with every line as context, only when some file needs it
+            again = _run_diff(repo, (*HISTORY, revisions), "", None, whole=True, command=("log", "-p"))
+            whole = {s: SECTION.split(body) for s, _, body in _commits(again.out)} if again.code == 0 else {}
+        return whole.get(sha, [])
+    return [(sha, parents.split()[0] if parents.split() else EMPTY_TREE,
+             _decoded_diff(body, lambda sha=sha: read_whole(sha)))
+            for sha, parents, body in _commits(result.out)]
+
+
+def _commits(out: str) -> list[tuple[str, str, str]]:
+    """(commit, parents, diff) for each commit in `git log -p` output written with `HISTORY`'s format."""
+    parts = COMMIT.split(out)  # [before, sha, parents, body, sha, parents, body, ...]
+    return [(sha, parents, body.removeprefix("\n"))
+            for sha, parents, body in zip(parts[1::3], parts[2::3], parts[3::3], strict=True)]
 
 
 def published(repo: Path, commit: str, tips: list[str]) -> bool:
@@ -498,44 +600,50 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
-        files = _status_files(repo, strict)
-        # Show untracked files in the diff too, without staging anything for real.
-        untracked = [f["path"] for f in files if f["status"] == "??" and "__pycache__/" not in f["path"]]
-        base = _base_commit(repo, workspace, base_commit)
-        if strict:
-            _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}", strict=True)
-        # The head is resolved once; every history read below uses that commit.
-        head = _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip()
-        found = Submodules()
-        diff = _repo_diff(repo, base, untracked, strict)
-        own = Diff(diff.text, diff.raw, list(diff.undecoded))  # the repository's own files, before its submodules
-        diff.add(_worktree_submodules(_Walk(repo, found, files), repo, base, "", 0))
-        entry: dict = {"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
-                       "base": base, "diff": diff.text, "head": head,
-                       "commits": commit_diffs(repo, base, strict, head or "HEAD", found=found),
-                       "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
-                       "subjects": _git(repo, "log", "--oneline", "--no-color",
-                                        f"{base}..{head or 'HEAD'}").splitlines() if base else []}
-        # Merge squashes the head commit: where its tree differs from the working tree, Merge scans that too. A
-        # submodule pointer it would move is refused by Merge whatever its content, so only the repository's own
-        # files are compared and scanned here.
-        squashed = _net_diff(repo, base, head, strict) if net else own
-        if net and base and head:  # every pointer that differs between the base and the commit Merge applies
-            for path, _, _ in _gitlink_changes(repo, base, head, None):
-                found.note(found.moved, path)
-        for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
-                           ("submodules_unavailable", found.unavailable),
-                           ("submodules_not_checked_out", found.not_checked_out),
-                           ("submodule_pointers", found.moved)):
+        with shared_reads():  # one throwaway git dir for each repository's reads (#1165)
+            out.append(_repo_entry(workspace, repo, base_commit, strict, net))
+    return out
+
+
+def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bool, net: bool) -> dict:
+    """`repo_diffs`' entry for one repository."""
+    files = _status_files(repo, strict)
+    # Show untracked files in the diff too, without staging anything for real.
+    untracked = [f["path"] for f in files if f["status"] == "??" and "__pycache__/" not in f["path"]]
+    base = _base_commit(repo, workspace, base_commit)
+    if strict:
+        _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}", strict=True)
+    # The head is resolved once; every history read below uses that commit.
+    head = _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip()
+    found = Submodules()
+    diff = _repo_diff(repo, base, untracked, strict)
+    own = Diff(diff.text, diff.raw, list(diff.undecoded))  # the repository's own files, before its submodules
+    diff.add(_worktree_submodules(_Walk(repo, found, files), repo, base, "", 0))
+    entry: dict = {"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
+                   "base": base, "diff": diff.text, "head": head,
+                   "commits": commit_diffs(repo, base, strict, head or "HEAD", found=found),
+                   "branch": _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
+                   "subjects": _git(repo, "log", "--oneline", "--no-color",
+                                    f"{base}..{head or 'HEAD'}").splitlines() if base else []}
+    # Merge squashes the head commit: where its tree differs from the working tree, Merge scans that too. A
+    # submodule pointer it would move is refused by Merge whatever its content, so only the repository's own
+    # files are compared and scanned here.
+    squashed = _net_diff(repo, base, head, strict) if net else own
+    if net and base and head:  # every pointer that differs between the base and the commit Merge applies
+        for path, _, _ in _gitlink_changes(repo, base, head, None):
+            found.note(found.moved, path)
+    for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
+                       ("submodules_unavailable", found.unavailable),
+                       ("submodules_not_checked_out", found.not_checked_out),
+                       ("submodule_pointers", found.moved)):
+        if value:
+            entry[key] = value
+    if squashed != own:
+        entry["net"] = squashed.text
+        for key, value in (("net_raw", squashed.raw), ("net_undecoded", squashed.undecoded)):
             if value:
                 entry[key] = value
-        if squashed != own:
-            entry["net"] = squashed.text
-            for key, value in (("net_raw", squashed.raw), ("net_undecoded", squashed.undecoded)):
-                if value:
-                    entry[key] = value
-        out.append(entry)
-    return out
+    return entry
 
 
 def _net_diff(repo: Path, base: str, head: str, strict: bool = False) -> Diff:
