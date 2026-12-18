@@ -19,7 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from . import claude_token, credential_sources, member_keys, taint, telemetry, tool_profiles
+from . import claude_token, credential_sources, member_keys, network_destinations, taint, telemetry, tool_profiles
 from .backend_state import billing_warning
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
@@ -652,8 +652,10 @@ class HostedRuns:
         decision = self._taint_layer(s, bare or name, args, self.policy(s).decide(name, args))
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
+        destinations = network_destinations.for_call(name, args)
+        hosts = {} if destinations is None else {"destinations": destinations}
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
-                                         "decision": decision.action, "reason": decision.reason})
+                                         "decision": decision.action, "reason": decision.reason, **hosts})
         if decision.action == ALLOW:
             await self._allow_cli(sid, cli, request_id, name, args, call_id)
             return None
@@ -672,7 +674,7 @@ class HostedRuns:
                 await cli.respond_permission(request_id, "deny", args, error)
                 return None
         existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call_id,
-                    "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
+                    "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding, **hosts}
         extra = await self._review_ask(s, name, args, decision)
         return self._persist_ask(sid, existing, extra)
 
