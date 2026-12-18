@@ -20,8 +20,11 @@ depends on `regex`'s own definitions:
 - groups, repeats (greedy, lazy, possessive), alternation, lookarounds, atomic groups and conditionals keep their form.
 
 A back-reference under case-insensitivity compares case-folded text, which no set of characters expresses, so it is
-refused as a bad pattern; so is any parse node this module does not know. Building the sets counts against the same
-time limit as matching.
+refused as a bad pattern; so is any parse node this module does not know. Preparing a pattern (parsing it, compiling it
+with re, building the sets and writing it out) counts against the same time limit as matching, and none of it holds
+the interpreter lock for long: re builds a set by asking which of all code points it matches, in slices of a few
+milliseconds each with the deadline checked between them, and re.compile, which visits every code point of each range
+in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points.
 
 A `Budget` counts only the time spent matching, so a search over many files is not cut short by reading them.
 
@@ -40,7 +43,7 @@ import threading
 import time
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from itertools import accumulate
 
@@ -65,6 +68,14 @@ FILE_SEARCH_SECONDS = 10.0
 MAX_WRITTEN_CHARS = 128 * 1024
 # The longest pattern a tool takes, checked before re.compile sees it: the parse and the writing out are linear in it.
 MAX_PATTERN_CHARS = 8192
+# The most code points the ranges of a pattern's sets may span together (the part below U+10000, which re.compile
+# visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern.
+MAX_RANGE_POINTS = 1 << 22
+_BMP_END = 0xFFFF
+# re builds a set by matching it over all code points, a C call that holds the interpreter lock; it does so a slice at
+# a time, sized as it goes so that each slice takes about _SLICE_SECONDS whatever the set.
+_SLICE_FIRST, _SLICE_MOST = 256, 1 << 16
+_SLICE_SECONDS = 0.002
 _CACHED_SET_TEXT = 512  # longer set texts are written out each time rather than kept in the cache
 _INLINE_CLASS = 64  # a longer class is defined once per pattern, (?(DEFINE)...) at the end, and called by name
 _CATEGORY_TEXT = {C.CATEGORY_DIGIT: r"\d", C.CATEGORY_NOT_DIGIT: r"\D", C.CATEGORY_SPACE: r"\s",
@@ -128,21 +139,61 @@ def _all_code_points() -> str:
                     for lo in range(0, sys.maxunicode + 1, step)])
 
 
-def _scan(set_text: str, flags: int) -> str:
-    """The class holding exactly the code points re's `[set_text]` matches under `flags`."""
+def _scan(set_text: str, flags: int, tick: Callable[[], None]) -> str:
+    """The class holding exactly the code points re's `[set_text]` matches under `flags`. re matches it over all code
+    points a slice at a time (_SLICE_SECONDS each, whatever the set), and `tick` checks the deadline before each."""
     rx = re.compile(f"[{set_text}]+", flags)
-    return _class([(m.start(), m.end() - 1) for m in rx.finditer(_all_code_points())])
+    points = _all_code_points()
+    runs: list[list[int]] = []
+    pos, size = 0, _SLICE_FIRST
+    while pos < len(points):
+        tick()
+        end = min(len(points), pos + size)
+        started = time.perf_counter()
+        for m in rx.finditer(points, pos, end):
+            if runs and runs[-1][1] == m.start() - 1:  # a run that crosses the slice edge
+                runs[-1][1] = m.end() - 1
+            else:
+                runs.append([m.start(), m.end() - 1])
+        took = time.perf_counter() - started
+        pos = end
+        if took < _SLICE_SECONDS / 2:
+            size = min(size * 2, _SLICE_MOST)
+        elif took > _SLICE_SECONDS * 2:
+            size = max(size // 2, _SLICE_FIRST)
+    return _class([(lo, hi) for lo, hi in runs])
 
 
-_scanned = lru_cache(maxsize=1024)(_scan)  # at most 1024 classes of a few thousand characters each
+class _Cache:
+    """Classes worked out by _scan, the newest `size` of them. A missing one is worked out outside the lock, under
+    the deadline of the preparation that asks for it."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.items: OrderedDict[tuple[str, int], str] = OrderedDict()
+        self.lock = threading.Lock()
+
+    def get(self, set_text: str, flags: int, tick: Callable[[], None]) -> str:
+        key = (set_text, flags)
+        with self.lock:
+            hit = self.items.get(key)
+            if hit is not None:
+                self.items.move_to_end(key)
+                return hit
+        value = _scan(set_text, flags, tick)
+        with self.lock:
+            self.items[key] = value
+            while len(self.items) > self.size:
+                self.items.popitem(last=False)
+        return value
+
+    def cache_clear(self) -> None:
+        with self.lock:
+            self.items.clear()
 
 
-@lru_cache(maxsize=4096)
-def _scanned_literal(cp: int, flags: int) -> str:
-    """The class holding exactly the code points re matches with the one-character pattern chr(cp) under `flags`."""
-    rx = re.compile(re.escape(chr(cp)), flags)
-    points = [m.start() for m in rx.finditer(_all_code_points())]
-    return _class([(point, point) for point in points])
+_scanned = _Cache(1024)  # at most 1024 classes of up to a few thousand characters each
+_scanned_literal = _Cache(4096)  # the class of each case-insensitive literal, which is a few characters
 
 
 def _set_text(items) -> tuple[str, bool]:
@@ -178,6 +229,7 @@ class _Writer:
         self.written = 0
         self.out: list[str] = []
         self.defined: dict[str, str] = {}
+        self.scans: dict[tuple[str, int], str] = {}  # the long sets this preparation worked out, for both forms
 
     def tick(self) -> None:
         if time.monotonic() > self.deadline:
@@ -222,11 +274,16 @@ class _Writer:
     def scan(self, set_text: str, flags: int) -> str:
         self.tick()
         flags &= _SET_FLAGS
-        return self.cls(_scanned(set_text, flags) if len(set_text) <= _CACHED_SET_TEXT else _scan(set_text, flags))
+        if len(set_text) <= _CACHED_SET_TEXT:
+            return self.cls(_scanned.get(set_text, flags, self.tick))
+        key = (set_text, flags)
+        if key not in self.scans:
+            self.scans[key] = _scan(set_text, flags, self.tick)
+        return self.cls(self.scans[key])
 
     def literal(self, cp: int, flags: int) -> str:
         self.tick()
-        return self.cls(_scanned_literal(cp, flags & _SET_FLAGS))
+        return self.cls(_scanned_literal.get(_esc(cp), flags & _SET_FLAGS, self.tick))
 
     def word(self, flags: int) -> str:
         return self.scan(r"\w", flags & re.ASCII)
@@ -367,6 +424,44 @@ def _line_safe(items) -> bool:
     return True
 
 
+def _range_points(tree) -> int:
+    """How many code points below U+10000 the ranges in the sets of a parse tree span together."""
+    total, pending = 0, [tree]
+    while pending:
+        for op, av in pending.pop():
+            if op is C.IN:
+                total += sum(min(item[1], _BMP_END) - item[0] + 1
+                             for kind, item in av if kind is C.RANGE and item[0] <= _BMP_END)
+            elif op is C.SUBPATTERN:
+                pending.append(av[3])
+            elif op is C.BRANCH:
+                pending.extend(av[1])
+            elif op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
+                pending.append(av[2])
+            elif op in (C.ASSERT, C.ASSERT_NOT):
+                pending.append(av[1])
+            elif op is C.ATOMIC_GROUP:
+                pending.append(av)
+            elif op is C.GROUPREF_EXISTS:
+                pending.extend(branch for branch in av[1:] if branch is not None)
+    return total
+
+
+def _check_ranges(tree) -> None:
+    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points; for any other,
+    re.compile is quick."""
+    if _range_points(tree) > MAX_RANGE_POINTS:
+        raise re.error(f"the character ranges in the pattern span more than {MAX_RANGE_POINTS} characters; "
+                       "use fewer or narrower ranges")
+
+
+def _parse(pattern: str, flags: int):
+    """re's parse tree of `pattern` (re's errors for a pattern it refuses), checked by _check_ranges."""
+    tree = P.parse(pattern, flags)
+    _check_ranges(tree)
+    return tree
+
+
 def _compile_regex(text: str) -> regex.Pattern:
     try:
         return regex.compile(text, regex.VERSION0)
@@ -387,11 +482,11 @@ def check_length(pattern: str, limit: int | None = None) -> None:
 
 
 def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
-    deadline = time.monotonic() + seconds  # re.compile, parsing and writing out all count
-    re.compile(pattern, flags)
+    deadline = time.monotonic() + seconds  # parsing, re.compile and writing out all count
     writer = _Writer(seconds, deadline)
+    tree = _parse(pattern, flags)  # first, so that re.compile is quick
     writer.tick()
-    tree = P.parse(pattern, flags)
+    re.compile(pattern, flags)  # the errors re gives only once it has parsed a pattern (a look-behind's width)
     writer.tick()
     base = tree.state.flags
     line_text = writer.write(tree, base, whole=False)
@@ -420,6 +515,23 @@ def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = Fal
         while len(_COMPILED) > _COMPILED_ENTRIES:
             _COMPILED.popitem(last=False)
     return compiled
+
+
+def compile_file_pattern(pattern: str) -> Compiled:
+    """File search's pattern: `pattern` with re's meaning, or its text as written when re refuses it (a ToolError
+    caller says so). Raises re.error for a pattern longer than MAX_PATTERN_CHARS or one this module refuses, and
+    SearchTimeLimit as compile_pattern does. re only sees the pattern after the checks that keep its work short."""
+    check_length(pattern)
+    try:
+        tree = P.parse(pattern, 0)
+    except re.error:
+        return compile_pattern(re.escape(pattern), escaped=True)
+    _check_ranges(tree)
+    try:
+        re.compile(pattern)
+    except re.error:
+        return compile_pattern(re.escape(pattern), escaped=True)
+    return compile_pattern(pattern)
 
 
 class Budget:

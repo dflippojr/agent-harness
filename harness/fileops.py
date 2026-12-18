@@ -963,15 +963,9 @@ class FileOps:
         return found
 
     def search(self, pattern: str, path: str = ".", offset: int = 0, max_matches=None) -> str:
-        from .pattern_search import Budget, check_length, compile_pattern, matching_lines  # they import ToolError
-        escaped = False
+        from .pattern_search import Budget, compile_file_pattern, matching_lines  # they import ToolError
         try:
-            check_length(pattern)  # before any compile, this one included
-            try:
-                re.compile(pattern)
-            except re.error:  # only a pattern re itself refuses is searched as literal text
-                pattern, escaped = re.escape(pattern), True
-            regex = compile_pattern(pattern, escaped=escaped)
+            regex = compile_file_pattern(pattern)  # a pattern re itself refuses is searched as literal text
         except re.error as e:  # too long, or re accepts it but it can't be matched with its standard meaning here
             raise ToolError(f"bad search pattern: {e}") from e
         budget = Budget.for_files()
