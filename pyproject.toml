@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 # requirements.txt's lines, except pytest, which is under the test extra because the daemon never imports it.
 # tests/test_packaging.py fails when the two lists differ.
 dependencies = [
-    "httpx>=0.28.1",
+    "httpx>=0.29.0",
     "pyyaml>=6.0.4",
     "fastapi>=0.165.0",
     "uvicorn>=0.54.0",
