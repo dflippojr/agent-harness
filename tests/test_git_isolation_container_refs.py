@@ -6,6 +6,7 @@ it finishes with them. No thread or sleep decides the timing.
 """
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import subprocess
@@ -334,6 +335,99 @@ def test_a_locked_packed_ref_does_not_hold_back_the_others(ws, monkeypatch):
     lock.unlink()
     assert refs(ws)["refs/heads/topic"] == sha
     assert "refs/heads/other" not in refs(ws)
+
+
+def packed_branches(ws: Path, *names: str) -> str:
+    sha = sh(ws, "rev-parse", "HEAD")
+    for name in names:
+        sh(ws, "update-ref", f"refs/heads/{name}", sha)
+    sh(ws, "pack-refs", "--all", "--prune")
+    return sha
+
+
+def after_unlock(monkeypatch, ref: str, action) -> None:
+    """Run `action` once, right after the write-back removes its own lock on `ref`, once the packed entry is gone."""
+    real, done = projects._drop_lock_file, []
+
+    def drop(root, path):
+        real(root, path)
+        packed = os.fsdecode(projects._read_if_file(root, "packed-refs") or b"")
+        if path == ref and not done and ref not in packed:
+            done.append(action())
+
+    monkeypatch.setattr(projects, "_drop_lock_file", drop)
+
+
+@needs_host_git
+def test_one_failed_unlock_still_removes_the_other_locks(ws, monkeypatch):
+    """The write-back's own locks all go, even when removing one of them fails; the failure is still reported."""
+    packed_branches(ws, "a", "b", "c")
+    real, calls = projects._drop_lock_file, []
+
+    def drop(root, path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise OSError(errno.EMFILE, "Too many open files")
+        real(root, path)
+
+    monkeypatch.setattr(projects, "_drop_lock_file", drop)
+    with pytest.raises(GitError, match="Too many open files"):
+        git(ws, "update-ref", "--stdin", input_="".join(f"delete refs/heads/{n}\n" for n in "abc"))
+    heads = ws / ".git" / "refs" / "heads"
+    assert calls[0] == "refs/heads/a"
+    assert not (heads / "b.lock").exists() and not (heads / "c.lock").exists()
+    (heads / "a.lock").unlink()
+
+
+@needs_host_git
+def test_a_packed_ref_made_again_right_after_its_delete_stays(ws, monkeypatch):
+    """The packed entry, the loose file and the reflog go under one hold of the ref's lock, as in git. A ref the
+    workspace's git makes again once that lock is free, even at the same value, is a newer ref and stays."""
+    sha = packed_branches(ws, "topic")
+    after_unlock(monkeypatch, "refs/heads/topic", lambda: sh(ws, "update-ref", "refs/heads/topic", sha))
+    git(ws, "update-ref", "-d", "refs/heads/topic")
+    assert refs(ws)["refs/heads/topic"] == sha
+
+
+@needs_host_git
+def test_a_packed_ref_locked_right_after_its_delete_is_reported_deleted(ws, monkeypatch):
+    """A ref this call deleted is not named among the changes that were not saved, even when another git process
+    takes its lock right afterwards."""
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
+    packed_branches(ws, "topic", "other")
+    heads = ws / ".git" / "refs" / "heads"
+    (heads / "topic.lock").write_bytes(b"")
+    after_unlock(monkeypatch, "refs/heads/other", lambda: (heads / "other.lock").write_bytes(b""))
+    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process") as error:
+        git(ws, "update-ref", "--stdin", input_="delete refs/heads/topic\ndelete refs/heads/other\n")
+    assert "refs/heads/other" not in str(error.value)
+    (heads / "other.lock").unlink()
+    (heads / "topic.lock").unlink()
+    assert "refs/heads/other" not in refs(ws)
+    assert "refs/heads/topic" in refs(ws)
+
+
+@needs_host_git
+def test_one_locked_packed_ref_does_not_keep_the_others_locked_for_the_whole_wait(ws, monkeypatch):
+    """Git waits 0.1 s for a ref's lock. While the write-back waits for a stuck one, the free refs it already locked
+    stay locked about that long too, not for the whole write-back wait, or git in the workspace fails on them."""
+    packed_branches(ws, "a", "topic")
+    heads = ws / ".git" / "refs" / "heads"
+    (heads / "topic.lock").write_bytes(b"")
+    real, polls = projects._sleep, []
+
+    def sleep(seconds) -> None:
+        polls.append((time.monotonic(), (heads / "a.lock").exists()))
+        real(seconds)
+
+    monkeypatch.setattr(projects, "_sleep", sleep)
+    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process"):
+        git(ws, "update-ref", "--stdin", input_="delete refs/heads/a\ndelete refs/heads/topic\n")
+    held = [at for at, locked in polls if locked]
+    assert not held or held[-1] - held[0] < 1.0, f"refs/heads/a stayed locked {held[-1] - held[0]:.1f} s"
+    (heads / "topic.lock").unlink()
+    assert "refs/heads/a" not in refs(ws)
+    assert "refs/heads/topic" in refs(ws)
 
 
 @needs_host_git
