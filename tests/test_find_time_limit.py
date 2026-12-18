@@ -203,6 +203,9 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
 # code points, which re.compile visits one by one.
 NON_BMP_SET = "[\\d" + "".join(chr(0x10000 + 2 * i) for i in range(4096)) + "]"
 WIDE_RANGES = "[\\d" + "".join(chr(0x100 + i) + "-" + chr(0xFFFF - i) for i in range(1600)) + "]"
+# Cheap for the code points below U+10000, which the first range holds, and dear for every one after it: the slices
+# must not grow on the cheap part into one long slice over the dear part.
+CHEAP_THEN_DEAR = "[\\x00-\\uffff" + "".join(chr(0x20000 + 2 * i) for i in range(8170)) + "]"
 PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when it runs out
 
 
@@ -214,7 +217,8 @@ def _clear_compiled():
         cache.cache_clear()
 
 
-@pytest.mark.parametrize("pattern", [NON_BMP_SET, WIDE_RANGES], ids=["non-BMP set", "wide ranges"])
+@pytest.mark.parametrize("pattern", [NON_BMP_SET, WIDE_RANGES, CHEAP_THEN_DEAR],
+                         ids=["non-BMP set", "wide ranges", "cheap then dear"])
 @pytest.mark.parametrize("tool", list(TOOLS))
 def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_loop_free(tool, pattern, tmp_path,
                                                                                           short_limit):
