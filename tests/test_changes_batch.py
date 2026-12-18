@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -295,3 +296,43 @@ def test_a_file_name_like_a_commit_line_does_not_hide_a_submodule_move(tmp_path)
     assert entry["submodule_pointers"] == ["vendor/lib"]
     assert "+MORE = 'from the submodule'" in commit["diff"] and "+odd name" in commit["diff"]
     assert moved == clock.sh(ws, "rev-parse", "HEAD:vendor/lib")
+
+
+@needs_host_git
+def test_a_submodule_sharing_the_outer_git_dir_is_unavailable_not_a_hang(tmp_path):
+    ws, base, clock = plain_repo(tmp_path)
+    commit = clock.sh(ws, "rev-parse", "HEAD")
+    clock.sh(ws, "update-index", "--add", "--cacheinfo", f"160000,{commit},sub")
+    clock.sh(ws, "commit", "-q", "-m", "a gitlink")
+    (ws / "sub").mkdir()
+    (ws / "sub" / ".git").write_text("gitdir: ../.git\n")
+    got: list = []
+    reader = threading.Thread(target=lambda: got.append(changes.repo_diffs(ws, base, strict=True)), daemon=True)
+    reader.start()
+    reader.join(timeout=60)
+    assert not reader.is_alive(), "repo_diffs waited on a lock its own thread holds"
+    [[entry]] = got
+    assert entry["submodules_unavailable"] == ["sub"]
+
+
+@needs_host_git
+def test_only_the_commits_that_need_it_are_read_again_whole(tmp_path, monkeypatch):
+    ws, base, clock = plain_repo(tmp_path)
+    (ws / "notes.txt").write_bytes(utf16([f"note {i}" for i in range(20)]))
+    clock.commit(ws, "notes")
+    (ws / "notes.txt").write_bytes(utf16([f"note {i}" if i != 10 else "changed" for i in range(20)]))
+    edited = clock.commit(ws, "edit in the middle")
+    (ws / "app.py").write_text("VALUE = 2\n")
+    clock.commit(ws, "plain edit")
+    real_git = changes.git
+    whole_reads: list[tuple] = []
+
+    def git(repo, *args, **kwargs):
+        if changes.WHOLE_FILE in args:
+            whole_reads.append(args)
+        return real_git(repo, *args, **kwargs)
+    monkeypatch.setattr(changes, "git", git)
+    commits = changes.commit_diffs(ws, base, strict=True)
+    [args] = whole_reads
+    assert [a for a in args if len(a) == 40 and a != changes.EMPTY_TREE] == [edited]
+    assert "-note 10\n+changed\n" in commits[1]["diff"]

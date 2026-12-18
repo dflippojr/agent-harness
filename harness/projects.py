@@ -1342,19 +1342,27 @@ def _with_index(env: dict, index: Path | None) -> dict:
 
 
 class _SharedReads:
-    """The throwaway git dirs that `shared_reads` keeps open, one per repository, made by the first read of each."""
+    """The throwaway git dirs that `shared_reads` keeps open, one per git metadata dir, made by the first read of each.
+
+    Keyed by the metadata dir, whose state lock each holds: two repositories whose git dirs lead to the same one (a
+    submodule's `.git` file may name the outer `.git`) would otherwise wait on a lock their own thread holds. The
+    second of them is refused instead (GitError), as a repository that can't be read."""
 
     def __init__(self, stack: ExitStack):
         self.stack = stack
-        self.dirs: dict[tuple[str, str], tuple[list[str], dict]] = {}
+        self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
 
     def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
-        key = (str(repo), "" if within is None else str(within))
-        if key not in self.dirs:  # a GitError here is the call's own, as without sharing; the next read tries again
+        # A GitError here is the call's own, as without sharing; the next read tries again.
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+        held = self.dirs.get(resolved[1])
+        if held is None:
             flags, env, _tmp = self.stack.enter_context(
-                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True))
-            self.dirs[key] = (flags, env)
-        return self.dirs[key]
+                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
+            held = self.dirs[resolved[1]] = (resolved, flags, env)
+        elif held[0] != resolved:
+            raise GitError(f"{repo} shares its git metadata with another repository in this workspace")
+        return held[1], held[2]
 
 
 _SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_reads", default=None)
@@ -1390,7 +1398,7 @@ def scratch_index():
 
 @contextmanager
 def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, within: Path | None = None,
-                     read_only: bool = False):
+                     read_only: bool = False, resolved: tuple[Path, Path, Path] | None = None):
     """Yield (git flags, env, temp git dir) that run git on workspace `repo` through a throwaway GIT_DIR.
 
     The temp git dir gets an allowlisted copy of the workspace config and an empty hooks dir; objects and the index
@@ -1398,10 +1406,12 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
     `keep_on_error` is False): see `_write_back`. With `read_only`, nothing is ever written back, and git reads a copy
     of the index, so it never locks the one the agent may be using. `base_env`
     is the caller's environment: the owner's (global config kept for reviewed push credentials) or a member's (no
-    owner config at all). Raises GitError for a workspace whose git dir escapes it.
+    owner config at all). Raises GitError for a workspace whose git dir escapes it. `resolved` is what
+    `_resolve_workspace_git` gave for `repo` and `within`, when the caller has read it.
     """
-    index_dir, metadata, work_tree = _resolve_workspace_git(repo) if within is None else \
-        _resolve_workspace_git(repo, within)
+    if resolved is None:
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+    index_dir, metadata, work_tree = resolved
     # Copy-in and copy-out are one transaction among host callers (#426). Git in the container takes no part in this
     # lock; `_write_back` handles what it changes meanwhile (#1164). Keep other repos independent.
     with _git_state_lock(metadata), tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()) as raw_tmp:

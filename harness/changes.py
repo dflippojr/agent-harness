@@ -47,7 +47,9 @@ UNTRACKED = ("-c", "core.filemode=true", "-c", "core.symlinks=true", "--literal-
 # The history since the base is read in one `git log` (#1165): every commit in base..head, oldest first, each diffed
 # against its first parent as `git diff <parent> <commit>` would, under a line that names it and its parents. A diff
 # line never starts with \x01 (content lines start with a sign, and git quotes a file name with control characters).
-HISTORY = ("--reverse", "--root", "--no-show-signature", "--diff-merges=first-parent", "--format=%x01commit %H %P")
+HISTORY = ("--root", "--no-show-signature", "--diff-merges=first-parent", "--format=%x01commit %H %P")
+# A batched read does the work of many single ones, each of which had a minute.
+BATCH_TIMEOUT = 600
 COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+)((?: [0-9a-f]+)*)\n")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
@@ -131,28 +133,28 @@ def _base_commit(repo: Path, workspace: Path, base_commit: str | None) -> str:
 # ---------------------------------------------------------------- reading a diff (UTF-16 and UTF-32 text decoded)
 
 def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | None, *, whole: bool = False,
-              command: tuple[str, ...] = ("diff",), index: Path | None = None):
+              command: tuple[str, ...] = ("diff",), index: Path | None = None, timeout: float = 60):
     extra = (f"--src-prefix=a/{prefix}", f"--dst-prefix=b/{prefix}") + ((WHOLE_FILE,) if whole else ())
-    return git(repo, *command, *DIFF_FLAGS, *extra, *args, timeout=60, check=False, within=within, lossless=True,
-               read_only=True, index=index)
+    return git(repo, *command, *DIFF_FLAGS, *extra, *args, timeout=timeout, check=False, within=within,
+               lossless=True, read_only=True, index=index)
 
 
 def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, strict: bool = False,
           ok: tuple[int, ...] = (0,), what: str = "", command: tuple[str, ...] = ("diff",),
-          index: Path | None = None) -> Diff:
+          index: Path | None = None, timeout: float = 60) -> Diff:
     """One `git diff`, with each UTF-16 or UTF-32 file (byte order mark on either side) replaced by a diff of its
     decoded text.
 
     The output is read losslessly (surrogate escapes) so the files' bytes can be rebuilt, and turned into the usual
     text at the end (`_text`)."""
-    result = _run_diff(repo, args, prefix, within, command=command, index=index)
+    result = _run_diff(repo, args, prefix, within, command=command, index=index, timeout=timeout)
     if result.code not in ok:
         if strict:
             raise GitError(what or f"git diff {' '.join(args[:2])} failed for the secret scan")
         return Diff()
 
     def whole() -> list[str]:  # one more run with every line as context, only when some file needs it
-        again = _run_diff(repo, args, prefix, within, whole=True, command=command, index=index)
+        again = _run_diff(repo, args, prefix, within, whole=True, command=command, index=index, timeout=timeout)
         return SECTION.split(again.out) if again.code in ok else []
     return _decoded_diff(result.out, whole)
 
@@ -345,11 +347,12 @@ def _untracked_diff(repo: Path, untracked: list[str], strict: bool, prefix: str,
         return Diff()
     with scratch_index() as index:
         added = git(repo, *UNTRACKED, "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul",
-                    input_="\0".join(paths), timeout=60, check=False, within=within, read_only=True, index=index)
+                    input_="\0".join(paths), timeout=BATCH_TIMEOUT, check=False, within=within, read_only=True,
+                    index=index)
         if added.code == 0:
             try:
                 return _diff(repo, prefix=prefix, within=within, strict=True, command=(*UNTRACKED, "diff"),
-                             index=index)
+                             index=index, timeout=BATCH_TIMEOUT)
             except GitError:
                 pass
     diff = Diff()
@@ -400,7 +403,8 @@ def _gitlinks_in(fields: list[str]) -> list[tuple[str, str, str]]:
 def _history_gitlinks(repo: Path, revisions: str, strict: bool) -> dict[str, list[tuple[str, str, str]]]:
     """{commit: its submodule pointer changes against its first parent} for the commits in `revisions`, in one run.
     Read field by field: a path is always the field after its `:` field, so no file name is read as a commit line."""
-    raw = _git(repo, "log", *RAW, *HISTORY[:-1], "--format=%x01commit %H", revisions, strict=strict)
+    raw = git(repo, "log", *RAW, "--reverse", *HISTORY[:-1], "--format=%x01commit %H", revisions,
+              timeout=BATCH_TIMEOUT, check=strict, read_only=True).out
     out: dict[str, list[str]] = {}
     listed: list[str] = []
     fields = iter(raw.split("\0"))
@@ -546,22 +550,26 @@ def commit_diffs(repo: Path, base: str, strict: bool = False, head: str = "HEAD"
 
 def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, Diff]]:
     """(commit, first parent or the empty tree, its diff) for each commit in `revisions`, oldest first."""
-    result = _run_diff(repo, (*HISTORY, revisions), "", None, command=("log", "-p"))
+    result = _run_diff(repo, ("--reverse", *HISTORY, revisions), "", None, command=("log", "-p"),
+                       timeout=BATCH_TIMEOUT)
     if result.code != 0:
         if strict:
             raise GitError(f"git log {revisions} failed for the secret scan")
         return []
-    whole: dict[str, list[str]] | None = None
-
-    def read_whole(sha: str) -> list[str]:
-        nonlocal whole
-        if whole is None:  # one more run with every line as context, only when some file needs it
-            again = _run_diff(repo, (*HISTORY, revisions), "", None, whole=True, command=("log", "-p"))
-            whole = {s: SECTION.split(body) for s, _, body in _commits(again.out)} if again.code == 0 else {}
-        return whole.get(sha, [])
+    commits = _commits(result.out)
+    # The commits with a UTF-16 or UTF-32 file whose sections don't hold it all are read once more, together, with
+    # every line as context.
+    again = [sha for sha, _, body in commits
+             if any(_maybe_encoded(s) and not _one_side(s) for s in SECTION.split(body))]
+    whole: dict[str, list[str]] = {}
+    if again:
+        reread = _run_diff(repo, ("--no-walk=unsorted", *HISTORY, *again), "", None, whole=True,
+                           command=("log", "-p"), timeout=BATCH_TIMEOUT)
+        if reread.code == 0:
+            whole = {sha: SECTION.split(body) for sha, _, body in _commits(reread.out)}
     return [(sha, parents.split()[0] if parents.split() else EMPTY_TREE,
-             _decoded_diff(body, lambda sha=sha: read_whole(sha)))
-            for sha, parents, body in _commits(result.out)]
+             _decoded_diff(body, lambda sha=sha: whole.get(sha, [])))
+            for sha, parents, body in commits]
 
 
 def _commits(out: str) -> list[tuple[str, str, str]]:
