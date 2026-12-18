@@ -10,7 +10,7 @@ import pytest
 from harness.db import Database
 from harness_modules.runners.store import RunnerPairingStore
 from harness.delegate_edit import text_digest
-from harness.digests import sha256_hex
+from harness.digests import sha256_hex, tokens_equal
 
 # sha256("<prefix>-fixed"), computed once outside the harness
 HK_FIXED = "18caa7c9597bf905a3499d5f955198be8e4a112e536dc715ea87236cd88a1df8"
@@ -29,6 +29,21 @@ HS_FIXED = "6af71b3e49f9bc377ea02fce459dbbdb940d22fb1764aadb86fa327b9cc86078"
 def test_sha256_hex_matches_fixed_vectors(text: str, expected: str):
     assert sha256_hex(text) == expected
     assert text_digest(text) == expected  # #155 receipts keep the same convention
+
+
+@pytest.mark.parametrize(("sent", "expected", "equal"), [
+    ("tok-abc", "tok-abc", True),
+    ("tok-abd", "tok-abc", False),                 # wrong
+    ("", "tok-abc", False),                        # missing
+    ("\u00e9tok-abc", "tok-abc", False),           # Latin-1 header byte >= 0x80
+    ("tok-ab\u00ff", "tok-abc", False),
+    ("h\u00e9llo", "h\u00e9llo", True),             # non-ASCII on both sides still compares
+    ("tok-\ud800", "tok-abc", False),              # lone surrogate
+    (None, "tok-abc", False),                      # not a string at all
+    (b"tok-abc", "tok-abc", False),
+])
+def test_tokens_equal_never_raises(sent, expected: str, equal: bool):
+    assert tokens_equal(sent, expected) is equal
 
 
 @pytest.fixture

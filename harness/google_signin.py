@@ -33,7 +33,7 @@ import httpx
 
 from . import stables_shell
 from .config import ROOT
-from .digests import sha256_hex
+from .digests import sha256_hex, tokens_equal
 from .origins import LOOPBACK_HOSTS
 from .principal import NOT_ALLOWED_DETAIL, OWNER_USER_ID, Principal, _member_principal, resolve_human
 
@@ -425,7 +425,7 @@ class GoogleOidc:
         if (isinstance(aud, list) and len(aud) != 1 and azp is None) or (azp is not None and azp != client_id):
             raise GoogleSigninError(401, GENERIC_ERROR, "token_audience")
         token_nonce = claims.get("nonce")
-        if not isinstance(token_nonce, str) or not hmac.compare_digest(token_nonce, nonce):
+        if not tokens_equal(token_nonce, nonce):
             raise GoogleSigninError(401, GENERIC_ERROR, "token_nonce")
         sub = claims.get("sub")
         if not isinstance(sub, str) or not SUB_RE.fullmatch(sub):
@@ -629,7 +629,7 @@ class GoogleSignin:
         if problem:
             return problem
         sent = request.headers.get(CSRF_HEADER, "")
-        if not web.token or not sent or not hmac.compare_digest(sent, csrf_for(web.token)):
+        if not web.token or not sent or not tokens_equal(sent, csrf_for(web.token)):
             return "missing or invalid CSRF token"
         return ""
 
@@ -809,7 +809,7 @@ class GoogleSignin:
         attempt = self._take_attempt(request.cookies.get(ATTEMPT_COOKIE, ""))
         now = self.clock()
         state = params.get("state") or ""
-        if attempt is None or not hmac.compare_digest(state, attempt.state):
+        if attempt is None or not tokens_equal(state, attempt.state):
             raise GoogleSigninError(400, GENERIC_ERROR, "state_mismatch")
         if now >= attempt.deadline:
             raise GoogleSigninError(400, GENERIC_ERROR, "attempt_expired")

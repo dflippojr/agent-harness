@@ -95,7 +95,8 @@ class RunnerHub:
     def authorized(self, name: str, header: str | None) -> bool:
         expected = self.token(name)
         given = (header or "").removeprefix("Bearer ").strip()
-        return bool(expected) and hmac.compare_digest(given, expected)
+        # Bytes, not str: the header is decoded as Latin-1, and compare_digest raises on non-ASCII str.
+        return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
 
     # presence
     def online(self, name: str) -> bool:
