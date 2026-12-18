@@ -191,7 +191,7 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
     from harness import pattern_search
     for cache in (pattern_search._all_code_points, pattern_search._scanned, pattern_search._scanned_literal):
         cache.cache_clear()
-    pattern_search._COMPILED.clear()
+    pattern_search.clear_compiled()
     run = _web_fetch("intro text " * 1000)
     outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"\bMarker\w*\b")))
     assert isinstance(outcome, str), outcome
@@ -212,7 +212,7 @@ PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when
 def _clear_compiled():
     from harness import pattern_search
     re.purge()  # re keeps compiled patterns too
-    pattern_search._COMPILED.clear()
+    pattern_search.clear_compiled()
     for cache in (pattern_search._scanned, pattern_search._scanned_literal):
         cache.cache_clear()
 

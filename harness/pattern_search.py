@@ -24,7 +24,12 @@ refused as a bad pattern; so is any parse node this module does not know. Prepar
 with re, building the sets and writing it out) counts against the same time limit as matching, and none of it holds
 the interpreter lock for long: re builds a set by asking which of all code points it matches, in slices of a few
 milliseconds each with the deadline checked between them, and re.compile, which visits every code point of each range
-in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points.
+in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points. `regex`
+compiles a repeat by writing out copies of its body, so nested repeats multiply; it only sees a pattern whose size,
+with its repeats unrolled as it unrolls them, is at most MAX_UNROLLED_SIZE.
+
+A pattern too large for the parser's or the compiler's recursion, or with a count past what re takes, is a bad pattern
+(re.error) like any other.
 
 A `Budget` counts only the time spent matching, so a search over many files is not cut short by reading them.
 
@@ -45,7 +50,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from functools import lru_cache
-from itertools import accumulate
+from itertools import accumulate, chain
 
 import regex
 
@@ -73,6 +78,15 @@ MAX_WRITTEN_CHARS = 128 * 1024
 # visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern.
 MAX_RANGE_POINTS = 1 << 22
 _BMP_END = 0xFFFF
+# The largest a pattern may be with its repeats unrolled, in parse nodes, where a set counts one more for each item
+# (_unrolled_size). regex.compile makes one copy of a repeat's body when the least count is 0 or the count is exactly
+# one, and otherwise one more than the least count; the most and an open end add nothing (measured on regex
+# 2026.12.2: x{1000000} and x{1000000,} cost the same, x{1,1000000} and x{0,1000000} cost one or two copies). A pattern
+# at this size compiles in well under a second, in both of its written forms.
+MAX_UNROLLED_SIZE = 100_000
+# A position is written out as several nodes (_Writer.at): \\b and \\B as four lookarounds on the word set, ^ and $
+# as an alternation or a lookahead. Their sizes follow what each costs regex.compile next to a literal.
+_POSITION_SIZE = {C.AT_BOUNDARY: 14, C.AT_NON_BOUNDARY: 14, C.AT_BEGINNING: 6, C.AT_END: 8}
 # re builds a set by matching it over all code points, a C call that holds the interpreter lock; it does so a slice at
 # a time. A code point the set does not hold is compared with each of its items (about 0.5 ns each), so a slice holds at
 # most _SLICE_WORK item comparisons, whatever the slices before it cost; within that bound the size follows how long
@@ -448,19 +462,76 @@ def _range_points(tree) -> int:
     return total
 
 
-def _check_ranges(tree) -> None:
-    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points; for any other,
-    re.compile is quick."""
+def _copies(lo: int, hi: int) -> int:
+    """How many copies of a repeat's body regex.compile makes (MAX_UNROLLED_SIZE)."""
+    return 1 if lo == 0 or hi == 1 else lo + 1
+
+
+def _unrolled_size(tree) -> int:
+    """The size of a parse tree with its repeats unrolled as regex.compile unrolls them: one for each node, one more
+    for each item of a set, and a repeat's body times _copies. Past MAX_UNROLLED_SIZE it stops counting and gives
+    MAX_UNROLLED_SIZE + 1. Iterative, so a deep tree costs no recursion."""
+    over = MAX_UNROLLED_SIZE + 1
+    stack = [[iter(tree), 1, 0]]  # each: the nodes of one list, what its size is multiplied by, its size so far
+    while True:
+        frame = stack[-1]
+        node = next(frame[0], None)
+        if node is None:
+            stack.pop()
+            size = frame[1] * frame[2]
+            if not stack:
+                return min(size, over)
+            stack[-1][2] += size
+            if stack[-1][2] > MAX_UNROLLED_SIZE:  # a size never shrinks on its way up
+                return over
+            continue
+        op, av = node
+        frame[2] += _POSITION_SIZE.get(av, 1) if op is C.AT else 1
+        child, times = None, 1
+        if op is C.IN:
+            frame[2] += len(av)
+        elif op is C.SUBPATTERN:
+            child = av[3]
+        elif op is C.BRANCH:
+            child = chain.from_iterable(av[1])
+        elif op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
+            child, times = av[2], _copies(av[0], av[1])
+        elif op in (C.ASSERT, C.ASSERT_NOT):
+            child = av[1]
+        elif op is C.ATOMIC_GROUP:
+            child = av
+        elif op is C.GROUPREF_EXISTS:
+            child = chain.from_iterable(branch for branch in av[1:] if branch is not None)
+        if frame[2] > MAX_UNROLLED_SIZE:
+            return over
+        if child is not None:
+            stack.append([iter(child), times, 0])
+
+
+def _check_tree(tree) -> None:
+    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points, or whose size with its
+    repeats unrolled is over MAX_UNROLLED_SIZE; for any other, re.compile and regex.compile are quick."""
     if _range_points(tree) > MAX_RANGE_POINTS:
         raise re.error(f"the character ranges in the pattern span more than {MAX_RANGE_POINTS} characters; "
                        "use fewer or narrower ranges")
+    if _unrolled_size(tree) > MAX_UNROLLED_SIZE:
+        raise re.error(f"the pattern is too large once its repeats are unrolled (more than {MAX_UNROLLED_SIZE} "
+                       "parts); use smaller repeat counts or fewer nested repeats")
 
 
 def _parse(pattern: str, flags: int):
-    """re's parse tree of `pattern` (re's errors for a pattern it refuses), checked by _check_ranges."""
+    """re's parse tree of `pattern` (re's errors for a pattern it refuses), checked by _check_tree."""
     tree = P.parse(pattern, flags)
-    _check_ranges(tree)
+    _check_tree(tree)
     return tree
+
+
+def _bad_pattern(error: OverflowError | RecursionError) -> re.error:
+    """The bad pattern error for a count past what re takes (OverflowError) or nesting past the parser's or the
+    compiler's recursion (RecursionError)."""
+    if isinstance(error, RecursionError):
+        return re.error("the pattern nests too deeply; use fewer nested groups")
+    return re.error(str(error) or "a repeat count in the pattern is too large")
 
 
 def _compile_regex(text: str) -> regex.Pattern:
@@ -470,8 +541,12 @@ def _compile_regex(text: str) -> regex.Pattern:
         raise re.error(f"the pattern can't be matched here: {e}") from e
 
 
-_COMPILED: OrderedDict[tuple[str, int], Compiled] = OrderedDict()  # at most 64 entries of MAX_WRITTEN_CHARS
+# The patterns prepared lately, with each one's unrolled size times the forms compiled: at most _COMPILED_ENTRIES of
+# them, and at most _COMPILED_SIZE in all (the newest is always kept).
+_COMPILED: OrderedDict[tuple[str, int], tuple[Compiled, int]] = OrderedDict()
 _COMPILED_ENTRIES = 64
+_COMPILED_SIZE = 4 * MAX_UNROLLED_SIZE
+_compiled_size = 0
 _COMPILED_LOCK = threading.Lock()
 
 
@@ -482,10 +557,11 @@ def check_length(pattern: str, limit: int | None = None) -> None:
         raise pattern_too_long()
 
 
-def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
+def _prepare(pattern: str, flags: int, seconds: float) -> tuple[Compiled, int]:
+    """The compiled pattern and its size for the cache (its unrolled size for each form compiled)."""
     deadline = time.monotonic() + seconds  # parsing, re.compile and writing out all count
     writer = _Writer(seconds, deadline)
-    tree = _parse(pattern, flags)  # first, so that re.compile is quick
+    tree = _parse(pattern, flags)  # first, so that re.compile and regex.compile are quick
     writer.tick()
     re.compile(pattern, flags)  # the errors re gives only once it has parsed a pattern (a look-behind's width)
     writer.tick()
@@ -494,14 +570,24 @@ def _prepare(pattern: str, flags: int, seconds: float) -> Compiled:
     inline_flags = (base ^ flags) & ~re.UNICODE
     whole_text = writer.write(tree, base, whole=True) if not inline_flags and _line_safe(tree) else None
     # Both texts are written (and counted against the cap) before either is compiled.
-    return Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
+    compiled = Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
+    return compiled, _unrolled_size(tree) * (2 if whole_text else 1)
 
 
 def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = False) -> Compiled:
     """`pattern` with re's meaning, ready for Budget and matching_lines. Raises re.error for a pattern longer than
     MAX_PATTERN_CHARS (checked first; twice that for a pattern re.escape made from one within it), what re.compile
     raises for a pattern re refuses, re.error for one this module refuses, and SearchTimeLimit if preparing it
-    (re.compile, parsing and writing out) runs past SEARCH_SECONDS."""
+    (re.compile, parsing and writing out) runs past SEARCH_SECONDS. A count past what re takes, or nesting too deep to
+    parse or compile, is re.error too."""
+    try:
+        return _compile_pattern(pattern, ignore_case, escaped)
+    except (OverflowError, RecursionError) as e:
+        raise _bad_pattern(e) from None
+
+
+def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled:
+    global _compiled_size
     check_length(pattern, 2 * MAX_PATTERN_CHARS if escaped else None)
     flags = re.IGNORECASE if ignore_case else 0
     key = (pattern, flags)
@@ -509,25 +595,43 @@ def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = Fal
         hit = _COMPILED.get(key)
         if hit is not None:
             _COMPILED.move_to_end(key)
-            return hit
-    compiled = _prepare(pattern, flags, SEARCH_SECONDS)
+            return hit[0]
+    compiled, size = _prepare(pattern, flags, SEARCH_SECONDS)
     with _COMPILED_LOCK:
-        _COMPILED[key] = compiled
-        while len(_COMPILED) > _COMPILED_ENTRIES:
-            _COMPILED.popitem(last=False)
+        old = _COMPILED.pop(key, None)  # another thread prepared it meanwhile
+        _compiled_size += size - (old[1] if old else 0)
+        _COMPILED[key] = (compiled, size)
+        while len(_COMPILED) > 1 and (len(_COMPILED) > _COMPILED_ENTRIES or _compiled_size > _COMPILED_SIZE):
+            _compiled_size -= _COMPILED.popitem(last=False)[1][1]
     return compiled
+
+
+def clear_compiled() -> None:
+    """Forget every prepared pattern."""
+    global _compiled_size
+    with _COMPILED_LOCK:
+        _COMPILED.clear()
+        _compiled_size = 0
 
 
 def compile_file_pattern(pattern: str) -> Compiled:
     """File search's pattern: `pattern` with re's meaning, or its text as written when re refuses it (a ToolError
     caller says so). Raises re.error for a pattern longer than MAX_PATTERN_CHARS or one this module refuses, and
-    SearchTimeLimit as compile_pattern does. re only sees the pattern after the checks that keep its work short."""
+    SearchTimeLimit as compile_pattern does, and re.error for a count past what re takes or nesting too deep to parse
+    or compile (not searched as text). re only sees the pattern after the checks that keep its work short."""
+    try:
+        return _compile_file_pattern(pattern)
+    except (OverflowError, RecursionError) as e:
+        raise _bad_pattern(e) from None
+
+
+def _compile_file_pattern(pattern: str) -> Compiled:
     check_length(pattern)
     try:
         tree = P.parse(pattern, 0)
     except re.error:
         return compile_pattern(re.escape(pattern), escaped=True)
-    _check_ranges(tree)
+    _check_tree(tree)
     try:
         re.compile(pattern)
     except re.error:
