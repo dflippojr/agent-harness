@@ -3,8 +3,13 @@ re in a child process that is stopped at the time limit. tests/test_mac_runner_s
 the Mac gets; these tests drive it here."""
 from __future__ import annotations
 
+import os
 import re
+import signal
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +97,69 @@ def test_a_child_that_stops_by_itself_is_an_error_not_an_empty_answer(started):
         search.proc.kill()
         search.proc.wait()
         with pytest.raises(ToolError, match="stopped before it finished"):
+            list(search.lines(["x"]))
+    finally:
+        search.close()
+
+
+def _gone(pid: int) -> bool:
+    """Whether a process has ended: no such process, or one that has exited and waits to be reaped."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return not state or state.startswith("Z")
+
+
+def test_the_child_ends_at_its_own_time_limit_when_the_process_that_started_it_is_stopped():
+    """The child bounds its own time: stopped mid-search, the parent's watcher goes with it, and the child still ends
+    by the time limit instead of running the match on. Windows has neither the timer nor the CPU limit, and the Mac
+    runner never runs there; the parent's watcher is the bound on that platform, so this checks POSIX only."""
+    if not hasattr(signal, "setitimer"):
+        return
+    seconds = 1.0
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from harness import fileops
+fileops.FILE_SEARCH_SECONDS = float(sys.argv[2])
+search = fileops.ProcessLineSearch(r"(a+)+$")
+print(search.proc.pid, flush=True)
+list(search.lines(["a" * 60 + "b"]))
+"""
+    root = str(Path(__file__).resolve().parents[1])
+    parent = subprocess.Popen([sys.executable, "-c", script, root, str(seconds)], stdout=subprocess.PIPE, text=True)
+    child = None
+    try:
+        assert parent.stdout is not None
+        child = int(parent.stdout.readline())
+        time.sleep(0.2)  # the request is out and the child is matching
+        assert not _gone(child)
+        parent.send_signal(signal.SIGTERM)
+        parent.wait(timeout=10)
+        stopped = time.monotonic()
+        while not _gone(child) and time.monotonic() - stopped < seconds + 3:
+            time.sleep(0.05)
+        assert _gone(child), f"the child was still running {time.monotonic() - stopped:.1f}s after its parent stopped"
+        assert time.monotonic() - stopped < seconds + 1
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait()
+        if child is not None and not _gone(child):
+            os.kill(child, signal.SIGKILL)
+
+
+def test_a_child_its_own_time_limit_stopped_gives_the_time_limit_error(monkeypatch, started):
+    """When the child's own bound ends it a moment before the parent's watcher would, the search still ends in the
+    time limit error, not in an error that says the search stopped by itself."""
+    search = ProcessLineSearch("x")
+    try:
+        search.proc.kill()
+        search.proc.wait()
+        monkeypatch.setattr(fileops, "_CHILD_TIME_LIMIT_CODES", {search.proc.returncode})
+        with pytest.raises(SearchTimeLimit):
             list(search.lines(["x"]))
     finally:
         search.close()
