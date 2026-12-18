@@ -30,6 +30,7 @@ from harness.app_stores import SessionStores
 from harness.backends.events import RateLimits, Result, Session, ToolResult
 from harness.config import BackendConfig, Project
 from harness.db import Database
+from harness.llm import Completion, LLMError
 from harness.manager import Manager
 from test_daemon import make_cfg
 
@@ -41,7 +42,7 @@ class Interleave:
     the session on a pooled reader and its write; or, when it does not read first, before its first write or the
     first transaction it starts on the session's store."""
 
-    SESSION_NAMES = ("get_session", "update_session", "patch_run")  # on the session proxy or store (#992 stage 6)
+    SESSION_NAMES = ("get_session", "update_session", "patch_run", "bump_run")  # on the proxy or store (#992 stage 6)
 
     def __init__(self, db, sid: str):
         self.db, self.sid, self.fired = db, sid, False
@@ -53,6 +54,7 @@ class Interleave:
         sessions.get_session = self._get_session
         sessions.update_session = self._update_session
         sessions.patch_run = self._patch_run
+        sessions.bump_run = self._bump_run
         self.db.for_session = self._for_session
         return self
 
@@ -89,6 +91,11 @@ class Interleave:
         if self._outside(sid):
             self._fire()
         return self.real["patch_run"](sid, *args, **fields)
+
+    def _bump_run(self, sid, *args, **counts):
+        if self._outside(sid):
+            self._fire()
+        return self.real["bump_run"](sid, *args, **counts)
 
     def _for_session(self, sid):
         store, interleave = self.real["for_session"](sid), self
@@ -285,32 +292,53 @@ def test_inbox_drain_keeps_a_message_delivered_meanwhile(manager, monkeypatch):
     assert read(sid)["inbox"] == []
 
 
-def test_model_call_keeps_a_field_written_meanwhile(tmp_path):
-    """#1189: `_generate` reads `run` before the model call and commits the turn's counters after it. A field another
-    writer sets during the call survives, and the counters it adds to are added to, not overwritten."""
-    from harness.llm import Completion
+TOOL_CALL = {"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
 
+
+@pytest.mark.parametrize("replies, expected", [
+    # A reply with a tool call: the turn sets `idle` back to 0.
+    ([dict(tool_calls=[TOOL_CALL], prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 0, "invalid_tool_calls": 0 + 5}),
+    # An empty reply: the turn adds one to `idle` and nudges.
+    ([dict(prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 2, "invalid_tool_calls": 0 + 5}),
+    # An HTTP 500 retried first: the turn adds one to `invalid_tool_calls` in its own copy before the call that answers.
+    ([LLMError("HTTP 500", retryable=True), dict(tool_calls=[TOOL_CALL], prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 0, "invalid_tool_calls": 1 + 5}),
+], ids=["tool-call", "empty-reply", "http-500-retried"])
+def test_model_call_keeps_a_field_written_meanwhile(tmp_path, replies, expected):
+    """#1189: `_generate` reads `run` before the model call and commits the turn after it. A field another writer sets
+    during the call survives; the counters it adds to meanwhile are added to, not overwritten; and the fields the turn
+    itself sets (`idle`, the counters, `pending_turn_metrics`) are written."""
     class Chat:
         sid = ""
 
         async def __call__(self, model, messages, tools, *_args, **_kwargs):
-            # During the call: another writer sets a field and adds to a counter this turn adds to as well.
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            # During the call that answers: another writer sets a field and adds to counters this turn adds to too.
             run = manager.db.sessions.get_session(self.sid)["run"]
-            manager.db.sessions.patch_run(self.sid, **{INTERLEAVED: True,
-                                                       "completion_tokens": run["completion_tokens"] + 5})
-            return Completion(content="", tool_calls=[{"id": "c1", "type": "function", "function": {
-                "name": "list_files", "arguments": "{}"}}], prompt_tokens=10, completion_tokens=3)
+            manager.db.sessions.patch_run(self.sid, **{
+                INTERLEAVED: True, "completion_tokens": run["completion_tokens"] + 5,
+                "invalid_tool_calls": run["invalid_tool_calls"] + 5})
+            return Completion(**reply)
 
     chat = Chat()
     manager = Manager(make_cfg(tmp_path), chat=chat)
     try:
         manager._spawn = lambda *_args, **_kwargs: None
         sid = chat.sid = manager.create("model call")["id"]
+        manager.db.sessions.patch_run(sid, idle=1)
         s = manager.db.sessions.get_session(sid)
+        answered = replies[-1]
         asyncio.run(manager.runner._generate(s))
+        assert not replies, "the model was not called as scripted"
         run = _run(manager, sid)
         assert run.get(INTERLEAVED) is True, f"the field another writer set during the model call was lost: {sorted(run)}"
-        assert (run["turns"], run["prompt_tokens"], run["completion_tokens"]) == (1, 10, 8)
+        assert {k: run[k] for k in expected} == expected
+        if answered.get("tool_calls"):  # with none, the turn's metrics are emitted and taken off `run` at once
+            assert run["pending_turn_metrics"]["turn"] == 1
     finally:
         manager.db.close()
 
@@ -441,9 +469,10 @@ class AfterTheRead:
 @pytest.mark.parametrize("call, expected", [
     (methodcaller("patch_run", "s-1", turns=3), {"turns": 3, "notes": "keep", "stale": 1}),
     (methodcaller("unset_run", "s-1", "stale"), {"turns": 2, "notes": "keep"}),
-], ids=["patch_run", "unset_run"])
+    (methodcaller("bump_run", "s-1", turns=1, fresh=2), {"turns": 3, "notes": "keep", "stale": 1, "fresh": 2}),
+], ids=["patch_run", "unset_run", "bump_run"])
 def test_a_field_another_writer_commits_after_the_primitive_reads_survives(tmp_path, call, expected):
-    """`patch_run` and `unset_run` themselves (#991): the read of the session and the write of `run` are one writer
+    """`patch_run`, `unset_run` and `bump_run` themselves (#991, #1189): the read of the session and the write of `run` are one writer
     transaction, so another writer's field lands after the write, never between the two. Each case fails if its
     primitive loses the transaction wrapper or reads outside the transaction it writes in."""
     db = Database(tmp_path / "harness.sqlite3")

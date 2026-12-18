@@ -35,6 +35,10 @@ class Db:
     def update_session(self, sid, **fields):
         self.session.update(fields)
 
+    def patch_run(self, sid, **fields):
+        self.session["run"] = {**self.session["run"], **fields}
+        return self.session["run"]
+
 
 class Ws:
     def __init__(self, nbytes):

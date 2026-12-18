@@ -474,7 +474,7 @@ def test_a_session_method_asked_of_a_wrapper_itself_is_refused(tmp_path):
             for name in ("get_session", "list_sessions", "patch_run"):
                 assert not hasattr(db, name), name
         routes = {
-            "SessionStores": (stores, ("get_session", "get_session_for_user", "patch_run", "unset_run",
+            "SessionStores": (stores, ("get_session", "get_session_for_user", "patch_run", "unset_run", "bump_run",
                                        "active_sessions", "group_sessions", "job_sessions", "session_activity")),
             "SessionStores.aio": (stores.aio, ("get_session", "list_sessions", "count_sessions", "insert_session")),
             "for_app": (stores.for_app("k-aaaa"), ("insert_session", "update_session", "delete_session", "get_session",

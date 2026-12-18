@@ -105,6 +105,20 @@ class SessionStore(CoreStore):
         return run
 
     @_writes
+    def bump_run(self, sid: str, /, **counts: int | float) -> dict | None:
+        """Add each of `counts` to that counter in session `sid`'s `run` (a missing one counts from 0) and return the
+        new `run` (None for a session that is gone). One writer transaction, as `patch_run`: an addition another write
+        made meanwhile is added to, never overwritten (#1189)."""
+        current = self.get_session(sid)
+        if current is None:
+            return None
+        run = dict(current.get("run") or {})
+        for counter, by in counts.items():
+            run[counter] = (run.get(counter) or 0) + by
+        self.update_session(sid, run=run)
+        return run
+
+    @_writes
     def adopt_unnamed_run(self, sid: str, /) -> bool:
         """Give session `sid`'s run an id if it was saved before runs had them, and cancel its pending approvals,
         which were recorded with no run and so can never be decided for it (approval_for_exact_call): its calls are
