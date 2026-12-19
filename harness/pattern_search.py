@@ -535,8 +535,9 @@ def _bad_pattern(error: OverflowError | RecursionError) -> re.error:
 
 
 def _compile_regex(text: str) -> regex.Pattern:
+    """`text` compiled by regex, which keeps no copy of its own: _COMPILED alone decides what stays."""
     try:
-        return regex.compile(text, regex.VERSION0)
+        return regex.compile(text, regex.VERSION0, cache_pattern=False)
     except Exception as e:  # noqa: BLE001 - a form the engine refuses (a count too large) is a bad pattern
         raise re.error(f"the pattern can't be matched here: {e}") from e
 

@@ -86,15 +86,21 @@ def answer(value):
     sink.flush()
 pattern, left = json.loads(source.readline())
 try:
-    import resource
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
-    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    cpu = math.ceil(left) + 1
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu if hard == resource.RLIM_INFINITY else min(cpu, hard), hard))
     timer = signal.setitimer
-except (ImportError, AttributeError, OSError, ValueError):
+except (AttributeError, OSError, ValueError):
     timer = None
+try:
+    import resource
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    cpu = math.ceil(left) + 1
+    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    for limit in (soft, hard):  # never above a limit already in force
+        if limit != resource.RLIM_INFINITY:
+            cpu = min(cpu, limit)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, hard))
+except (ImportError, AttributeError, OSError, ValueError):
+    pass
 def arm():
     if timer is not None:
         timer(signal.ITIMER_REAL, max(left, 0.001))
