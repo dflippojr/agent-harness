@@ -3615,3 +3615,353 @@ def test_python_port_matches_powershell(table, powershell_parity):
         if (got := _python_answer(function, row)) != want
     ]
     assert mismatches == []
+
+
+# --------------------------------------------------------------------- Python port parity (#993, stage 2)
+#
+# ops/review/review_runner/scan.py and withhold.py port the publication safety scan and line withholding. Each text
+# below goes through the dot-sourced PowerShell functions and through the port, layer by layer (scan forms, Markdown
+# line records, HTML tokens, code spans, literal code, the fail-closed finds, every rule hit, the hit lines, marker
+# removal, the content count, entity escaping and withholding), and through Write-ReviewResult's whole decision: the
+# body it writes, its counts and its log. The texts are tests/fixtures/review_markdown/rendered.json, every input the
+# publication cases of tests/review-output.Tests.ps1 and this file sent to the scan (publication_inputs.json, recorded
+# by logging those inputs while both suites ran), and the edge rows below. One pwsh launch runs each table.
+
+sys.path.insert(0, str(SCRIPT.parent))
+from review_runner import _dotnet as review_dotnet  # noqa: E402 - beside the stage 1 imports, for the stage 2 tables
+from review_runner import scan as review_scan  # noqa: E402
+from review_runner import withhold as review_withhold  # noqa: E402
+
+REVIEW_MARKDOWN = ROOT / "tests" / "fixtures" / "review_markdown"
+STAGE2_MARKER = f"\r\n\r\n<!-- agent-review: sha={SHA_A} mode=full -->"
+# Texts that probe where .NET and Python differ: astral characters (two UTF-16 units), the Kelvin sign, ignorable and
+# combining characters beside markup, line endings, percent escapes (valid, invalid and overlong UTF-8), entity
+# references with and without semicolons, nested parentheses in link destinations and nested links.
+STAGE2_EDGE_TEXTS = [
+    "", " ", "\n", "a\r\nb", "a\rb", "a\u2028b", "\U0001f600 /home/x", "x\U0001f600" + "A1" * 30,
+    "see C:\\Users\\x and \\\\srv\\share\\", "\u212a:\\x", "token: abc12345", "to\u212aen: abc12345", "api_\u212aey=abcdef1",
+    "Bearer abcdef123", "sk-synthetic12345678", "gh\u017fp_synthetic12345678",
+    "<rub\u00ady>x</ruby>", "<ruby>x</ruby>", "<b dir=rtl>x</b>", "<b d\u200bir=rtl>x</b>", "a <\u0338div> b",
+    "\u00ad<div>\nx", "<div\nclass=x>", "<!-- a --!> b -->", "<? a > b ?>", "<![CDATA[ a > b ]]>", "<\u212abd>",
+    "[a](b(c)d) and [e](f(g(h)i)j)", "[a](" + "(" * 12 + "x" + ")" * 12 + ")", "[" * 10 + "x" + "](y)" * 10,
+    "![i](j) [k][l]\n\n[l]: /home/m", "[a](`b`)", "[`a](b)", "`[a](b)`", "``a ` b`` `c`", "\\`` x `",
+    "%41%C3%A9%E2%82%AC%F0%9F%98%80%C3%28%ED%A0%80%C0%AF%25", "gh&#112_x &shyp_ &NoBreak; &amp;nbsp; &#153; &#0; &#x110000;",
+    "&fjlig; `&fjlig;` &dollar;x&dollar; $a$ $$b$$", "```math\nx\n```", "~~~ Mermaid\n~~~", "``` a b\n```", "```\n<x\n",
+    "- [ ] task\n- [x] done\n> # head\n---\n***\n| a |\n|---|", "Title\n===\nText\n---", "[^1]: note\n    more\n\nx",
+    "[a]:\n/home/x\n'title'\nreal text", "<script>\nx\n</SCRIPT>\ny", "&#xFFA0;&#x3164;\u115f", "x\u0301", "\U0001d400 bold",
+    "password = \n\"abc12345\"", "a`b`c `d|e` f", "<a href='x'>`y`</a>", "path a/b/c.py and ./a/b/c.py.",
+    "<!-- agent-review: sha=x -->text", "<!-- agent\u2011review --> x", "<!-- agent review\nx -->", "x <!-- agent-review",
+]
+STAGE2_EDGE_PATHS = ["a/b/c.py", "home/x.md", "docs/[x].md"]
+# Seeded random texts from pieces of markup, references, paths and credentials, so each run compares the same rows.
+STAGE2_PIECES = [
+    "<", ">", "<!--", "-->", "--!>", "<b>", "</b>", "<ruby>", "<div", " dir=x", "'", '"', "`", "``", "```", "~~~", "\n",
+    "\n\n", "\r\n", "\r", "[", "]", "(", ")", "](", "]:", "![", "\\", "&", "&amp;", "&#36;", "&dollar;", "&shy",
+    "&NoBreak;", "&#x2F;", "%2F", "%C3%A9", "%E2%80", "$", "$$", "/home/", "C:\\", "\\\\srv\\", "//x/", "file:/",
+    "token=", "password: ", "abc12345", "Bearer ", "sk-", "ghp_", "A1b2" * 6, "x" * 41, "a_b-c", "a/b/c.py", " ", "\t",
+    "- ", "> ", "1. ", "# ", "---", "===", "*", "_", "~", "|", "\u00ad", "\u200b", "\u212a", "\u0338", "\u0301",
+    "\U0001F600", "\u202e", "\u2028", "\uff0f", "\ufb01", "math", "mermaid", "<script>", "</script>", "<?", "?>",
+    "<![CDATA[", "]]>", "<!X", "word", "agent-review", "<!-- agent-review: sha=1 -->",
+]
+
+
+def _stage2_random_texts(count: int = 150) -> list[str]:
+    import random
+
+    chooser = random.Random(993)
+    return ["".join(chooser.choice(STAGE2_PIECES) for _ in range(chooser.randint(1, 25))) for _ in range(count)]
+
+
+def _stage2_inputs() -> dict:
+    recorded = json.loads((REVIEW_MARKDOWN / "publication_inputs.json").read_text(encoding="utf-8"))
+    rendered = json.loads((REVIEW_MARKDOWN / "rendered.json").read_text(encoding="utf-8"))
+    texts: dict[str, list[str]] = {}
+    for text, known in (
+        [(row["text"], []) for row in rendered]
+        + [(row["text"], row["known"]) for row in recorded["write"] + recorded["assert"]]
+        + [(text, STAGE2_EDGE_PATHS) for text in STAGE2_EDGE_TEXTS + _stage2_random_texts()]
+    ):
+        texts.setdefault(json.dumps([text, known]), [text, known])
+    github = [[row["html"], []] for row in rendered] + [[row["html"], row["known"]] for row in recorded["github"]]
+    writes = [
+        [row["text"], row["coverage"], row["label"], row["withhold"], row["known"]] for row in recorded["write"]
+    ] + [[text, "Reviewed the full diff", "codex", True, STAGE2_EDGE_PATHS] for text in STAGE2_EDGE_TEXTS]
+    tails = [[row["text"], row["maxLines"], row["maxCharacters"]] for row in recorded["tail"]] + [
+        [text, 20, 2048] for text in STAGE2_EDGE_TEXTS if text
+    ]
+    return {"layers": list(texts.values()), "github": github, "write": writes, "tail": tails}
+
+
+STAGE2_LAYERS_PS = r"""
+function Format-Pairs($ranges) { if ($null -eq $ranges) { 'null' } else { (@($ranges | ForEach-Object { "$($_[0]),$($_[1])" }) -join ';') } }
+function Format-Find($found) { if ($found) { "$($found.Rule),$($found.Offset),$($found.Length)" } else { 'null' } }
+function Invoke-Layer([scriptblock]$Block) { try { & $Block } catch { 'THROW' } }
+function Get-Stage2Layers([string]$t, [string[]]$known) {
+    $o = [ordered]@{}
+    $o.forms = Invoke-Layer { @(Get-ReviewNamedScanForms -Text $t | ForEach-Object { "$($_.Name)=$($_.Text)" }) }
+    $o.plain = Invoke-Layer { @(Get-ReviewNamedScanForms -Text $t -PlainText | ForEach-Object { "$($_.Name)=$($_.Text)" }) }
+    $o.lines = Invoke-Layer { @(Get-ReviewMarkdownLines -Text $t | ForEach-Object { "$($_.Start)|$($_.Fenced)|$($_.Fence)|$($_.Html)|$($_.Last)|$($_.Text)" }) }
+    $o.tokens = Invoke-Layer { @(for ($i = 0; $i -lt $t.Length; $i++) { if ($t[$i] -ceq [char]'<') {
+        $k = Get-ReviewHtmlToken -Text $t -Start $i
+        if ($k) { "$i|$($k.Length)|$($k.Complete)|$($k.Name)|$(@($k.Attributes) -join ' ')" } else { "$i|null" } } }) }
+    $o.spans = Invoke-Layer { Format-Pairs (Get-ReviewCodeSpans -Lines @(Get-ReviewMarkdownLines -Text $t)) }
+    $o.literal = Invoke-Layer { Format-Pairs (Get-ReviewLiteralCodeRanges -Text $t) }
+    $o.unmodeled = Invoke-Layer { Format-Find (Find-ReviewUnmodeledMarkup -Text $t) }
+    $o.renderer = Invoke-Layer { Format-Find (Find-ReviewRendererMarkup -Text $t) }
+    $o.entities = Invoke-Layer { ConvertFrom-ReviewEntities -Text $t }
+    $o.map = Invoke-Layer { $m = Get-ReviewEntityDecodedMap -Text $t; if ($null -eq $m) { 'null' } else { "$($m.Starts -join ',')|$($m.Ends -join ',')|$($m.Text)" } }
+    $o.links = Invoke-Layer { $l = Remove-ReviewLinkTargets -Text $t; "$(if ($l.Remaining) { $l.Remaining.Index } else { -1 })|$($l.Map -join ',')|$($l.Text)" }
+    $o.markup = Invoke-Layer { Remove-ReviewMarkup -Text $t }
+    $o.markupHtml = Invoke-Layer { Remove-ReviewMarkup -Text $t -Html }
+    $o.local = Invoke-Layer { @(Get-ReviewLocalScanHits -Text $t -KnownPaths $known) }
+    $o.credentials = Invoke-Layer { @(Get-ReviewLocalScanHits -Text $t -KnownPaths $known -CredentialsOnly) }
+    $o.hitLines = Invoke-Layer { $h = Get-ReviewRuleHitLines -Text $t -KnownPaths $known; if ($null -eq $h) { 'null' } else { (@($h) | Sort-Object) -join ',' } }
+    $o.markers = Invoke-Layer { Remove-ReviewSuppliedMarkers -Text $t 3>$null }
+    $o.substantive = Invoke-Layer { Measure-ReviewSubstantiveLines -Text $t }
+    $o.stay = Invoke-Layer { Test-ReviewRuleMatchesStayOnLines -Text $t }
+    $o.canWithhold = Invoke-Layer { Test-ReviewLinesCanBeWithheld -Text $t -KnownPaths $known }
+    $o.withheld = Invoke-Layer { $w = Get-ReviewWithheldOutput -Text $t -KnownPaths $known; if ($null -eq $w) { 'null' } else { "$($w.Lines -join ',')|$($w.KeptLines)|$($w.Text)" } }
+    $o.escaped = Invoke-Layer { $e = Get-ReviewEscapedEntityOutput -Text $t -KnownPaths $known; if ($null -eq $e) { 'null' } else { "$($e.Count)|$($e.Lines -join ',')|$($e.Text)" } }
+    $o.citations = Invoke-Layer { Remove-ReviewRepositoryCitations -Text $t -Paths $known }
+    $o.known = Invoke-Layer { @(Get-ReviewRepositoryPaths -DiffPaths $known) }
+    $o
+}
+"""
+
+
+def _stage2_layers(text: str, known: list[str]) -> dict:
+    """The Python answers for STAGE2_LAYERS_PS, in the same string forms."""
+    units = review_dotnet.to_units
+    plain = review_dotnet.from_units
+    t = units(text)
+    paths = [units(path) for path in known]
+
+    def layer(function):
+        try:
+            return function()
+        except Exception:  # noqa: BLE001 - PowerShell's side reports any throw as THROW
+            return "THROW"
+
+    def pairs(ranges):
+        return "null" if ranges is None else ";".join(f"{start},{end}" for start, end in ranges)
+
+    def find(found):
+        return f"{found.rule},{found.offset},{found.length}" if found else "null"
+
+    def token(index):
+        found = review_scan.html_token(t, index)
+        if not found:
+            return f"{index}|null"
+        return f"{index}|{found.length}|{found.complete}|{plain(found.name)}|{plain(' '.join(found.attributes))}"
+
+    def literal_spans():
+        spans = review_scan.code_spans(review_scan.markdown_lines(t))
+        return pairs(None if spans is None else [(start, length) for start, length in spans])
+
+    def links():
+        found = review_scan.remove_link_targets(t)
+        remaining = found.remaining.start() if found.remaining else -1
+        return f"{remaining}|{','.join(map(str, found.map or []))}|{plain(found.text)}"
+
+    def decoded_map():
+        found = review_scan.entity_decoded_map(t)
+        if found is None:
+            return "null"
+        return f"{','.join(map(str, found.starts))}|{','.join(map(str, found.ends))}|{plain(found.text)}"
+
+    def hit_lines():
+        found = review_withhold.rule_hit_lines(t, paths)
+        return "null" if found is None else ",".join(str(line) for line in sorted(found))
+
+    def markers():
+        try:
+            return plain(review_withhold.remove_supplied_markers(t))
+        except review_withhold.MarkerCommentError:
+            return "THROW"
+
+    def withheld():
+        found = review_withhold.withheld_output(t, paths, powershell_parity=True)
+        if found is None:
+            return "null"
+        return f"{','.join(map(str, found.lines))}|{found.kept_lines}|{plain(found.text)}"
+
+    def escaped():
+        found = review_withhold.escaped_entity_output(t, paths)
+        return "null" if found is None else f"{found.count}|{','.join(map(str, found.lines))}|{plain(found.text)}"
+
+    return {
+        "forms": layer(lambda: [f"{name}={plain(form)}" for name, form in review_scan.named_scan_forms(t)]),
+        "plain": layer(lambda: [f"{name}={plain(form)}" for name, form in review_scan.named_scan_forms(t, True)]),
+        "lines": layer(lambda: [
+            f"{line.start}|{line.fenced}|{line.fence}|{line.html}|{line.last}|{plain(line.text)}"
+            for line in review_scan.markdown_lines(t)
+        ]),
+        "tokens": layer(lambda: [token(index) for index, char in enumerate(t) if char == "<"]),
+        "spans": layer(literal_spans),
+        "literal": layer(lambda: pairs(review_scan.literal_code_ranges(t))),
+        "unmodeled": layer(lambda: find(review_scan.find_unmodeled_markup(t))),
+        "renderer": layer(lambda: find(review_scan.find_renderer_markup(t))),
+        "entities": layer(lambda: plain(review_scan.decode_entities(t))),
+        "map": layer(decoded_map),
+        "links": layer(links),
+        "markup": layer(lambda: plain(review_scan.remove_markup(t))),
+        "markupHtml": layer(lambda: plain(review_scan.remove_markup(t, html=True))),
+        "local": layer(lambda: review_scan.local_scan_hits_units(t, paths)),
+        "credentials": layer(lambda: review_scan.local_scan_hits_units(t, paths, credentials_only=True)),
+        "hitLines": layer(hit_lines),
+        "markers": layer(markers),
+        "substantive": layer(lambda: review_withhold.substantive_lines(t, powershell_parity=True)),
+        "stay": layer(lambda: review_withhold.rule_matches_stay_on_lines(t)),
+        "canWithhold": layer(lambda: review_withhold.lines_can_be_withheld(t, paths)),
+        "withheld": layer(withheld),
+        "escaped": layer(escaped),
+        "citations": layer(lambda: plain(review_scan.remove_repository_citations(t, paths))),
+        "known": layer(lambda: [plain(path) for path in review_scan.repository_paths([], paths)]),
+    }
+
+
+def html_encode(text: str) -> str:
+    """WebUtility.HtmlEncode, as the RENDER_STUB uses it."""
+    out = []
+    for char in text:
+        code = ord(char)
+        if char in "<>\"'&":
+            out.append({"<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "&": "&amp;"}[char])
+        elif 160 <= code <= 255 or code > 0xFFFF:
+            out.append(f"&#{code};")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _render_stub(text: str) -> str:
+    return "<p>" + html_encode(text) + "</p>"
+
+
+@pytest.fixture(scope="module")
+def stage2_parity(tmp_path_factory):
+    inputs = _stage2_inputs()
+    rows = write_rows(tmp_path_factory, inputs)
+    out_dir = tmp_path_factory.mktemp("ps-stage2-out")
+    body = STAGE2_LAYERS_PS + rf"""
+$inputs = Get-Content -LiteralPath '{_ps(rows)}' -Raw -Encoding utf8 | ConvertFrom-Json
+$layers = @($inputs.layers | ForEach-Object {{ Get-Stage2Layers -t $_[0] -known @($_[1]) }})
+$github = @($inputs.github | ForEach-Object {{ ,@(Get-ReviewGitHubFormHits -Html $_[0] -KnownPaths @($_[1])) }})
+$tails = @($inputs.tail | ForEach-Object {{ Get-ReviewDiagnosticTail -Stderr $_[0] -MaxLines $_[1] -MaxCharacters $_[2] }})
+$path = Join-Path '{_ps(out_dir)}' 'review-output.md'
+$writes = @($inputs.write | ForEach-Object {{
+    $result = [pscustomobject]@{{ Backend = $_[2]; Model = ''; Output = $_[0] }}
+    $records = New-Object System.Collections.Generic.List[string]
+    $failure = ''
+    try {{
+        Write-ReviewResult -Result $result -OutputPath $path -CoverageLine $_[1] -HeadSha '{SHA_A}' -Mode full -DiffPaths @($_[4]) -WithholdUnsafeLines:$_[3] 3>&1 6>&1 | ForEach-Object {{
+            if ($_ -is [System.Management.Automation.WarningRecord]) {{ $records.Add("warning:$($_.Message)") }} else {{ $records.Add("host:$($_.MessageData)") }}
+        }}
+    }} catch {{ $failure = $_.Exception.Message }}
+    $written = if (Test-Path -LiteralPath $path) {{ [IO.File]::ReadAllText($path) }} else {{ $null }}
+    $withheldLines = if ($result.PSObject.Properties['WithheldLines']) {{ $result.WithheldLines }} else {{ 0 }}
+    $escapedEntities = if ($result.PSObject.Properties['EscapedEntities']) {{ $result.EscapedEntities }} else {{ 0 }}
+    [ordered]@{{ body = $written; withheld = $withheldLines; escaped = $escapedEntities; log = @($records); failure = $failure }}
+}})
+$json = ConvertTo-Json -InputObject ([ordered]@{{ layers = $layers; github = $github; tail = $tails; write = $writes }}) -Compress -Depth 6 -EscapeHandling EscapeNonAscii
+[IO.File]::WriteAllText((Join-Path '{_ps(out_dir)}' 'answers.json'), $json)
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-stage2"), body, timeout=1200, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return inputs, json.loads((out_dir / "answers.json").read_text(encoding="utf-8"))
+
+
+def _write_answer(text, coverage, label, withhold, known, *, powershell_parity=True):
+    paths = review_scan.repository_paths([], known) if known else []
+    try:
+        published = review_withhold.publish_review(
+            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold,
+            powershell_parity=powershell_parity,
+        )
+    except review_withhold.PublicationRefused as refused:
+        log = [f"{stream}:{line}" for stream, line in refused.log]
+        return {"body": None, "withheld": 0, "escaped": 0, "log": log, "failure": str(refused)}
+    log = [f"{stream}:{line}" for stream, line in published.log]
+    # Out-File ends the file with [Environment]::NewLine (CRLF on the Windows test jobs).
+    return {"body": published.body + os.linesep, "withheld": published.withheld_lines, "escaped": published.escaped_entities,
+            "log": log, "failure": ""}
+
+
+def test_stage2_scan_layers_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    assert len(answers["layers"]) == len(inputs["layers"])
+    mismatches = []
+    for (text, known), want in zip(inputs["layers"], answers["layers"], strict=True):
+        got = _stage2_layers(text, known)
+        for layer, value in want.items():
+            if isinstance(value, str) and not isinstance(got[layer], str):
+                value = [value]  # PowerShell's JSON writes a one-item array as the item
+            if value is None:
+                value = []
+            if got[layer] != value:
+                mismatches.append({"text": text, "layer": layer, "powershell": value, "python": got[layer]})
+    assert mismatches == []
+
+
+def test_stage2_github_form_hits_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    got = [review_scan.github_form_hits(review_dotnet.to_units(html), [review_dotnet.to_units(p) for p in known])
+           for html, known in inputs["github"]]
+    want = [[] if value is None else [value] if isinstance(value, str) else value for value in answers["github"]]
+    assert [(html, a, b) for (html, _), a, b in zip(inputs["github"], want, got, strict=True) if a != b] == []
+
+
+def test_stage2_diagnostic_tails_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    got = [review_dotnet.from_units(review_scan.diagnostic_tail(review_dotnet.to_units(text), lines, characters))
+           for text, lines, characters in inputs["tail"]]
+    assert [(row, a, b) for row, a, b in zip(inputs["tail"], answers["tail"], got, strict=True) if a != b] == []
+
+
+def test_stage2_write_result_decision_matches_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    mismatches = []
+    for row, want in zip(inputs["write"], answers["write"], strict=True):
+        got = _write_answer(*row)
+        want = {**want, "log": [] if want["log"] is None else [want["log"]] if isinstance(want["log"], str) else want["log"]}
+        if got != want:
+            mismatches.append({"row": row, "powershell": want, "python": got})
+    assert mismatches == []
+
+
+# ------------------------------------------------------- visible content: an allowlist, never laxer (#986)
+#
+# The port counts a kept line only when PowerShell's check counts it and the visible-content allowlist passes
+# (review_withhold.has_visible_content), so it may refuse more reviews than PowerShell, never fewer.
+
+
+def test_stage2_visible_content_never_counts_more_than_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    for (text, _known), want in zip(inputs["layers"], answers["layers"], strict=True):
+        got = review_withhold.substantive_lines(review_dotnet.to_units(text))
+        if got > int(want["substantive"]):
+            looser.append({"text": text, "powershell": want["substantive"], "python": got})
+    assert looser == []
+
+
+def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_or_refused(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    withheld_rows = refused_rows = 0
+    for row, want in zip(inputs["write"], answers["write"], strict=True):
+        got = _write_answer(*row, powershell_parity=False)
+        if want["body"] is None:
+            refused_rows += 1
+            ok = got["body"] is None
+        elif int(want["withheld"]) > 0:
+            withheld_rows += 1
+            ok = got["body"] is None or (got["withheld"] == int(want["withheld"]) and got["body"] == want["body"])
+        else:
+            ok = got["body"] is None or got["body"] == want["body"]
+        if not ok:
+            looser.append({"row": row, "powershell": want, "python": got})
+    assert looser == []
+    # The fixtures exercise both outcomes, so the check above is not vacuous.
+    assert withheld_rows > 0 and refused_rows > 0
+
