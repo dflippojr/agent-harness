@@ -3871,19 +3871,19 @@ $json = ConvertTo-Json -InputObject ([ordered]@{{ layers = $layers; github = $gi
     return inputs, json.loads((out_dir / "answers.json").read_text(encoding="utf-8"))
 
 
-def _write_answer(text, coverage, label, withhold, known):
+def _write_answer(text, coverage, label, withhold, known, *, powershell_parity=True):
     paths = review_scan.repository_paths([], known) if known else []
     try:
         published = review_withhold.publish_review(
             text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold,
-            powershell_parity=True,
+            powershell_parity=powershell_parity,
         )
     except review_withhold.PublicationRefused as refused:
         log = [f"{stream}:{line}" for stream, line in refused.log]
         return {"body": None, "withheld": 0, "escaped": 0, "log": log, "failure": str(refused)}
     log = [f"{stream}:{line}" for stream, line in published.log]
-    # Out-File ends the file with a line break.
-    return {"body": published.body + "\n", "withheld": published.withheld_lines, "escaped": published.escaped_entities,
+    # Out-File ends the file with [Environment]::NewLine (CRLF on the Windows test jobs).
+    return {"body": published.body + os.linesep, "withheld": published.withheld_lines, "escaped": published.escaped_entities,
             "log": log, "failure": ""}
 
 
@@ -3950,7 +3950,7 @@ def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_o
     looser = []
     withheld_rows = refused_rows = 0
     for row, want in zip(inputs["write"], answers["write"], strict=True):
-        got = _visible_write_answer(*row)
+        got = _write_answer(*row, powershell_parity=False)
         if want["body"] is None:
             refused_rows += 1
             ok = got["body"] is None
@@ -3965,13 +3965,3 @@ def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_o
     # The fixtures exercise both outcomes, so the check above is not vacuous.
     assert withheld_rows > 0 and refused_rows > 0
 
-
-def _visible_write_answer(text, coverage, label, withhold, known):
-    paths = review_scan.repository_paths([], known) if known else []
-    try:
-        published = review_withhold.publish_review(
-            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold
-        )
-    except review_withhold.PublicationRefused:
-        return {"body": None, "withheld": 0}
-    return {"body": published.body + "\n", "withheld": published.withheld_lines}

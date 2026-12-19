@@ -7,15 +7,17 @@ string helpers themselves, and the defaults. It needs no pwsh, so the package ke
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "ops" / "review"))
-from review_runner import _dotnet, budgets, config, markers, verdict
+from review_runner import _dotnet, _dotnet_tables, budgets, config, markers, scan, verdict, withhold
 from review_runner.errors import ReviewConfigError
 
 SHA_A = "0123456789abcdef0123456789abcdef01234567"
@@ -213,10 +215,6 @@ def test_the_package_is_measured_linted_and_not_excluded_from_coverage():
 # need no pwsh: the rendered fixtures' verdicts, the decision's paths, the .NET helpers, and the places where the port
 # answers differently from PowerShell, always by rejecting more.
 
-import json  # noqa: E402 - stage 2 tests below
-import subprocess  # noqa: E402
-
-from review_runner import _dotnet_tables, scan, withhold  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures" / "review_markdown"
 MARKER = f"\r\n\r\n<!-- agent-review: sha={SHA_A} mode=full -->"
