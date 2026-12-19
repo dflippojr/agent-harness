@@ -81,8 +81,8 @@ _BMP_END = 0xFFFF
 # The largest a pattern may be with its repeats unrolled, in parse nodes, where a set counts one more for each item
 # (_unrolled_size). regex.compile makes one copy of a repeat's body when the least count is 0 or the count is exactly
 # one, and otherwise one more than the least count; the most and an open end add nothing (measured on regex
-# 2026.12.2: x{1000000} and x{1000000,} cost the same, x{1,1000000} and x{0,1000000} cost one or two copies). A pattern
-# at this size compiles in well under a second, in both of its written forms.
+# 2026.12.10: x{1000000} and x{1000000,} cost the same, x{1,1000000} and x{0,1000000} cost one or two copies). A
+# pattern at this size compiles in under 0.1 s, in both of its written forms.
 MAX_UNROLLED_SIZE = 100_000
 # A position is written out as several nodes (_Writer.at): \\b and \\B as four lookarounds on the word set, ^ and $
 # as an alternation or a lookahead. Their sizes follow what each costs regex.compile next to a literal.
