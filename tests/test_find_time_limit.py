@@ -8,6 +8,7 @@ their results (tests/test_phase6.py, tests/test_phase7.py and the module tests c
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import importlib
 import re
@@ -119,7 +120,7 @@ TOOLS = {
 @pytest.mark.parametrize("tool", list(TOOLS))
 def test_a_slow_pattern_ends_in_a_time_limit_error_and_the_loop_keeps_running(tool, tmp_path, short_limit):
     run = TOOLS[tool](SLOW_TEXT, tmp_path)
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(SLOW_PATTERN)))
+    outcome, _, gap = _measured(lambda: run(SLOW_PATTERN))
     assert isinstance(outcome, ToolError), f"expected a time limit error, got {outcome!r}"
     assert "time limit" in str(outcome)
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
@@ -129,14 +130,14 @@ def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
     """Counting every match of a pattern that matches each character of a large page takes a while too; the loop
     must not run it."""
     run = _web_fetch("x" * 1_000_000)
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(".")))
+    outcome, _, gap = _measured(lambda: run("."))
     assert isinstance(outcome, (str, ToolError)), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
 
 def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path):
     run = _web_fetch("intro\n" + "filler " * 2000 + "\nthe marker sentence\n" + "filler " * 2000)
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run("MARKER sentence")))
+    outcome, _, gap = _measured(lambda: run("MARKER sentence"))
     assert isinstance(outcome, str), outcome
     assert "(1 matches for 'MARKER sentence'" in outcome
     assert "the marker sentence" in outcome
@@ -167,7 +168,7 @@ def test_matching_lines_gives_the_lines_a_per_line_search_gives(pattern):
 
 def test_a_slow_pattern_that_looks_past_line_edges_also_ends_in_a_time_limit_error(tmp_path, short_limit):
     run = _file_search(SLOW_TEXT, tmp_path)
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"(?:(?=a))?(a|aa)+$")))
+    outcome, _, gap = _measured(lambda: run(r"(?:(?=a))?(a|aa)+$"))
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
@@ -194,7 +195,7 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
         cache.cache_clear()
     pattern_search.clear_compiled()
     run = _web_fetch("intro text " * 1000)
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(r"\bMarker\w*\b")))
+    outcome, _, gap = _measured(lambda: run(r"\bMarker\w*\b"))
     assert isinstance(outcome, str), outcome
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
 
@@ -210,12 +211,29 @@ CHEAP_THEN_DEAR = "[\\x00-\\uffff" + "".join(chr(0x20000 + 2 * i) for i in range
 PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when it runs out
 
 
+@contextlib.contextmanager
+def _heap_frozen():
+    """Keeps the test process's own heap out of a measured call. A full garbage collection pass walks every object in
+    the process and holds the interpreter lock while it does: in a test worker that has run thousands of tests one
+    pass took 0.2-1.3 s in CI, whatever the code under test did (a Server just started holds about 124,000 objects, a
+    pass of about 0.02 s). gc.freeze() puts every object there is now out of the collector's reach until
+    gc.unfreeze(), so a pass during the call walks only what the call made; the collection before it leaves no
+    garbage frozen."""
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
 def _measured(work):
     """(the work's result or exception, how long it took, the longest gap between heartbeats), with the work beside a
-    heartbeat in a new event loop."""
-    started = time.perf_counter()
-    outcome, gap = asyncio.run(_beside_heartbeat(work))
-    return outcome, time.perf_counter() - started, gap
+    heartbeat in a new event loop and the process's heap frozen for the call."""
+    with _heap_frozen():
+        started = time.perf_counter()
+        outcome, gap = asyncio.run(_beside_heartbeat(work))
+        return outcome, time.perf_counter() - started, gap
 
 
 def _assert_prepared_in_time(elapsed: float, gap: float) -> None:
@@ -271,6 +289,39 @@ def test_a_full_collection_pass_during_a_preparation_does_not_count_against_it(t
         del heap
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
     _assert_prepared_in_time(elapsed, gap)
+
+
+def _holding_the_interpreter_lock(seconds: float):
+    """A step that keeps the interpreter lock for about `seconds`: sum over a range runs in C without letting another
+    thread in."""
+    started = time.perf_counter()
+    sum(range(1_000_000))
+    count = int(1_000_000 * seconds / max(time.perf_counter() - started, 1e-6))
+    return lambda: sum(range(count))
+
+
+@pytest.mark.parametrize(("slow", "failure"), [("sleep", "preparing the pattern took"),
+                                               ("lock", "the event loop was held")],
+                         ids=["a step past the time limit", "a step holding the interpreter lock"])
+def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, tmp_path, short_limit, monkeypatch):
+    """The frozen heap hides only the process's collection passes: a step that sleeps past the time limit and its
+    margin, or one that holds the interpreter lock, still fails the preparation's bounds."""
+    from harness import pattern_search
+    real_check_tree = pattern_search._check_tree
+    step = (lambda: time.sleep(LIMIT_SECONDS + PREPARE_MARGIN_SECONDS + 0.2)) if slow == "sleep" \
+        else _holding_the_interpreter_lock(3 * MAX_GAP_SECONDS)
+
+    def check_tree(tree):
+        step()
+        return real_check_tree(tree)
+
+    monkeypatch.setattr(pattern_search, "_check_tree", check_tree)
+    _clear_compiled()
+    run = TOOLS["session_read find"]("small dummy page", tmp_path)
+    outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
+    assert isinstance(outcome, ToolError), outcome
+    with pytest.raises(AssertionError, match=failure):
+        _assert_prepared_in_time(elapsed, gap)
 
 
 def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_compiles_it(monkeypatch, tmp_path):
