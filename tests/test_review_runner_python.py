@@ -496,3 +496,67 @@ def test_utf16_units_round_trip_and_normalize():
     with pytest.raises(ValueError, match="Invalid Unicode"):
         _dotnet.normalize_kc("\ud83d")
     assert _dotnet.replace_ci("ABC", "b", "x") == "AxC" and _dotnet.loosely_in(["codex"], "CODEX")
+
+
+# ------------------------------------------------- visible content: the allowlist (#986), no pwsh needed
+#
+# A kept line is content only when PowerShell's denylist reading counts it AND it holds a letter (Lu, Ll, Lt, Lm,
+# Lo) or decimal digit (Nd) in text a reader sees. Each row: the line, whether the port counts it, and whether
+# PowerShell's reading (powershell_parity=True) does. A row never has the port counting what PowerShell does not.
+
+VISIBLE_CONTENT_TABLE = [
+    # letters and digits in normal text
+    ("Plain text.", True, True),
+    ("42", True, True),
+    ("caf\u00e9 \u0436 \u4e2d \u0663", True, True),
+    ("\u02b0 modifier letter", True, True),
+    ("- [x] done", True, True),
+    ("[visible label](https://example.com/x)", True, True),
+    ("`code`", True, True),
+    ("| a | b |", True, True),
+    # no letter or digit at all
+    ("--- *** ___", False, False),
+    ("| --- | :-: |", False, False),
+    ("&nbsp; &#160;", False, False),
+    # PowerShell counts these, but a reader sees no letter or digit
+    ("[\u00a0](https://example.com/only-the-destination-has-letters)", False, True),
+    ("![\u00a0](diagram.png \"a title\")", False, True),
+    ("[\u00a0][reference]", False, True),
+    ("&ZeroWidthSpace;", False, True),
+    ("&NoBreak;&InvisibleTimes;", False, True),
+    ("\u00b2 \u2460 \u2167", False, True),   # superscript two, circled one, Roman numeral eight: numbers, not digits
+    ("\u00bd", False, True),                # vulgar fraction one half
+]
+
+
+@pytest.mark.parametrize(("line", "counts", "powershell_counts"), VISIBLE_CONTENT_TABLE)
+def test_visible_content_is_an_allowlist_of_letters_and_digits(line, counts, powershell_counts):
+    units = _dotnet.to_units(line)
+    assert withhold.substantive_lines(units) == int(counts)
+    assert withhold.substantive_lines(units, powershell_parity=True) == int(powershell_counts)
+    assert counts <= powershell_counts
+
+
+@pytest.mark.parametrize("char", ["\u0300", "\u20dd", "\u2800", "\ue000", "\U0001d400", "\U0001f600", "\u3000"])
+def test_visible_content_ignores_marks_symbols_private_use_and_astral_letters(char):
+    # A combining mark, an enclosing mark, a blank braille pattern, a private-use character, a mathematical bold A
+    # and an emoji: none is a letter or digit as the scan reads UTF-16 code units, alone or around punctuation.
+    assert not withhold.has_visible_content(_dotnet.to_units(f"* {char} *"))
+
+
+def test_visible_content_counts_nothing_without_the_entity_table(monkeypatch):
+    monkeypatch.setattr(withhold.scan, "html5_entity_table", lambda: None)
+    assert withhold.substantive_lines(_dotnet.to_units("Plain text.")) == 0
+    assert withhold.substantive_lines(_dotnet.to_units("Plain text."), powershell_parity=True) == 1
+
+
+def test_a_review_withheld_down_to_invisible_text_is_refused():
+    # PowerShell would publish the second line as the review's content; it shows no letter or digit.
+    review = "- app.py:1: exposed sk-synthetic12345678\n[\u00a0](https://example.com/hidden-words)"
+    with pytest.raises(withhold.PublicationRefused) as refused:
+        withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                withhold_unsafe_lines=True)
+    assert any("would leave no review content" in line for _, line in refused.value.log)
+    published = withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                        withhold_unsafe_lines=True, powershell_parity=True)
+    assert published.withheld_lines == 1

@@ -3780,7 +3780,7 @@ def _stage2_layers(text: str, known: list[str]) -> dict:
             return "THROW"
 
     def withheld():
-        found = review_withhold.withheld_output(t, paths)
+        found = review_withhold.withheld_output(t, paths, powershell_parity=True)
         if found is None:
             return "null"
         return f"{','.join(map(str, found.lines))}|{found.kept_lines}|{plain(found.text)}"
@@ -3810,7 +3810,7 @@ def _stage2_layers(text: str, known: list[str]) -> dict:
         "credentials": layer(lambda: review_scan.local_scan_hits_units(t, paths, credentials_only=True)),
         "hitLines": layer(hit_lines),
         "markers": layer(markers),
-        "substantive": layer(lambda: review_withhold.substantive_lines(t)),
+        "substantive": layer(lambda: review_withhold.substantive_lines(t, powershell_parity=True)),
         "stay": layer(lambda: review_withhold.rule_matches_stay_on_lines(t)),
         "canWithhold": layer(lambda: review_withhold.lines_can_be_withheld(t, paths)),
         "withheld": layer(withheld),
@@ -3875,7 +3875,8 @@ def _write_answer(text, coverage, label, withhold, known):
     paths = review_scan.repository_paths([], known) if known else []
     try:
         published = review_withhold.publish_review(
-            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold
+            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold,
+            powershell_parity=True,
         )
     except review_withhold.PublicationRefused as refused:
         log = [f"{stream}:{line}" for stream, line in refused.log]
@@ -3926,3 +3927,51 @@ def test_stage2_write_result_decision_matches_powershell(stage2_parity):
         if got != want:
             mismatches.append({"row": row, "powershell": want, "python": got})
     assert mismatches == []
+
+
+# ------------------------------------------------------- visible content: an allowlist, never laxer (#986)
+#
+# The port counts a kept line only when PowerShell's check counts it and the visible-content allowlist passes
+# (review_withhold.has_visible_content), so it may refuse more reviews than PowerShell, never fewer.
+
+
+def test_stage2_visible_content_never_counts_more_than_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    for (text, _known), want in zip(inputs["layers"], answers["layers"], strict=True):
+        got = review_withhold.substantive_lines(review_dotnet.to_units(text))
+        if got > int(want["substantive"]):
+            looser.append({"text": text, "powershell": want["substantive"], "python": got})
+    assert looser == []
+
+
+def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_or_refused(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    withheld_rows = refused_rows = 0
+    for row, want in zip(inputs["write"], answers["write"], strict=True):
+        got = _visible_write_answer(*row)
+        if want["body"] is None:
+            refused_rows += 1
+            ok = got["body"] is None
+        elif int(want["withheld"]) > 0:
+            withheld_rows += 1
+            ok = got["body"] is None or (got["withheld"] == int(want["withheld"]) and got["body"] == want["body"])
+        else:
+            ok = got["body"] is None or got["body"] == want["body"]
+        if not ok:
+            looser.append({"row": row, "powershell": want, "python": got})
+    assert looser == []
+    # The fixtures exercise both outcomes, so the check above is not vacuous.
+    assert withheld_rows > 0 and refused_rows > 0
+
+
+def _visible_write_answer(text, coverage, label, withhold, known):
+    paths = review_scan.repository_paths([], known) if known else []
+    try:
+        published = review_withhold.publish_review(
+            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold
+        )
+    except review_withhold.PublicationRefused:
+        return {"body": None, "withheld": 0}
+    return {"body": published.body + "\n", "withheld": published.withheld_lines}

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -91,8 +92,16 @@ _HIDDEN_ELEMENTS = "".join(
 )[1:]
 
 
-def substantive_lines(text: str) -> int:
-    """Measure-ReviewSubstantiveLines: the number of lines that say something a reader can see."""
+def substantive_lines(text: str, *, powershell_parity: bool = False) -> int:
+    """The number of lines of `text` that say something a reader can see: visible content (#986).
+
+    Measure-ReviewSubstantiveLines decides it with a denylist: it removes what renders as nothing (comments, tags,
+    hidden elements, empty links, invisible characters, container markers, headings, definitions) and counts a line
+    that still holds any \\p{L} or \\p{N}. This port keeps that reading, and a line counts only when it also passes
+    the allowlist in `has_visible_content`: a letter or decimal digit in the text a reader sees. Both must agree, so
+    the port never counts a line PowerShell does not, and a review it publishes PowerShell would publish too.
+    powershell_parity=True drops the allowlist and returns exactly what PowerShell does (the parity tests).
+    """
     literal: list[str] = []
     fence = ""
     for line in re.split("\r?\n", text):
@@ -164,9 +173,34 @@ def substantive_lines(text: str) -> int:
             continue
         if _dotnet.match_ci(line, "^[ \\t]*(?:#{1,6}(?:[ \\t]|$)|`{3,}|~{3,})"):
             continue
-        if _dotnet.match_ci(line, "[\\p{L}\\p{N}]"):
+        if _dotnet.match_ci(line, "[\\p{L}\\p{N}]") and (powershell_parity or has_visible_content(line)):
             count += 1
     return count
+
+
+# The allowlist of visible content (#986): letters (Lu, Ll, Lt, Lm, Lo) and decimal digits (Nd). Nothing else
+# counts: no other numbers (superscripts, circled or Roman numerals), marks, symbols, punctuation, spaces, controls,
+# format characters, private-use or unassigned code points, and no surrogate half, so a letter outside the Basic
+# Multilingual Plane counts no more than it does in PowerShell, whose \p{L} sees UTF-16 code units.
+VISIBLE_CATEGORIES = frozenset({"Lu", "Ll", "Lt", "Lm", "Lo", "Nd"})
+_NAMED_REFERENCE = re.compile("&([A-Za-z][A-Za-z0-9]*);")
+
+
+def has_visible_content(line: str) -> bool:
+    """Whether one line, as Measure-ReviewSubstantiveLines leaves it, holds a letter or digit in visible text (#986).
+
+    The line is first read as a reader sees it: a link or image keeps only its text (an inline destination, title or
+    reference label is not shown), every named reference HTML5 knows is decoded (&ZeroWidthSpace; is invisible,
+    although PowerShell's decoder leaves it as letters), and invisible characters go once more. It then counts only
+    when a character of VISIBLE_CATEGORIES is left. If the HTML5 entity table cannot be read, nothing counts.
+    """
+    table = scan.html5_entity_table()
+    if table is None:
+        return False
+    text = scan.remove_link_targets(line).text
+    text = _NAMED_REFERENCE.sub(lambda match: scan.rendered_entity_text(match.group(1), table), text)
+    text = _re(scan.INVISIBLE, ignore_case=True).sub("", text)
+    return any(unicodedata.category(char) in VISIBLE_CATEGORIES for char in text)
 
 
 @dataclass
@@ -178,8 +212,11 @@ class Withheld:
     kept_lines: int
 
 
-def withheld_output(text: str, known_paths: Sequence[str] = ()) -> Withheld | None:
-    """Get-ReviewWithheldOutput: each line a path, credential or token rule rejects replaced whole, or None."""
+def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_parity: bool = False) -> Withheld | None:
+    """Get-ReviewWithheldOutput: each line a path, credential or token rule rejects replaced whole, or None.
+
+    kept_lines counts visible content (`substantive_lines`); powershell_parity=True counts as PowerShell does.
+    """
     context_lines = rule_hit_lines(text, known_paths)
     if context_lines is None:
         return None
@@ -197,7 +234,7 @@ def withheld_output(text: str, known_paths: Sequence[str] = ()) -> Withheld | No
         prefix = re.match("[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?", line).group(0)  # type: ignore[union-attr]
         lines[index] = prefix + scan.WITHHELD_LINE
         withheld.append(index + 1)
-    return Withheld("\n".join(lines), withheld, substantive_lines("\n".join(kept)))
+    return Withheld("\n".join(lines), withheld, substantive_lines("\n".join(kept), powershell_parity=powershell_parity))
 
 
 def content_rule_names() -> list[str]:
@@ -347,25 +384,27 @@ class PublicationRefused(scan.PublicationFailure):
 
 
 def publish_review(output: str, coverage_line: str, label: str, marker: str, known_paths: Sequence[str] = (),
-                   renderer: scan.Renderer | None = None, withhold_unsafe_lines: bool = False) -> Publication:
+                   renderer: scan.Renderer | None = None, withhold_unsafe_lines: bool = False, *,
+                   powershell_parity: bool = False) -> Publication:
     """The publication decision of Write-ReviewResult: remove supplied markers, scan the body, and on a failure escape
     unknown entity references or withhold whole lines (with withhold_unsafe_lines), scanning again each time.
 
     `marker` is the marker text Write-ReviewResult appends (from \\r\\n\\r\\n<!-- agent-review: ...), and
     `known_paths` what Get-ReviewRepositoryPaths returns for the workspace and diff paths (empty when there are
-    none). Raises PublicationRefused with the log when nothing can be published.
+    none). Raises PublicationRefused with the log when nothing can be published. A review withheld down to no
+    visible content (`substantive_lines`) is refused; powershell_parity=True counts content as PowerShell does.
     """
     units = _dotnet.to_units
     publication = _publish_units(units(output), units(coverage_line), units(label), units(marker),
                                  [units(path) for path in known_paths],
                                  None if renderer is None else (lambda text: units(renderer(_dotnet.from_units(text)))),
-                                 withhold_unsafe_lines)
+                                 withhold_unsafe_lines, powershell_parity)
     publication.body = _dotnet.from_units(publication.body)
     return publication
 
 
 def _publish_units(output: str, coverage_line: str, label: str, marker: str, known_paths: Sequence[str],
-                   renderer: scan.Renderer | None, withhold: bool) -> Publication:
+                   renderer: scan.Renderer | None, withhold: bool, powershell_parity: bool) -> Publication:
     log: list[tuple[str, str]] = []
     result = Publication("", log=log)
 
@@ -419,7 +458,7 @@ def _publish_units(output: str, coverage_line: str, label: str, marker: str, kno
             log.append(("warning", "Publication safety scan: a rejection is not a path, credential or token on one "
                                    "line, so no line can be withheld."))
             raise PublicationRefused(log) from None
-        withheld = withheld_output(output, known_paths)
+        withheld = withheld_output(output, known_paths, powershell_parity=powershell_parity)
         if withheld is None:
             log.append(("warning", "Publication safety scan: a scan form moves text between lines, so no line can "
                                    "be withheld."))
