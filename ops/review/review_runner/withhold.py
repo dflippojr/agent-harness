@@ -10,7 +10,6 @@ import bisect
 import functools
 import re
 import unicodedata
-from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
@@ -18,21 +17,19 @@ from . import _dotnet, scan
 from ._dotnet import regex as _re
 
 
-def rule_hit_lines(text: str, known_paths: Sequence[str] = (), *,
-                   exempt_lines: Sequence[Counter[str]] | None = None) -> set[int] | None:
+def rule_hit_lines(text: str, known_paths: Sequence[str] = (), *, token_text: str | None = None) -> set[int] | None:
     """Get-ReviewRuleHitLines: the 0-based lines holding a path, credential or token match in any scan form of the
-    whole text, or None when a form does not keep the raw text's lines. `exempt_lines` (`scan.exempt_hash_lines`)
-    excuses long-token matches line by line (#986)."""
+    whole text, or None when a form does not keep the raw text's lines. The long-token forms are derived from
+    `token_text` when given (`scan.Exemption`, #986)."""
     line_count = len(text.split("\n"))
     hit_lines: set[int] = set()
 
-    def mark(form_text: str, patterns: Sequence[str], exempt: Sequence[Counter[str]] | None = None) -> bool:
+    def mark(form_text: str, patterns: Sequence[str]) -> bool:
         form_lines = form_text.split("\n")
         if len(form_lines) != line_count:
             return False
         for index, line in enumerate(form_lines):
-            excused = exempt[index] if exempt else None
-            if any(scan.first_unexempt(pattern, line, excused) for pattern in patterns):
+            if any(_re(pattern).search(line) for pattern in patterns):
                 hit_lines.add(index)
         return True
 
@@ -45,8 +42,9 @@ def rule_hit_lines(text: str, known_paths: Sequence[str] = (), *,
     for _name, form in scan.named_scan_forms(masked_text):
         if not mark(scan.remove_repository_citations(form, known_paths), [scan.PROFILE_SEGMENT]):
             return None
-    for _name, form in scan.named_scan_forms(scan.segment_urls(masked_text)):
-        if not mark(scan.remove_repository_citations(form, known_paths), maskable, exempt_lines):
+    token_source = masked_text if token_text is None else scan.remove_repository_citations(token_text, known_paths)
+    for _name, form in scan.named_scan_forms(scan.segment_urls(token_source)):
+        if not mark(scan.remove_repository_citations(form, known_paths), maskable):
             return None
     return hit_lines
 
@@ -258,8 +256,10 @@ def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_pa
     kept_lines counts visible content (`substantive_lines`); powershell_parity=True counts as PowerShell does.
     `known_hashes` excuses those hashes in the text's literal code (#986).
     """
-    exempt = scan.exempt_hash_lines(text, known_hashes) if known_hashes else None
-    context_lines = rule_hit_lines(text, known_paths, exempt_lines=exempt)
+    exemption = scan.exempt_hashes(text, known_hashes)
+    token_text = exemption.token_text if exemption else None
+    token_lines = re.split("\r?\n", token_text) if token_text is not None else None
+    context_lines = rule_hit_lines(text, known_paths, token_text=token_text)
     if context_lines is None:
         return None
     lines = re.split("\r?\n", text)
@@ -269,7 +269,8 @@ def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_pa
         if _dotnet.is_blank(line):
             kept.append("")
             continue
-        if index not in context_lines and not scan.rule_hits(line, known_paths, exempt=exempt[index] if exempt else None):
+        token_line = token_lines[index] if token_lines is not None else None
+        if index not in context_lines and not scan.rule_hits(line, known_paths, token_text=token_line):
             kept.append(line)
             continue
         kept.append("")

@@ -7,7 +7,7 @@ public entry points (`assert_output_safe`, `local_scan_hits`) convert at the edg
 pattern as written, translated by `_dotnet.regex`; the comments that explain the rules are in run-review.ps1.
 
 One rule is the port's own (#986, Decisions: "Fenced hashes"): given `known_hashes`, a long-token match inside literal
-code that is a hash the job already has is not a hit (`known_hashes`, `exempt_hash_lines`). Without them every answer
+code that is a hash the job already has is not a hit (`known_hashes`, `exempt_hashes`). Without them every answer
 is PowerShell's.
 """
 
@@ -868,32 +868,32 @@ def known_hashes(diff: str = "", commit_shas: Iterable[str] = ()) -> frozenset[s
     return frozenset(found)
 
 
-def exempt_hash_lines(text: str, known: Collection[str]) -> list[Counter[str]]:
-    """Per line of the text (split on \\n), how many long-token matches of each string the known hashes excuse: each
-    whole hash-shaped token in literal code whose string is known, counted as the token the long-token rule matches.
+@dataclass(frozen=True)
+class Exemption:
+    """What the known hashes excuse in a text. `token_text` is the text with each excused hash blanked (same length,
+    same lines), and the long-token rule's forms are derived from it, so a form that moves text cannot carry an
+    excuse to another copy. `counts` says how many copies of each token were blanked: all that GitHub's rendered
+    text, which keeps no positions, may excuse."""
 
-    A scan form spends the count of the text it scans; a copy beyond it, such as the same hash in prose, still hits.
-    """
-    lines: list[Counter[str]] = [Counter() for _ in range(text.count("\n") + 1)]
+    token_text: str
+    counts: Counter[str]
+
+
+def exempt_hashes(text: str, known: Collection[str]) -> Exemption | None:
+    """Blank each whole hash-shaped token in literal code whose string is known, or None when there is none. The
+    blanked part is the token the long-token rule matches: a sha1: or sha256: prefix is outside it."""
     found = [match for match in _HASH.finditer(text) if match.group(0) in known] if known else []
     if not found:
-        return lines
+        return None
     ranges = literal_code_ranges(text)
+    blanked = list(text)
+    counts: Counter[str] = Counter()
     for match in found:
         if in_literal_code(match.start(), match.end(), ranges):
             token = match.group(0).split(":", 1)[-1]
-            lines[text.count("\n", 0, match.start())][token] += 1
-    return lines
-
-
-def exempt_hashes(text: str, known: Collection[str]) -> Counter[str]:
-    """`exempt_hash_lines` for the whole text."""
-    total: Counter[str] = Counter()
-    if not known:
-        return total
-    for line in exempt_hash_lines(text, known):
-        total.update(line)
-    return total
+            blanked[match.end() - len(token):match.end()] = "." * len(token)
+            counts[token] += 1
+    return Exemption("".join(blanked), counts) if counts else None
 
 
 def first_unexempt(pattern: str, text: str, exempt: Counter[str] | None = None) -> re.Match[str] | None:
@@ -1055,9 +1055,15 @@ def segment_urls(text: str) -> str:
 
 
 def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = False, form_prefix: str = "",
-              credentials_only: bool = False, *, exempt: Counter[str] | None = None) -> list[str]:
+              credentials_only: bool = False, *, token_text: str | None = None,
+              exempt: Counter[str] | None = None) -> list[str]:
     """Get-ReviewRuleHits: one log line per form a credential, absolute-root, profile-segment or long-token rule
-    matches, never the matched text. `exempt` (`exempt_hashes`) excuses long-token matches in each form (#986)."""
+    matches, never the matched text.
+
+    For known hashes (#986): the long-token forms are derived from `token_text` (`Exemption.token_text`) instead of
+    the text, and `exempt` (`Exemption.counts`) excuses that many long-token matches in each form, for text that keeps
+    no positions. The other rules always read the text itself.
+    """
     hits: list[str] = []
     credential_rules = [rule for rule in RULES if not rule.maskable]
     maskable_rules = [rule for rule in RULES if rule.maskable]
@@ -1080,7 +1086,8 @@ def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = Fal
         masked_text = remove_repository_citations(text, known_paths)
         for name, form in named_scan_forms(masked_text, plain_text):
             check("profile-segment", name, remove_repository_citations(form, known_paths), PROFILE_SEGMENT)
-        for name, form in named_scan_forms(segment_urls(masked_text), plain_text):
+        token_source = masked_text if token_text is None else remove_repository_citations(token_text, known_paths)
+        for name, form in named_scan_forms(segment_urls(token_source), plain_text):
             masked = remove_repository_citations(form, known_paths)
             for rule in maskable_rules:
                 check(rule.name, name, masked, rule.publish_pattern, exempt)
@@ -1132,8 +1139,9 @@ def local_scan_hits_units(text: str, known_paths: Sequence[str] = (), credential
             if renderer:
                 hits.append(f"rule {renderer.rule} matched the {name} form at offset {renderer.offset} "
                             f"(length {renderer.length})")
+    exemption = exempt_hashes(text, known_hashes)
     hits.extend(rule_hits(text, known_paths, credentials_only=credentials_only,
-                          exempt=exempt_hashes(text, known_hashes)))
+                          token_text=exemption.token_text if exemption else None))
     return hits
 
 
@@ -1172,7 +1180,8 @@ def assert_output_safe_units(text: str, known_paths: Sequence[str] = (), rendere
         except Exception:  # noqa: BLE001 - any other error may quote what it was sent, so only this is logged
             hits.append("rule markdown-render failed: GitHub's renderer failed, so the github form was not scanned")
         if html is not None:
-            hits.extend(github_form_hits(html, known_paths, exempt_hashes(text, known_hashes)))
+            exemption = exempt_hashes(text, known_hashes)
+            hits.extend(github_form_hits(html, known_paths, exemption.counts if exemption else None))
     if hits:
         raise ScanRejected([f"Publication safety scan: {hit}." for hit in ordinal_unique(hits)])
     return []

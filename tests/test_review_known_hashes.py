@@ -126,6 +126,8 @@ NEAR_MISSES = [
     ("commit-sha-with-a-prefix", fence(f"sha1:{HEAD}"), "", SHAS, True),
     ("short-commit-sha-in-set", fence(HEAD), "", (HEAD[:12],), True),
     ("link-target-is-not-literal-code", f"See [the build](https://example.invalid/{H40}).", diff(H40), (), True),
+    ("prose-copy-joined-by-a-comment", f"Pins.\n\n```text\n<!-- {H40}\n```\n\n-->\n\nIt pins {H40[:20]}<!-- -->{H40[20:]}.",
+     diff(H40), (), True),
 ]
 
 
@@ -209,3 +211,16 @@ def test_without_known_hashes_the_scan_answers_as_today():
     with pytest.raises(scan.ScanRejected):
         scan.assert_output_safe(text, renderer=render)
     scan.assert_output_safe(text, renderer=render, known_hashes=scan.known_hashes(diff(H40), ()))
+
+
+def test_a_form_that_moves_text_cannot_carry_the_excuse_to_a_prose_copy():
+    # The html form removes a comment from the fence to the --> after it, which drops the code copy, and joins the
+    # two halves of the prose copy. The excuse is positional, so the joined copy is a hit in every such form.
+    text = f"Pins.\n\n```text\n<!-- {H40}\n```\n\n-->\n\nIt pins {H40[:20]}<!-- -->{H40[20:]}.\n"
+    known = scan.known_hashes(diff(H40), ())
+    hits = scan.local_scan_hits(text, known_hashes=known)
+    assert any(hit.startswith("rule long-token matched the html form") for hit in hits)
+    blanked = scan.exempt_hashes(text, known)
+    assert blanked is not None and blanked.counts == {H40: 1}
+    assert len(blanked.token_text) == len(text) and blanked.token_text.count(H40) == 0
+    assert blanked.token_text.replace("." * 40, H40, 1) == text
