@@ -560,3 +560,20 @@ def test_a_review_withheld_down_to_invisible_text_is_refused():
     published = withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
                                         withhold_unsafe_lines=True, powershell_parity=True)
     assert published.withheld_lines == 1
+
+
+def test_code_span_markup_blanking_matches_the_powershell_regex_without_backtracking():
+    # Measure-ReviewSubstantiveLines' -replace, which backtracks quadratically on a long line of backticks; the port
+    # scans the runs instead and must give the same answer.
+    import random
+
+    spans = re.compile("(?<![\\\\`])(`+)(?!`)(.+?)(?<!`)\\1(?!`)")
+
+    def powershell(line: str) -> str:
+        return spans.sub(lambda m: m.group(1) + re.sub("[<>&]", " ", m.group(2)) + m.group(1), line)
+
+    rng = random.Random(993)
+    lines = ["".join(rng.choice("``\\<a&> ") for _ in range(rng.randint(0, 24))) for _ in range(5000)]
+    lines += ["`<a>` and ``<b>`` \\`<c>` ```<d>```", "``x`` `y` ``z", "\\``<e>``"]
+    assert [withhold._blank_code_span_markup(line) for line in lines] == [powershell(line) for line in lines]
+    assert withhold._blank_code_span_markup("`x" * 50000 + "``").count("`") == 50002

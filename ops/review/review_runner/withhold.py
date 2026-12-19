@@ -6,6 +6,7 @@ Like `scan`, every function here works on UTF-16 code units; `publish_review` co
 
 from __future__ import annotations
 
+import bisect
 import functools
 import re
 import unicodedata
@@ -115,8 +116,7 @@ def substantive_lines(text: str, *, powershell_parity: bool = False) -> int:
         elif opened and not (opened.group(1)[0] == "`" and "`" in line[opened.end():]):
             fence = opened.group(1)
         else:
-            line = re.sub("(?<![\\\\`])(`+)(?!`)(.+?)(?<!`)\\1(?!`)",
-                          lambda m: m.group(1) + re.sub("[<>&]", " ", m.group(2)) + m.group(1), line)
+            line = _blank_code_span_markup(line)
         literal.append(line)
     visible = _re(scan.HTML_COMMENT).sub("", "\n".join(literal))
     # PowerShell closes the element with a case-insensitive back reference (</\1); each name is spelled out here.
@@ -201,6 +201,41 @@ def has_visible_content(line: str) -> bool:
     text = _NAMED_REFERENCE.sub(lambda match: scan.rendered_entity_text(match.group(1), table), text)
     text = _re(scan.INVISIBLE, ignore_case=True).sub("", text)
     return any(unicodedata.category(char) in VISIBLE_CATEGORIES for char in text)
+
+
+def _blank_code_span_markup(line: str) -> str:
+    """PowerShell's -replace of (?<![\\`])(`+)(?!`)(.+?)(?<!`)\\1(?!`) in Measure-ReviewSubstantiveLines, which turns
+    <, > and & into spaces inside each code span on a line, without the regex's quadratic backtracking.
+
+    The regex opens at a whole run of backticks that no backslash precedes and closes at the next run of exactly the
+    same length after it (a closer can only be a whole run, and the lazy content takes the first one). An opener
+    with no closer opens nothing, and the search goes on from the next run; after a span it goes on past the closer.
+    """
+    runs = [(match.start(), match.end() - match.start()) for match in re.finditer("`+", line)]
+    by_length: dict[int, list[int]] = {}
+    for position, (_, length) in enumerate(runs):
+        by_length.setdefault(length, []).append(position)
+    out: list[str] = []
+    copied = 0
+    index = 0
+    while index < len(runs):
+        start, length = runs[index]
+        if start > 0 and line[start - 1] == "\\":
+            index += 1
+            continue
+        same = by_length[length]
+        following = bisect.bisect_right(same, index)
+        if following == len(same):
+            index += 1
+            continue
+        closer = same[following]
+        end = runs[closer][0]
+        out.append(line[copied:start + length])
+        out.append(re.sub("[<>&]", " ", line[start + length:end]))
+        copied = end
+        index = closer + 1
+    out.append(line[copied:])
+    return "".join(out)
 
 
 @dataclass

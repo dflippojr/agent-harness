@@ -16,9 +16,28 @@ public static class ReviewTables {
         for (int i = 0; i <= 0x10000; i++) {
             bool hit = i < 0x10000 && test((char)i);
             if (hit && start < 0) start = i;
-            if (!hit && start >= 0) { sb.AppendFormat("    (0x{0:X4}, 0x{1:X4}),\n", start, i - 1); start = -1; }
+            if (!hit && start >= 0) {
+                if (sb.Length > 0) sb.Append(' ');
+                if (start == i - 1) sb.AppendFormat("{0:X4}", start); else sb.AppendFormat("{0:X4}-{1:X4}", start, i - 1);
+                start = -1;
+            }
         }
-        return sb.ToString();
+        return "_ranges(\"" + sb.ToString() + "\")";
+    }
+    // A dict from each needle to its ranges, each distinct value written once as a constant ahead of the dict.
+    static void Blockers(StringBuilder sb, string name, string comment, Func<char, Func<char, bool>> test) {
+        var constants = new Dictionary<string, string>();
+        var entries = new StringBuilder();
+        foreach (char needle in "<>)\n%\"';^") {
+            string key = needle == '\n' ? "\\n" : needle == '"' ? "\\\"" : needle.ToString();
+            string ranges = Ranges(test(needle));
+            if (!constants.ContainsKey(ranges)) {
+                constants[ranges] = string.Format("_{0}_{1}", name, constants.Count);
+                sb.AppendFormat("{0} = {1}\n", constants[ranges], ranges);
+            }
+            entries.AppendFormat("    \"{0}\": {1},\n", key, constants[ranges]);
+        }
+        sb.AppendFormat("{0}\n{1} = {{\n{2}}}\n", comment, name, entries);
     }
     static Func<char, bool> Re(string pattern) {
         var re = new Regex(pattern);
@@ -31,7 +50,7 @@ public static class ReviewTables {
             { "LETTER", @"\A\p{L}\z" }, { "NUMBER", @"\A\p{N}\z" }, { "MARK", @"\A\p{M}\z" }, { "FORMAT", @"\A\p{Cf}\z" },
         };
         foreach (var entry in classes) {
-            sb.AppendFormat("{0} = (\n{1})\n", entry.Key, Ranges(Re(entry.Value)));
+            sb.AppendFormat("{0} = {1}\n", entry.Key, Ranges(Re(entry.Value)));
         }
         sb.Append("# Characters an IgnoreCase pattern matches for each ASCII letter, beyond its two ASCII cases.\nCASE_EXTRAS = {\n");
         for (char letter = 'a'; letter <= 'z'; letter++) {
@@ -48,22 +67,15 @@ public static class ReviewTables {
         }
         sb.Append("}\n");
         var compare = CultureInfo.InvariantCulture.CompareInfo;
-        sb.AppendFormat("# Characters culture-aware StartsWith skips before \"<\" (and EndsWith after it).\nSTARTS_IGNORED = (\n{0})\n",
+        sb.AppendFormat("# Characters culture-aware StartsWith skips before \"<\" (and EndsWith after it).\nSTARTS_IGNORED = {0}\n",
             Ranges(c => c != '<' && (c + "<").StartsWith("<", StringComparison.InvariantCulture)));
-        sb.AppendFormat("ENDS_IGNORED = (\n{0})\n",
+        sb.AppendFormat("ENDS_IGNORED = {0}\n",
             Ranges(c => c != '<' && ("<" + c).EndsWith("<", StringComparison.InvariantCulture)));
-        sb.Append("# For each character a culture-aware IndexOf, StartsWith or EndsWith looks for: the characters that, right after\n# it, keep it from matching there (a combining mark joins it).\nFOLLOW_BLOCKERS = {\n");
-        foreach (char needle in "<>)\n%\"';^") {
-            string key = needle == '\n' ? "\\n" : needle == '"' ? "\\\"" : needle.ToString();
-            sb.AppendFormat("    \"{0}\": (\n{1}    ),\n", key, Ranges(c => (needle.ToString() + c).IndexOf(needle.ToString(), StringComparison.InvariantCulture) != 0).Replace("    (0x", "        (0x"));
-        }
-        sb.Append("}\n# The same for StartsWith.\nSTARTS_BLOCKERS = {\n");
-        foreach (char needle in "<>)\n%\"';^") {
-            string key = needle == '\n' ? "\\n" : needle == '"' ? "\\\"" : needle.ToString();
-            sb.AppendFormat("    \"{0}\": (\n{1}    ),\n", key, Ranges(c => !(needle.ToString() + c).StartsWith(needle.ToString(), StringComparison.InvariantCulture)).Replace("    (0x", "        (0x"));
-        }
-        sb.Append("}\n");
-        sb.AppendFormat("# Characters PowerShell's -eq ignores inside a word (ICU collation).\nEQUALS_IGNORED = (\n{0})\n",
+        Blockers(sb, "FOLLOW_BLOCKERS", "# For each character a culture-aware IndexOf, StartsWith or EndsWith looks for: the characters that, right after\n# it, keep it from matching there (a combining mark joins it).",
+            needle => c => (needle.ToString() + c).IndexOf(needle.ToString(), StringComparison.InvariantCulture) != 0);
+        Blockers(sb, "STARTS_BLOCKERS", "# The same for StartsWith.",
+            needle => c => !(needle.ToString() + c).StartsWith(needle.ToString(), StringComparison.InvariantCulture));
+        sb.AppendFormat("# Characters PowerShell's -eq ignores inside a word (ICU collation).\nEQUALS_IGNORED = {0}\n",
             Ranges(c => string.Compare("ru" + c + "by", "ruby", CultureInfo.InvariantCulture, CompareOptions.IgnoreCase) == 0));
         return sb.ToString();
     }
@@ -87,6 +99,13 @@ $out = @(
     '"""'
     ''
     '# ruff: noqa: E501'
+    ''
+    ''
+    'def _ranges(spec: str) -> tuple[tuple[int, int], ...]:'
+    '    # Inclusive ranges written as hex code units, XXXX or XXXX-YYYY, separated by spaces.'
+    '    return tuple((int(low, 16), int(high or low, 16)) for low, _, high in (item.partition("-") for item in spec.split()))'
+    ''
+    ''
     [ReviewTables]::Build()
     '# The names WebUtility.HtmlDecode decodes (with their semicolon) and the UTF-16 text each decodes to.'
     'HTML_DECODE_NAMES = {'

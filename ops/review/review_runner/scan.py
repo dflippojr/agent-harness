@@ -1004,15 +1004,14 @@ def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = Fal
             check("absolute-root", name, form, ABSOLUTE_ROOT)
         for rule in credential_rules:
             check(rule.name, name, form, rule.publish_pattern)
-    if credentials_only:
-        return hits
-    masked_text = remove_repository_citations(text, known_paths)
-    for name, form in named_scan_forms(masked_text, plain_text):
-        check("profile-segment", name, remove_repository_citations(form, known_paths), PROFILE_SEGMENT)
-    for name, form in named_scan_forms(segment_urls(masked_text), plain_text):
-        masked = remove_repository_citations(form, known_paths)
-        for rule in maskable_rules:
-            check(rule.name, name, masked, rule.publish_pattern)
+    if not credentials_only:
+        masked_text = remove_repository_citations(text, known_paths)
+        for name, form in named_scan_forms(masked_text, plain_text):
+            check("profile-segment", name, remove_repository_citations(form, known_paths), PROFILE_SEGMENT)
+        for name, form in named_scan_forms(segment_urls(masked_text), plain_text):
+            masked = remove_repository_citations(form, known_paths)
+            for rule in maskable_rules:
+                check(rule.name, name, masked, rule.publish_pattern)
     return hits
 
 
