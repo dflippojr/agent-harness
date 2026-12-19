@@ -26,7 +26,8 @@ the interpreter lock for long: re builds a set by asking which of all code point
 milliseconds each with the deadline checked between them, and re.compile, which visits every code point of each range
 in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points. `regex`
 compiles a repeat by writing out copies of its body, so nested repeats multiply; it only sees a pattern whose size,
-with its repeats unrolled as it unrolls them, is at most MAX_UNROLLED_SIZE.
+with its repeats unrolled as it unrolls them, is at most MAX_UNROLLED_SIZE. One pattern is prepared at a time, and the
+wait for that turn counts against the same time limit.
 
 A pattern too large for the parser's or the compiler's recursion, or with a count past what re takes, is a bad pattern
 (re.error) like any other.
@@ -543,12 +544,17 @@ def _compile_regex(text: str) -> regex.Pattern:
 
 
 # The patterns prepared lately, with each one's unrolled size times the forms compiled: at most _COMPILED_ENTRIES of
-# them, and at most _COMPILED_SIZE in all (the newest is always kept).
+# them, and at most _COMPILED_SIZE in all (the newest is always kept). That is one limit's worth: a pattern near
+# MAX_UNROLLED_SIZE, in two forms, is kept only while it is the newest; ordinary patterns are a few hundred at most.
 _COMPILED: OrderedDict[tuple[str, int], tuple[Compiled, int]] = OrderedDict()
 _COMPILED_ENTRIES = 64
-_COMPILED_SIZE = 4 * MAX_UNROLLED_SIZE
+_COMPILED_SIZE = MAX_UNROLLED_SIZE
 _compiled_size = 0
 _COMPILED_LOCK = threading.Lock()
+# One pattern is prepared at a time, whichever threads ask (the tools prepare in the default worker pool): a pattern
+# near the size limit takes a large share of the process's resident size while regex compiles it. Waiting for the
+# turn counts against the call's own preparation time limit. Only preparing takes a turn; matching does not.
+_PREPARING = threading.Lock()
 
 
 def check_length(pattern: str, limit: int | None = None) -> None:
@@ -558,9 +564,9 @@ def check_length(pattern: str, limit: int | None = None) -> None:
         raise pattern_too_long()
 
 
-def _prepare(pattern: str, flags: int, seconds: float) -> tuple[Compiled, int]:
-    """The compiled pattern and its size for the cache (its unrolled size for each form compiled)."""
-    deadline = time.monotonic() + seconds  # parsing, re.compile and writing out all count
+def _prepare(pattern: str, flags: int, seconds: float, deadline: float) -> tuple[Compiled, int]:
+    """The compiled pattern and its size for the cache (its unrolled size for each form compiled). Parsing,
+    re.compile and writing out count against `deadline`, as the wait for the turn to prepare did."""
     writer = _Writer(seconds, deadline)
     tree = _parse(pattern, flags)  # first, so that re.compile and regex.compile are quick
     writer.tick()
@@ -597,13 +603,25 @@ def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled
         if hit is not None:
             _COMPILED.move_to_end(key)
             return hit[0]
-    compiled, size = _prepare(pattern, flags, SEARCH_SECONDS)
-    with _COMPILED_LOCK:
-        old = _COMPILED.pop(key, None)  # another thread prepared it meanwhile
-        _compiled_size += size - (old[1] if old else 0)
-        _COMPILED[key] = (compiled, size)
-        while len(_COMPILED) > 1 and (len(_COMPILED) > _COMPILED_ENTRIES or _compiled_size > _COMPILED_SIZE):
-            _compiled_size -= _COMPILED.popitem(last=False)[1][1]
+    seconds = SEARCH_SECONDS
+    deadline = time.monotonic() + seconds
+    if not _PREPARING.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise _expired(seconds)
+    try:  # the cache is updated before the next preparation starts, so what it lets go is gone by then
+        with _COMPILED_LOCK:
+            hit = _COMPILED.get(key)  # prepared by another thread while this one waited
+            if hit is not None:
+                _COMPILED.move_to_end(key)
+                return hit[0]
+        compiled, size = _prepare(pattern, flags, seconds, deadline)
+        with _COMPILED_LOCK:
+            old = _COMPILED.pop(key, None)
+            _compiled_size += size - (old[1] if old else 0)
+            _COMPILED[key] = (compiled, size)
+            while len(_COMPILED) > 1 and (len(_COMPILED) > _COMPILED_ENTRIES or _compiled_size > _COMPILED_SIZE):
+                _compiled_size -= _COMPILED.popitem(last=False)[1][1]
+    finally:
+        _PREPARING.release()
     return compiled
 
 

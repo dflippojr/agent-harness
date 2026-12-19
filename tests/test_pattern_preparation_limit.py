@@ -60,9 +60,9 @@ def test_a_call_waiting_for_another_preparation_ends_by_its_own_time_limit(monke
 # Four different sets at the unrolled-size limit, matched case-insensitively: the heaviest sets measured to prepare
 # (each one alone raises the resident size by about 120-140 MiB on the tower, Linux, regex 2026.12.10).
 LARGE_SETS = ["[ά-ώ]{49997}", "[ί-ώ]{49997}", "[ΰ-ψ]{49997}", "[ά-ϋ]{49997}"]
-# Measured peak above the base for the four prepared at once, on the tower (Linux, Python 3.12.14):
-#   one preparation at a time: 257, 269, 269 MiB (2026-12-18, load average 5-8)
-#   before (any number at once, the newest two kept): 446, 447, 506 MiB
+# Measured with this test's script on the tower (Linux, Python 3.12.14, 2026-12-18), peak above the base:
+#   one preparation at a time, one limit's worth kept: 269.5-270.0 MiB in 5 runs (load average 2.1-2.2)
+#   before (any number at once, up to four limits' worth kept): 387, 387, 387, 505, 506, 507 MiB
 # The bound is the measured peak and about 30% more.
 PEAK_BOUND_MIB = 350
 
