@@ -25,9 +25,9 @@ import asyncio
 import re
 import time
 
-from harness.modules import (SEARCH_TOOLS as TOOLS, ToolError, ToolOutput, caller_user_id, readable_session_ids,
-                             restrict_app_id, scoped_store as scoped, session_calling_app as calling_app,
-                             untrusted_banner)
+from harness.modules import (SEARCH_TOOLS as TOOLS, ToolError, ToolOutput, caller_user_id,
+                             find_passages as core_find_passages, readable_session_ids, restrict_app_id,
+                             scoped_store as scoped, session_calling_app as calling_app, untrusted_banner)
 
 READ_PAGE_CHARS = 12000
 # session_search's passages, answers and titles are cut to these, so ten hits stay well inside the 20,000-character
@@ -222,21 +222,11 @@ def compact_transcript(db, sid: str) -> str:
 
 
 def find_passages(text: str, pattern: str, context: int = 400, limit: int = 12) -> tuple[int, list[tuple[int, int]]]:
-    """(total matches, merged (start, end) spans around the first `limit` of them)."""
+    """(total matches, merged (start, end) spans around the first `limit` of them), with the core's time limit."""
     try:
-        rx = re.compile(pattern, re.IGNORECASE)
+        return core_find_passages(text, pattern, context, limit)
     except (re.error, OverflowError, RecursionError) as e:  # a repeat count too large, or nesting too deep (#1124)
         raise ToolError(f"bad find pattern: {e}") from e
-    spans: list[list[int]] = []
-    total = 0
-    for m in rx.finditer(text):
-        total += 1
-        lo, hi = max(0, m.start() - context), min(len(text), m.end() + context)
-        if spans and lo <= spans[-1][1]:
-            spans[-1][1] = hi
-        elif len(spans) < limit:
-            spans.append([lo, hi])
-    return total, [(lo, hi) for lo, hi in spans]
 
 
 def _cut(text: str, limit: int) -> str:
