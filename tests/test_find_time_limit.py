@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import os
+import platform
 import re
+import sys
+import threading
 import time
 
 import httpx
@@ -217,18 +221,51 @@ def _clear_compiled():
         cache.cache_clear()
 
 
+# DIAGNOSTIC (not for merging): the preparation test runs DIAG_ROUNDS times with per-step timing on, and
+# test_zz_preparation_timings_report prints every case's timings at the end of this file (it always fails, so the
+# table shows in CI's output under -q).
+DIAG_ROUNDS = 8
+_DIAG_LINES: list[str] = []
+
+
+@pytest.mark.parametrize("round_", range(DIAG_ROUNDS))
 @pytest.mark.parametrize("pattern", [NON_BMP_SET, WIDE_RANGES, CHEAP_THEN_DEAR],
                          ids=["non-BMP set", "wide ranges", "cheap then dear"])
 @pytest.mark.parametrize("tool", list(TOOLS))
 def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_loop_free(tool, pattern, tmp_path,
-                                                                                          short_limit):
+                                                                                          short_limit, round_,
+                                                                                          monkeypatch, request):
     """Preparing a pattern counts against the same time limit as matching it: working out a large set ends by then,
     in a plain error or an answer, and the event loop keeps running meanwhile."""
+    from harness import pattern_search
+    monkeypatch.setenv("HARNESS_PREP_TIMING", "1")
     _clear_compiled()
     run = TOOLS[tool]("small dummy page", tmp_path)
+    marks: dict[str, float] = {}
+    threads_before = threading.active_count()
+    recorded = len(pattern_search.PREP_TIMINGS)
+
+    async def work():
+        marks["work_start"] = time.perf_counter()
+        try:
+            return await run(pattern)
+        finally:
+            marks["work_end"] = time.perf_counter()
+
+    cpu_started = time.process_time()
     started = time.perf_counter()
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(pattern)))
+    outcome, gap = asyncio.run(_beside_heartbeat(work))
     elapsed = time.perf_counter() - started
+    process_cpu = time.process_time() - cpu_started
+    kind = "answer" if isinstance(outcome, str) else (
+        "time_limit" if "time limit" in str(outcome) else type(outcome).__name__)
+    line = (f"{request.node.callspec.id}: elapsed={elapsed:.3f} to_work={marks.get('work_start', started) - started:.3f} "
+            f"work={marks.get('work_end', 0) - marks.get('work_start', 0):.3f} "
+            f"after_work={started + elapsed - marks.get('work_end', started + elapsed):.3f} gap={gap:.3f} "
+            f"process_cpu={process_cpu:.3f} threads_before={threads_before} outcome={kind}")
+    for entry in pattern_search.PREP_TIMINGS[recorded:]:
+        line += "\n    prep " + pattern_search.format_timing(entry)
+    _DIAG_LINES.append(line)
     assert isinstance(outcome, (str, ToolError)), outcome
     assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
     assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
@@ -290,3 +327,14 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
         budgets[tool] = set(seen)
     assert budgets == {"web_fetch find": {2.0}, "session_read find": {2.0}, "memory_search": {10.0},
                        "file search": {10.0}, "file search on the runner": set()}  # it reads FILE_SEARCH_SECONDS
+
+
+def test_zz_preparation_timings_report():
+    """DIAGNOSTIC (not for merging): fails on purpose with the timings of every preparation case above."""
+    if not _DIAG_LINES:
+        pytest.skip("the preparation cases did not run in this process")
+    import regex
+    load = os.getloadavg() if hasattr(os, "getloadavg") else "n/a"
+    header = (f"PREP TIMINGS {sys.platform} python {platform.python_version()} regex {regex.__version__} "
+              f"cpus {os.cpu_count()} load {load} (step=wall/thread-cpu seconds)")
+    pytest.fail(header + "\n" + "\n".join(_DIAG_LINES), pytrace=False)

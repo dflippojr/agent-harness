@@ -42,7 +42,9 @@ and then checks each candidate on its own, which is far cheaper than one time-li
 """
 from __future__ import annotations
 
+import gc
 import importlib
+import os
 import re
 import sys
 import threading
@@ -106,6 +108,108 @@ _LINE_SAFE_AT = {C.AT_BEGINNING, C.AT_END, C.AT_BOUNDARY, C.AT_NON_BOUNDARY}
 _EMPTY_B = sys.version_info >= (3, 14)  # from 3.14 re's \B also matches in an empty string
 
 
+# DIAGNOSTIC (not for merging): per-step times of a preparation, kept in PREP_TIMINGS and written to stderr when
+# HARNESS_PREP_TIMING=1. Each step records its wall time and the preparing thread's own CPU time (wall/cpu).
+PREP_TIMINGS: list[dict] = []
+_rec_local = threading.local()
+_gc_state = {"total": 0.0, "longest": 0.0, "started": 0.0}
+
+
+def _gc_callback(phase, info):
+    if phase == "start":
+        _gc_state["started"] = time.perf_counter()
+    elif _gc_state["started"]:
+        took = time.perf_counter() - _gc_state["started"]
+        _gc_state["total"] += took
+        _gc_state["longest"] = max(_gc_state["longest"], took)
+
+
+def _timing_on() -> bool:
+    return os.environ.get("HARNESS_PREP_TIMING") == "1"
+
+
+class _Rec:
+    def __init__(self):
+        self.started = time.perf_counter()
+        self.cpu = time.thread_time()
+        self.steps: list[tuple[str, float, float]] = []
+        self.extra: dict[str, object] = {"threads": threading.active_count(),
+                                         "lock_held_at_entry": _PREPARING.locked()}
+        self.gc_total = _gc_state["total"]
+        self.deadline_perf: float | None = None
+        self.depth = 0
+
+
+class _Step:
+    def __init__(self, name: str):
+        self.name = name
+
+    def __enter__(self):
+        self.wall, self.cpu = time.perf_counter(), time.thread_time()
+
+    def __exit__(self, kind, value, tb):
+        rec = getattr(_rec_local, "rec", None)
+        if rec is not None:
+            rec.steps.append((self.name + ("!" if kind else ""), time.perf_counter() - self.wall,
+                              time.thread_time() - self.cpu))
+
+
+def _rec_begin() -> None:
+    if not _timing_on():
+        return
+    rec = getattr(_rec_local, "rec", None)
+    if rec is None:
+        if _gc_callback not in gc.callbacks:
+            gc.callbacks.append(_gc_callback)
+        rec = _rec_local.rec = _Rec()
+    rec.depth += 1
+
+
+def _rec_end(outcome: str) -> None:
+    rec = getattr(_rec_local, "rec", None)
+    if rec is None:
+        return
+    rec.depth -= 1
+    if rec.depth:
+        return
+    _rec_local.rec = None
+    end = time.perf_counter()
+    entry = {"total": end - rec.started, "total_cpu": time.thread_time() - rec.cpu, "outcome": outcome,
+             "past_deadline": (end - rec.deadline_perf) if rec.deadline_perf is not None else None,
+             "gc": _gc_state["total"] - rec.gc_total, "gc_longest_ever": _gc_state["longest"],
+             "steps": rec.steps, **rec.extra}
+    PREP_TIMINGS.append(entry)
+    print("prep-timing " + format_timing(entry), file=sys.stderr, flush=True)
+
+
+def _rec_extra(**values) -> None:
+    rec = getattr(_rec_local, "rec", None)
+    if rec is None:
+        return
+    for key, value in values.items():
+        if key.endswith("_n"):  # summed over the scans of one preparation
+            rec.extra[key] = rec.extra.get(key, 0) + value
+        elif key.endswith("_s"):  # the most over the scans of one preparation
+            rec.extra[key] = max(rec.extra.get(key, 0.0), value)
+        else:
+            rec.extra[key] = value
+
+
+def _rec_deadline(deadline_monotonic: float) -> None:
+    rec = getattr(_rec_local, "rec", None)
+    if rec is not None:
+        rec.deadline_perf = time.perf_counter() + (deadline_monotonic - time.monotonic())
+
+
+def format_timing(entry: dict) -> str:
+    steps = " ".join(f"{name}={wall:.3f}/{cpu:.3f}" for name, wall, cpu in entry["steps"])
+    extra = " ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in entry.items()
+                     if k not in ("steps", "total", "total_cpu", "outcome", "past_deadline"))
+    past = entry["past_deadline"]
+    return (f"outcome={entry['outcome']} total={entry['total']:.3f}/{entry['total_cpu']:.3f} "
+            f"past_deadline={'-' if past is None else f'{past:.3f}'} | {steps} | {extra}")
+
+
 def _combine_flags(flags: int, add: int, delete: int) -> int:
     """The flags inside a scoped group, as re's compiler combines them: a type flag (ASCII, UNICODE, LOCALE) added
     there replaces the inherited type rather than joining it."""
@@ -156,27 +260,38 @@ def _scan(set_text: str, flags: int, tick: Callable[[], None]) -> str:
     """The class holding exactly the code points re's `[set_text]` matches under `flags`. re matches it over all code
     points a slice at a time (a bounded amount of work each, whatever the set), and `tick` checks the deadline before
     each."""
-    rx = re.compile(f"[{set_text}]+", flags)
-    points = _all_code_points()
+    with _Step("scan_re_compile"):
+        rx = re.compile(f"[{set_text}]+", flags)
+    with _Step("code_points"):
+        points = _all_code_points()
     runs: list[list[int]] = []
     items = set_text.count("\\") + 1  # _set_text escapes each item: at least one backslash per item
     most = min(_SLICE_MOST, max(_SLICE_FIRST, _SLICE_WORK // items))
     pos, size = 0, _SLICE_FIRST
-    while pos < len(points):
-        tick()
-        end = min(len(points), pos + size)
-        started = time.perf_counter()
-        for m in rx.finditer(points, pos, end):
-            if runs and runs[-1][1] == m.start() - 1:  # a run that crosses the slice edge
-                runs[-1][1] = m.end() - 1
-            else:
-                runs.append([m.start(), m.end() - 1])
-        took = time.perf_counter() - started
-        pos = end
-        if took < _SLICE_SECONDS / 2:
-            size = min(size * 2, most)
-        elif took > _SLICE_SECONDS * 2:
-            size = max(size // 2, _SLICE_FIRST)
+    slices, longest, longest_cpu, scan_started = 0, 0.0, 0.0, time.perf_counter()
+    try:
+        while pos < len(points):
+            tick()
+            end = min(len(points), pos + size)
+            started = time.perf_counter()
+            started_cpu = time.thread_time()
+            for m in rx.finditer(points, pos, end):
+                if runs and runs[-1][1] == m.start() - 1:  # a run that crosses the slice edge
+                    runs[-1][1] = m.end() - 1
+                else:
+                    runs.append([m.start(), m.end() - 1])
+            took = time.perf_counter() - started
+            slices += 1
+            if took > longest:
+                longest, longest_cpu = took, time.thread_time() - started_cpu
+            pos = end
+            if took < _SLICE_SECONDS / 2:
+                size = min(size * 2, most)
+            elif took > _SLICE_SECONDS * 2:
+                size = max(size // 2, _SLICE_FIRST)
+    finally:
+        _rec_extra(scan_slices_n=slices, scan_longest_slice_s=longest, scan_longest_slice_cpu_s=longest_cpu,
+                   scan_loop_s=time.perf_counter() - scan_started, scan_slice_most=most, scan_reached=pos)
     return _class([(lo, hi) for lo, hi in runs])
 
 
@@ -568,16 +683,26 @@ def _prepare(pattern: str, flags: int, seconds: float, deadline: float) -> tuple
     """The compiled pattern and its size for the cache (its unrolled size for each form compiled). Parsing,
     re.compile and writing out count against `deadline`, as the wait for the turn to prepare did."""
     writer = _Writer(seconds, deadline)
-    tree = _parse(pattern, flags)  # first, so that re.compile and regex.compile are quick
+    with _Step("parse"):
+        tree = P.parse(pattern, flags)
+    with _Step("check_tree"):
+        _check_tree(tree)
     writer.tick()
-    re.compile(pattern, flags)  # the errors re gives only once it has parsed a pattern (a look-behind's width)
+    with _Step("re_compile"):
+        re.compile(pattern, flags)  # the errors re gives only once it has parsed a pattern (a look-behind's width)
     writer.tick()
     base = tree.state.flags
-    line_text = writer.write(tree, base, whole=False)
+    with _Step("write_line"):
+        line_text = writer.write(tree, base, whole=False)
     inline_flags = (base ^ flags) & ~re.UNICODE
-    whole_text = writer.write(tree, base, whole=True) if not inline_flags and _line_safe(tree) else None
+    with _Step("write_whole"):
+        whole_text = writer.write(tree, base, whole=True) if not inline_flags and _line_safe(tree) else None
     # Both texts are written (and counted against the cap) before either is compiled.
-    compiled = Compiled(pattern, _compile_regex(line_text), _compile_regex(whole_text) if whole_text else None)
+    with _Step("regex_compile_line"):
+        line_rx = _compile_regex(line_text)
+    with _Step("regex_compile_whole"):
+        whole_rx = _compile_regex(whole_text) if whole_text else None
+    compiled = Compiled(pattern, line_rx, whole_rx)
     return compiled, _unrolled_size(tree) * (2 if whole_text else 1)
 
 
@@ -587,10 +712,23 @@ def compile_pattern(pattern: str, ignore_case: bool = False, escaped: bool = Fal
     raises for a pattern re refuses, re.error for one this module refuses, and SearchTimeLimit if preparing it
     (re.compile, parsing and writing out) runs past SEARCH_SECONDS. A count past what re takes, or nesting too deep to
     parse or compile, is re.error too."""
+    _rec_begin()
+    outcome = "error"
     try:
-        return _compile_pattern(pattern, ignore_case, escaped)
+        result = _compile_pattern(pattern, ignore_case, escaped)
+        outcome = "prepared"
+        return result
+    except SearchTimeLimit:
+        outcome = "time_limit"
+        raise
+    except re.error:
+        outcome = "bad_pattern"
+        raise
     except (OverflowError, RecursionError) as e:
+        outcome = "bad_pattern"
         raise _bad_pattern(e) from e
+    finally:
+        _rec_end(outcome)
 
 
 def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled:
@@ -602,10 +740,14 @@ def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled
         hit = _COMPILED.get(key)
         if hit is not None:
             _COMPILED.move_to_end(key)
+            _rec_extra(cache_hit=True)
             return hit[0]
     seconds = SEARCH_SECONDS
     deadline = time.monotonic() + seconds
-    if not _PREPARING.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    _rec_deadline(deadline)
+    with _Step("lock_wait"):
+        got = _PREPARING.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    if not got:
         raise _expired(seconds)
     try:  # the cache is updated before the next preparation starts, so what it lets go is gone by then
         with _COMPILED_LOCK:
@@ -614,7 +756,7 @@ def _compile_pattern(pattern: str, ignore_case: bool, escaped: bool) -> Compiled
                 _COMPILED.move_to_end(key)
                 return hit[0]
         compiled, size = _prepare(pattern, flags, seconds, deadline)
-        with _COMPILED_LOCK:
+        with _Step("cache_update"), _COMPILED_LOCK:
             old = _COMPILED.pop(key, None)
             _compiled_size += size - (old[1] if old else 0)
             _COMPILED[key] = (compiled, size)
@@ -638,21 +780,37 @@ def compile_file_pattern(pattern: str) -> Compiled:
     caller says so). Raises re.error for a pattern longer than MAX_PATTERN_CHARS or one this module refuses, and
     SearchTimeLimit as compile_pattern does, and re.error for a count past what re takes or nesting too deep to parse
     or compile (not searched as text). re only sees the pattern after the checks that keep its work short."""
+    _rec_begin()
+    outcome = "error"
     try:
-        return _compile_file_pattern(pattern)
+        result = _compile_file_pattern(pattern)
+        outcome = "prepared"
+        return result
+    except SearchTimeLimit:
+        outcome = "time_limit"
+        raise
+    except re.error:
+        outcome = "bad_pattern"
+        raise
     except (OverflowError, RecursionError) as e:
+        outcome = "bad_pattern"
         raise _bad_pattern(e) from e
+    finally:
+        _rec_end(outcome)
 
 
 def _compile_file_pattern(pattern: str) -> Compiled:
     check_length(pattern)
     try:
-        tree = P.parse(pattern, 0)
+        with _Step("file_parse"):
+            tree = P.parse(pattern, 0)
     except re.error:
         return compile_pattern(re.escape(pattern), escaped=True)
-    _check_tree(tree)
+    with _Step("file_check_tree"):
+        _check_tree(tree)
     try:
-        re.compile(pattern)
+        with _Step("file_re_compile"):
+            re.compile(pattern)
     except re.error:
         return compile_pattern(re.escape(pattern), escaped=True)
     return compile_pattern(pattern)
