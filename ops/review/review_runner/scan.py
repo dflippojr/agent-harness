@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import os
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -977,7 +978,7 @@ def character_classes(value: str) -> str:
 _URL = "(?i)\\bhttps?://[^\\s<>\"`?#]+"
 
 
-def _segment_urls(text: str) -> str:
+def segment_urls(text: str) -> str:
     return _re(_URL).sub(lambda url: url.group(0).replace("/", " "), text)
 
 
@@ -1008,7 +1009,7 @@ def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = Fal
     masked_text = remove_repository_citations(text, known_paths)
     for name, form in named_scan_forms(masked_text, plain_text):
         check("profile-segment", name, remove_repository_citations(form, known_paths), PROFILE_SEGMENT)
-    for name, form in named_scan_forms(_segment_urls(masked_text), plain_text):
+    for name, form in named_scan_forms(segment_urls(masked_text), plain_text):
         masked = remove_repository_citations(form, known_paths)
         for rule in maskable_rules:
             check(rule.name, name, masked, rule.publish_pattern)
@@ -1077,10 +1078,11 @@ Renderer = Callable[[str], str]
 
 def assert_output_safe_units(text: str, known_paths: Sequence[str] = (), renderer: Renderer | None = None,
                              credentials_only: bool = False) -> list[str]:
-    """Assert-ReviewOutputSafe on UTF-16 code units: the warnings it writes, raising PublicationFailure after them.
+    """Assert-ReviewOutputSafe on UTF-16 code units: returns [] when the text passes, and otherwise raises
+    ScanRejected, whose `warnings` hold the lines PowerShell writes before it throws.
 
     `renderer` returns GitHub's HTML for a body (Invoke-ReviewMarkdownRender), raising RendererError when it fails;
-    it is called only when every local check passes. Returns [] when the text passes.
+    it is called only when every local check passes.
     """
     hits = local_scan_hits_units(text, known_paths, credentials_only)
     if not credentials_only and not hits:
@@ -1131,9 +1133,10 @@ def diagnostic_line_encodes_secret(line: str, rules: Sequence[Rule] = RULES) -> 
     return False
 
 
-def diagnostic_tail(stderr: str | None, max_lines: int = 20, max_characters: int = 2048, newline: str = "\n") -> str:
+def diagnostic_tail(stderr: str | None, max_lines: int = 20, max_characters: int = 2048,
+                    newline: str = os.linesep) -> str:
     """Get-ReviewDiagnosticTail on UTF-16 code units: the last lines of a backend's stderr, redacted.
-    `newline` is [Environment]::NewLine, \\n on the Linux runners."""
+    `newline` joins them, as [Environment]::NewLine does: \\n on the Linux runners, \\r\\n on Windows."""
     if _dotnet.is_blank(stderr):
         return ""
     assert stderr is not None

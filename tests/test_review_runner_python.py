@@ -7,6 +7,7 @@ string helpers themselves, and the defaults. It needs no pwsh, so the package ke
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -372,7 +373,8 @@ def test_repository_paths_skip_names_that_could_hide_an_absolute_path():
 
 def test_diagnostic_tails_are_redacted():
     stderr = "\n".join(["line"] * 30 + ["error at C:\\Users\\me\\file", "token=abc12345 here", "see &#47;home&#47;me"])
-    tail = scan.diagnostic_tail(stderr, max_lines=4, max_characters=200)
+    tail = scan.diagnostic_tail(stderr, max_lines=4, max_characters=200, newline="\n")
+    assert scan.diagnostic_tail("a\nb") == f"a{os.linesep}b"
     assert tail.split("\n") == ["line", "error at [REDACTED PATH]", "token=[REDACTED] here", "[REDACTED LINE]"]
     assert scan.diagnostic_tail("  ") == "" and scan.diagnostic_tail(None) == ""
     assert len(scan.diagnostic_tail("x" * 50, max_characters=10)) == 10

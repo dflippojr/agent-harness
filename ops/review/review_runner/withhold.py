@@ -40,7 +40,7 @@ def rule_hit_lines(text: str, known_paths: Sequence[str] = ()) -> set[int] | Non
     for _name, form in scan.named_scan_forms(masked_text):
         if not mark(scan.remove_repository_citations(form, known_paths), [scan.PROFILE_SEGMENT]):
             return None
-    for _name, form in scan.named_scan_forms(scan._segment_urls(masked_text)):
+    for _name, form in scan.named_scan_forms(scan.segment_urls(masked_text)):
         if not mark(scan.remove_repository_citations(form, known_paths), maskable):
             return None
     return hit_lines
