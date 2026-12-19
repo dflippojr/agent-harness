@@ -51,8 +51,9 @@ HISTORY = ("--root", "--no-show-signature", "--diff-merges=first-parent")
 COMMIT_LINE = "--format=%x01commit %H %P"
 # A batched read does the work of many single ones, each of which had a minute.
 BATCH_TIMEOUT = 600
-# A root commit has no parents: its line ends in the space before them.
-COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+) ?([0-9a-f ]*)\n")
+# A root commit has no parents: its line ends in the space before them. Each parent follows its own space, so the
+# pattern can match a line one way only.
+COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+)((?: [0-9a-f]+)* ?)\n")
 # The submodule pointer changes of a diff, one `:<modes> <ids> <status>` field and one path field per file.
 RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
@@ -568,7 +569,7 @@ def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, D
                            command=("log", "-p"), timeout=BATCH_TIMEOUT)
         if reread.code == 0:
             whole = {sha: SECTION.split(body) for sha, _, body in _commits(reread.out)}
-    return [(sha, parents.split()[0] if parents.split() else EMPTY_TREE,
+    return [(sha, (parents.split() or [EMPTY_TREE])[0],
              _decoded_diff(body, lambda sha=sha: whole.get(sha, [])))
             for sha, parents, body in commits]
 
