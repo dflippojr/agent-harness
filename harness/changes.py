@@ -38,6 +38,8 @@ CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-b
           (b"\xff\xfe", "utf-16-le", 2), (b"\xfe\xff", "utf-16-be", 2))
 # What `repo_diffs` reads beyond plain diffs. A runner's scan input lists it, so the tower can tell its build: one
 # that doesn't list "merge-head-tree" may leave out `net` when a Merge asks for it, so its input is not scanned.
+# Each repository of a Merge's input also states its net diff, as `net` or as `net_same: True`; the tower refuses a
+# Merge whose input states neither.
 SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers", "merge-head-tree")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
 # Untracked files are read in one run: added with intent to add (`add -N`) to an index that holds nothing else, then
@@ -606,7 +608,8 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     repository's submodules whose pointer changed since the base, and with `net` also those whose pointer differs
     between the base and the head commit: Merge refuses them). With `net` (a Merge's gate),
     also the diff from the base to the head commit (`net`, with `net_raw` and `net_undecoded` read as for the
-    working diff) where it differs from the repository's own working-tree diff."""
+    working diff) where it differs from the repository's own working-tree diff, and `net_same: True` where it
+    doesn't, so each entry states its net diff one way or the other."""
     workspace = workspace.resolve()
     out = []
     for repo in find_repos(workspace):
@@ -648,7 +651,9 @@ def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bo
                        ("submodule_pointers", found.moved)):
         if value:
             entry[key] = value
-    if squashed != own:
+    if net and squashed == own:  # stated, so the tower can tell it from a build that doesn't send `net`
+        entry["net_same"] = True
+    elif squashed != own:
         entry["net"] = squashed.text
         for key, value in (("net_raw", squashed.raw), ("net_undecoded", squashed.undecoded)):
             if value:
