@@ -5,6 +5,10 @@ markup whose reading the forms cannot settle. Every function here takes and retu
 (`_dotnet.to_units`), as the PowerShell strings are, so offsets, lengths and regex classes give .NET's answers; the
 public entry points (`assert_output_safe`, `local_scan_hits`) convert at the edge. Each pattern is the PowerShell
 pattern as written, translated by `_dotnet.regex`; the comments that explain the rules are in run-review.ps1.
+
+One rule is the port's own (#986, Decisions: "Fenced hashes"): given `known_hashes`, a long-token match inside literal
+code that is a hash the job already has is not a hit (`known_hashes`, `exempt_hash_lines`). Without them every answer
+is PowerShell's.
 """
 
 from __future__ import annotations
@@ -13,7 +17,8 @@ import bisect
 import functools
 import os
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -836,6 +841,73 @@ def in_literal_code(start: int, end: int, ranges: Iterable[tuple[int, int]]) -> 
     return any(start >= low and end <= high for low, high in ranges)
 
 
+# ------------------------------------------------------------------------------------ known hashes (#986)
+#
+# #986 (Decisions, "Fenced hashes"): inside literal code, a long-token match may be published when it is exactly 40
+# or 64 lowercase hex characters, optionally prefixed sha1:, sha256: or sha256-, and that exact string (prefix
+# included) is already a whole token of the reviewed diff or one of the PR's own commit SHAs. PR authors write the
+# diff, so the match is exact, case-sensitive and whole-token: a hash inside a longer token never counts.
+
+# A whole token of the long-token rule's characters, shaped as a hash. The sha1: and sha256: prefixes end in a colon,
+# which the long-token rule does not read as part of the token, so its match is the hex alone; sha256- is part of it.
+_HASH = re.compile(
+    "(?<![A-Za-z0-9+/=_-])(?:sha1:|sha256:|sha256-)?(?:[0-9a-f]{64}|[0-9a-f]{40})(?![A-Za-z0-9+/=_-])"
+)
+_COMMIT_SHA = re.compile("[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def known_hashes(diff: str = "", commit_shas: Iterable[str] = ()) -> frozenset[str]:
+    """The hashes a review may quote in literal code: each whole hash-shaped token of the diff, read after the +, -
+    or space that marks a diff line, and each commit SHA that is exactly 40 or 64 lowercase hex (others are
+    dropped, never normalised)."""
+    found = {sha for sha in commit_shas if _COMMIT_SHA.fullmatch(sha)}
+    for line in diff.split("\n"):
+        if line[:1] in ("+", "-", " "):
+            line = line[1:]
+        found.update(match.group(0) for match in _HASH.finditer(line))
+    return frozenset(found)
+
+
+def exempt_hash_lines(text: str, known: Collection[str]) -> list[Counter[str]]:
+    """Per line of the text (split on \\n), how many long-token matches of each string the known hashes excuse: each
+    whole hash-shaped token in literal code whose string is known, counted as the token the long-token rule matches.
+
+    A scan form spends the count of the text it scans; a copy beyond it, such as the same hash in prose, still hits.
+    """
+    lines: list[Counter[str]] = [Counter() for _ in range(text.count("\n") + 1)]
+    found = [match for match in _HASH.finditer(text) if match.group(0) in known] if known else []
+    if not found:
+        return lines
+    ranges = literal_code_ranges(text)
+    for match in found:
+        if in_literal_code(match.start(), match.end(), ranges):
+            token = match.group(0).split(":", 1)[-1]
+            lines[text.count("\n", 0, match.start())][token] += 1
+    return lines
+
+
+def exempt_hashes(text: str, known: Collection[str]) -> Counter[str]:
+    """`exempt_hash_lines` for the whole text."""
+    total: Counter[str] = Counter()
+    if not known:
+        return total
+    for line in exempt_hash_lines(text, known):
+        total.update(line)
+    return total
+
+
+def first_unexempt(pattern: str, text: str, exempt: Counter[str] | None = None) -> re.Match[str] | None:
+    """The first match of the pattern once the exempt matches are spent; with none, the first match."""
+    if not exempt:
+        return _re(pattern).search(text)
+    left = Counter(exempt)
+    for match in _re(pattern).finditer(text):
+        if left[match.group(0)] <= 0:
+            return match
+        left[match.group(0)] -= 1
+    return None
+
+
 def unknown_entity_matches(text: str, decoded: DecodedMap) -> list[re.Match[str]]:
     """Get-ReviewUnknownEntityMatches: the unknown references outside literal code."""
     found = list(_re(UNKNOWN_ENTITY).finditer(decoded.text))
@@ -983,15 +1055,15 @@ def segment_urls(text: str) -> str:
 
 
 def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = False, form_prefix: str = "",
-              credentials_only: bool = False) -> list[str]:
+              credentials_only: bool = False, *, exempt: Counter[str] | None = None) -> list[str]:
     """Get-ReviewRuleHits: one log line per form a credential, absolute-root, profile-segment or long-token rule
-    matches, never the matched text."""
+    matches, never the matched text. `exempt` (`exempt_hashes`) excuses long-token matches in each form (#986)."""
     hits: list[str] = []
     credential_rules = [rule for rule in RULES if not rule.maskable]
     maskable_rules = [rule for rule in RULES if rule.maskable]
 
-    def check(rule_name: str, form_name: str, form_text: str, pattern: str) -> None:
-        match = _re(pattern).search(form_text)
+    def check(rule_name: str, form_name: str, form_text: str, pattern: str, excused: Counter[str] | None = None) -> None:
+        match = first_unexempt(pattern, form_text, excused)
         if form_prefix:
             form_name = form_prefix if form_name == "raw" else f"{form_prefix}-{form_name}"
         if match:
@@ -1011,22 +1083,24 @@ def rule_hits(text: str, known_paths: Sequence[str] = (), plain_text: bool = Fal
         for name, form in named_scan_forms(segment_urls(masked_text), plain_text):
             masked = remove_repository_citations(form, known_paths)
             for rule in maskable_rules:
-                check(rule.name, name, masked, rule.publish_pattern)
+                check(rule.name, name, masked, rule.publish_pattern, exempt)
     return hits
 
 
-def github_form_hits(html: str, known_paths: Sequence[str] = ()) -> list[str]:
-    """Get-ReviewGitHubFormHits: the rules over the text a reader sees in GitHub's rendered HTML."""
+def github_form_hits(html: str, known_paths: Sequence[str] = (), exempt: Counter[str] | None = None) -> list[str]:
+    """Get-ReviewGitHubFormHits: the rules over the text a reader sees in GitHub's rendered HTML. The rendered text
+    keeps no code ranges, so `exempt` is what the reviewed text's literal code excused, and no more copies."""
     text = _dotnet.html_decode(remove_markup(html, html=True, document=True))
     hits = []
     for name, form in (("github", text), ("github-decoded", decode_entities(text))):
         match = _re(BIDI).search(form)
         if match:
             hits.append(f"rule bidi-control matched the {name} form at offset {match.start()} (length {len(match.group(0))})")
-    return hits + rule_hits(text, known_paths, plain_text=True, form_prefix="github")
+    return hits + rule_hits(text, known_paths, plain_text=True, form_prefix="github", exempt=exempt)
 
 
-def local_scan_hits_units(text: str, known_paths: Sequence[str] = (), credentials_only: bool = False) -> list[str]:
+def local_scan_hits_units(text: str, known_paths: Sequence[str] = (), credentials_only: bool = False, *,
+                          known_hashes: Collection[str] = frozenset()) -> list[str]:
     """Get-ReviewLocalScanHits on UTF-16 code units."""
     hits: list[str] = []
 
@@ -1058,14 +1132,16 @@ def local_scan_hits_units(text: str, known_paths: Sequence[str] = (), credential
             if renderer:
                 hits.append(f"rule {renderer.rule} matched the {name} form at offset {renderer.offset} "
                             f"(length {renderer.length})")
-    hits.extend(rule_hits(text, known_paths, credentials_only=credentials_only))
+    hits.extend(rule_hits(text, known_paths, credentials_only=credentials_only,
+                          exempt=exempt_hashes(text, known_hashes)))
     return hits
 
 
-def local_scan_hits(text: str, known_paths: Sequence[str] = (), credentials_only: bool = False) -> list[str]:
+def local_scan_hits(text: str, known_paths: Sequence[str] = (), credentials_only: bool = False, *,
+                    known_hashes: Collection[str] = frozenset()) -> list[str]:
     """Get-ReviewLocalScanHits: every check of the publication gate that runs without GitHub's renderer."""
     return local_scan_hits_units(_dotnet.to_units(text), [_dotnet.to_units(path) for path in known_paths],
-                                 credentials_only)
+                                 credentials_only, known_hashes=known_hashes)
 
 
 class RendererError(Exception):
@@ -1076,14 +1152,15 @@ Renderer = Callable[[str], str]
 
 
 def assert_output_safe_units(text: str, known_paths: Sequence[str] = (), renderer: Renderer | None = None,
-                             credentials_only: bool = False) -> list[str]:
+                             credentials_only: bool = False, *, known_hashes: Collection[str] = frozenset()) -> list[str]:
     """Assert-ReviewOutputSafe on UTF-16 code units: returns [] when the text passes, and otherwise raises
     ScanRejected, whose `warnings` hold the lines PowerShell writes before it throws.
 
     `renderer` returns GitHub's HTML for a body (Invoke-ReviewMarkdownRender), raising RendererError when it fails;
-    it is called only when every local check passes.
+    it is called only when every local check passes. `known_hashes` (`known_hashes`) excuses those hashes in
+    literal code (#986).
     """
-    hits = local_scan_hits_units(text, known_paths, credentials_only)
+    hits = local_scan_hits_units(text, known_paths, credentials_only, known_hashes=known_hashes)
     if not credentials_only and not hits:
         html = None
         try:
@@ -1095,7 +1172,7 @@ def assert_output_safe_units(text: str, known_paths: Sequence[str] = (), rendere
         except Exception:  # noqa: BLE001 - any other error may quote what it was sent, so only this is logged
             hits.append("rule markdown-render failed: GitHub's renderer failed, so the github form was not scanned")
         if html is not None:
-            hits.extend(github_form_hits(html, known_paths))
+            hits.extend(github_form_hits(html, known_paths, exempt_hashes(text, known_hashes)))
     if hits:
         raise ScanRejected([f"Publication safety scan: {hit}." for hit in ordinal_unique(hits)])
     return []
@@ -1110,11 +1187,11 @@ class ScanRejected(PublicationFailure):
 
 
 def assert_output_safe(text: str, known_paths: Sequence[str] = (), renderer: Renderer | None = None,
-                       credentials_only: bool = False) -> None:
+                       credentials_only: bool = False, *, known_hashes: Collection[str] = frozenset()) -> None:
     """Assert-ReviewOutputSafe: raise ScanRejected (a PublicationFailure) with its warnings when the text fails."""
     units_renderer = None if renderer is None else (lambda units: _dotnet.to_units(renderer(_dotnet.from_units(units))))
     assert_output_safe_units(_dotnet.to_units(text), [_dotnet.to_units(path) for path in known_paths],
-                             units_renderer, credentials_only)
+                             units_renderer, credentials_only, known_hashes=known_hashes)
 
 
 # --------------------------------------------------------------------------------------------- diagnostics

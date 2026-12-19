@@ -10,25 +10,29 @@ import bisect
 import functools
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 from . import _dotnet, scan
 from ._dotnet import regex as _re
 
 
-def rule_hit_lines(text: str, known_paths: Sequence[str] = ()) -> set[int] | None:
+def rule_hit_lines(text: str, known_paths: Sequence[str] = (), *,
+                   exempt_lines: Sequence[Counter[str]] | None = None) -> set[int] | None:
     """Get-ReviewRuleHitLines: the 0-based lines holding a path, credential or token match in any scan form of the
-    whole text, or None when a form does not keep the raw text's lines."""
+    whole text, or None when a form does not keep the raw text's lines. `exempt_lines` (`scan.exempt_hash_lines`)
+    excuses long-token matches line by line (#986)."""
     line_count = len(text.split("\n"))
     hit_lines: set[int] = set()
 
-    def mark(form_text: str, patterns: Sequence[str]) -> bool:
+    def mark(form_text: str, patterns: Sequence[str], exempt: Sequence[Counter[str]] | None = None) -> bool:
         form_lines = form_text.split("\n")
         if len(form_lines) != line_count:
             return False
         for index, line in enumerate(form_lines):
-            if any(_re(pattern).search(line) for pattern in patterns):
+            excused = exempt[index] if exempt else None
+            if any(scan.first_unexempt(pattern, line, excused) for pattern in patterns):
                 hit_lines.add(index)
         return True
 
@@ -42,7 +46,7 @@ def rule_hit_lines(text: str, known_paths: Sequence[str] = ()) -> set[int] | Non
         if not mark(scan.remove_repository_citations(form, known_paths), [scan.PROFILE_SEGMENT]):
             return None
     for _name, form in scan.named_scan_forms(scan.segment_urls(masked_text)):
-        if not mark(scan.remove_repository_citations(form, known_paths), maskable):
+        if not mark(scan.remove_repository_citations(form, known_paths), maskable, exempt_lines):
             return None
     return hit_lines
 
@@ -247,12 +251,15 @@ class Withheld:
     kept_lines: int
 
 
-def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_parity: bool = False) -> Withheld | None:
+def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_parity: bool = False,
+                    known_hashes: Collection[str] = frozenset()) -> Withheld | None:
     """Get-ReviewWithheldOutput: each line a path, credential or token rule rejects replaced whole, or None.
 
     kept_lines counts visible content (`substantive_lines`); powershell_parity=True counts as PowerShell does.
+    `known_hashes` excuses those hashes in the text's literal code (#986).
     """
-    context_lines = rule_hit_lines(text, known_paths)
+    exempt = scan.exempt_hash_lines(text, known_hashes) if known_hashes else None
+    context_lines = rule_hit_lines(text, known_paths, exempt_lines=exempt)
     if context_lines is None:
         return None
     lines = re.split("\r?\n", text)
@@ -262,7 +269,7 @@ def withheld_output(text: str, known_paths: Sequence[str] = (), *, powershell_pa
         if _dotnet.is_blank(line):
             kept.append("")
             continue
-        if index not in context_lines and not scan.rule_hits(line, known_paths):
+        if index not in context_lines and not scan.rule_hits(line, known_paths, exempt=exempt[index] if exempt else None):
             kept.append(line)
             continue
         kept.append("")
@@ -277,12 +284,13 @@ def content_rule_names() -> list[str]:
     return ["absolute-root", "profile-segment"] + [rule.name for rule in scan.RULES]
 
 
-def rejections_only_from(text: str, body: str, known_paths: Sequence[str], rules: Sequence[str]) -> bool:
+def rejections_only_from(text: str, body: str, known_paths: Sequence[str], rules: Sequence[str], *,
+                         known_hashes: Collection[str] = frozenset()) -> bool:
     """Test-ReviewRejectionsOnlyFrom: every local rejection of the text and the body comes from one of the rules."""
     for scanned in (text, body):
         if not scanned:
             continue
-        for hit in scan.local_scan_hits_units(scanned, known_paths):
+        for hit in scan.local_scan_hits_units(scanned, known_paths, known_hashes=known_hashes):
             found = _re("^rule (\\S+) ", ignore_case=True).search(hit)
             if not found or found.group(1) not in rules:
                 return False
@@ -387,9 +395,10 @@ def escaped_entity_output(text: str, known_paths: Sequence[str] = ()) -> Escaped
     return Escaped(escaped_text, len(found), numbers)
 
 
-def lines_can_be_withheld(text: str, known_paths: Sequence[str] = (), body: str = "") -> bool:
+def lines_can_be_withheld(text: str, known_paths: Sequence[str] = (), body: str = "", *,
+                          known_hashes: Collection[str] = frozenset()) -> bool:
     """Test-ReviewLinesCanBeWithheld."""
-    if not rejections_only_from(text, body, known_paths, content_rule_names()):
+    if not rejections_only_from(text, body, known_paths, content_rule_names(), known_hashes=known_hashes):
         return False
     return rule_matches_stay_on_lines(text)
 
@@ -420,7 +429,7 @@ class PublicationRefused(scan.PublicationFailure):
 
 def publish_review(output: str, coverage_line: str, label: str, marker: str, known_paths: Sequence[str] = (),
                    renderer: scan.Renderer | None = None, withhold_unsafe_lines: bool = False, *,
-                   powershell_parity: bool = False) -> Publication:
+                   powershell_parity: bool = False, known_hashes: Collection[str] = frozenset()) -> Publication:
     """The publication decision of Write-ReviewResult: remove supplied markers, scan the body, and on a failure escape
     unknown entity references or withhold whole lines (with withhold_unsafe_lines), scanning again each time.
 
@@ -428,24 +437,27 @@ def publish_review(output: str, coverage_line: str, label: str, marker: str, kno
     `known_paths` what Get-ReviewRepositoryPaths returns for the workspace and diff paths (empty when there are
     none). Raises PublicationRefused with the log when nothing can be published. A review withheld down to no
     visible content (`substantive_lines`) is refused; powershell_parity=True counts content as PowerShell does.
+    `known_hashes` (`scan.known_hashes`: the diff's and the PR's commit SHAs' hashes) may be quoted in literal code
+    (#986); without them the decision is PowerShell's.
     """
     units = _dotnet.to_units
     publication = _publish_units(units(output), units(coverage_line), units(label), units(marker),
                                  [units(path) for path in known_paths],
                                  None if renderer is None else (lambda text: units(renderer(_dotnet.from_units(text)))),
-                                 withhold_unsafe_lines, powershell_parity)
+                                 withhold_unsafe_lines, powershell_parity, frozenset(known_hashes))
     publication.body = _dotnet.from_units(publication.body)
     return publication
 
 
 def _publish_units(output: str, coverage_line: str, label: str, marker: str, known_paths: Sequence[str],
-                   renderer: scan.Renderer | None, withhold: bool, powershell_parity: bool) -> Publication:
+                   renderer: scan.Renderer | None, withhold: bool, powershell_parity: bool,
+                   known_hashes: Collection[str]) -> Publication:
     log: list[tuple[str, str]] = []
     result = Publication("", log=log)
 
     def safe(body: str) -> None:
         try:
-            scan.assert_output_safe_units(body, known_paths, renderer)
+            scan.assert_output_safe_units(body, known_paths, renderer, known_hashes=known_hashes)
         except scan.ScanRejected as error:
             log.extend(("warning", warning) for warning in error.warnings)
             raise
@@ -467,7 +479,8 @@ def _publish_units(output: str, coverage_line: str, label: str, marker: str, kno
             raise PublicationRefused(log) from None
         escaped_note = ""
         escape = None
-        if rejections_only_from(output, body, known_paths, ["unknown-entity"] + content_rule_names()):
+        if rejections_only_from(output, body, known_paths, ["unknown-entity"] + content_rule_names(),
+                                known_hashes=known_hashes):
             escape = escaped_entity_output(output, known_paths)
         if escape is not None and escape.count > 0:
             references = "1 entity reference" if escape.count == 1 else f"{escape.count} entity references"
@@ -489,11 +502,11 @@ def _publish_units(output: str, coverage_line: str, label: str, marker: str, kno
                 return result
             except scan.ScanRejected:
                 pass
-        if not lines_can_be_withheld(output, known_paths, body):
+        if not lines_can_be_withheld(output, known_paths, body, known_hashes=known_hashes):
             log.append(("warning", "Publication safety scan: a rejection is not a path, credential or token on one "
                                    "line, so no line can be withheld."))
             raise PublicationRefused(log) from None
-        withheld = withheld_output(output, known_paths, powershell_parity=powershell_parity)
+        withheld = withheld_output(output, known_paths, powershell_parity=powershell_parity, known_hashes=known_hashes)
         if withheld is None:
             log.append(("warning", "Publication safety scan: a scan form moves text between lines, so no line can "
                                    "be withheld."))
