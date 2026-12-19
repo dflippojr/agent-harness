@@ -3965,3 +3965,53 @@ def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_o
     # The fixtures exercise both outcomes, so the check above is not vacuous.
     assert withheld_rows > 0 and refused_rows > 0
 
+
+
+# ------------------------------------------------------- known hashes in literal code: by design, not parity (#986)
+#
+# #986 (Decisions, "Fenced hashes") lets the port publish a 40- or 64-character lowercase hex hash in literal code
+# when the job already has it from the diff or the PR's commit SHAs. run-review.ps1 has no such rule. With no known
+# hashes (every parity test above) the port answers as PowerShell; with them, the rows below are refused by
+# PowerShell and published by the port. tests/test_review_known_hashes.py holds the full grid.
+
+KNOWN_HASH_40 = "3f9a0c2e7b14d85a6c0e9f3b2d71a4c8e5f60b19"
+KNOWN_HASH_64 = KNOWN_HASH_40 + "7c2d4e6f8a0b1c3d5e7f9a1b"
+KNOWN_HASH_ROWS = [
+    f"The lock file now pins this build.\n\n```text\n{KNOWN_HASH_40}\n```",
+    f"The digest is `sha256:{KNOWN_HASH_64}`.",
+    f"Head is at `{SHA_A}`.",
+]
+
+
+@pytest.fixture(scope="module")
+def known_hash_powershell(tmp_path_factory):
+    rows = write_rows(tmp_path_factory, KNOWN_HASH_ROWS)
+    out_dir = tmp_path_factory.mktemp("ps-known-hash-out")
+    body = rf"""
+$texts = Get-Content -LiteralPath '{_ps(rows)}' -Raw -Encoding utf8 | ConvertFrom-Json
+$path = Join-Path '{_ps(out_dir)}' 'review-output.md'
+$answers = @($texts | ForEach-Object {{
+    $result = [pscustomobject]@{{ Backend = 'codex'; Model = ''; Output = $_ }}
+    $failure = ''
+    try {{ Write-ReviewResult -Result $result -OutputPath $path -CoverageLine 'Reviewed the full diff' -HeadSha '{SHA_A}' -Mode full 3>$null 6>$null }}
+    catch {{ $failure = $_.Exception.Message }}
+    [ordered]@{{ failure = $failure }}
+}})
+[IO.File]::WriteAllText((Join-Path '{_ps(out_dir)}' 'answers.json'), (ConvertTo-Json -InputObject $answers -Compress))
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-known-hash"), body, timeout=300, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return json.loads((out_dir / "answers.json").read_text(encoding="utf-8"))
+
+
+def test_known_hashes_in_literal_code_publish_what_powershell_refuses_by_design(known_hash_powershell):
+    diff_text = f"+{KNOWN_HASH_40}\n+digest sha256:{KNOWN_HASH_64}\n"
+    known = review_scan.known_hashes(diff_text, [SHA_A])
+    for text, powershell in zip(KNOWN_HASH_ROWS, known_hash_powershell, strict=True):
+        assert powershell["failure"], text
+        python_today = _write_answer(text, "Reviewed the full diff", "codex", False, [], powershell_parity=False)
+        assert python_today["body"] is None and python_today["failure"] == powershell["failure"], text
+        published = review_withhold.publish_review(
+            text, "Reviewed the full diff", "codex", STAGE2_MARKER, renderer=_render_stub, known_hashes=known,
+        )
+        assert published.withheld_lines == 0 and text in published.body
