@@ -60,9 +60,11 @@ def test_a_call_waiting_for_another_preparation_ends_by_its_own_time_limit(monke
 # Four different sets at the unrolled-size limit, matched case-insensitively: the heaviest sets measured to prepare
 # (each one alone raises the resident size by about 120-140 MiB on the tower, Linux, regex 2026.12.10).
 LARGE_SETS = ["[ά-ώ]{49997}", "[ί-ώ]{49997}", "[ΰ-ψ]{49997}", "[ά-ϋ]{49997}"]
-# Measured with this test's script on the tower (Linux, Python 3.12.14, 2026-12-18), peak above the base:
-#   one preparation at a time, one limit's worth kept: 269.5-270.0 MiB in 5 runs (load average 2.1-2.2)
-#   before (any number at once, up to four limits' worth kept): 387, 387, 387, 505, 506, 507 MiB
+# Measured with this test's script on the tower (Linux, Python 3.12.14, 2026-12-18, load average 2.3-2.4), peak above
+# the base:
+#   one preparation at a time, one limit's worth kept: 269.6-269.9 MiB in 5 runs; 257.2-269.5 MiB in 3 runs from a
+#   parent holding 700 MiB
+#   before (any number at once, up to four limits' worth kept): 387.2, 387.8, 387.9, 447.2, 447.6, 505.5 MiB
 # The bound is the measured peak and about 30% more.
 PEAK_BOUND_MIB = 350
 
@@ -75,7 +77,23 @@ def resident():
     import psutil
     return psutil.Process().memory_info().rss
 
+def status(field):
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith(field + ":"):
+                return int(line.split()[1]) * 1024  # kB
+    raise OSError(field)
+
+# Start the peak from here. On Linux ru_maxrss carries the parent's peak across fork and exec (an xdist worker can be
+# far larger than this child), so the peak there is /proc's VmHWM, reset to the current size.
+def start_peak():
+    if sys.platform.startswith("linux"):
+        with open("/proc/self/clear_refs", "w") as refs:
+            refs.write("5")
+
 def peak():
+    if sys.platform.startswith("linux"):
+        return status("VmHWM")
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -98,9 +116,10 @@ def peak():
         return counters.PeakWorkingSetSize
     import resource
     most = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return most if sys.platform == "darwin" else most * 1024  # bytes on macOS, KiB elsewhere
+    return most if sys.platform == "darwin" else most * 1024  # bytes on macOS, KiB on other Unix systems
 
 pattern_search.find_passages("some text", r"\\w")  # warm up: imports, re's word set
+start_peak()
 base = resident()
 errors = []
 
@@ -122,7 +141,9 @@ print("peak", (peak() - base) / 2**20)
 
 def test_four_large_case_insensitive_finds_at_once_stay_under_the_memory_bound():
     """The four sets go through the find tools' entry (find_passages) in four threads of a child process, so the test
-    run's own memory does not count; the child reports its own peak resident size above its base after warm-up."""
+    run's own memory does not count; the child reports its own peak resident size above its base after warm-up.
+    Each find ends at once (the text is short), so this bounds the patterns prepared at once; finds still matching
+    keep their patterns, which this does not bound."""
     root = str(Path(__file__).resolve().parents[1])
     try:
         done = subprocess.run([sys.executable, "-c", _PEAK_SCRIPT, root, *LARGE_SETS], capture_output=True,
