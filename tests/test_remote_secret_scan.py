@@ -203,7 +203,7 @@ def test_strict_diffs_include_untracked_and_refuse_failed_reads(tmp_path, monkey
     real_git = changes.git
 
     def git(repo, *args, **kwargs):
-        if "--no-index" in args:
+        if "--no-index" in args or "--intent-to-add" in args:  # the batched read fails, then the file's own
             return SimpleNamespace(code=2, out="")
         return real_git(repo, *args, **kwargs)
 

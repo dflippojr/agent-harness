@@ -30,6 +30,7 @@ from harness.app_stores import SessionStores
 from harness.backends.events import RateLimits, Result, Session, ToolResult
 from harness.config import BackendConfig, Project
 from harness.db import Database
+from harness.llm import Completion, LLMError
 from harness.manager import Manager
 from test_daemon import make_cfg
 
@@ -41,7 +42,7 @@ class Interleave:
     the session on a pooled reader and its write; or, when it does not read first, before its first write or the
     first transaction it starts on the session's store."""
 
-    SESSION_NAMES = ("get_session", "update_session", "patch_run")  # on the session proxy or store (#992 stage 6)
+    SESSION_NAMES = ("get_session", "update_session", "patch_run", "bump_run")  # on the proxy or store (#992 stage 6)
 
     def __init__(self, db, sid: str):
         self.db, self.sid, self.fired = db, sid, False
@@ -53,6 +54,7 @@ class Interleave:
         sessions.get_session = self._get_session
         sessions.update_session = self._update_session
         sessions.patch_run = self._patch_run
+        sessions.bump_run = self._bump_run
         self.db.for_session = self._for_session
         return self
 
@@ -89,6 +91,11 @@ class Interleave:
         if self._outside(sid):
             self._fire()
         return self.real["patch_run"](sid, *args, **fields)
+
+    def _bump_run(self, sid, *args, **counts):
+        if self._outside(sid):
+            self._fire()
+        return self.real["bump_run"](sid, *args, **counts)
 
     def _for_session(self, sid):
         store, interleave = self.real["for_session"](sid), self
@@ -238,6 +245,149 @@ def test_the_hosted_applier_keeps_a_field_written_meanwhile(manager, event, expe
     _check(manager, sid, interleave, **expected)
 
 
+# --- the native loop's own pairs (#1189) ------------------------------------------------------------------------------
+
+def _deliver_meanwhile(manager, sid: str, content: str) -> None:
+    """What `Manager.deliver` writes for a session whose run is active: in one writer job, the inbox as it stands now
+    with the message appended."""
+    def deliver() -> None:
+        current = manager.db.sessions.get_session(sid)
+        manager.db.sessions.update_session(sid, inbox=current["inbox"] + [content])
+    manager.db.for_session(sid).write(deliver)
+
+
+def test_inbox_drain_keeps_a_message_delivered_meanwhile(manager, monkeypatch):
+    """#1189: the loop reads the session, then moves its inbox into the context and clears it. A message delivered
+    between the two must reach the context, not be cleared unread."""
+    sid = manager.create("drain")["id"]
+    manager.db.sessions.update_session(sid, status="running", inbox=["first"])
+    runner, sessions, fired = manager.runner, manager.db.sessions, []
+    read = sessions.get_session
+
+    def get_session(s_id, *args, **kwargs):
+        row = read(s_id, *args, **kwargs)
+        if s_id == sid and not fired and not manager.db.in_transaction():
+            fired.append(True)  # the loop's read: a message arrives before its drain writes
+            _deliver_meanwhile(manager, sid, "second")
+        return row
+    monkeypatch.setattr(sessions, "get_session", get_session)
+    contexts = []
+
+    async def maybe_compact(s):
+        return s
+
+    async def generate(s):  # the next model call would see this context: stop here
+        contexts.append(read(sid)["context"])
+        return True
+
+    async def end_run(_sid):
+        return None
+    monkeypatch.setattr(runner, "_maybe_compact", maybe_compact)
+    monkeypatch.setattr(runner, "_generate", generate)
+    monkeypatch.setattr(runner, "_end_run", end_run)
+    asyncio.run(runner._loop(sid))
+    assert fired, "the loop never read the session"
+    users = [m["content"] for m in contexts[0] if m["role"] == "user"]
+    assert users[-2:] == ["first", "second"], users
+    assert read(sid)["inbox"] == []
+
+
+TOOL_CALL = {"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+
+
+@pytest.mark.parametrize("replies, expected", [
+    # A reply with a tool call: the turn sets `idle` back to 0.
+    ([dict(tool_calls=[TOOL_CALL], prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 0, "invalid_tool_calls": 0 + 5}),
+    # An empty reply: the turn adds one to `idle` and nudges.
+    ([dict(prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 2, "invalid_tool_calls": 0 + 5}),
+    # An HTTP 500 retried first: the turn adds one to `invalid_tool_calls` in its own copy before the call that answers.
+    ([LLMError("HTTP 500", retryable=True), dict(tool_calls=[TOOL_CALL], prompt_tokens=10, completion_tokens=3)],
+     {"turns": 1, "prompt_tokens": 10, "completion_tokens": 3 + 5, "idle": 0, "invalid_tool_calls": 1 + 5}),
+], ids=["tool-call", "empty-reply", "http-500-retried"])
+def test_model_call_keeps_a_field_written_meanwhile(tmp_path, replies, expected):
+    """#1189: `_generate` reads `run` before the model call and commits the turn after it. A field another writer sets
+    during the call survives; the counters it adds to meanwhile are added to, not overwritten; and the fields the turn
+    itself sets (`idle`, the counters, `pending_turn_metrics`) are written."""
+    class Chat:
+        sid = ""
+
+        async def __call__(self, model, messages, tools, *_args, **_kwargs):
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            # During the call that answers: another writer sets a field and adds to counters this turn adds to too.
+            run = manager.db.sessions.get_session(self.sid)["run"]
+            manager.db.sessions.patch_run(self.sid, **{
+                INTERLEAVED: True, "completion_tokens": run["completion_tokens"] + 5,
+                "invalid_tool_calls": run["invalid_tool_calls"] + 5})
+            return Completion(**reply)
+
+    chat = Chat()
+    manager = Manager(make_cfg(tmp_path), chat=chat)
+    try:
+        manager._spawn = lambda *_args, **_kwargs: None
+        sid = chat.sid = manager.create("model call")["id"]
+        manager.db.sessions.patch_run(sid, idle=1)
+        s = manager.db.sessions.get_session(sid)
+        answered = replies[-1]
+        asyncio.run(manager.runner._generate(s))
+        assert not replies, "the model was not called as scripted"
+        run = _run(manager, sid)
+        assert run.get(INTERLEAVED) is True, f"the field another writer set during the model call was lost: {sorted(run)}"
+        assert {k: run[k] for k in expected} == expected
+        if answered.get("tool_calls"):  # with none, the turn's metrics are emitted and taken off `run` at once
+            assert run["pending_turn_metrics"]["turn"] == 1
+    finally:
+        manager.db.close()
+
+
+def test_quota_check_keeps_a_field_written_during_the_size_await(manager):
+    """#1189: `_over_quota` reads the session, awaits the workspace size, then records `workspace_mb`."""
+    sid = manager.create("quota")["id"]
+
+    class Ws:
+        async def size_bytes(self):
+            manager.db.sessions.patch_run(sid, **{INTERLEAVED: True})  # another writer, during the await
+            return 3 * 2**20
+    manager.runner.workspace = lambda _s: Ws()
+    manager.runner.quota_mb = lambda _s: 1000
+    assert asyncio.run(manager.runner._over_quota(sid)) is False
+    run = _run(manager, sid)
+    assert run.get(INTERLEAVED) is True, f"the field another writer set during the size await was lost: {sorted(run)}"
+    assert run["workspace_mb"] == 3
+
+
+def test_executing_mark_keeps_a_field_written_meanwhile(manager, monkeypatch):
+    """#1189: `_execute` reads the session and marks the call as executing."""
+    sid = manager.create("execute")["id"]
+    runner = manager.runner
+    runner.scheduler.holder = sid  # the session holds the slot: `_acquire` returns at once
+    during = []
+
+    async def dispatch(_sid, _s, call, _name, _args, _ws, _kit):
+        during.append(_run(manager, sid))
+        return "ok"
+    monkeypatch.setattr(runner, "_dispatch", dispatch)
+    call = {"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}
+    ws = runner.workspace(manager.db.sessions.get_session(sid))
+    with Interleave(manager.db, sid) as interleave:
+        asyncio.run(runner._execute(sid, call, "list_files", {}, ws))
+    assert interleave.fired
+    assert during[0].get(INTERLEAVED) is True, f"the field another writer set was lost: {sorted(during[0])}"
+    assert during[0]["executing"] == {"id": "c1", "name": "list_files"}
+
+
+def test_bump_keeps_a_field_written_meanwhile(manager):
+    """#1189: `_bump` adds one to a `run` counter."""
+    sid = manager.create("bump")["id"]
+    manager.db.sessions.patch_run(sid, invalid_tool_calls=2)
+    with Interleave(manager.db, sid) as interleave:
+        manager.runner._bump(sid, "invalid_tool_calls")
+    _check(manager, sid, interleave, invalid_tool_calls=3)
+
+
 # --- patch_run itself -------------------------------------------------------------------------------------------------
 
 def _row(sid: str, app_id: str = "", run: dict | None = None) -> dict:
@@ -319,9 +469,10 @@ class AfterTheRead:
 @pytest.mark.parametrize("call, expected", [
     (methodcaller("patch_run", "s-1", turns=3), {"turns": 3, "notes": "keep", "stale": 1}),
     (methodcaller("unset_run", "s-1", "stale"), {"turns": 2, "notes": "keep"}),
-], ids=["patch_run", "unset_run"])
+    (methodcaller("bump_run", "s-1", turns=1, fresh=2), {"turns": 3, "notes": "keep", "stale": 1, "fresh": 2}),
+], ids=["patch_run", "unset_run", "bump_run"])
 def test_a_field_another_writer_commits_after_the_primitive_reads_survives(tmp_path, call, expected):
-    """`patch_run` and `unset_run` themselves (#991): the read of the session and the write of `run` are one writer
+    """`patch_run`, `unset_run` and `bump_run` themselves (#991, #1189): the read of the session and the write of `run` are one writer
     transaction, so another writer's field lands after the write, never between the two. Each case fails if its
     primitive loses the transaction wrapper or reads outside the transaction it writes in."""
     db = Database(tmp_path / "harness.sqlite3")

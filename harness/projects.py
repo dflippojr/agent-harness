@@ -38,7 +38,8 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -67,6 +68,9 @@ _COPY_TRIES = 3  # copies of that state in one host call, while the container ke
 # How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
 # 1 s for packed-refs).
 _REF_LOCK_WAIT = 2.0
+# Git's own wait for one ref's lock and for packed-refs.lock: while the write-back holds the locks of refs it deletes,
+# it waits for another of them, or for packed-refs, no longer than git would, within that one wait.
+_ONE_REF_LOCK_WAIT, _PACKED_REFS_LOCK_WAIT = 0.1, 1.0
 _sleep = time.sleep  # its own name: subprocess calls time.sleep too, so a test could not replace that one alone
 # threading.Lock supports weak references since Python 3.2; idle workspace locks can be reclaimed.
 # https://docs.python.org/3.12/library/weakref.html
@@ -991,9 +995,11 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
         changed.remove(ref)
     _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
-    attempt(_delete_packed, root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
+    done = _delete_packed(root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
+    conflicts.extend(dict.fromkeys(reason for reason in done.values() if reason))  # one message per reason
     for ref in gone:  # deletions first: `a/b` must go before `a` can be a ref
-        attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
+        if ref not in done:  # a ref packed-refs held is deleted already, or stays for the reason given
+            attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
     for ref in sorted(changed - set(gone)):
         attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref),
                 deadline)
@@ -1071,35 +1077,107 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
         lock.commit(new)
 
 
-def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> None:
-    """Drop the refs in `gone` (with the value the host read) from packed-refs, in one rewrite. A ref whose value is
-    another by now stays. Where a loose file holds that value, the packed entry is hidden under it and may go too; the
-    loose file is then `_delete_ref`'s, which checks it again under the ref's own lock."""
-    if not packed.read().keys() & gone.keys():
-        return
-    with _entry_lock(root, "packed-refs", deadline) as lock:
-        data = lock.current() or b""
-        values, drop = _packed_refs(data), set()
-        for ref in values.keys() & gone.keys():
-            loose = _read_if_file(root, ref)
-            if (values[ref] if loose is None else loose.strip()) == gone[ref]:
-                drop.add(ref)
-        if drop:
-            lock.commit(_without_packed(data, drop))
+def _hold_lock_file(root: _StateDir, path: str, deadline: float, locked: list[str]) -> None:
+    """Create `<path>.lock`, git's lock on that ref, and keep only the file: its existence is the lock. No descriptor
+    stays open, so many refs can be locked at once. `path` joins `locked`, whose holder removes the file
+    (`_drop_lock_files`), only once the lock no longer removes it itself, so the file is never removed twice: the
+    second time by name, it could be another git process's new lock."""
+    with _entry_lock(root, path, deadline) as lock:
+        lock.held = False  # the file stays; only the descriptor closes when this block ends
+        locked.append(path)
+
+
+def _drop_lock_file(root: _StateDir, path: str) -> None:
+    *parents, name = path.split("/")
+    with _open_parts(root, tuple(parents), "refs") as directory:
+        directory.unlink_file(f"{name}.lock")
+
+
+def _drop_lock_files(root: _StateDir, locked: list[str]) -> Exception | None:
+    """Remove the lock file of each ref in `locked`, going on past a failure, so one failure leaves no other lock
+    behind. Returns the first failure."""
+    first: Exception | None = None
+    for path in locked:
+        try:
+            _drop_lock_file(root, path)
+        except (OSError, GitError) as e:
+            first = first or e
+    return first
+
+
+def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> dict[str, str | None]:
+    """Delete the refs in `gone` (with the value the host read) that packed-refs holds, the way git deletes them: take
+    each ref's own lock, drop their entries from packed-refs in one rewrite, remove each ref's loose file and reflog,
+    and only then free its lock. No other git process can change a ref between those steps.
+
+    The ref locks share one wait as long as git's own for one ref (`_ONE_REF_LOCK_WAIT`): once it has passed, each
+    further ref is tried once, so however many refs have a leftover lock, the free refs stay locked about as long as
+    git would hold them. packed-refs gets git's wait for it (`_PACKED_REFS_LOCK_WAIT`). No wait goes past `deadline`.
+
+    Returns each of those refs with None once it is deleted, or with the reason it stays: its value is another by now,
+    another git process holds its lock, or packed-refs is locked. A loose file that holds the host's value hides the
+    packed entry, so both go."""
+    result: dict[str, str | None] = {}
+    candidates = sorted(packed.read().keys() & gone.keys())
+    if not candidates:
+        return result
+    locked: list[str] = []
+    try:
+        refs_deadline = min(deadline, time.monotonic() + _ONE_REF_LOCK_WAIT)
+        for ref in candidates:
+            try:
+                _hold_lock_file(root, ref, refs_deadline, locked)
+            except _RefConflict as e:
+                result[ref] = str(e)
+        try:
+            with _entry_lock(root, "packed-refs", min(deadline, time.monotonic() + _PACKED_REFS_LOCK_WAIT)) as lock:
+                data = lock.current() or b""
+                values, drop = _packed_refs(data), set()
+                for ref in values.keys() & set(locked):
+                    loose = _read_if_file(root, ref)
+                    if (values[ref] if loose is None else loose.strip()) == gone[ref]:
+                        drop.add(ref)
+                if drop:
+                    lock.commit(_without_packed(data, drop))
+        except _RefConflict as e:
+            result.update(dict.fromkeys(locked, str(e)))
+        else:
+            for ref in locked:  # still under the ref's lock
+                try:
+                    _delete_loose(root, packed, ref, gone[ref])
+                    result[ref] = None
+                except _RefConflict as e:
+                    result[ref] = str(e)
+    except BaseException:
+        _drop_lock_files(root, locked)  # the error already on its way out is the one to report
+        raise
+    if error := _drop_lock_files(root, locked):
+        raise error
+    for ref in locked:  # the directories the ref's lock and log needed, if they are empty now
+        _remove_empty_parents(root, ref)
+        _remove_empty_parents(root, f"logs/{ref}")
+    return result
+
+
+def _delete_loose(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> None:
+    """Remove the loose file of `ref`, if it still holds `old`, and its reflog. The caller holds the ref's lock."""
+    loose = _read_if_file(root, ref)
+    # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would read
+    # the packed value.
+    if ref in packed.read() or loose is not None and loose.strip() != old:
+        raise _RefConflict(f"{ref} changed")
+    if loose is not None:
+        *parents, name = ref.split("/")
+        with _open_parts(root, tuple(parents), "refs") as directory:
+            directory.unlink_file(name)
+    *parents, name = ("logs", *ref.split("/"))
+    with suppress(OSError, GitError), _open_parts(root, tuple(parents), "logs") as logs:
+        logs.unlink_file(name)
 
 
 def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes, deadline: float) -> None:
-    with _entry_lock(root, ref, deadline) as lock:
-        loose = lock.current()
-        # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would
-        # read the packed value.
-        if ref in packed.read() or loose is not None and loose.strip() != old:
-            raise _RefConflict(f"{ref} changed")
-        if loose is not None:
-            lock.directory.unlink_file(lock.name)
-        *parents, name = ("logs", *ref.split("/"))
-        with suppress(OSError, GitError), _open_parts(root, tuple(parents), "logs") as logs:
-            logs.unlink_file(name)
+    with _entry_lock(root, ref, deadline):
+        _delete_loose(root, packed, ref, old)
     _remove_empty_parents(root, ref)
     _remove_empty_parents(root, f"logs/{ref}")
 
@@ -1213,11 +1291,13 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
 
 def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool = True,
         input_: str | None = None, trusted: bool = False, within: Path | None = None,
-        lossless: bool = False, read_only: bool = False) -> GitResult:
+        lossless: bool = False, read_only: bool = False, index: Path | None = None) -> GitResult:
     """Run git. Workspace repositories are isolated unless `trusted=True` (owner source repos only).
 
     Pass `read_only=True` for a command that only reads: its git leaves the workspace's index alone and nothing is
-    written back to the workspace (see `isolated_git_dir`).
+    written back to the workspace (see `isolated_git_dir`). Inside `shared_reads`, such commands on one repository
+    share one throwaway git dir. With `read_only`, `index` names an index file of the caller's own (`scratch_index`)
+    that git uses instead of the copy of the workspace's.
 
     `within` is the outer workspace repository when `repo` is a submodule checked out inside it (its git dir lives
     under the outer `.git/modules`). `lossless=True` keeps the output's bytes recoverable (see `_run`).
@@ -1235,10 +1315,19 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
+    if index is not None and not read_only:
+        raise GitError("a scratch index is for read-only git commands only")
+    shared = _SHARED_READS.get() if read_only else None
     try:
-        with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as (flags, env, _tmp):
-            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_, env=env,
-                          lossless=lossless)
+        if shared is not None:
+            flags, env = shared.enter(Path(repo), within)
+            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                          env=_with_index(env, index), lossless=lossless)
+        else:
+            with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
+                    (flags, env, _tmp):
+                result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                              env=_with_index(env, index), lossless=lossless)
     except GitError as e:
         if check:
             raise
@@ -1248,9 +1337,68 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
     return result
 
 
+def _with_index(env: dict, index: Path | None) -> dict:
+    return env if index is None else {**env, "GIT_INDEX_FILE": str(index)}
+
+
+class _SharedReads:
+    """The throwaway git dirs that `shared_reads` keeps open, one per git metadata dir, made by the first read of each.
+
+    Keyed by the metadata dir, whose state lock each holds: two repositories whose git dirs lead to the same one (a
+    submodule's `.git` file may name the outer `.git`) would otherwise wait on a lock their own thread holds. The
+    second of them is refused instead (GitError), as a repository that can't be read."""
+
+    def __init__(self, stack: ExitStack):
+        self.stack = stack
+        self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
+
+    def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
+        # A GitError here is the call's own, as without sharing; the next read tries again.
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+        held = self.dirs.get(resolved[1])
+        if held is None:
+            flags, env, _tmp = self.stack.enter_context(
+                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
+            held = self.dirs[resolved[1]] = (resolved, flags, env)
+        elif held[0] != resolved:
+            raise GitError(f"{repo} shares its git metadata with another repository in this workspace")
+        return held[1], held[2]
+
+
+_SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_reads", default=None)
+
+
+@contextmanager
+def shared_reads():
+    """Inside this block, read-only git calls (`git(..., read_only=True)`) on one workspace repository share one
+    throwaway git dir: its ref state, config and index are copied once, by the first of them, rather than once per
+    call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
+
+    Each repository's state lock is held from its first read to the end of the block, so make no other host git call
+    on those repositories inside it. A block inside another adds nothing.
+    """
+    if _SHARED_READS.get() is not None:
+        yield
+        return
+    with ExitStack() as stack:
+        token = _SHARED_READS.set(_SharedReads(stack))
+        try:
+            yield
+        finally:
+            _SHARED_READS.reset(token)
+
+
+@contextmanager
+def scratch_index():
+    """The path of an index file that doesn't exist yet, in a private temp directory removed afterwards: for
+    read-only git commands that build an index of their own (`git(..., index=...)`)."""
+    with tempfile.TemporaryDirectory(prefix="harness-index-", dir=_temp_dir()) as raw_tmp:
+        yield _resolve(Path(raw_tmp)) / "index"
+
+
 @contextmanager
 def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, within: Path | None = None,
-                     read_only: bool = False):
+                     read_only: bool = False, resolved: tuple[Path, Path, Path] | None = None):
     """Yield (git flags, env, temp git dir) that run git on workspace `repo` through a throwaway GIT_DIR.
 
     The temp git dir gets an allowlisted copy of the workspace config and an empty hooks dir; objects and the index
@@ -1258,10 +1406,12 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
     `keep_on_error` is False): see `_write_back`. With `read_only`, nothing is ever written back, and git reads a copy
     of the index, so it never locks the one the agent may be using. `base_env`
     is the caller's environment: the owner's (global config kept for reviewed push credentials) or a member's (no
-    owner config at all). Raises GitError for a workspace whose git dir escapes it.
+    owner config at all). Raises GitError for a workspace whose git dir escapes it. `resolved` is what
+    `_resolve_workspace_git` gave for `repo` and `within`, when the caller has read it.
     """
-    index_dir, metadata, work_tree = _resolve_workspace_git(repo) if within is None else \
-        _resolve_workspace_git(repo, within)
+    if resolved is None:
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+    index_dir, metadata, work_tree = resolved
     # Copy-in and copy-out are one transaction among host callers (#426). Git in the container takes no part in this
     # lock; `_write_back` handles what it changes meanwhile (#1164). Keep other repos independent.
     with _git_state_lock(metadata), tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()) as raw_tmp:
