@@ -8,6 +8,7 @@ their results (tests/test_phase6.py, tests/test_phase7.py and the module tests c
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import re
 import time
@@ -209,6 +210,19 @@ CHEAP_THEN_DEAR = "[\\x00-\\uffff" + "".join(chr(0x20000 + 2 * i) for i in range
 PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when it runs out
 
 
+def _measured(work):
+    """(the work's result or exception, how long it took, the longest gap between heartbeats), with the work beside a
+    heartbeat in a new event loop."""
+    started = time.perf_counter()
+    outcome, gap = asyncio.run(_beside_heartbeat(work))
+    return outcome, time.perf_counter() - started, gap
+
+
+def _assert_prepared_in_time(elapsed: float, gap: float) -> None:
+    assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
+    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+
+
 def _clear_compiled():
     from harness import pattern_search
     re.purge()  # re keeps compiled patterns too
@@ -226,12 +240,37 @@ def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_l
     in a plain error or an answer, and the event loop keeps running meanwhile."""
     _clear_compiled()
     run = TOOLS[tool]("small dummy page", tmp_path)
-    started = time.perf_counter()
-    outcome, gap = asyncio.run(_beside_heartbeat(lambda: run(pattern)))
-    elapsed = time.perf_counter() - started
+    outcome, elapsed, gap = _measured(lambda: run(pattern))
     assert isinstance(outcome, (str, ToolError)), outcome
-    assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    _assert_prepared_in_time(elapsed, gap)
+
+
+# Objects for a heap whose full garbage collection pass takes about 0.13-0.2 s on the tower (5 million empty lists,
+# about 360 MiB): a test worker that has run thousands of tests carries a heap like it.
+FULL_PASS_OBJECTS = 5_000_000
+
+
+def test_a_full_collection_pass_during_a_preparation_does_not_count_against_it(tmp_path, short_limit, monkeypatch):
+    """A full garbage collection pass walks every object in the process and holds the interpreter lock while it does,
+    so its length is the process's, not the code's under test. The timing tests measure the preparation's own work:
+    a pass over a large heap, forced inside one of the preparation's steps, does not count against its bounds."""
+    from harness import pattern_search
+    real_check_tree = pattern_search._check_tree
+
+    def check_tree(tree):
+        gc.collect()  # the collector may start a full pass at any allocation
+        return real_check_tree(tree)
+
+    monkeypatch.setattr(pattern_search, "_check_tree", check_tree)
+    _clear_compiled()
+    run = TOOLS["session_read find"]("small dummy page", tmp_path)
+    heap = [[] for _ in range(FULL_PASS_OBJECTS)]
+    try:
+        outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
+    finally:
+        del heap
+    assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
+    _assert_prepared_in_time(elapsed, gap)
 
 
 def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_compiles_it(monkeypatch, tmp_path):
