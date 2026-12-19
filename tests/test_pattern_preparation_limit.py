@@ -87,10 +87,13 @@ def peak():
                                                      "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
                                                      "PagefileUsage", "PeakPagefileUsage")]
 
+        current = ctypes.windll.kernel32.GetCurrentProcess
+        current.restype, current.argtypes = wintypes.HANDLE, []
+        info = ctypes.windll.psapi.GetProcessMemoryInfo
+        info.restype, info.argtypes = wintypes.BOOL, [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
         counters = Counters()
         counters.cb = ctypes.sizeof(counters)
-        process = ctypes.windll.kernel32.GetCurrentProcess()
-        if not ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+        if not info(current(), ctypes.byref(counters), counters.cb):
             raise OSError("GetProcessMemoryInfo failed")
         return counters.PeakWorkingSetSize
     import resource
