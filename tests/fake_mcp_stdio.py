@@ -37,7 +37,11 @@ for line in sys.stdin:
             result = {"tools": ["bad"]}
         elif mode == "slow_once_retool" and (Path(sys.argv[2]) / "calls.log").exists():
             tool["name"] = "renamed"
-    elif method == "tools/call" and mode in ("slow_once", "slow_once_retool"):
+        elif mode == "slow_once_reorder":
+            result["tools"] = [tool, tool | {"name": "echo_too"}]
+            if (Path(sys.argv[2]) / "calls.log").exists():
+                result["tools"].reverse()  # the same tools, in another order after a restart
+    elif method == "tools/call" and mode.startswith("slow_once"):
         # #1173: record every call it receives; the first one in this workspace never gets an answer.
         log = Path(sys.argv[2]) / "calls.log"
         first = not log.exists()

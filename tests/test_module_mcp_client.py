@@ -739,3 +739,59 @@ def test_per_server_timeout_is_validated_and_used(tmp_path, fake_transport, monk
         assert fake_transport[0][-1].timeout is None and service.RPC_TIMEOUT == 30
     finally:
         asyncio.run(default.close())
+
+
+def test_restarted_server_may_list_the_same_tools_in_another_order(tmp_path, fake_transport, monkeypatch):
+    async def body():
+        kit = _slow_kit(tmp_path, "slow_once_reorder")
+        await kit.start()
+        try:
+            await _time_out_first_call(kit, monkeypatch)
+            assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
+        finally:
+            await kit.close()
+        assert _calls(tmp_path) == ["first", "second"]
+    asyncio.run(body())
+
+
+def test_close_during_the_restarts_tool_listing_is_a_tool_error(tmp_path, fake_transport, monkeypatch):
+    async def body():
+        kit = _slow_kit(tmp_path)
+        await kit.start()
+        await _time_out_first_call(kit, monkeypatch)
+        listing = kit._list_tools
+
+        async def close_after_listing(client):
+            tools = await listing(client)
+            await kit.close()  # the session ends just as the restarted server answers tools/list
+            return tools
+
+        kit._list_tools = close_after_listing
+        with pytest.raises(ToolError, match="session is closed"):
+            await kit.call(NAME, {"text": "second"})
+        assert all(not client.alive for client in fake_transport[0])
+        assert _calls(tmp_path) == ["first"]
+    asyncio.run(body())
+
+
+def test_close_during_the_restarts_container_removal_starts_no_new_server(tmp_path, fake_transport, monkeypatch):
+    commands = []
+
+    async def body():
+        kit = _slow_kit(tmp_path)
+
+        async def cmd(argv, **kwargs):
+            commands.append(argv)
+            if len(commands) == 2:  # the restart's docker rm: the session ends meanwhile
+                await kit.close()
+            return 0, "", ""
+
+        monkeypatch.setattr(service, "run_cmd", cmd)
+        await kit.start()
+        await _time_out_first_call(kit, monkeypatch)
+        with pytest.raises(ToolError, match="session is closed"):
+            await kit.call(NAME, {"text": "second"})
+        assert len(fake_transport[0]) == 1  # no container was started after close() removed the name
+        assert [argv[:3] for argv in commands] == [["docker", "rm", "-f"]] * 3
+        assert _calls(tmp_path) == ["first"]
+    asyncio.run(body())
