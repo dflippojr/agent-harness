@@ -426,6 +426,96 @@ def test_erase_is_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_
 
 
 @posix_links
+@pytest.mark.parametrize("own", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_a_retry_stays_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_path, own):
+    gone = str(uuid.uuid4())
+    path = tmp_path / own.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.write_text("transcript")
+    (tmp_path / "cache").mkdir()
+    alias = tmp_path / "cache" / "saved.jsonl"
+    os.link(path, alias)
+    for _attempt in range(2):
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), gone)
+    assert path.read_text() == "transcript"  # kept, so that each later erase still sees the other name
+    alias.unlink()
+    assert erase(str(tmp_path), gone) == 1
+    assert not any(gone in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_links
+def test_erase_keeps_only_the_conversation_path_whose_file_has_another_name(tmp_path):
+    gone = str(uuid.uuid4())
+    project = tmp_path / "projects" / "-workspace"
+    (project / gone).mkdir(parents=True)
+    (project / gone / "agent-1.jsonl").write_text("subagent")
+    (project / f"{gone}.jsonl").write_text("transcript")
+    os.link(project / f"{gone}.jsonl", tmp_path / "saved.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (project / f"{gone}.jsonl").exists() and not (project / gone).exists()
+
+
+@posix_links
+def test_erase_succeeds_when_a_hard_link_joins_two_of_the_conversations_paths(tmp_path):
+    gone = str(uuid.uuid4())
+    project = tmp_path / "projects" / "-workspace"
+    (project / gone).mkdir(parents=True)
+    (project / f"{gone}.jsonl").write_text("transcript")
+    os.link(project / f"{gone}.jsonl", project / gone / "copy.jsonl")
+    assert erase(str(tmp_path), gone) == 2
+    assert not any(gone in p.name for p in tmp_path.rglob("*"))
+
+
+def _thread_store(root: Path, keep: str, gone: str, *triggers: str) -> Path:
+    path = root / "state_5.sqlite"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE threads (id TEXT, title TEXT)")
+    db.execute("CREATE TABLE thread_goals (thread_id TEXT, goal TEXT)")
+    db.executemany("INSERT INTO threads VALUES (?, 't')", [(keep,), (gone,)])
+    db.executemany("INSERT INTO thread_goals VALUES (?, 'g')", [(keep,), (gone,)])
+    for trigger in triggers:
+        db.execute(trigger)
+    db.commit()
+    db.close()
+    return path
+
+
+def _thread_rows(path: Path, conv: str) -> int:
+    db = sqlite3.connect(path)
+    try:
+        return sum(db.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (conv,)).fetchone()[0]
+                   for table, column in (("threads", "id"), ("thread_goals", "thread_id")))
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("trigger", [
+    "CREATE TRIGGER keep_threads BEFORE DELETE ON threads BEGIN SELECT RAISE(IGNORE); END",
+    # a later table's delete puts a row back into a table cleared before it
+    "CREATE TRIGGER refill AFTER DELETE ON threads BEGIN INSERT INTO thread_goals VALUES (old.id, 'r'); END",
+], ids=["kept-by-the-store", "put-back-by-the-store"])
+def test_erase_is_incomplete_while_a_row_of_the_conversation_remains_after_the_delete(tmp_path, trigger):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    path = _thread_store(tmp_path, keep, gone, trigger)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert _thread_rows(path, gone) > 0 and _thread_rows(path, keep) == 2
+
+
+def test_eraser_reports_a_store_that_refuses_the_delete_by_counts_only(tmp_path, capsys):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    _thread_store(tmp_path, keep, gone,
+                  "CREATE TRIGGER refuse BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT, 'refused-by-store'); END")
+    assert cli_erase.main([gone], root=str(tmp_path)) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith("erase incomplete: ")
+    assert "refused-by-store" not in out.out + out.err and "Traceback" not in out.err
+    assert gone not in out.out + out.err and str(tmp_path) not in out.out + out.err
+
+
+@posix_links
 def test_erase_succeeds_when_every_hard_link_is_the_conversations_own(tmp_path):
     gone = str(uuid.uuid4())
     own = tmp_path / "projects" / "-workspace" / gone
