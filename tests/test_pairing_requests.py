@@ -683,9 +683,12 @@ def test_a_non_finite_number_in_rejected_input_gets_a_422_not_a_500(hh, path, te
         raise AssertionError(f"the 422 holds a bare {constant}")
     detail = json_mod.loads(r.content, parse_constant=strict)["detail"]
     field = template.split('"')[1]
+    if value.startswith("["):  # the unpaired surrogate is refused while the body is decoded, before the NaN is seen
+        assert [(e["loc"], e["input"]) for e in detail] == [(["body", field, 0], "\ud800")]
+        return
     assert [e["loc"] for e in detail] == [["body", field]]
     assert detail[0]["input"] == {"NaN": "NaN", "Infinity": "Infinity", "-Infinity": "-Infinity",
-                                  "1e999": "Infinity"}.get(value, ["\ud800", "NaN"])
+                                  "1e999": "Infinity"}[value]
 
 
 @pytest.mark.parametrize("path,body", [

@@ -47,11 +47,15 @@ def _nested(depth: int) -> bytes:
 
 
 def _hostile(fields: tuple[str, ...], base: bytes) -> dict[str, bytes]:
-    """The #930 table plus, for each field the route reads, a value nested at each depth in DEPTHS."""
+    """The #930 table plus, for each field the route reads, a value nested at each depth in DEPTHS and a string holding
+    an unpaired surrogate (escaped, or as its UTF-8 bytes), and an object key holding one."""
     bodies = dict(HOSTILE_BODIES)
     for field in fields:
         for depth in DEPTHS:
             bodies[f"{field} nested {depth}"] = b"{" + base + b'"' + field.encode() + b'":' + _nested(depth) + b"}"
+        bodies[f"{field} unpaired surrogate"] = b"{" + base + b'"' + field.encode() + b'": "x\\ud800"}'
+        bodies[f"{field} surrogate bytes"] = b"{" + base + b'"' + field.encode() + b'": "\xed\xa0\x80"}'
+    bodies["unpaired surrogate in a key"] = b"{" + base + b'"\\udc00": 1}'
     return bodies
 
 
@@ -274,6 +278,7 @@ def test_a_deeply_nested_relay_line_is_dropped():
 FAILURE_SET = {"ValueError", "RecursionError"}
 SHARED_GUARD = "BODY_PARSE_ERRORS"   # harness.request_body's tuple of the failure set
 HELPER = "json_body"                 # harness.request_body's guarded `await request.json()`
+CHECKED_LOADS = "loads_body"         # harness.request_body's `json.loads` that refuses unpaired surrogates
 # Every hand-parsed request body known when #965 landed. The audit must find each one (directly or through the
 # shared helper), so a refactor that hides a parse from it fails here instead of passing by finding nothing.
 KNOWN_SITES = {
@@ -355,8 +360,9 @@ class _BodyParses(ast.NodeVisitor):
                 self.parses.append((name, "request.json()", node.lineno, self._guarded()))
             elif on_request and func.attr == "body":
                 self.reads.append((name, node.lineno))
-            elif (isinstance(func, ast.Attribute) and func.attr in ("loads", "load")
-                  and isinstance(func.value, ast.Name) and func.value.id == "json"):
+            elif ((isinstance(func, ast.Attribute) and func.attr in ("loads", "load")
+                   and isinstance(func.value, ast.Name) and func.value.id == "json")
+                  or (isinstance(func, ast.Name) and func.id == CHECKED_LOADS)):
                 self.parses.append((name, "json.loads", node.lineno, self._guarded()))
             elif (isinstance(func, ast.Name) and func.id == HELPER) or (
                     isinstance(func, ast.Attribute) and func.attr == HELPER):
@@ -411,3 +417,49 @@ def test_the_audit_flags_a_parse_that_catches_only_value_error():
     assert scan("def f(text):\n    return json.loads(text)\n") == []   # not a request body
     assert scan("async def _read(request):\n    return json.loads(await request.body())\n") == [False]
     assert scan("async def handle(sid, request: dict):\n    return json.loads(request['body'])\n") == [False]
+
+
+# --- the one decoding step: a string holding an unpaired surrogate is refused, wherever it is ---------------------
+
+@pytest.mark.parametrize("raw,loc,text", [
+    (b'"\\ud800"', (), "\ud800"),
+    (b'{"a": [1, "ok", {"b": "x\\udc00"}]}', ("a", 2, "b"), "x\udc00"),
+    (b'{"a": {"\\ud83d": 1}}', ("a", "\ud83d"), "\ud83d"),
+    (b'{"a": "\\ud800", "b": "\\udc00"}', ("a",), "\ud800"),        # the first in document order
+    (b'[["\\udfff"], "\\ud800"]', (0, 0), "\udfff"),
+    (b'{"\\ud800": "\\udc00"}', ("\ud800",), "\ud800"),             # a key before its own value
+    (b'"\xed\xa0\xbd\xed\xb8\x80"', (), "\ud83d\ude00"),           # a pair as two 3-byte sequences is not UTF-8
+], ids=["top-level", "nested-value", "nested-key", "document-order", "list-order", "key-first", "cesu-8"])
+def test_loads_body_refuses_the_first_string_holding_an_unpaired_surrogate(raw, loc, text):
+    from harness.request_body import BODY_PARSE_ERRORS, UnpairedSurrogate, loads_body
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(raw)
+    assert (refused.value.loc, refused.value.text) == (loc, text)
+    assert isinstance(refused.value, BODY_PARSE_ERRORS) and isinstance(refused.value, json.JSONDecodeError)
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"a": "\\ud83d\\ude00", "\\uD83D\\uDE00": ["\xf0\x9f\x98\x80"]}',
+    '{"a": "é ✓ \U0001F600", "b": [1, 2.5, null, true, {"c": "plain"}]}'.encode("utf-8"),
+    b'{"a": "\\\\ud800"}',                      # an escaped backslash: the text \ud800, not a surrogate
+    b'[]', b'{}', b'"text"', b'12', b'NaN',
+])
+def test_loads_body_decodes_every_other_body_as_json_loads_does(raw):
+    from harness.request_body import loads_body
+    assert json.dumps(loads_body(raw)) == json.dumps(json.loads(raw))
+
+
+def test_loads_body_walks_a_body_as_deep_as_the_parser_allows_without_recursing():
+    from harness.request_body import UnpairedSurrogate, loads_body, unpaired_surrogate
+    deepest = 0
+    for depth in (500, 900, 1400, 5000):  # the deepest the parser accepts here, without guessing its limit
+        try:
+            json.loads(b"[" * depth + b"]" * depth)
+        except RecursionError:
+            break
+        deepest = depth
+    nested = b"[" * deepest + b'"\\ud800"' + b"]" * deepest
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(nested)
+    assert refused.value.loc == (0,) * deepest
+    assert unpaired_surrogate(json.loads(b'{"a":' * deepest + b'"ok"' + b"}" * deepest)) is None
