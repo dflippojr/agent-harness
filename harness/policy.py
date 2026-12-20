@@ -12,8 +12,10 @@ Patterns are prepared (written out and compiled, and validated) once per rule se
 prepared rules are kept by rule set, apart from pattern_search's shared search cache, and every Policy built from the
 same rules reuses them. A decision only matches: its Budget covers matching, never preparing. A rule whose pattern
 was refused, or not prepared within the load limit, is a DENY when a call reaches it (Decision.undecided, with the
-reason); the rules before it decide as usual. A match that runs past the decision's Budget raises SearchTimeLimit
-out of `decide`, which callers treat as a denial, never as "no match".
+reason); the rules before it decide as usual. A refused pattern stays refused; one not prepared within the load limit
+is prepared again by the first load after RETRY_SECONDS (a load of its own, never a decision), and its rule denies
+until then. A match that runs past the decision's Budget raises SearchTimeLimit out of `decide`, which callers treat
+as a denial, never as "no match".
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import logging
 import re
 import shlex
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +42,7 @@ ALLOW, ASK, DENY = "allow", "ask", "deny"
 UNDECIDED = "a policy rule could not be decided: "
 LOAD_SECONDS = 2.0  # preparing every pattern of one rule set, once, when its policy is loaded
 LOADED_RULE_SETS = 64  # rule sets whose prepared patterns are kept
+RETRY_SECONDS = 10.0  # how long a load keeps patterns not prepared within LOAD_SECONDS before preparing them again
 log = logging.getLogger(__name__)
 
 # Paths an agent may delete without asking (matched against normalized paths; /tmp is container-local).
@@ -892,12 +896,26 @@ def _under_claude_dir(value: str, root: Path | None) -> bool:
 
 class Prepared:
     """The argument patterns of one rule set, prepared at load: `patterns` maps each prepared one to its Compiled
-    form, `failed` each one that was refused or not prepared within LOAD_SECONDS to the reason."""
+    form, `failed` each one that was refused or not prepared within LOAD_SECONDS to the reason. `retry` holds those
+    not prepared within LOAD_SECONDS: a load prepares them again once RETRY_SECONDS have passed since this set was
+    made (see due). A refused pattern is never prepared again."""
 
-    __slots__ = ("patterns", "failed")
+    __slots__ = ("patterns", "failed", "retry", "made")
 
-    def __init__(self, patterns: dict[str, Compiled], failed: dict[str, str]):
-        self.patterns, self.failed = patterns, failed
+    def __init__(self, patterns: dict[str, Compiled], failed: dict[str, str], retry: frozenset[str] = frozenset()):
+        self.patterns, self.failed, self.retry = patterns, failed, retry
+        self.made = time.monotonic()
+
+    def due(self) -> bool:
+        """True when some patterns were not prepared within LOAD_SECONDS and RETRY_SECONDS have passed since."""
+        return bool(self.retry) and time.monotonic() - self.made >= RETRY_SECONDS
+
+    def updated(self, fresh: Prepared, order: list[str]) -> Prepared:
+        """A new set: this one's prepared patterns and refusals, with `fresh` (the retried patterns) in place of
+        the ones it could not prepare in time. `failed` stays in load order."""
+        failed = {p: fresh.failed.get(p) or self.failed[p] for p in order
+                  if p in fresh.failed or (p in self.failed and p not in self.retry)}
+        return Prepared({**self.patterns, **fresh.patterns}, failed, fresh.retry)
 
 
 _LOADED: OrderedDict[str, Prepared] = OrderedDict()  # rule-set key -> its prepared patterns
@@ -923,15 +941,17 @@ def _prepare_all(patterns: list[str]) -> Prepared:
     budget = Budget(LOAD_SECONDS)
     ready: dict[str, Compiled] = {}
     failed: dict[str, str] = {}
+    retry: set[str] = set()
     for pattern in patterns:
         try:
             budget.check()
             ready[pattern] = compile_pattern(pattern, budget=budget)
         except SearchTimeLimit:
             failed[pattern] = f"the pattern was not prepared within the policy's {LOAD_SECONDS:g}-second load limit"
+            retry.add(pattern)
         except re.error as e:
             failed[pattern] = str(e)
-    return Prepared(ready, failed)
+    return Prepared(ready, failed, frozenset(retry))
 
 
 class Policy:
@@ -952,20 +972,22 @@ class Policy:
         self._prepared: Prepared | None = None
 
     def loaded(self) -> Prepared | None:
-        """The prepared patterns if a load of these rules has finished (kept by rule set), else None. Prepares
-        nothing: cheap enough for the event loop."""
-        if self._prepared is None:
+        """The prepared patterns if a load of these rules has finished (kept by rule set) and none of them is due to
+        be prepared again (Prepared.due), else None. Prepares nothing: cheap enough for the event loop."""
+        if self._prepared is None or self._prepared.due():
             key = _rule_set_key(_patterns_in_load_order(self.rules))
             with _LOADED_LOCK:
                 self._prepared = _LOADED.get(key)
-        return self._prepared
+        return None if self._prepared is None or self._prepared.due() else self._prepared
 
     def load(self, wait: float | None = None) -> Prepared:
         """The prepared patterns of this policy's rules: kept from an earlier load of the same rules, or prepared
         now under LOAD_SECONDS (one load at a time per rule set; a pattern refused or past the limit is recorded in
-        `failed`). With `wait`, SearchTimeLimit if another thread's load of these rules does not finish within it,
-        or at once if `wait` is not positive and the rules have a pattern no load has prepared yet."""
-        if self._prepared is not None:
+        `failed`). Without `wait`, kept patterns that were not prepared within the limit are prepared again, alone,
+        once they are due (Prepared.due). With `wait` (a decision's), the kept patterns as they are, due or not;
+        SearchTimeLimit if another thread's load of these rules does not finish within it, or at once if `wait` is
+        not positive and the rules have a pattern no load has prepared yet."""
+        if self._prepared is not None and not self._prepared.due():
             return self._prepared
         patterns = _patterns_in_load_order(self.rules)
         key = _rule_set_key(patterns)
@@ -974,7 +996,7 @@ class Policy:
             if found is not None:
                 _LOADED.move_to_end(key)
             loading = _LOADING.setdefault(key, threading.Lock())
-        if found is None:
+        if found is None or (found.due() and wait is None):
             if patterns and wait is not None and wait <= 0:
                 raise SearchTimeLimit("the policy's patterns are not prepared yet")
             if not loading.acquire(timeout=-1 if wait is None else wait):
@@ -982,11 +1004,12 @@ class Policy:
             try:
                 with _LOADED_LOCK:
                     found = _LOADED.get(key)
-                if found is None:
-                    found = _prepare_all(patterns)
-                    if found.failed:
+                if found is None or found.due():
+                    fresh = _prepare_all(patterns if found is None else [p for p in patterns if p in found.retry])
+                    if fresh.failed:
                         log.warning("policy load: %d rule pattern(s) not prepared; their rules deny: %s",
-                                    len(found.failed), "; ".join(found.failed.values()))
+                                    len(fresh.failed), "; ".join(fresh.failed.values()))
+                    found = fresh if found is None else found.updated(fresh, patterns)
                     with _LOADED_LOCK:
                         _LOADED[key] = found
                         while len(_LOADED) > LOADED_RULE_SETS:
@@ -1008,8 +1031,9 @@ class Policy:
     def decide(self, name: str, args: dict, budget: Budget | None = None) -> Decision:
         """The decision for one call, from the prepared rules. The daemon loads them before deciding, as a pool job
         of its own (PolicyChecks.decide with the policy), so its decisions only match; a direct caller that has not
-        loaded them gets them loaded first. Matching is charged to `budget` (a new one if None): SearchTimeLimit when
-        a match runs past it, or when the rules still need a load that does not finish within what it has left."""
+        loaded them gets them loaded first (patterns due to be prepared again are left to a load of its own: see
+        load). Matching is charged to `budget` (a new one if None): SearchTimeLimit when a match runs past it, or
+        when the rules still need a load that does not finish within what it has left."""
         budget = budget or Budget()
         # Configured client names may themselves contain __, including harness__docs. Their complete prefix takes
         # precedence over the hosted harness relay alias; the literal server name harness remains reserved.

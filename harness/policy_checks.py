@@ -10,8 +10,9 @@ decision's time limit (pattern_search). That work runs here rather than on the e
 - one deadline per decision, from the moment it is submitted, covering its wait in the queue and its matching
   (pattern_search.Deadline); past it the call is denied with the time limit error. Cancelling the wait does not
   stop a thread that is already matching, so its tokens stay taken until that thread ends;
-- given the policy, a decision whose rule set has not been loaded yet first loads it (Policy.load) as a job of its
-  own, under the load limit, so the decision itself only matches;
+- given the policy, a decision whose rule set has not been loaded yet, or has patterns due to be prepared again
+  (Prepared.due), first loads it (Policy.load) as a job of its own, under the load limit, so the decision itself
+  only matches;
 - close() refuses new work at once (stopped) and lets the workers exit; open() starts new workers only once every
   old one has exited. If they are still running when its timeout passes, decisions stay refused and one background
   thread opens the pool once they have exited (unless close() is called again first); a decision never starts a
@@ -148,9 +149,10 @@ class PolicyChecks:
         return await self._run(sid, work, Deadline())
 
     async def load(self, sid: str, policy) -> Decision | None:
-        """Prepare `policy`'s rule patterns on the pool, as a job of its own, unless a load has already. None when
-        they are ready; an undecided DENY when the pool refuses the job or the load does not finish in time (it goes
-        on, and what it prepares is kept for the next decision)."""
+        """Prepare `policy`'s rule patterns on the pool, as a job of its own, unless a load has already and none of
+        them is due to be prepared again (Policy.loaded). None when they are ready; an undecided DENY when the pool
+        refuses the job or the load does not finish in time (it goes on, and what it prepares is kept for the next
+        decision)."""
         loaded = getattr(policy, "loaded", None)
         if loaded is None or loaded() is not None:
             return None
