@@ -297,6 +297,33 @@ def test_an_erase_whose_volume_cannot_be_confirmed_runs_no_eraser(monkeypatch, a
     assert not [c for c in calls if c[1] == "run"]
 
 
+@pytest.mark.parametrize("answer, gone", [
+    ((1, "", "Error: No such volume: {volume}"), True),
+    ((1, "", "Error response from daemon: get {volume}: no such volume"), True),
+    ((1, "", "Error: No such volume: harness-eu-claude-0000000000000000"), False),  # another volume
+    ((1, "", "Error response from daemon: get {volume}: permission denied"), False),
+])
+def test_only_docker_saying_the_volume_is_absent_makes_its_erase_a_no_op(monkeypatch, answer, gone):
+    cfg = _standard("claude")
+    volume = _session_volume("", cfg)
+    code, out, err = answer
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return code, out, err.replace("{volume}", volume)
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    erase = cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4()))
+    if gone:
+        asyncio.run(erase)
+    else:
+        with pytest.raises(cli_domains.EraseFailed):
+            asyncio.run(erase)
+    assert not [c for c in calls if c[1] == "run"]  # an unconfirmed volume is never erased into existence
+
+
 def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
     keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
     own = [f"projects/-workspace/{gone}.jsonl", f"projects/-workspace/{gone}/subagents/agent-1.jsonl",
