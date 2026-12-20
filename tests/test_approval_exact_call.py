@@ -203,7 +203,7 @@ def test_a_hosted_request_repeating_the_approved_call_is_allowed(manager):
 
 
 class _AskAll:
-    def decide(self, name, args):
+    def decide(self, name, args, budget=None):
         return Decision(ASK, "asks")
 
     def fingerprint(self):

@@ -11,11 +11,12 @@ from fastapi import File, Form, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, with_config
 
-from harness.modules import (HarnessError, RouteTable, ToolError, app_auth, documented, manager, require_owner,
-                             runtime)
+from harness.modules import (JSON_BODY_BYTES, HarnessError, RouteTable, ToolError, app_auth, body_limit, documented,
+                             manager, require_owner, runtime)
 
 from . import edit as image_edit
 
+FORM_ALLOWANCE_BYTES = 64 * 1024  # an upload form's boundaries, headers and short fields beside the file
 IMAGE_NOT_READY = "image not ready"
 NO_SUCH_IMAGE = "no such image"
 
@@ -61,6 +62,13 @@ def images_service(request: Request):
     if svc is None:
         raise HarnessError(400, "image generation is disabled in config/harness.yaml")
     return svc
+
+
+def upload_form_limit(request: Request) -> int:
+    """An upload form's body limit, read per request so it follows `images.max_upload_bytes`: the file at the
+    setting plus the form around it. While image generation is off the route refuses the upload anyway."""
+    svc = images_runtime(request).service
+    return JSON_BODY_BYTES if svc is None else svc.cfg.max_upload_bytes + FORM_ALLOWANCE_BYTES
 
 
 def image_payload(job: dict, svc, request: Request, status: dict) -> dict:
@@ -125,6 +133,7 @@ async def create_image(body: ImageRequest, request: Request):
 
 
 @owner_routes.post("/images/uploads", status_code=201)
+@body_limit(upload_form_limit)  # counted while the form streams in, so nothing past it is spooled
 async def upload_image(request: Request, file: UploadFile = File(...)):
     """Store an uploaded photo as a finished gallery image, once image editing is set up."""
     require_owner(request)
@@ -151,6 +160,7 @@ async def cooldown_images(request: Request):
 
 
 @owner_routes.post("/images/{iid}/edit", status_code=201)
+@body_limit(upload_form_limit)
 async def edit_image(iid: str, request: Request, prompt: str = Form(...), mask: UploadFile = File(...),
                      feather: int = Form(0), seed: int | None = Form(None)):
     """Queue a masked edit of a finished image and return the queued job before it runs."""
