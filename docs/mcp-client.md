@@ -16,6 +16,7 @@ projects:
         image: owner/example@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         command: [example-server, --stdio]
         mount_workspace: false
+        timeout_seconds: 30
         env:
           API_TOKEN: {secret_file: C:/private/example-token}
         rules:
@@ -52,10 +53,18 @@ see [`compaction.md`](compaction.md#large-tool-results)).
 The client implements newline-delimited JSON-RPC and initialization for protocol `2024-11-05`, as described in
 the [MCP stdio transport](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports) and
 [lifecycle](https://modelcontextprotocol.io/specification/2024-11-05/basic/lifecycle) specifications. It lists tools
-once per run, including pagination, with at most 128 tools and 1 MB per protocol message. Response timeout is
-30 seconds. Resources, prompts, sampling, elicitation and remote HTTP transport are outside v1. Server-initiated
+when the server starts, including pagination, with at most 128 tools and 1 MB per protocol message. Each request
+must be answered within the server's `timeout_seconds`, a whole number from 1 to 3600 (default 30). Resources, prompts, sampling, elicitation and remote HTTP transport are outside v1. Server-initiated
 requests receive an unsupported-method response. Tests use a local Python fake stdio server and inspect Docker
 argv; they never pull or run an MCP image.
+
+A call that runs past the timeout fails on its own, and the client stops that server. The call is never sent again,
+because the server may already have acted on it. A call queued behind it fails without being sent. The next call to
+any of that server's tools starts the server again: the client removes its container, starts a new one, and runs
+`initialize` and `tools/list` again before sending the call (#1173). The same restart follows any other failure that
+stopped the server, such as output that is not a valid message (#1104) or a server that exited. If the restart fails,
+that call fails and the next one tries again. If the restarted server offers a different tool list from the one
+the run started with, the server stays stopped for the rest of the run and its calls say so.
 Arguments are validated against the complete input schema before approval. Local schema references are supported;
 external schema retrieval is disabled, so schemas cannot cause network requests from the daemon.
 Every tool on a server with a rw workspace grant participates in native workspace checkpoints, rewind and quota checks, even if its schema claims it is read-only.

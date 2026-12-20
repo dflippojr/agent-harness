@@ -210,18 +210,25 @@ class SessionTools:
         # A daemon crash may have left this session's old sidecar running, and a killed `docker run` client
         # may leave its container behind.
         await run_cmd(["docker", "rm", "-f", container_name(self.session["id"], server)], timeout=30)
-        client = StdioClient(container_argv(self.session, server, self.cfg), secrets, timeout=server.get("timeout_seconds"))
+        client = StdioClient(container_argv(self.session, server, self.cfg), secrets,
+                             timeout=server.get("timeout_seconds"))
         if self._closed:  # close() ran while the old container was being removed
             await asyncio.to_thread(client.close)
             raise ToolError("MCP session is closed")
         self.clients[server["name"]] = (server, client)
-        initialized = await asyncio.to_thread(client.request, "initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "agent-harness", "version": "1"}})
-        if initialized.get("protocolVersion") != "2024-11-05":
-            raise ToolError("unsupported MCP protocol version")
-        client.notify("notifications/initialized")
-        return await self._list_tools(client)
+        try:
+            initialized = await asyncio.to_thread(client.request, "initialize", {
+                "protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "agent-harness", "version": "1"}})
+            if initialized.get("protocolVersion") != "2024-11-05":
+                raise ToolError("unsupported MCP protocol version")
+            client.notify("notifications/initialized")
+            return await self._list_tools(client)
+        except BaseException:
+            # Never hand out a server that did not finish starting; a later call starts it again.
+            client.failed.set()
+            client._kill()
+            raise
 
     async def _list_tools(self, client):
         cursor = None

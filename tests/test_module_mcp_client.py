@@ -613,24 +613,129 @@ def test_deeply_nested_json_fails_the_call_at_once(monkeypatch):
     assert "nested" in str(caught.value)
 
 
+def _slow_kit(tmp_path, mode="slow_once", **extra):
+    server = SERVER | {"command": [mode], "mount_workspace": "ro"} | extra
+    return service.SessionTools(SESSION | {"workspace": str(tmp_path)}, [server], config.SandboxConfig())
+
+
+async def _time_out_first_call(kit, monkeypatch):
+    # Only the slow call gets the short timeout, so starting the fake server is never timed against it.
+    monkeypatch.setattr(service, "RPC_TIMEOUT", 0.5)
+    try:
+        with pytest.raises(ToolError, match="timed out"):
+            await kit.call(NAME, {"text": "first"})
+    finally:
+        monkeypatch.setattr(service, "RPC_TIMEOUT", 30)
+
+
+def _calls(tmp_path):
+    return (tmp_path / "calls.log").read_text(encoding="utf-8").split()
+
+
 def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch):
     # #1173: a call over the timeout used to kill the server for the rest of the run ("stdin is closed").
-    monkeypatch.setattr(service, "RPC_TIMEOUT", 0.5)
-    server = SERVER | {"command": ["slow_once"], "mount_workspace": "ro"}
-
     async def body():
-        kit = service.SessionTools(SESSION | {"workspace": str(tmp_path)}, [server], config.SandboxConfig())
+        kit = _slow_kit(tmp_path)
         await kit.start()
         try:
-            with pytest.raises(ToolError, match="timed out"):
-                await kit.call(NAME, {"text": "first"})
+            await _time_out_first_call(kit, monkeypatch)
             assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
             assert json.loads(await kit.call(NAME, {"text": "third"}))["content"][0]["text"] == "third"
         finally:
             await kit.close()
         # The timed-out call is never sent again; the server was started once more, not once per call.
-        assert (tmp_path / "calls.log").read_text(encoding="utf-8").split() == ["first", "second", "third"]
+        assert _calls(tmp_path) == ["first", "second", "third"]
         assert len(fake_transport[0]) == 2
         removals = [argv for argv in fake_transport[1] if argv[:3] == ["docker", "rm", "-f"]]
         assert len(removals) == 3  # before the first start, before the restart, and at close
     asyncio.run(body())
+
+
+def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, fake_transport, monkeypatch):
+    async def body():
+        kit = _slow_kit(tmp_path)
+        await kit.start()
+        try:
+            slow = asyncio.create_task(_time_out_first_call(kit, monkeypatch))
+            while not (tmp_path / "calls.log").exists():
+                await asyncio.sleep(0.01)
+            with pytest.raises(ToolError, match="earlier call timed out"):
+                await kit.call(NAME, {"text": "queued"})
+            await slow
+            assert _calls(tmp_path) == ["first"]
+            assert json.loads(await kit.call(NAME, {"text": "after"}))["content"][0]["text"] == "after"
+        finally:
+            await kit.close()
+        assert _calls(tmp_path) == ["first", "after"]
+    asyncio.run(body())
+
+
+def test_server_with_a_different_tool_list_after_restart_stays_stopped(tmp_path, fake_transport, monkeypatch):
+    async def body():
+        kit = _slow_kit(tmp_path, "slow_once_retool")
+        await kit.start()
+        try:
+            await _time_out_first_call(kit, monkeypatch)
+            for _ in range(2):
+                with pytest.raises(ToolError, match="different tool list.*stays stopped"):
+                    await kit.call(NAME, {"text": "again"})
+            assert len(fake_transport[0]) == 2  # no restart after the first refusal
+            assert not fake_transport[0][1].alive
+        finally:
+            await kit.close()
+        assert _calls(tmp_path) == ["first"]
+    asyncio.run(body())
+
+
+def test_failed_restart_is_never_used_and_the_next_call_tries_again(tmp_path, fake_transport, monkeypatch):
+    spawn = service.StdioClient
+    modes = iter(["slow_once", "version", "slow_once"])  # the first restart offers an unsupported protocol
+
+    def with_mode(argv, secrets=None, **kwargs):
+        return spawn([*argv[:-1], next(modes)], secrets, **kwargs)
+
+    monkeypatch.setattr(service, "StdioClient", with_mode)
+
+    async def body():
+        kit = _slow_kit(tmp_path)
+        await kit.start()
+        try:
+            await _time_out_first_call(kit, monkeypatch)
+            with pytest.raises(ToolError, match="could not be started again: unsupported MCP protocol"):
+                await kit.call(NAME, {"text": "refused"})
+            assert not fake_transport[0][1].alive
+            assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
+        finally:
+            await kit.close()
+        assert _calls(tmp_path) == ["first", "second"]
+        assert len(fake_transport[0]) == 3
+    asyncio.run(body())
+
+
+def test_per_server_timeout_is_validated_and_used(tmp_path, fake_transport, monkeypatch):
+    for value in (1, 30, 3600):
+        config._project_from_spec("demo", {"mcp_servers": [SERVER | {"timeout_seconds": value}]})
+    for value in (0, -1, 3601, 1.5, True, "30", None):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            config._project_from_spec("demo", {"mcp_servers": [SERVER | {"timeout_seconds": value}]})
+
+    async def body():
+        kit = _slow_kit(tmp_path, timeout_seconds=1)
+        await kit.start()
+        try:
+            assert fake_transport[0][0].timeout == 1
+            began = time.monotonic()
+            with pytest.raises(ToolError, match="timed out"):
+                await kit.call(NAME, {"text": "first"})  # the module default would wait 30 s
+            assert time.monotonic() - began < 10
+            assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
+            assert fake_transport[0][1].timeout == 1
+        finally:
+            await kit.close()
+    asyncio.run(body())
+    default = service.SessionTools(SESSION, [SERVER], config.SandboxConfig())
+    asyncio.run(default.start())
+    try:
+        assert fake_transport[0][-1].timeout is None and service.RPC_TIMEOUT == 30
+    finally:
+        asyncio.run(default.close())
