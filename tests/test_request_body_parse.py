@@ -463,3 +463,18 @@ def test_loads_body_walks_a_body_as_deep_as_the_parser_allows_without_recursing(
         loads_body(nested)
     assert refused.value.loc == (0,) * deepest
     assert unpaired_surrogate(json.loads(b'{"a":' * deepest + b'"ok"' + b"}" * deepest)) is None
+
+
+@pytest.mark.parametrize("body", [
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a\\ud800"}}}',
+    '{"jsonrpc":"2.0","id":1,"method":"ping","\\udc00":1}',
+    '[{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}]',
+], ids=["argument", "key", "batch-id"])
+def test_an_mcp_body_holding_an_unpaired_surrogate_is_the_parse_error(body):
+    """The relayed `POST /mcp` body is decoded like every other request body: a string holding an unpaired surrogate
+    is the same 400 parse error as a body that is not JSON, and no call runs."""
+    async def run():
+        tokens, server = _mcp_server([])
+        response = await server.handle("s1", _mcp_request(tokens.mint("s1"), body))
+        assert (response["status"], json.loads(response["body"])["error"]["code"]) == (400, -32700), response
+    asyncio.run(run())
