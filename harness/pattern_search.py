@@ -78,8 +78,8 @@ MAX_WRITTEN_CHARS = 128 * 1024
 # sees it: the parse and the writing out are linear in it.
 # The most code points the ranges of a pattern's sets may span together (the part below U+10000, which re.compile
 # visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern. Under
-# case-insensitivity re.compile also folds each code point's case in Python, 2.7-2.9 times the work on Python 3.12
-# and 3.14 (#1206), so a code point of a range there counts _CASELESS_POINT_COST times.
+# case-insensitivity re.compile also folds each code point's case in Python, 2.7-2.9 times the work (measured on
+# Python 3.12 and 3.14, #1206), so a code point of a range there counts _CASELESS_POINT_COST times.
 MAX_RANGE_POINTS = 1 << 22
 _CASELESS_POINT_COST = 3
 _BMP_END = 0xFFFF
@@ -517,8 +517,9 @@ def _unrolled_size(tree) -> int:
 
 
 def _check_tree(tree) -> None:
-    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points, or whose size with its
-    repeats unrolled is over MAX_UNROLLED_SIZE; for any other, re.compile and regex.compile are quick."""
+    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points (a case-insensitive one
+    counting _CASELESS_POINT_COST times, _range_points), or whose size with its repeats unrolled is over
+    MAX_UNROLLED_SIZE; for any other, re.compile and regex.compile are quick."""
     if _range_points(tree) > MAX_RANGE_POINTS:
         raise re.error(f"the character ranges in the pattern span too many characters (more than "
                        f"{MAX_RANGE_POINTS}, a case-insensitive one counting {_CASELESS_POINT_COST} times); "

@@ -347,24 +347,31 @@ def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_c
 
 
 WIDE = "[\\x00-\\uffff]" * 64  # 64 ranges of 65,536 code points: MAX_RANGE_POINTS case-sensitive
+NON_BMP = "[\\U00010000-\\U0010ffff]" * 64  # re.compile does not visit these one by one, folded or not
+N = 1 << 22
 
 
-@pytest.mark.parametrize(("pattern", "flags", "refused"), [
-    (WIDE, 0, False),
-    (WIDE, re.IGNORECASE, True),
-    ("(?i)" + WIDE, 0, True),
-    ("(?i:" + WIDE + ")", 0, True),
-    ("(?i)(?-i:" + WIDE + ")", 0, False),
-    ("(?i:x)" + WIDE, 0, False),
-], ids=["case-sensitive", "ignore case", "global (?i)", "scoped (?i:)", "(?-i:) inside (?i)", "(?i:) elsewhere"])
-def test_a_case_insensitive_range_counts_at_what_re_compile_spends_on_it(pattern, flags, refused):
-    """Under case-insensitivity re.compile folds each code point of a range in Python, about three times the work of
-    a case-sensitive one (#1206), so such a range counts three times against MAX_RANGE_POINTS: the case-sensitive
-    pattern at the limit passes the check and the same ranges under any form of (?i) are refused. Only the check
-    runs here; re.compile does not."""
+@pytest.mark.parametrize(("pattern", "flags", "counted"), [
+    (WIDE, 0, N),
+    (WIDE, re.IGNORECASE, 3 * N),
+    ("(?i)" + WIDE, 0, 3 * N),
+    ("(?i:" + WIDE + ")", 0, 3 * N),
+    ("(?i)(?-i:" + WIDE + ")", 0, N),
+    ("(?i:x)" + WIDE, 0, N),
+    (NON_BMP, re.IGNORECASE, 0),
+    ("[\\uff00-\\U0001ffff]", re.IGNORECASE, 3 * 256),
+], ids=["case-sensitive at the limit", "ignore case", "global (?i)", "(?i:) in a case-sensitive pattern",
+        "(?-i:) in a case-insensitive pattern", "(?i:) elsewhere", "non-BMP only, ignore case",
+        "across U+FFFF, ignore case"])
+def test_a_case_insensitive_range_counts_at_what_re_compile_spends_on_it(pattern, flags, counted):
+    """Under case-insensitivity re.compile folds each code point of a range below U+10000 in Python, about three
+    times the work of a case-sensitive one (#1206), so such a code point counts three times against
+    MAX_RANGE_POINTS, wherever (?i) comes from; a range's part past U+FFFF counts nothing, folded or not. The
+    case-sensitive pattern at the limit is accepted as before. Only the check runs here; re.compile does not."""
     from harness import pattern_search
     tree = pattern_search.P.parse(pattern, flags)
-    if refused:
+    assert pattern_search._range_points(tree) == counted
+    if counted > pattern_search.MAX_RANGE_POINTS:
         with pytest.raises(re.error, match="ranges in the pattern span too many characters"):
             pattern_search._check_tree(tree)
     else:
