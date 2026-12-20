@@ -343,6 +343,31 @@ def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_c
     assert over not in seen
 
 
+WIDE = "[\\x00-\\uffff]" * 64  # 64 ranges of 65,536 code points: MAX_RANGE_POINTS case-sensitive
+
+
+@pytest.mark.parametrize(("pattern", "flags", "refused"), [
+    (WIDE, 0, False),
+    (WIDE, re.IGNORECASE, True),
+    ("(?i)" + WIDE, 0, True),
+    ("(?i:" + WIDE + ")", 0, True),
+    ("(?i)(?-i:" + WIDE + ")", 0, False),
+    ("(?i:x)" + WIDE, 0, False),
+], ids=["case-sensitive", "ignore case", "global (?i)", "scoped (?i:)", "(?-i:) inside (?i)", "(?i:) elsewhere"])
+def test_a_case_insensitive_range_counts_at_what_re_compile_spends_on_it(pattern, flags, refused):
+    """Under case-insensitivity re.compile folds each code point of a range in Python, about three times the work of
+    a case-sensitive one (#1206), so such a range counts three times against MAX_RANGE_POINTS: the case-sensitive
+    pattern at the limit passes the check and the same ranges under any form of (?i) are refused. Only the check
+    runs here; re.compile does not."""
+    from harness import pattern_search
+    tree = pattern_search.P.parse(pattern, flags)
+    if refused:
+        with pytest.raises(re.error, match="ranges in the pattern span too many characters"):
+            pattern_search._check_tree(tree)
+    else:
+        pattern_search._check_tree(tree)
+
+
 def test_a_long_set_is_worked_out_once_per_preparation(monkeypatch):
     """A set too long for the shared cache is still worked out only once while its pattern is prepared, though both
     the line form and the whole-text form hold it."""
