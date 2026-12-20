@@ -195,12 +195,15 @@ def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
 GONE = "Error: No such container: {name}"
 
 
-def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", GONE), version=(0, "28.0.0", "")):
+def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", GONE), version=(0, "28.0.0", ""),
+                 volume=(0, "[{}]", "")):
     """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`; `version`, `rm` and `inspect` its cleanup,
-    where `{name}` in an answer stands for the container's name."""
+    `volume` the check that the session's volume exists, where `{name}` in an answer stands for the container's
+    name."""
     async def fake(command, **_kwargs):
         calls.append(command)
-        code, out, err = {"run": run, "version": version, "rm": rm, "inspect": inspect}[command[1]]
+        key = "volume" if command[1] == "volume" else command[1]
+        code, out, err = {"run": run, "version": version, "rm": rm, "inspect": inspect, "volume": volume}[key]
         return code, out.replace("{name}", command[-1]), err.replace("{name}", command[-1])
     return fake
 
@@ -214,10 +217,11 @@ def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_g
     with pytest.raises(cli_domains.EraseFailed) as failed:
         asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
     assert failed.value.stopped
-    name = calls[0][calls[0].index("--name") + 1]
+    eraser = next(c for c in calls if c[1] == "run")
+    name = eraser[eraser.index("--name") + 1]
     assert name.startswith("harness-erase-") and failed.value.name == name
-    assert calls[1:] == [["docker", "version"], ["docker", "rm", "-f", name],
-                         ["docker", "inspect", "--type", "container", name]]
+    assert calls[-3:] == [["docker", "version"], ["docker", "rm", "-f", name],
+                          ["docker", "inspect", "--type", "container", name]]
 
 
 @pytest.mark.parametrize("version, rm, inspect", [
@@ -249,8 +253,48 @@ def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
     conversation = str(uuid.uuid4())
     asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation, end_user="member:u-42"))
     asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation))
-    assert [_state_mount(c) for c in commands] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
-                                                   cli_domains.state_volume("claude", cfg, "app-a")]
+    runs = [c for c in commands if c[1] == "run"]
+    assert [_state_mount(c) for c in runs] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
+                                               cli_domains.state_volume("claude", cfg, "app-a")]
+
+
+def _session_volume(end_user: str, cfg) -> str:
+    return (cli_domains.end_user_volume("claude", "app-a", end_user) if end_user
+            else cli_domains.state_volume("claude", cfg, "app-a"))
+
+
+@pytest.mark.parametrize("end_user", ["", "member:u-42"])
+def test_erase_of_a_volume_that_is_already_gone_creates_nothing_and_succeeds(monkeypatch, end_user):
+    cfg = _standard("claude")
+    volume = _session_volume(end_user, cfg)
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return 1, "", f"Error: No such volume: {volume}"
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4()), end_user=end_user))
+    assert not [c for c in calls if c[1] == "run"]  # no eraser mounts it, which would create it
+    assert not [c for c in calls if c[1:3] == ["volume", "create"]]
+    assert ["docker", "volume", "inspect", volume] in calls
+
+
+@pytest.mark.parametrize("answer", [(1, "", "Cannot connect to the Docker daemon"), (124, "", "timed out"),
+                                    (1, "", "Error: No such container: harness-erase-0000000000000000")])
+def test_an_erase_whose_volume_cannot_be_confirmed_runs_no_eraser(monkeypatch, answer):
+    cfg = _standard("claude")
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        return answer if command[1:3] == ["volume", "inspect"] else (0, "1", "")
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4())))
+    assert failed.value.stopped  # no eraser was started, so nothing can still change the volume
+    assert not [c for c in calls if c[1] == "run"]
 
 
 def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
