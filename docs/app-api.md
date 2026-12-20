@@ -896,6 +896,13 @@ when no shown line does. A value over several lines (a private key) is masked on
 its lines, or on every shown line of the file, unchanged lines included, when none does.
 
 Viewing Changes reads uncommitted and untracked work without committing it (`scan_input` with `snapshot: false`).
+That view carries no net diff. Merge asks the runner for it too (`net: true`): each repo in the scan input then
+states the diff from its base to the head commit Merge squashes, either as `net` (with `net_raw` and `net_undecoded`
+where they apply) when it differs from the repository's own diff, before submodule content is appended, or as
+`"net_same": true` when it is the repository's own diff, before submodule content is appended. The tower takes each
+repository's statement as the runner sends it and refuses a Merge only when it is missing or malformed: Merge returns
+503 `secret_scan_unavailable` ("this runner's build does not state the net diff a merge applies; update the runner")
+when a repo states neither, or both, and leaves the base branch as it was. Changes and Push don't need it.
 Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
 was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
 checked out, and 503 `secret_scan_unavailable` when the scan can't read the workspace's git history.
