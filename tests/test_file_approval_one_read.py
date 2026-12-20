@@ -6,7 +6,6 @@ which the card never showed, would be written over."""
 from __future__ import annotations
 
 import asyncio
-import os
 
 import pytest
 
@@ -18,7 +17,7 @@ from test_daemon import make_cfg, needs_pinned_dirs
 from test_file_approval_atomic import InProcessRunner
 from test_phase4 import executor
 
-pytestmark = [needs_pinned_dirs, pytest.mark.skipif(os.name == "nt", reason="needs POSIX file semantics")]
+pytestmark = needs_pinned_dirs  # so never on Windows, whose file semantics these tests don't model either
 
 OWNER = b"important owner data\n"
 ARGS = {"path": "notes.md", "content": "approved\n"}

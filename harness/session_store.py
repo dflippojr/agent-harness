@@ -33,6 +33,15 @@ from .policy import canonical_args
 _CURRENT_RUN = "COALESCE((SELECT json_extract(run, '$.run_id') FROM sessions WHERE id = ?), '')"
 
 
+def approval_link_digest(token: str) -> str:
+    """What an approval keeps of its one-tap link token: the SHA-256 hex digest, "" for no token or one that is not
+    text UTF-8 can encode (no link was ever issued as such)."""
+    try:
+        return sha256_hex(token) if token else ""
+    except UnicodeEncodeError:
+        return ""
+
+
 def _like_prefix(prefix: str) -> str:
     """`LIKE ? ESCAPE '\\'` pattern for ids that start with `prefix`, its own `%`, `_` and `\\` taken literally."""
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -92,6 +101,20 @@ class SessionStore(CoreStore):
             return None
         run = dict(current.get("run") or {})
         run.update(fields)
+        self.update_session(sid, run=run)
+        return run
+
+    @_writes
+    def bump_run(self, sid: str, /, **counts: int | float) -> dict | None:
+        """Add each of `counts` to that counter in session `sid`'s `run` (a missing one counts from 0) and return the
+        new `run` (None for a session that is gone). One writer transaction, as `patch_run`: an addition another write
+        made meanwhile is added to, never overwritten (#1189)."""
+        current = self.get_session(sid)
+        if current is None:
+            return None
+        run = dict(current.get("run") or {})
+        for counter, by in counts.items():
+            run[counter] = (run.get(counter) or 0) + by
         self.update_session(sid, run=run)
         return run
 
@@ -524,7 +547,8 @@ class SessionStore(CoreStore):
     @_writes
     def insert_approval(self, a: dict) -> None:
         """Record an approval for the session's current run (its `run.run_id`): approval_for_exact_call finds it only
-        while that run is the session's. `binding`: the state of each file its card was made from (file_state)."""
+        while that run is the session's. `binding`: the state of each file its card was made from (file_state).
+        It has no one-tap link until `issue_approval_link` issues one."""
         status = a.get("status") or "pending"
         decided_at = time.time() if status != "pending" else None
         smart = a.get("smart") if isinstance(a.get("smart"), dict) else {}
@@ -535,16 +559,30 @@ class SessionStore(CoreStore):
                 f"?, {_CURRENT_RUN})",
                 (a["id"], a["session_id"], a["tool_call_id"], a["tool"], json.dumps(a["args"]),
                  a["reason"], a.get("detail", ""), status, a.get("note") or "", time.time(),
-                 secrets.token_urlsafe(24), json.dumps(smart), decided_at, json.dumps(a.get("binding") or {}),
+                 "", json.dumps(smart), decided_at, json.dumps(a.get("binding") or {}),
                  a["session_id"]),
             )
 
+    @_writes
+    def issue_approval_link(self, aid: str) -> str | None:
+        """The one-tap link token for a pending approval, issued once: the row keeps only its digest
+        (`approval_link_digest`), so the token is returned here and never again. None when the approval is not
+        pending or already has a link."""
+        token = secrets.token_urlsafe(24)
+        with self.lock:
+            issued = self.conn.execute(
+                "UPDATE approvals SET token = ? WHERE id = ? AND status = 'pending' AND token = ''",
+                (approval_link_digest(token), aid)).rowcount
+        return token if issued else None
+
     @_reads
     def approval_by_token(self, token: str) -> dict | None:
-        if not token:
+        """The approval a one-tap link token was issued for, found by the token's digest."""
+        digest = approval_link_digest(token)
+        if not digest:
             return None
         with self.lock:
-            return _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (token,)).fetchone())
+            return _row(self.conn.execute("SELECT * FROM approvals WHERE token = ?", (digest,)).fetchone())
 
     @_reads
     def get_approval(self, aid: str) -> dict | None:

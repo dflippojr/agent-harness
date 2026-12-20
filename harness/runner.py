@@ -11,6 +11,7 @@ import asyncio
 import re
 import hashlib
 import contextlib
+import copy
 import dataclasses
 import functools
 import json
@@ -82,6 +83,8 @@ ACTIVE = ("queued", "running", *WAITING)
 # run ends, parked or queued again meanwhile (and across a daemon restart). new_run() does not carry it (#524).
 HOLDS_PLACE = "holds_place"
 RUN_SECONDS = "run_seconds"  # on `run`: its time spent running so far, kept for a restart (#524)
+# `run` counters a model turn adds to: it writes back what it added, not the total its copy holds (#1189).
+RUN_COUNTERS = frozenset({"turns", "prompt_tokens", "completion_tokens", "invalid_tool_calls"})
 # How to make a file change too long for one approval card (card_diff) in smaller steps, by the tool that asks.
 FILE_SPLIT_HINTS = {
     "write_file": "write part of the file first, then add the rest with edit_file, one section at a time",
@@ -1292,8 +1295,7 @@ class Runner(HostedRuns):
                     continue
 
                 if s["inbox"]:
-                    context = s["context"] + [{"role": "user", "content": m} for m in s["inbox"]]
-                    self.db.sessions.update_session(sid, context=context, inbox=[])
+                    await self.db.for_session(sid).awrite(self._drain_inbox, sid)
                     continue
 
                 reason = self._budget_reason(s["run"], s)
@@ -1317,6 +1319,16 @@ class Runner(HostedRuns):
             raise
         finally:
             turn.end()
+
+    def _drain_inbox(self, sid: str) -> None:
+        """Move session `sid`'s inbox into its context as user messages. Run it in a writer job: the inbox and the
+        context are read in the transaction that clears the inbox, so a message `Manager.deliver` appends meanwhile
+        lands in the context instead of being cleared unread (#1189)."""
+        current = self.db.sessions.get_session(sid)
+        if current is None or not current["inbox"]:
+            return
+        context = current["context"] + [{"role": "user", "content": m} for m in current["inbox"]]
+        self.db.sessions.update_session(sid, context=context, inbox=[])
 
     @staticmethod
     def _close_span(span) -> telemetry.NoopSpan:
@@ -1372,6 +1384,7 @@ class Runner(HostedRuns):
             await reading(processed, total, cache)
 
         run = s["run"]
+        before = copy.deepcopy(run)  # what the row held: the turn writes back only what it changed (#1189)
         await self.refresh_artifact_availability(s)  # the turn's schemas and result formatting read its answer
         tools = self.tool_schemas(s, ws)
         try:
@@ -1383,6 +1396,7 @@ class Runner(HostedRuns):
             # The size estimate was short: compact now and try once more; a second failure ends the run as before.
             s = await self._compact_on_overflow(s)
             run = s["run"]
+            before = copy.deepcopy(run)
             tools = self.tool_schemas(s, ws)
             sent = self._outgoing(s)
             completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
@@ -1399,7 +1413,7 @@ class Runner(HostedRuns):
                 chars = sum(compaction.message_chars(m) for m in sent) + len(json.dumps(tools))
                 run["chars_per_token"] = min(6.0, max(1.5, chars / completion.prompt_tokens))
                 run["context_tokens"] = completion.prompt_tokens + completion.completion_tokens
-            ended = await self._commit_completion(s, run, completion, model, tools)
+            ended = await self._commit_completion(s, run, completion, model, tools, before=before)
             if ended or not completion.tool_calls:
                 self._emit_turn_metrics(sid)
             return ended
@@ -1464,8 +1478,12 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "turn_metrics", payload)
         self.db.for_session(sid).write(emit_turn_metrics)
 
-    async def _commit_completion(self, s: dict, run: dict, completion, model, tools: list) -> bool:
-        """Record one model reply: the context, totals and events, and whether the run is over."""
+    async def _commit_completion(self, s: dict, run: dict, completion, model, tools: list, *,
+                                 before: dict) -> bool:
+        """Record one model reply: the context, totals and events, and whether the run is over. `run` is this turn's
+        copy of the session's `run`, and `before` the copy it started from: what the turn changed in it is merged into
+        the row as it stands when the reply is committed, so a field another write set during the model call stays
+        (#1189)."""
         sid = s["id"]
         run["pending_turn_metrics"] = self._turn_metrics_payload(s, run, completion, tools)
         msg: dict = {"role": "assistant", "content": completion.content}
@@ -1492,7 +1510,8 @@ class Runner(HostedRuns):
         def commit_completion() -> bool:
             if final:
                 run["idle"] = 0
-                self.db.sessions.update_session(sid, context=context, run=run, totals=totals, status="done",
+                self._write_run_changes(sid, before, run)
+                self.db.sessions.update_session(sid, context=context, totals=totals, status="done",
                                        stop_reason="final_message", answer=completion.content)
                 self._flag_end_pending(sid, "done")
                 self.bus.emit(sid, "assistant", event)
@@ -1500,7 +1519,8 @@ class Runner(HostedRuns):
                                               "answer": completion.content})
                 return True
             self._nudge(sid, context, run, completion, quotes)
-            self.db.sessions.update_session(sid, context=context, run=run, totals=totals)
+            self._write_run_changes(sid, before, run)
+            self.db.sessions.update_session(sid, context=context, totals=totals)
             self.bus.emit(sid, "assistant", event)
             return False
         if await self.db.for_session(s["id"]).awrite(commit_completion):
@@ -1509,6 +1529,19 @@ class Runner(HostedRuns):
             await self.aset_status(sid, "done", stop_reason="empty_replies")
             return True
         return False
+
+    def _write_run_changes(self, sid: str, before: dict, run: dict) -> None:
+        """Write what a turn changed in its copy `run` of the session's `run`, which started as `before`, onto the
+        row as it stands now: a counter in `RUN_COUNTERS` as what the turn added to it, any other key it set as its
+        value. Keys the turn left alone keep what other writes put there meanwhile (#1189). Call it inside a writer
+        job, so the merge and the write are one transaction."""
+        added = {k: v - (before.get(k) or 0) for k, v in run.items()
+                 if k in RUN_COUNTERS and isinstance(v, (int, float)) and v != before.get(k)}
+        changed = {k: v for k, v in run.items() if k not in added and (k not in before or before[k] != v)}
+        if added:
+            self.db.sessions.bump_run(sid, **added)
+        if changed:
+            self.db.sessions.patch_run(sid, **changed)
 
     def _nudge(self, sid: str, context: list, run: dict, completion, quotes: list[str]) -> None:
         """Steer a reply that isn't a final answer: fix ungrounded quotes, or keep going with the tools."""
@@ -1717,8 +1750,7 @@ class Runner(HostedRuns):
             mb = round(await self.workspace(s).size_bytes() / 2**20)
         except (ToolError, RunnerError):
             return False
-        run["workspace_mb"] = mb
-        self.db.sessions.update_session(sid, run=run)
+        self.db.sessions.patch_run(sid, workspace_mb=mb)  # the row as it is after the await, not the copy read before it
         user_id = session_user_id(s)
         if user_id != OWNER_USER_ID:
             from .storage import account_usage_bytes, quota_message
@@ -2077,9 +2109,7 @@ class Runner(HostedRuns):
         assert s is not None  # the loop only resolves calls of a session it holds
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
-        run = s["run"]
-        run["executing"] = {"id": call["id"], "name": name}
-        self.db.sessions.update_session(sid, run=run)
+        s["run"] = self.db.sessions.patch_run(sid, executing={"id": call["id"], "name": name}) or s["run"]
         started = time.monotonic()
         ok = True
         try:
@@ -2368,10 +2398,7 @@ class Runner(HostedRuns):
         return await kit.call(name, {**args, "_session": sid}, workspace_root=root, put_bytes=put_bytes)
 
     def _bump(self, sid: str, counter: str) -> None:
-        s = self.db.sessions.get_session(sid)
-        run = s["run"]
-        run[counter] = run.get(counter, 0) + 1
-        self.db.sessions.update_session(sid, run=run)
+        self.db.sessions.bump_run(sid, **{counter: 1})
 
     async def _record_result(self, sid: str, call: dict, name: str, output: str, ok: bool, seconds: float = 0.0,
                        artifact_content: str | None = None, extra: dict | None = None,

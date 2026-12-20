@@ -5,6 +5,11 @@
 # Backend sandboxes join their provider's internal `harness-cli-<backend>` network and set
 # HTTPS_PROXY=http://harness-egress-<backend>:8888. Separate networks prevent one backend from selecting another
 # provider's proxy. Each proxy also joins `harness-egress`, the only network with a route out.
+# Each internal network gives its bridge no address on the Docker host (gateway mode `isolated`, Docker Engine 28.0 or
+# newer). The daemon refuses to start a backend container on one without it, and `harness sandbox migrate-network
+# --cli-networks` (run by the Linux deployment) gives it to a network an older release made.
+# ops/harness/deploy-ci.ps1 inspects each service's container as harness-egress-<service> and recreates it when its
+# image, definition or a bind-mounted file differs from the checkout, so keep that container name for a new service.
 name: harness-egress
 
 x-proxy: &proxy
@@ -56,17 +61,28 @@ networks:
   harness-cli-claude:
     name: harness-cli-claude
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   harness-cli-codex:
     name: harness-cli-codex
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   harness-cli-cursor:
     name: harness-cli-cursor
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   harness-sandbox-egress:
     name: harness-sandbox-egress
     internal: true
     driver_opts:
       com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   harness-egress:
     name: harness-egress
     external: true

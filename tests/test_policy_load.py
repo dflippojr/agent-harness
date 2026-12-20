@@ -7,6 +7,7 @@ call reaches it; every other rule decides as before. Synthetic data only.
 """
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -27,6 +28,11 @@ class _FakeClock:
     def monotonic(self) -> float:
         return self.now
 
+    @staticmethod
+    def perf_counter() -> float:
+        """The real clock: it sizes the slices a case-insensitive set is worked out in, not a time limit."""
+        return time.perf_counter()
+
 
 @pytest.fixture
 def token():
@@ -40,13 +46,13 @@ def slow_preparation(monkeypatch):
     clock, cost = _FakeClock(), [0.0]
     real_prepare = pattern_search._prepare
 
-    def prepare(pattern, flags, seconds):
-        compiled = real_prepare(pattern, flags, 60.0)
+    def prepare(pattern, flags, seconds, deadline):
+        prepared = real_prepare(pattern, flags, 60.0, clock.now + 60.0)
         if SLOW in pattern:
             clock.now += min(cost[0], seconds)
             if cost[0] > seconds:
                 raise pattern_search.SearchTimeLimit("the pattern ran past its time limit")
-        return compiled
+        return prepared
 
     monkeypatch.setattr(pattern_search, "time", clock)
     monkeypatch.setattr(pattern_search, "_prepare", prepare)

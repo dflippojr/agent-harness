@@ -119,10 +119,12 @@ def operation(db, context, target, action, metadata=None, *, scheduled=False, en
     except asyncio.CancelledError:
         log.warning("audit operation interrupted: %s", data["operation_id"])
         raise
-    except Exception:
-        # External effects may have partially succeeded; unknown is deliberately conservative.
+    except Exception as exc:
+        # External effects may have partially succeeded; unknown is deliberately conservative. An error that says
+        # it settles the audit (`settles_audit`, e.g. an erase that kept its record) is a known failure instead.
+        outcome = "failure" if getattr(exc, "settles_audit", False) else "unknown"
         try:
-            append(db, context, target, action, "unknown", data)
+            append(db, context, target, action, outcome, data)
         except Exception:
             log.warning("audit settlement unavailable: %s", data["operation_id"])
             if not scheduled:

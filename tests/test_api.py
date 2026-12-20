@@ -5,11 +5,14 @@ from __future__ import annotations
 import subprocess
 import time
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
 from harness import config as config_mod
 from harness.config import NotifyConfig
+from harness.digests import sha256_hex
 from harness.llm import Completion
 from harness.manager import Manager
 
@@ -236,18 +239,19 @@ def test_session_list_has_whole_chat_summary(tmp_path):
 
 
 def test_approval_notification_and_token_buttons(tmp_path):
-    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
-    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="all done")]
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
     with client:
-        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
         note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
         approval = m.db.sessions.pending_approvals(sid)[0]
         assert note["title"].startswith("Approve?")
         assert note["sequence_id"] == approval["id"]
         assert note["click"] == f"{PUBLIC}/#/s/{sid}/approval/{approval['id']}"
         approve_url = note["actions"][0]["url"]
-        assert approve_url == f"{PUBLIC}/a/{approval['token']}/approve"
+        assert approve_url.startswith(f"{PUBLIC}/a/") and approve_url.endswith("/approve")
+        assert sha256_hex(approve_url.split("/")[-2]) == approval["token"]  # the store keeps the link's digest
         # tokens never leak through the API
         assert "token" not in client.get(f"/sessions/{sid}").json()["pending_approvals"][0]
         assert all("token" not in a for a in client.get(f"/sessions/{sid}/approvals?all=1").json())
@@ -268,8 +272,8 @@ def test_approval_notification_and_token_buttons(tmp_path):
 def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path):
     """#1077: whoever hears `approval_requested` (the ntfy notifier, an event stream) and reads the session at once
     finds it `waiting_approval`, with the approval in `pending_approvals`, and has already heard that status."""
-    rules = [{"tool": "write_file", "action": "ask", "reason": "test gate"}]
-    steps = [Completion(tool_calls=[call("write_file", 0, path="a.txt", content="x")]), Completion(content="done")]
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="done")]
     client, m, _ = make_client(tmp_path, steps, rules=rules)
     heard: list[str] = []
     seen: list[dict] = []
@@ -282,7 +286,7 @@ def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path):
                          "id": event["data"]["id"], "heard": list(heard)})
     m.bus.add_listener(probe)
     with client:
-        sid = client.post("/sessions", json={"prompt": "write a file", "project": "guarded"}).json()["id"]
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
         wait_for(lambda: seen)
         approval = seen[0]
         assert approval["status"] == "waiting_approval"
@@ -462,3 +466,96 @@ def test_guest_demo_access(tmp_path):
         assert loaded[0].until == ""
         assert loaded[1].login == "other@example.com"
         assert loaded[1].until == future
+
+
+def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
+    """The notification's approve link decides the approval; the store keeps only the link's SHA-256, issued once."""
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
+    client, m, sent = make_client(tmp_path, steps, rules=rules)
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
+        approve_path = note["actions"][0]["url"][len(PUBLIC):]
+        deny_path = note["actions"][1]["url"][len(PUBLIC):]
+        link = approve_path.split("/")[2]
+        assert approve_path == f"/a/{link}/approve" and deny_path == f"/a/{link}/deny" and len(link) >= 32
+        row = m.db.sessions.pending_approvals(sid)[0]
+        assert row["token"] == sha256_hex(link)
+        assert link not in {str(value) for value in row.values()}
+        assert m.db.sessions.issue_approval_link(row["id"]) is None  # one link per approval, never a second
+        stores = [p for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes()[:16] == b"SQLite format 3\x00"]
+        assert stores
+        for path in stores + [p.with_name(p.name + "-wal") for p in stores if p.with_name(p.name + "-wal").is_file()]:
+            assert link.encode() not in path.read_bytes(), path
+        assert client.post(f"/a/{link}x/approve").status_code == 404  # never equal to the real link
+        assert client.post(f"/a/{row['token']}/approve").status_code == 404  # the stored digest is no link
+        assert client.post("/a/%ED%A0%80/approve").status_code == 404
+        assert m.db.sessions.get_approval(row["id"])["status"] == "pending"
+        assert client.post(approve_path).json()["status"] == "approved"
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+def _pending_link(tmp_path):
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]
+    steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
+    client, m, sent = make_client(tmp_path, steps, rules=rules)
+    return client, m, sent
+
+
+def test_a_refused_one_tap_request_logs_its_path_without_the_link(tmp_path, caplog):
+    """The refusal log names the one-tap route with the link left out; the link still decides afterwards."""
+    from datetime import datetime, timedelta, timezone
+
+    from harness.config import GuestAccess
+
+    client, m, sent = _pending_link(tmp_path)
+    guest = "buddy@example.com"
+    m.cfg.guests = [GuestAccess(login=guest, until=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat())]
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
+        approve_path = note["actions"][0]["url"][len(PUBLIC):]
+        link = approve_path.split("/")[2]
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="harness.api"):
+            stranger = client.post(approve_path, headers={"Tailscale-User-Login": "stranger@example.com"})
+            visitor = client.post(f"/a/{link}/deny", headers={"Tailscale-User-Login": guest})
+        assert (stranger.status_code, visitor.status_code) == (403, 403)
+        refusals = [r.getMessage() for r in caplog.records if r.getMessage().startswith("refused")]
+        assert len(refusals) == 2, refusals
+        assert all(link not in line for line in refusals), refusals
+        assert "POST /a/<redacted>/approve from tailnet login" in refusals[0]
+        assert "POST /a/<redacted>/deny from" in refusals[1]
+        assert m.db.sessions.pending_approvals(sid)
+        assert client.post(approve_path).json()["status"] == "approved"
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothing(tmp_path):
+    client, m, sent = _pending_link(tmp_path)
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        wait_for(lambda: m.db.sessions.pending_approvals(sid))
+        loose = TestClient(client.app, raise_server_exceptions=False)
+        r = loose.post(f"/sessions/{sid}/approvals/pending", content=b'{"decision": "approve", "note": "\\ud800"}',
+                       headers={"Content-Type": "application/json"})
+        assert r.status_code == 422, r.text
+        assert [e["loc"] for e in r.json()["detail"]] == [["body", "note"]]
+        assert m.db.sessions.pending_approvals(sid)
+        assert m.db.sessions.get_session(sid)["status"] == "waiting_approval"
+        ok = client.post(f"/sessions/{sid}/approvals/pending", json={"decision": "approve", "note": "fine ✓"})
+        assert ok.status_code == 200, ok.text
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
+
+@pytest.mark.parametrize("path,logged", [
+    ("/a/SomeLink123/approve", "/a/<redacted>/approve"),
+    ("/a/SomeLink123/deny", "/a/<redacted>/deny"),
+    ("/a/SomeLink123/other", "/a/<redacted>/other"),
+    ("/api/v1/sessions", "/api/v1/sessions"),
+    ("/a/b/c/d", "/a/b/c/d"),
+])
+def test_refusal_logs_leave_the_one_tap_link_out(path, logged):
+    from harness.api import _logged_path
+    assert _logged_path(path) == logged

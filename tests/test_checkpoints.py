@@ -583,6 +583,7 @@ def test_rewind_refuses_up_front_when_a_file_is_locked(tmp_path, monkeypatch):
             await m.rewind(sid, 1)
         assert e.value.status == 409 and "extra.txt" in str(e.value)
         assert touched == [] and state() == before                       # refused before touching anything
+        assert not m.unsettled                                           # so there is nothing to settle
 
     asyncio.run(body())
 

@@ -16,12 +16,16 @@
    (`test_sandbox_networks_use_the_isolated_gateway_mode`, real Docker): the session network and a network command's
    own proxy network, built from the product's own create commands, with a positive control for the probe.
    `harness sandbox migrate-network` replaces an existing network with one that has the options.
+4. The session container runs under the seccomp profile the package ships (`harness/seccomp`), named in its own
+   `docker create` (no Docker); inside it, `unshare -Ur` is refused
+   (`test_the_session_container_refuses_a_new_user_namespace`, real Docker), with a control for the check.
 """
 
 from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import ipaddress
 import json
 import os
@@ -528,6 +532,76 @@ def test_the_sandbox_container_gets_no_added_capability_and_keeps_its_user(docke
     assert not [a for a in run if a in ("--user", "-u") or a.startswith("--user=")], run
 
 
+# Seccomp profile (no Docker). The session container runs under the profile file the package ships.
+
+SECCOMP_DIR = ROOT / "harness" / "seccomp"
+
+
+def seccomp_problem(create: list[str]) -> str | None:
+    """Why a session `docker create` does not run under the packaged seccomp profile, or None if it does."""
+    options = [create[i + 1] for i, a in enumerate(create[:-1]) if a == "--security-opt"]
+    options += [a.split("=", 1)[1] for a in create if a.startswith("--security-opt=")]
+    seccomp = [o for o in options if o.startswith(("seccomp=", "seccomp:"))]
+    if not seccomp:
+        return "no seccomp option"
+    if len(seccomp) > 1:
+        return f"more than one seccomp option: {seccomp}"
+    if seccomp[0] != f"seccomp={SECCOMP_DIR.resolve() / 'sandbox.json'}":
+        return f"not the packaged profile: {seccomp[0]}"
+    return None
+
+
+def session_create(docker) -> list[str]:
+    asyncio.run(make_sandbox().ensure_running())
+    return next(c for c in docker.calls if c[1] == "create")
+
+
+def test_the_session_container_runs_under_the_packaged_seccomp_profile(docker):
+    create = session_create(docker)
+    assert seccomp_problem(create) is None, create
+    assert Path(sandbox.SECCOMP_PROFILE) == (SECCOMP_DIR / "sandbox.json").resolve()
+
+
+def test_the_packaged_seccomp_profile_is_the_pinned_file():
+    """The profile is Docker's default, byte for byte as pinned: it refuses what it does not list, and it allows new
+    namespaces (unshare, setns, a namespace clone) only to a container holding CAP_SYS_ADMIN, which the session
+    container never gets."""
+    pin = json.loads((SECCOMP_DIR / "pin.json").read_text(encoding="utf-8"))
+    data = (SECCOMP_DIR / pin["profile"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == pin["sha256"]
+    profile = json.loads(data)
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    for rule in profile["syscalls"]:
+        if {"unshare", "setns"} & set(rule["names"]):
+            assert rule["includes"] == {"caps": ["CAP_SYS_ADMIN"]}, rule
+
+
+def _without_seccomp(create: list[str]) -> list[str]:
+    i = next(i for i, a in enumerate(create) if a.startswith("seccomp="))
+    return create[:i - 1] + create[i + 1:]
+
+
+def _with_seccomp(create: list[str], value: str) -> list[str]:
+    return [value if a.startswith("seccomp=") else a for a in create]
+
+
+@pytest.mark.parametrize("change", [
+    _without_seccomp,
+    lambda c: _with_seccomp(c, "seccomp=unconfined"),
+    lambda c: _with_seccomp(c, "seccomp=builtin"),
+    lambda c: _with_seccomp(c, f"seccomp={SECCOMP_DIR.resolve() / 'other.json'}"),
+    lambda c: _with_seccomp(c, f"seccomp={SECCOMP_DIR.resolve() / 'pin.json'}"),
+    lambda c: _with_seccomp(c, "seccomp:unconfined"),
+    lambda c: [*c[:-3], "--security-opt", "seccomp=unconfined", *c[-3:]],
+    lambda c: [*c[:-3], "--security-opt=seccomp=unconfined", *c[-3:]],
+], ids=["missing", "unconfined", "builtin", "another-file", "another-packaged-file", "colon-form",
+        "second-option", "joined-second-option"])
+def test_the_seccomp_check_fails_for_any_other_profile(docker, change):
+    create = session_create(docker)
+    assert seccomp_problem(create) is None
+    assert seccomp_problem(change(create)) is not None
+
+
 # Gateway mode (real Docker, the real-environment lane). The sandbox networks are created with gateway mode `isolated`
 # (Docker Engine 28.0), which assigns their bridge no address. Each test builds a throwaway network from the product's
 # own create command and runs the probe from a container on it.
@@ -866,6 +940,55 @@ def make_sandbox() -> sandbox.Sandbox:
 
 
 
+# User namespaces (real Docker, the real-environment lane). A session container from the product's own `docker create`
+# must refuse a new user namespace.
+
+def unshare_in_session_container(tmp_path: Path, seccomp: str | None = None) -> tuple[tuple[int, str], tuple[int, str],
+                                                                                      list[str]]:
+    """Run `echo ran`, then `unshare -Ur true`, in a session's container made by the product's own `docker create`
+    (with its seccomp option set to `seccomp` instead, if given), on a throwaway network. Returns both (exit code,
+    output) answers and the container's SecurityOpt as Docker shows it. Removes what it made."""
+    reason = docker_skip_reason()
+    if reason:
+        pytest.skip(reason)
+    token = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    net, session = f"harness-test-userns-{token}", f"test-userns-{token}"
+    sb = sandbox.Sandbox(session, tmp_path, live_config(token, net))
+    made = sb.create_options
+
+    async def body():
+        return await sb.exec("echo ran"), await sb.exec("unshare -Ur true")
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            if seccomp is not None:
+                mp.setattr(sb, "create_options", lambda name, net_id: _with_seccomp(made(name, net_id), seccomp))
+            control, unshare = asyncio.run(body())
+        return control, unshare, live_inspect(sb.container_id)["HostConfig"]["SecurityOpt"]
+    finally:
+        live_cleanup([], session, [net])
+
+
+@pytest.mark.docker
+def test_the_session_container_refuses_a_new_user_namespace(tmp_path):
+    """Real Docker: in a session container, `unshare -Ur` (a new user namespace mapped to root) is refused, while a
+    plain command runs. Docker shows the container under the packaged seccomp profile, unchanged."""
+    control, (code, out), options = unshare_in_session_container(tmp_path)
+    assert control[0] == 0 and control[1].strip().endswith("ran"), control
+    assert code != 0 and "unshare failed: Operation not permitted" in out, (code, out)
+    seccomp = [o.split("=", 1)[1] for o in options if o.startswith("seccomp=")]
+    assert [json.loads(s) for s in seccomp] == [json.loads(sandbox.SECCOMP_PROFILE.read_bytes())], options
+
+
+@pytest.mark.docker
+def test_the_user_namespace_check_fails_without_the_seccomp_profile(tmp_path):
+    """The same container with its seccomp option set to unconfined: `unshare -Ur` succeeds, so the check above
+    depends on the profile being applied."""
+    control, (code, out), options = unshare_in_session_container(tmp_path, "seccomp=unconfined")
+    assert control[0] == 0, control
+    assert code == 0, (code, out)
+    assert "seccomp=unconfined" in options, options
+
+
 # Probe classification (no Docker): a broken probe must fail the check, never read as "no route".
 
 def probe_namespace() -> dict:
@@ -1063,6 +1186,10 @@ DOCKER_CHECKS = {
         lambda: test_recovery_removes_a_container_left_on_another_network_without_starting_it(Path(".")),
     "test_a_call_naming_a_removed_container_never_reaches_the_next_one":
         lambda: test_a_call_naming_a_removed_container_never_reaches_the_next_one(Path(".")),
+    "test_the_session_container_refuses_a_new_user_namespace":
+        lambda: test_the_session_container_refuses_a_new_user_namespace(Path(".")),
+    "test_the_user_namespace_check_fails_without_the_seccomp_profile":
+        lambda: test_the_user_namespace_check_fails_without_the_seccomp_profile(Path(".")),
     "test_internal_network_has_no_direct_route": test_internal_network_has_no_direct_route,
     "test_the_direct_route_check_fails_when_a_route_exists": test_the_direct_route_check_fails_when_a_route_exists,
     **{f"test_sandbox_networks_use_the_isolated_gateway_mode[{kind}]":

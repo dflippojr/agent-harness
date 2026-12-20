@@ -84,7 +84,7 @@ def test_sonar_job_produces_coverage_xml_before_the_scan():
     combine = next(step for step in jobs["coverage"]["steps"] if step.get("name") == "Combine coverage and apply the floor")
     assert "coverage combine" in combine["run"] and "xml_report(outfile='coverage.xml')" in combine["run"]
     # The XML names the measured packages as its sources, as pytest-cov's did, so SonarCloud resolves its files.
-    assert "source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner', 'tools']" in combine["run"]
+    assert "source=['harness', 'harness_modules', 'sdk', 'scripts', 'macrunner', 'tools', 'ops/review']" in combine["run"]
     assert workflow.index("xml_report(outfile='coverage.xml')") < workflow.index("SonarSource/sonarqube-scan-action")
     assert "pytest-cov" in workflow
     assert "pytest-xdist" in workflow

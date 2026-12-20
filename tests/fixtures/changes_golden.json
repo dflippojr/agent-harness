@@ -1,0 +1,561 @@
+{
+ "commit_diffs": [
+  {
+   "diff": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\n",
+   "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+   "sha": "10679989cb1e8392e938deceb8ebda40296f9b0c"
+  },
+  {
+   "diff": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\n",
+   "sha": "de98d0368c886e05b309de4e5c7e2dbe06ccb79b"
+  },
+  {
+   "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+   "sha": "d362271dba2c1818cb0c913d385af51352428bd2"
+  },
+  {
+   "diff": "diff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\n",
+   "sha": "356ae7ed9dcecb72976e5cbfa78d9225fcbb1ee7"
+  },
+  {
+   "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+   "sha": "79396afcad3f30eea01bdcd42172e87314f9f905"
+  },
+  {
+   "diff": "",
+   "sha": "d1f98879798170de1329ff7b7ec48190607b6531"
+  },
+  {
+   "diff": "diff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+   "sha": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d"
+  }
+ ],
+ "strict=False,net=False": [
+  {
+   "base": "3b71d95dd1da72d796e22e9a0e4c08731a94df46",
+   "branch": "main",
+   "commits": [
+    {
+     "diff": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\n",
+     "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+     "sha": "10679989cb1e8392e938deceb8ebda40296f9b0c"
+    },
+    {
+     "diff": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\n",
+     "sha": "de98d0368c886e05b309de4e5c7e2dbe06ccb79b"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "d362271dba2c1818cb0c913d385af51352428bd2"
+    },
+    {
+     "diff": "diff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\n",
+     "sha": "356ae7ed9dcecb72976e5cbfa78d9225fcbb1ee7"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "79396afcad3f30eea01bdcd42172e87314f9f905"
+    },
+    {
+     "diff": "",
+     "sha": "d1f98879798170de1329ff7b7ec48190607b6531"
+    },
+    {
+     "diff": "diff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+     "sha": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d"
+    }
+   ],
+   "diff": "diff --git a/app.py b/main.py\nsimilarity index 94%\nrename from app.py\nrename to main.py\nindex af8a489..7af60b5 100644\n--- a/app.py\n+++ b/main.py\n@@ -18,3 +18,4 @@ line 16\n line 17\n line 18\n line 19\n+line 20\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\nindex 0000000..6bd5e5e\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+enc.txt working-tree-encoding=UTF-16\ndiff --git a/a b.txt b/a b.txt\nnew file mode 100644\nindex 0000000..1e17e05\n--- /dev/null\n+++ b/a b.txt\t\n@@ -0,0 +1 @@\n+spaces\ndiff --git a/a-b.txt b/a-b.txt\nnew file mode 100644\nindex 0000000..7f07527\n--- /dev/null\n+++ b/a-b.txt\n@@ -0,0 +1 @@\n+a-b\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..7898192\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+a\ndiff --git a/a/b.txt b/a/b.txt\nnew file mode 100644\nindex 0000000..0ee7296\n--- /dev/null\n+++ b/a/b.txt\n@@ -0,0 +1 @@\n+a/b\ndiff --git a/bin.dat b/bin.dat\nnew file mode 100644\nindex 0000000..0f49c4a\n--- /dev/null\n+++ b/bin.dat\n@@ -0,0 +1 @@\n+\u0000\u0001\u0002binary\n\\ No newline at end of file\ndiff --git a/crlf.txt b/crlf.txt\nnew file mode 100644\nindex 0000000..4e349b5\n--- /dev/null\n+++ b/crlf.txt\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/deep/er/x.txt b/deep/er/x.txt\nnew file mode 100644\nindex 0000000..4cdb226\n--- /dev/null\n+++ b/deep/er/x.txt\n@@ -0,0 +1 @@\n+deep\ndiff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/enc.txt b/enc.txt\nnew file mode 100644\nindex 0000000..35620fd\n--- /dev/null\n+++ b/enc.txt\n@@ -0,0 +1 @@\n+encoded\ndiff --git a/link b/link\nnew file mode 120000\nindex 0000000..f8bdd2a\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a b.txt\n\\ No newline at end of file\ndiff --git a/nonl.txt b/nonl.txt\nnew file mode 100644\nindex 0000000..20cbb4d\n--- /dev/null\n+++ b/nonl.txt\n@@ -0,0 +1 @@\n+no newline\n\\ No newline at end of file\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000..1a24852\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,2 @@\n+untracked\n+utf-16\ndiff --git a/\u00fcn\u00efc\u00f6d\u00e9.txt b/\u00fcn\u00efc\u00f6d\u00e9.txt\nnew file mode 100644\nindex 0000000..34de318\n--- /dev/null\n+++ b/\u00fcn\u00efc\u00f6d\u00e9.txt\n@@ -0,0 +1 @@\n+non-ascii\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\ndiff --git a/vendor/lib/sub-untracked.txt b/vendor/lib/sub-untracked.txt\nnew file mode 100644\nindex 0000000..2f2f469\n--- /dev/null\n+++ b/vendor/lib/sub-untracked.txt\n@@ -0,0 +1 @@\n+inside the submodule\n",
+   "files": [
+    {
+     "path": "main.py",
+     "status": "M"
+    },
+    {
+     "path": ".gitattributes",
+     "status": "??"
+    },
+    {
+     "path": "__pycache__/x.pyc",
+     "status": "??"
+    },
+    {
+     "path": "a b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a-b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a.txt",
+     "status": "??"
+    },
+    {
+     "path": "a/b.txt",
+     "status": "??"
+    },
+    {
+     "path": "bin.dat",
+     "status": "??"
+    },
+    {
+     "path": "crlf.txt",
+     "status": "??"
+    },
+    {
+     "path": "deep/er/x.txt",
+     "status": "??"
+    },
+    {
+     "path": "empty.txt",
+     "status": "??"
+    },
+    {
+     "path": "enc.txt",
+     "status": "??"
+    },
+    {
+     "path": "link",
+     "status": "??"
+    },
+    {
+     "path": "nested/",
+     "status": "??"
+    },
+    {
+     "path": "nonl.txt",
+     "status": "??"
+    },
+    {
+     "path": "run.sh",
+     "status": "??"
+    },
+    {
+     "path": "u16.txt",
+     "status": "??"
+    },
+    {
+     "path": "\u00fcn\u00efc\u00f6d\u00e9.txt",
+     "status": "??"
+    },
+    {
+     "path": "vendor/lib/sub-untracked.txt",
+     "status": "??"
+    }
+   ],
+   "head": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d",
+   "path": ".",
+   "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,3 @@\n+\ufffd\ufffdu\u0000n\u0000t\u0000r\u0000a\u0000c\u0000k\u0000e\u0000d\u0000\n+\u0000u\u0000t\u0000f\u0000-\u00001\u00006\u0000\n+\u0000\n\\ No newline at end of file\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+   "subjects": [
+    "ed2a6be move the submodule",
+    "d1f9887 empty",
+    "79396af merge side",
+    "356ae7e main",
+    "d362271 side",
+    "de98d03 rename",
+    "1067998 utf-16 edit"
+   ],
+   "submodule_pointers": [
+    "vendor/lib"
+   ]
+  }
+ ],
+ "strict=False,net=True": [
+  {
+   "base": "3b71d95dd1da72d796e22e9a0e4c08731a94df46",
+   "branch": "main",
+   "commits": [
+    {
+     "diff": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\n",
+     "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+     "sha": "10679989cb1e8392e938deceb8ebda40296f9b0c"
+    },
+    {
+     "diff": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\n",
+     "sha": "de98d0368c886e05b309de4e5c7e2dbe06ccb79b"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "d362271dba2c1818cb0c913d385af51352428bd2"
+    },
+    {
+     "diff": "diff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\n",
+     "sha": "356ae7ed9dcecb72976e5cbfa78d9225fcbb1ee7"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "79396afcad3f30eea01bdcd42172e87314f9f905"
+    },
+    {
+     "diff": "",
+     "sha": "d1f98879798170de1329ff7b7ec48190607b6531"
+    },
+    {
+     "diff": "diff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+     "sha": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d"
+    }
+   ],
+   "diff": "diff --git a/app.py b/main.py\nsimilarity index 94%\nrename from app.py\nrename to main.py\nindex af8a489..7af60b5 100644\n--- a/app.py\n+++ b/main.py\n@@ -18,3 +18,4 @@ line 16\n line 17\n line 18\n line 19\n+line 20\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\nindex 0000000..6bd5e5e\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+enc.txt working-tree-encoding=UTF-16\ndiff --git a/a b.txt b/a b.txt\nnew file mode 100644\nindex 0000000..1e17e05\n--- /dev/null\n+++ b/a b.txt\t\n@@ -0,0 +1 @@\n+spaces\ndiff --git a/a-b.txt b/a-b.txt\nnew file mode 100644\nindex 0000000..7f07527\n--- /dev/null\n+++ b/a-b.txt\n@@ -0,0 +1 @@\n+a-b\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..7898192\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+a\ndiff --git a/a/b.txt b/a/b.txt\nnew file mode 100644\nindex 0000000..0ee7296\n--- /dev/null\n+++ b/a/b.txt\n@@ -0,0 +1 @@\n+a/b\ndiff --git a/bin.dat b/bin.dat\nnew file mode 100644\nindex 0000000..0f49c4a\n--- /dev/null\n+++ b/bin.dat\n@@ -0,0 +1 @@\n+\u0000\u0001\u0002binary\n\\ No newline at end of file\ndiff --git a/crlf.txt b/crlf.txt\nnew file mode 100644\nindex 0000000..4e349b5\n--- /dev/null\n+++ b/crlf.txt\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/deep/er/x.txt b/deep/er/x.txt\nnew file mode 100644\nindex 0000000..4cdb226\n--- /dev/null\n+++ b/deep/er/x.txt\n@@ -0,0 +1 @@\n+deep\ndiff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/enc.txt b/enc.txt\nnew file mode 100644\nindex 0000000..35620fd\n--- /dev/null\n+++ b/enc.txt\n@@ -0,0 +1 @@\n+encoded\ndiff --git a/link b/link\nnew file mode 120000\nindex 0000000..f8bdd2a\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a b.txt\n\\ No newline at end of file\ndiff --git a/nonl.txt b/nonl.txt\nnew file mode 100644\nindex 0000000..20cbb4d\n--- /dev/null\n+++ b/nonl.txt\n@@ -0,0 +1 @@\n+no newline\n\\ No newline at end of file\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000..1a24852\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,2 @@\n+untracked\n+utf-16\ndiff --git a/\u00fcn\u00efc\u00f6d\u00e9.txt b/\u00fcn\u00efc\u00f6d\u00e9.txt\nnew file mode 100644\nindex 0000000..34de318\n--- /dev/null\n+++ b/\u00fcn\u00efc\u00f6d\u00e9.txt\n@@ -0,0 +1 @@\n+non-ascii\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\ndiff --git a/vendor/lib/sub-untracked.txt b/vendor/lib/sub-untracked.txt\nnew file mode 100644\nindex 0000000..2f2f469\n--- /dev/null\n+++ b/vendor/lib/sub-untracked.txt\n@@ -0,0 +1 @@\n+inside the submodule\n",
+   "files": [
+    {
+     "path": "main.py",
+     "status": "M"
+    },
+    {
+     "path": ".gitattributes",
+     "status": "??"
+    },
+    {
+     "path": "__pycache__/x.pyc",
+     "status": "??"
+    },
+    {
+     "path": "a b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a-b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a.txt",
+     "status": "??"
+    },
+    {
+     "path": "a/b.txt",
+     "status": "??"
+    },
+    {
+     "path": "bin.dat",
+     "status": "??"
+    },
+    {
+     "path": "crlf.txt",
+     "status": "??"
+    },
+    {
+     "path": "deep/er/x.txt",
+     "status": "??"
+    },
+    {
+     "path": "empty.txt",
+     "status": "??"
+    },
+    {
+     "path": "enc.txt",
+     "status": "??"
+    },
+    {
+     "path": "link",
+     "status": "??"
+    },
+    {
+     "path": "nested/",
+     "status": "??"
+    },
+    {
+     "path": "nonl.txt",
+     "status": "??"
+    },
+    {
+     "path": "run.sh",
+     "status": "??"
+    },
+    {
+     "path": "u16.txt",
+     "status": "??"
+    },
+    {
+     "path": "\u00fcn\u00efc\u00f6d\u00e9.txt",
+     "status": "??"
+    },
+    {
+     "path": "vendor/lib/sub-untracked.txt",
+     "status": "??"
+    }
+   ],
+   "head": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d",
+   "net": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\n",
+   "net_raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+   "path": ".",
+   "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,3 @@\n+\ufffd\ufffdu\u0000n\u0000t\u0000r\u0000a\u0000c\u0000k\u0000e\u0000d\u0000\n+\u0000u\u0000t\u0000f\u0000-\u00001\u00006\u0000\n+\u0000\n\\ No newline at end of file\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+   "subjects": [
+    "ed2a6be move the submodule",
+    "d1f9887 empty",
+    "79396af merge side",
+    "356ae7e main",
+    "d362271 side",
+    "de98d03 rename",
+    "1067998 utf-16 edit"
+   ],
+   "submodule_pointers": [
+    "vendor/lib"
+   ]
+  }
+ ],
+ "strict=True,net=False": [
+  {
+   "base": "3b71d95dd1da72d796e22e9a0e4c08731a94df46",
+   "branch": "main",
+   "commits": [
+    {
+     "diff": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\n",
+     "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+     "sha": "10679989cb1e8392e938deceb8ebda40296f9b0c"
+    },
+    {
+     "diff": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\n",
+     "sha": "de98d0368c886e05b309de4e5c7e2dbe06ccb79b"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "d362271dba2c1818cb0c913d385af51352428bd2"
+    },
+    {
+     "diff": "diff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\n",
+     "sha": "356ae7ed9dcecb72976e5cbfa78d9225fcbb1ee7"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "79396afcad3f30eea01bdcd42172e87314f9f905"
+    },
+    {
+     "diff": "",
+     "sha": "d1f98879798170de1329ff7b7ec48190607b6531"
+    },
+    {
+     "diff": "diff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+     "sha": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d"
+    }
+   ],
+   "diff": "diff --git a/app.py b/main.py\nsimilarity index 94%\nrename from app.py\nrename to main.py\nindex af8a489..7af60b5 100644\n--- a/app.py\n+++ b/main.py\n@@ -18,3 +18,4 @@ line 16\n line 17\n line 18\n line 19\n+line 20\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\nindex 0000000..6bd5e5e\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+enc.txt working-tree-encoding=UTF-16\ndiff --git a/a b.txt b/a b.txt\nnew file mode 100644\nindex 0000000..1e17e05\n--- /dev/null\n+++ b/a b.txt\t\n@@ -0,0 +1 @@\n+spaces\ndiff --git a/a-b.txt b/a-b.txt\nnew file mode 100644\nindex 0000000..7f07527\n--- /dev/null\n+++ b/a-b.txt\n@@ -0,0 +1 @@\n+a-b\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..7898192\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+a\ndiff --git a/a/b.txt b/a/b.txt\nnew file mode 100644\nindex 0000000..0ee7296\n--- /dev/null\n+++ b/a/b.txt\n@@ -0,0 +1 @@\n+a/b\ndiff --git a/bin.dat b/bin.dat\nnew file mode 100644\nindex 0000000..0f49c4a\n--- /dev/null\n+++ b/bin.dat\n@@ -0,0 +1 @@\n+\u0000\u0001\u0002binary\n\\ No newline at end of file\ndiff --git a/crlf.txt b/crlf.txt\nnew file mode 100644\nindex 0000000..4e349b5\n--- /dev/null\n+++ b/crlf.txt\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/deep/er/x.txt b/deep/er/x.txt\nnew file mode 100644\nindex 0000000..4cdb226\n--- /dev/null\n+++ b/deep/er/x.txt\n@@ -0,0 +1 @@\n+deep\ndiff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/enc.txt b/enc.txt\nnew file mode 100644\nindex 0000000..35620fd\n--- /dev/null\n+++ b/enc.txt\n@@ -0,0 +1 @@\n+encoded\ndiff --git a/link b/link\nnew file mode 120000\nindex 0000000..f8bdd2a\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a b.txt\n\\ No newline at end of file\ndiff --git a/nonl.txt b/nonl.txt\nnew file mode 100644\nindex 0000000..20cbb4d\n--- /dev/null\n+++ b/nonl.txt\n@@ -0,0 +1 @@\n+no newline\n\\ No newline at end of file\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000..1a24852\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,2 @@\n+untracked\n+utf-16\ndiff --git a/\u00fcn\u00efc\u00f6d\u00e9.txt b/\u00fcn\u00efc\u00f6d\u00e9.txt\nnew file mode 100644\nindex 0000000..34de318\n--- /dev/null\n+++ b/\u00fcn\u00efc\u00f6d\u00e9.txt\n@@ -0,0 +1 @@\n+non-ascii\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\ndiff --git a/vendor/lib/sub-untracked.txt b/vendor/lib/sub-untracked.txt\nnew file mode 100644\nindex 0000000..2f2f469\n--- /dev/null\n+++ b/vendor/lib/sub-untracked.txt\n@@ -0,0 +1 @@\n+inside the submodule\n",
+   "files": [
+    {
+     "path": "main.py",
+     "status": "M"
+    },
+    {
+     "path": ".gitattributes",
+     "status": "??"
+    },
+    {
+     "path": "__pycache__/x.pyc",
+     "status": "??"
+    },
+    {
+     "path": "a b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a-b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a.txt",
+     "status": "??"
+    },
+    {
+     "path": "a/b.txt",
+     "status": "??"
+    },
+    {
+     "path": "bin.dat",
+     "status": "??"
+    },
+    {
+     "path": "crlf.txt",
+     "status": "??"
+    },
+    {
+     "path": "deep/er/x.txt",
+     "status": "??"
+    },
+    {
+     "path": "empty.txt",
+     "status": "??"
+    },
+    {
+     "path": "enc.txt",
+     "status": "??"
+    },
+    {
+     "path": "link",
+     "status": "??"
+    },
+    {
+     "path": "nested/",
+     "status": "??"
+    },
+    {
+     "path": "nonl.txt",
+     "status": "??"
+    },
+    {
+     "path": "run.sh",
+     "status": "??"
+    },
+    {
+     "path": "u16.txt",
+     "status": "??"
+    },
+    {
+     "path": "\u00fcn\u00efc\u00f6d\u00e9.txt",
+     "status": "??"
+    },
+    {
+     "path": "vendor/lib/sub-untracked.txt",
+     "status": "??"
+    }
+   ],
+   "head": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d",
+   "path": ".",
+   "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,3 @@\n+\ufffd\ufffdu\u0000n\u0000t\u0000r\u0000a\u0000c\u0000k\u0000e\u0000d\u0000\n+\u0000u\u0000t\u0000f\u0000-\u00001\u00006\u0000\n+\u0000\n\\ No newline at end of file\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+   "subjects": [
+    "ed2a6be move the submodule",
+    "d1f9887 empty",
+    "79396af merge side",
+    "356ae7e main",
+    "d362271 side",
+    "de98d03 rename",
+    "1067998 utf-16 edit"
+   ],
+   "submodule_pointers": [
+    "vendor/lib"
+   ]
+  }
+ ],
+ "strict=True,net=True": [
+  {
+   "base": "3b71d95dd1da72d796e22e9a0e4c08731a94df46",
+   "branch": "main",
+   "commits": [
+    {
+     "diff": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\n",
+     "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+     "sha": "10679989cb1e8392e938deceb8ebda40296f9b0c"
+    },
+    {
+     "diff": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\n",
+     "sha": "de98d0368c886e05b309de4e5c7e2dbe06ccb79b"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "d362271dba2c1818cb0c913d385af51352428bd2"
+    },
+    {
+     "diff": "diff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\n",
+     "sha": "356ae7ed9dcecb72976e5cbfa78d9225fcbb1ee7"
+    },
+    {
+     "diff": "diff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\n",
+     "sha": "79396afcad3f30eea01bdcd42172e87314f9f905"
+    },
+    {
+     "diff": "",
+     "sha": "d1f98879798170de1329ff7b7ec48190607b6531"
+    },
+    {
+     "diff": "diff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+     "sha": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d"
+    }
+   ],
+   "diff": "diff --git a/app.py b/main.py\nsimilarity index 94%\nrename from app.py\nrename to main.py\nindex af8a489..7af60b5 100644\n--- a/app.py\n+++ b/main.py\n@@ -18,3 +18,4 @@ line 16\n line 17\n line 18\n line 19\n+line 20\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\ndiff --git a/.gitattributes b/.gitattributes\nnew file mode 100644\nindex 0000000..6bd5e5e\n--- /dev/null\n+++ b/.gitattributes\n@@ -0,0 +1 @@\n+enc.txt working-tree-encoding=UTF-16\ndiff --git a/a b.txt b/a b.txt\nnew file mode 100644\nindex 0000000..1e17e05\n--- /dev/null\n+++ b/a b.txt\t\n@@ -0,0 +1 @@\n+spaces\ndiff --git a/a-b.txt b/a-b.txt\nnew file mode 100644\nindex 0000000..7f07527\n--- /dev/null\n+++ b/a-b.txt\n@@ -0,0 +1 @@\n+a-b\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000..7898192\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+a\ndiff --git a/a/b.txt b/a/b.txt\nnew file mode 100644\nindex 0000000..0ee7296\n--- /dev/null\n+++ b/a/b.txt\n@@ -0,0 +1 @@\n+a/b\ndiff --git a/bin.dat b/bin.dat\nnew file mode 100644\nindex 0000000..0f49c4a\n--- /dev/null\n+++ b/bin.dat\n@@ -0,0 +1 @@\n+\u0000\u0001\u0002binary\n\\ No newline at end of file\ndiff --git a/crlf.txt b/crlf.txt\nnew file mode 100644\nindex 0000000..4e349b5\n--- /dev/null\n+++ b/crlf.txt\n@@ -0,0 +1,2 @@\n+one\n+two\ndiff --git a/deep/er/x.txt b/deep/er/x.txt\nnew file mode 100644\nindex 0000000..4cdb226\n--- /dev/null\n+++ b/deep/er/x.txt\n@@ -0,0 +1 @@\n+deep\ndiff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\ndiff --git a/enc.txt b/enc.txt\nnew file mode 100644\nindex 0000000..35620fd\n--- /dev/null\n+++ b/enc.txt\n@@ -0,0 +1 @@\n+encoded\ndiff --git a/link b/link\nnew file mode 120000\nindex 0000000..f8bdd2a\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a b.txt\n\\ No newline at end of file\ndiff --git a/nonl.txt b/nonl.txt\nnew file mode 100644\nindex 0000000..20cbb4d\n--- /dev/null\n+++ b/nonl.txt\n@@ -0,0 +1 @@\n+no newline\n\\ No newline at end of file\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000..1a24852\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,2 @@\n+untracked\n+utf-16\ndiff --git a/\u00fcn\u00efc\u00f6d\u00e9.txt b/\u00fcn\u00efc\u00f6d\u00e9.txt\nnew file mode 100644\nindex 0000000..34de318\n--- /dev/null\n+++ b/\u00fcn\u00efc\u00f6d\u00e9.txt\n@@ -0,0 +1 @@\n+non-ascii\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\ndiff --git a/vendor/lib/sub-untracked.txt b/vendor/lib/sub-untracked.txt\nnew file mode 100644\nindex 0000000..2f2f469\n--- /dev/null\n+++ b/vendor/lib/sub-untracked.txt\n@@ -0,0 +1 @@\n+inside the submodule\n",
+   "files": [
+    {
+     "path": "main.py",
+     "status": "M"
+    },
+    {
+     "path": ".gitattributes",
+     "status": "??"
+    },
+    {
+     "path": "__pycache__/x.pyc",
+     "status": "??"
+    },
+    {
+     "path": "a b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a-b.txt",
+     "status": "??"
+    },
+    {
+     "path": "a.txt",
+     "status": "??"
+    },
+    {
+     "path": "a/b.txt",
+     "status": "??"
+    },
+    {
+     "path": "bin.dat",
+     "status": "??"
+    },
+    {
+     "path": "crlf.txt",
+     "status": "??"
+    },
+    {
+     "path": "deep/er/x.txt",
+     "status": "??"
+    },
+    {
+     "path": "empty.txt",
+     "status": "??"
+    },
+    {
+     "path": "enc.txt",
+     "status": "??"
+    },
+    {
+     "path": "link",
+     "status": "??"
+    },
+    {
+     "path": "nested/",
+     "status": "??"
+    },
+    {
+     "path": "nonl.txt",
+     "status": "??"
+    },
+    {
+     "path": "run.sh",
+     "status": "??"
+    },
+    {
+     "path": "u16.txt",
+     "status": "??"
+    },
+    {
+     "path": "\u00fcn\u00efc\u00f6d\u00e9.txt",
+     "status": "??"
+    },
+    {
+     "path": "vendor/lib/sub-untracked.txt",
+     "status": "??"
+    }
+   ],
+   "head": "ed2a6be38cdbcbba995ebaf5be2724cea712e66d",
+   "net": "diff --git a/app.py b/main.py\nsimilarity index 100%\nrename from app.py\nrename to main.py\ndiff --git a/main.txt b/main.txt\nnew file mode 100644\nindex 0000000..ba2906d\n--- /dev/null\n+++ b/main.txt\n@@ -0,0 +1 @@\n+main\ndiff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n note 7\n note 8\n note 9\n-note 10\n+changed\n note 11\n note 12\n note 13\ndiff --git a/side.txt b/side.txt\nnew file mode 100644\nindex 0000000..2299c37\n--- /dev/null\n+++ b/side.txt\n@@ -0,0 +1 @@\n+side\ndiff --git a/vendor/lib b/vendor/lib\nindex 44eadd9..327b905 160000\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit 44eadd9e1da048a981a4299da83cf3fd28a88958\n+Subproject commit 327b90571ac3237c52055a711c2dd142607ea1df\n",
+   "net_raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\n",
+   "path": ".",
+   "raw": "diff --git a/notes.txt b/notes.txt\nindex abd2c3b..78dae2c 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -8,7 +8,7 @@\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00007\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00008\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00009\u0000\n-\u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00000\u0000\n+\u0000c\u0000h\u0000a\u0000n\u0000g\u0000e\u0000d\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00001\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00002\u0000\n \u0000n\u0000o\u0000t\u0000e\u0000 \u00001\u00003\u0000\ndiff --git a/u16.txt b/u16.txt\nnew file mode 100644\nindex 0000000..3d53f8d\n--- /dev/null\n+++ b/u16.txt\n@@ -0,0 +1,3 @@\n+\ufffd\ufffdu\u0000n\u0000t\u0000r\u0000a\u0000c\u0000k\u0000e\u0000d\u0000\n+\u0000u\u0000t\u0000f\u0000-\u00001\u00006\u0000\n+\u0000\n\\ No newline at end of file\ndiff --git a/vendor/lib/more.py b/vendor/lib/more.py\nnew file mode 100644\nindex 0000000..1d5a251\n--- /dev/null\n+++ b/vendor/lib/more.py\n@@ -0,0 +1 @@\n+MORE = 2\n",
+   "subjects": [
+    "ed2a6be move the submodule",
+    "d1f9887 empty",
+    "79396af merge side",
+    "356ae7e main",
+    "d362271 side",
+    "de98d03 rename",
+    "1067998 utf-16 edit"
+   ],
+   "submodule_pointers": [
+    "vendor/lib"
+   ]
+  }
+ ]
+}

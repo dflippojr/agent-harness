@@ -20,7 +20,10 @@ The owner's source repository and global/system Git config are trusted: merge/pu
 URL-remote credentials, still use them. Isolation is fail-closed for workspace repos: gitdir/commondir
 pointers that escape the workspace are refused rather than followed (checked as strings, never resolved), and so
 are links in the ref state the host copies in and out (HEAD, refs, logs and the other state files) and in the HEAD
-and index a checkpoint rewind puts back (`put_state_file`). Platforms without descriptor-relative calls refuse.
+and index a checkpoint rewind puts back (`put_state_file`). The agent's git may change refs during a host call, and
+no harness lock orders it: a read-only host call writes nothing back, and a writing one changes only the refs its own
+git command changed, under git's lock files, never one the agent moved meanwhile (`_write_back`).
+Platforms without descriptor-relative calls refuse.
 Windows refuses every host git operation on a workspace for now (`require_host_git`, #973).
 """
 
@@ -34,7 +37,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import contextmanager, suppress
+import time
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
@@ -59,6 +64,14 @@ _SAFE_REMOTE_KEYS = {"fetch", "mirror", "prune", "tagopt", "partialclonefilter"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
+_COPY_TRIES = 3  # copies of that state in one host call, while the container keeps changing HEAD
+# How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
+# 1 s for packed-refs).
+_REF_LOCK_WAIT = 2.0
+# Git's own wait for one ref's lock and for packed-refs.lock: while the write-back holds the locks of refs it deletes,
+# it waits for another of them, or for packed-refs, no longer than git would, within that one wait.
+_ONE_REF_LOCK_WAIT, _PACKED_REFS_LOCK_WAIT = 0.1, 1.0
+_sleep = time.sleep  # its own name: subprocess calls time.sleep too, so a test could not replace that one alone
 # threading.Lock supports weak references since Python 3.2; idle workspace locks can be reclaimed.
 # https://docs.python.org/3.12/library/weakref.html
 _GIT_STATE_LOCKS: WeakValueDictionary = WeakValueDictionary()
@@ -150,13 +163,20 @@ def _safe_config_key(key: str) -> bool:
 
 
 def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: str | None = None,
-         env: dict | None = None, cwd: str | None = None) -> GitResult:
+         env: dict | None = None, cwd: str | None = None, lossless: bool = False) -> GitResult:
+    """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
+    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back."""
     proc = subprocess.run(
-        ["git", *git_args], input=input_, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
+        capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
+        errors=None if lossless else "replace",
         timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd,
     )
-    result = GitResult(proc.returncode, proc.stdout, proc.stderr)
+    out, err = proc.stdout, proc.stderr
+    if lossless:
+        out, err = out.decode("utf-8", "surrogateescape"), err.decode("utf-8", "replace")
+    result = GitResult(proc.returncode, out, err)
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(git_args[:6])} failed: {result.text[-1500:]}")
     return result
@@ -169,6 +189,8 @@ def _isolate_env() -> dict:
     env["GIT_PAGER"] = "cat"
     env["GIT_ATTR_NOSYSTEM"] = "1"
     env["GIT_ASKPASS"] = env.get("GIT_ASKPASS") or ""
+    # Host-side git reads the repository's own objects, the ones a push sends.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -238,28 +260,39 @@ def _gitdir_line(text: str) -> str:
     raise GitError("invalid gitdir pointer")
 
 
-def _resolve_workspace_git(repo: Path) -> tuple[Path, Path, Path]:
+def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path, Path, Path]:
     """Return (git dir for index, metadata dir for objects/refs/config, work tree).
 
-    Follows `.git` files and `commondir` only when the target stays inside `repo`, through no link. Linked worktrees
-    store the index in the worktree git dir and objects/refs/config in the common dir. Pointer files are read, and
-    their targets walked, through held directory handles that never follow a link; pointer contents are never
-    resolved (see `_pointer_parts`).
+    Follows `.git` files and `commondir` only when the target stays inside `within` (default `repo`), through no
+    link. Linked worktrees store the index in the worktree git dir and objects/refs/config in the common dir; a
+    submodule (`repo` below an outer repository `within`) keeps its git dir under the outer `.git/modules`. Pointer
+    files are read, and their targets walked, through held directory handles that never follow a link; pointer
+    contents are never resolved (see `_pointer_parts`). With `within`, `repo` is workspace content too: it must lie
+    lexically inside `within` and is walked the same way.
     """
     require_host_git()
-    work_tree = _resolve(repo)  # the daemon's own workspace path, not workspace content
+    if within is None:
+        work_tree = bound = _resolve(repo)  # the daemon's own workspace path, not workspace content
+        top: tuple[str, ...] = ()
+    else:
+        bound = _resolve(within)
+        lexical = Path(os.path.normpath(str(bound / repo)))
+        if not _lexically_within(lexical, bound):
+            raise GitError("refusing git work tree outside the workspace")
+        top = lexical.relative_to(bound).parts
+        work_tree = bound.joinpath(*top)
     try:
-        root = _StateDir.open(work_tree)
+        root = _StateDir.open(bound)
     except OSError as e:
         raise GitError(f"{repo} is not a git repository") from e
-    with root:
-        kind = root.kind(".git")
+    with root, _open_parts(root, top, "work tree") as tree:
+        kind = tree.kind(".git")
         if kind == _MISSING:
             raise GitError(f"{repo} is not a git repository")
         if kind == _FILE:
-            git_parts = _pointer_parts(_gitdir_line(_read_pointer(root, ".git")), (), work_tree, "directory")
+            git_parts = _pointer_parts(_gitdir_line(_read_pointer(tree, ".git")), top, bound, "directory")
         elif kind == _DIR:
-            git_parts = (".git",)
+            git_parts = (*top, ".git")
         else:
             raise GitError("refusing git directory outside the workspace")
         meta_parts = git_parts
@@ -267,13 +300,13 @@ def _resolve_workspace_git(repo: Path) -> tuple[Path, Path, Path]:
             common = git_dir.kind("commondir")
             if common == _FILE:
                 target = _read_pointer(git_dir, "commondir").strip()
-                meta_parts = _pointer_parts(target, git_parts, work_tree, "commondir")
+                meta_parts = _pointer_parts(target, git_parts, bound, "commondir")
             elif common != _MISSING:
                 raise GitError("refusing git commondir outside the workspace")
         if meta_parts != git_parts:
             with _open_parts(root, meta_parts, "commondir"):
                 pass
-    return work_tree.joinpath(*git_parts), work_tree.joinpath(*meta_parts), work_tree
+    return bound.joinpath(*git_parts), bound.joinpath(*meta_parts), work_tree
 
 
 _isjunction = getattr(os.path, "isjunction", lambda _path: False)  # Python 3.12+; Windows junctions are links too
@@ -473,6 +506,34 @@ class _StateDir:
             raise GitError(f"refusing git state {name}: not a regular file")
         return fd
 
+    def read_bytes(self, name: str, offset: int = 0) -> bytes:
+        """The content of regular file `name` from `offset` on, never through a link."""
+        with os.fdopen(self.open_read(name), "rb") as handle:
+            handle.seek(offset)
+            return handle.read()
+
+    def append(self, name: str, data: bytes) -> None:
+        """Append `data` to regular file `name`, created if missing. One write in append mode, so a line another
+        process appends at the same time is kept. A file this user may not write, or one with another hard link
+        (which may lie outside the workspace), is replaced by a longer copy instead of written in place."""
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | \
+            getattr(os, "O_NONBLOCK", 0) | _O_BINARY
+        try:
+            fd = os.open(self._at(name), flags, 0o666, dir_fd=self.fd)
+        except PermissionError:
+            fd = None
+        if fd is not None:
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise GitError(f"refusing git state {name}: not a regular file")
+                if st.st_nlink == 1:
+                    _write_all(fd, data)
+                    return
+            finally:
+                os.close(fd)
+        self.write_bytes(name, self.read_bytes(name) + data)
+
     def write(self, name: str, source_fd: int) -> None:
         """Copy `source_fd` to `name` through a new temp file renamed over it, so a link at `name` is replaced rather
         than written through. The short temp name starts with a dot and ends in `.lock`: git never reads it as a ref,
@@ -559,8 +620,12 @@ def _is_link(path: Path) -> bool:
 
 def _copy_state_file(src: _StateDir, dst: _StateDir, name: str, in_ref_tree: bool) -> None:
     """Copy file `name`. A directory at `name` in `dst` is removed only `in_ref_tree` (refs, logs), where git
-    switches a ref between directory and file; at the top level (HEAD, FETCH_HEAD, ...) it is refused and kept."""
-    source_fd = src.open_read(name)
+    switches a ref between directory and file; at the top level (HEAD, FETCH_HEAD, ...) it is refused and kept.
+    A file another git process removed since it was listed is skipped."""
+    try:
+        source_fd = src.open_read(name)
+    except FileNotFoundError:
+        return
     try:
         kind = dst.kind(name)
         if kind == _DIR:  # Windows renames over neither a directory nor a directory link
@@ -580,13 +645,22 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
     `shutil.copytree(..., dirs_exist_ok=True)` only adds/overwrites, so a fetch
     `--prune` in the isolated git-dir would otherwise leave stale loose refs in
     the real repository. Links and special files are refused in `src`; in `dst` they are replaced, never followed.
+    Git in the container may be working in `src`: its lock files are not refs (no ref name ends in `.lock`) and are
+    not copied, and an entry it removed since the listing is skipped.
     """
     seen = set()
     for name in src.names():
-        seen.add(name)
         kind = src.kind(name)
+        if kind == _MISSING or kind == _FILE and name.endswith(".lock"):
+            continue
+        seen.add(name)
         if kind == _DIR:
-            with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
+            try:
+                sub = src.subdir(name)
+            except FileNotFoundError:  # git removes a ref directory its last ref left
+                seen.discard(name)
+                continue
+            with sub as sub_src, dst.ensure_subdir(name) as sub_dst:
                 _mirror_tree(sub_src, sub_dst)
         elif kind == _FILE:
             _copy_state_file(src, dst, name, in_ref_tree=True)
@@ -600,32 +674,540 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
                 dst.remove(name)
 
 
-def _copy_git_state(src: Path, dst: Path) -> None:
+def _copy_top_file(src: _StateDir, dst: _StateDir, name: str) -> None:
+    """Copy top-level state file `name` if there is one; a link or anything but a regular file is refused."""
+    kind = src.kind(name)
+    if kind == _FILE:
+        _copy_state_file(src, dst, name, in_ref_tree=False)
+    elif kind != _MISSING:
+        raise GitError(f"refusing symlinked or special git state {name}")
+
+
+def _copy_state_once(src: _StateDir, dst: _StateDir) -> None:
+    """Copy the ref state from `src` to `dst`, in the order git reads it.
+
+    HEAD before the refs: a branch the container creates and checks out in between is then not yet HEAD's, rather than
+    missing. Loose refs before packed-refs: a ref it packs in between is then found in one or the other.
+    """
+    _copy_top_file(src, dst, "HEAD")
+    for name in _STATE_DIRS:
+        kind = src.kind(name)
+        if kind == _DIR:
+            with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
+                _mirror_tree(sub_src, sub_dst)
+        elif kind != _MISSING:
+            raise GitError(f"refusing symlinked or special git state {name}")
+    for name in _STATE_FILES:
+        if name != "HEAD":
+            if src.kind(name) == _MISSING and dst.kind(name) == _FILE:  # left by an earlier try
+                dst.remove(name)
+            _copy_top_file(src, dst, name)
+
+
+def _head_resolves(git_dir: _StateDir) -> bool:
+    """Whether HEAD in `git_dir` is a commit id or names a branch that is there."""
+    head = (_read_if_file(git_dir, "HEAD") or b"").strip()
+    if not head.startswith(b"ref:"):
+        return bool(head)
+    ref = os.fsdecode(head.removeprefix(b"ref:").strip())
+    return _under_refs(ref) and (_read_if_file(git_dir, ref) is not None
+                                 or ref in _packed_refs(_read_if_file(git_dir, "packed-refs") or b""))
+
+
+def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
     """Copy the ref state (`_STATE_FILES`, `_STATE_DIRS`) from git dir `src` to git dir `dst`, both canonical paths.
+    For a finished host call (`_HostCall`), only what its git changed is written to `dst` (`_write_back`).
+
+    If HEAD in `src` changed during the copy, the copy is made again, `_COPY_TRIES` times in all. If it changed during
+    the last one too, that copy is kept when its HEAD resolves in it, and is a GitError otherwise.
 
     Fails closed with GitError on a link or special file in `src`, or a state entry of the wrong type.
     """
     try:
+        if isinstance(src, _HostCall):  # here, so that both directions of the copy go through one function (#426)
+            with _StateDir.open(dst) as d:
+                _write_back(src, d)
+            return
         # `dst` is created, if missing, under its checked parent, so a link swapped onto its path creates nothing.
         with _StateDir.open(src) as s, _StateDir.open(dst.parent) as parent, \
                 parent.open_or_create_subdir(dst.name) as d:
-            for name in _STATE_FILES:
-                kind = s.kind(name)
-                if kind == _FILE:
-                    _copy_state_file(s, d, name, in_ref_tree=False)
-                elif kind != _MISSING:
-                    raise GitError(f"refusing symlinked or special git state {name}")
-            for name in _STATE_DIRS:
-                kind = s.kind(name)
-                if kind == _DIR:
-                    with s.subdir(name) as sub_src, d.ensure_subdir(name) as sub_dst:
-                        _mirror_tree(sub_src, sub_dst)
-                elif kind != _MISSING:
-                    raise GitError(f"refusing symlinked or special git state {name}")
+            for _ in range(_COPY_TRIES):
+                _copy_state_once(s, d)
+                if _read_if_file(s, "HEAD") == _read_if_file(d, "HEAD"):
+                    return
+                # The container switched, deleted or renamed the branch meanwhile: the copied HEAD's may be missing.
+            if not _head_resolves(d):
+                raise GitError("could not copy git state: the workspace's HEAD kept changing")
     except GitError:
         raise
     except OSError as e:  # a link or a type change raced in after a check (ELOOP, ENOTDIR, ...): fail closed
         raise GitError(f"could not copy git state: {e.strerror or e}") from e
+
+
+# ---------------------------------------------------------------- writing a host call's ref changes back (#1164)
+
+@dataclass(frozen=True)
+class _RefState:
+    """The ref state of a throwaway git dir at one moment."""
+    refs: dict[str, bytes]             # full ref name to value (a commit id or `ref: <target>`), loose over packed
+    files: dict[str, bytes]            # `_STATE_FILES` that exist, with their content
+    logs: dict[str, tuple[int, int]]   # reflog (`HEAD`, `refs/heads/main`) to its inode and size
+
+    @classmethod
+    def read(cls, git_dir: Path) -> _RefState:
+        refs: dict[str, bytes] = {}
+        logs: dict[str, tuple[int, int]] = {}
+
+        def walk(directory: _StateDir, prefix: str, visit) -> None:
+            for name in directory.names():
+                if directory.kind(name) == _DIR:
+                    with directory.subdir(name) as sub:
+                        walk(sub, f"{prefix}{name}/", visit)
+                elif not name.endswith(".lock"):
+                    visit(directory, name, prefix + name)
+
+        def ref(directory: _StateDir, name: str, full: str) -> None:
+            refs[full] = directory.read_bytes(name).strip()
+
+        def log(directory: _StateDir, name: str, full: str) -> None:
+            st = os.stat(directory._at(name), dir_fd=directory.fd, follow_symlinks=False)
+            logs[full] = (st.st_ino, st.st_size)
+
+        with _StateDir.open(git_dir) as d:
+            files = {name: d.read_bytes(name) for name in _STATE_FILES if d.kind(name) != _MISSING}
+            refs.update(_packed_refs(files.get("packed-refs", b"")))
+            if d.kind("refs") == _DIR:
+                with d.subdir("refs") as sub:
+                    walk(sub, "refs/", ref)
+            if d.kind("logs") == _DIR:
+                with d.subdir("logs") as sub:
+                    walk(sub, "", log)
+        return cls(refs, files, logs)
+
+
+@dataclass(frozen=True)
+class _HostCall:
+    """A host git call's throwaway git dir, with its ref state as copied in, before its git ran."""
+    git_dir: Path
+    before: _RefState
+
+
+class _RefConflict(GitError):
+    """A ref (or state file) the host changed is no longer what the host read: the container's value stays."""
+
+
+class _EntryLock:
+    """Git's own lock on entry `name` of `directory`: the file `<name>.lock`, created exclusively. While it is held no
+    other git process changes the entry, so the entry can be compared and then replaced."""
+
+    def __init__(self, directory: _StateDir, name: str, fd: int):
+        self.directory, self.name, self.fd, self.held = directory, name, fd, True
+
+    def current(self) -> bytes | None:
+        """The entry's content, or None when there is no file (git may leave an empty directory at a ref's name)."""
+        kind = self.directory.kind(self.name)
+        if kind not in (_FILE, _DIR, _MISSING):
+            raise GitError(f"refusing symlinked or special git state {self.name}")
+        return self.directory.read_bytes(self.name) if kind == _FILE else None
+
+    def commit(self, data: bytes) -> None:
+        """Make `data` the entry's content: written to the lock file, which is renamed over the entry."""
+        _write_all(self.fd, data)
+        at = self.directory
+        os.replace(at._at(f"{self.name}.lock"), at._at(self.name), src_dir_fd=at.fd, dst_dir_fd=at.fd)
+        self.held = False
+
+    def release(self) -> None:
+        os.close(self.fd)
+        if self.held:  # after a commit the name may already be another process's lock
+            self.directory._discard(f"{self.name}.lock")
+
+
+@contextmanager
+def _entry_lock(root: _StateDir, path: str, deadline: float):
+    """Hold the `_EntryLock` on `path` below `root`, creating its directories through held handles that refuse links.
+    Raises `_RefConflict` when another process keeps it locked until `deadline` (tried once if that has passed), or
+    when a ref sits where a directory must be."""
+    *parents, name = path.split("/")
+    while True:
+        opened: list[_StateDir] = []
+        try:
+            at = root
+            try:
+                for part in parents:
+                    if at.kind(part) == _FILE:
+                        raise _RefConflict(f"{path}: {part} is a ref there")
+                    at = at.open_or_create_subdir(part)
+                    opened.append(at)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _O_BINARY
+                fd = os.open(at._at(f"{name}.lock"), flags, 0o666, dir_fd=at.fd)
+            except (FileExistsError, FileNotFoundError) as e:  # locked, or git removed an empty directory under us
+                if time.monotonic() >= deadline:
+                    raise _RefConflict(f"{path} is locked by another git process") from e
+                _sleep(0.02)
+                continue
+            lock = _EntryLock(at, name, fd)
+            try:
+                yield lock
+            finally:
+                lock.release()
+            return
+        finally:
+            for state in reversed(opened):
+                state.close()
+
+
+def _packed_refs(data: bytes) -> dict[str, bytes]:
+    """The refs in a packed-refs file; comment lines and peeled tags (`^<id>`) are not refs."""
+    refs = {}
+    for line in data.split(b"\n"):
+        value, _, name = line.partition(b" ")
+        if name and not line.startswith((b"#", b"^")):
+            refs[os.fsdecode(name)] = value
+    return refs
+
+
+def _under_refs(name: str) -> bool:
+    """Whether `name` is a ref name under refs/: only those are written back. Ref names that git itself would refuse
+    are not written back: a component that is empty, starts with `.` or ends in `.lock`, or a control character."""
+    top, *rest = name.split("/")
+    return (top == "refs" and bool(rest)
+            and not any(not part or part.startswith(".") or part.endswith(".lock") for part in rest)
+            and not any(ord(char) < 32 or ord(char) == 127 for char in name))
+
+
+def _without_packed(data: bytes, drop: set[str]) -> bytes:
+    """`data` (a packed-refs file) without the refs in `drop` and their peeled lines."""
+    kept, dropping = [], False
+    for line in data.splitlines(keepends=True):
+        if not line.startswith(b"^"):  # a peeled line belongs to the ref above it
+            dropping = not line.startswith(b"#") and os.fsdecode(line.rstrip(b"\n").partition(b" ")[2]) in drop
+        if not dropping:
+            kept.append(line)
+    return b"".join(kept)
+
+
+def _read_if_file(root: _StateDir, path: str) -> bytes | None:
+    """The content of `path` below `root`, or None when no file is there. A link on the way or at it is refused."""
+    *parents, name = path.split("/")
+    opened: list[_StateDir] = []
+    try:
+        at = root
+        for part in [*parents, name]:
+            kind = at.kind(part)
+            if kind == _OTHER:
+                raise GitError(f"refusing symlinked or special git state {path}")
+            if kind != (_FILE if len(opened) == len(parents) else _DIR):
+                return None
+            if kind == _FILE:
+                return at.read_bytes(name)
+            at = at.subdir(part)
+            opened.append(at)
+        return None
+    except FileNotFoundError:
+        return None
+    finally:
+        for state in reversed(opened):
+            state.close()
+
+
+class _Packed:
+    """The workspace's packed-refs, parsed again only when the file changed (git replaces it whole)."""
+
+    def __init__(self, root: _StateDir):
+        self.root, self.seen = root, None
+        self.refs: dict[str, bytes] = {}
+        self.dirs: set[str] = set()  # every `a` and `a/b` above a packed `a/b/c`
+
+    def read(self) -> dict[str, bytes]:
+        if self.root.kind("packed-refs") == _MISSING:
+            self.seen, self.refs, self.dirs = None, {}, set()
+            return self.refs
+        st = os.stat(self.root._at("packed-refs"), dir_fd=self.root.fd, follow_symlinks=False)
+        seen = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if seen != self.seen:
+            self.refs = _packed_refs(_read_if_file(self.root, "packed-refs") or b"")
+            self.dirs = {above for ref in self.refs for above in _above(ref)}
+            self.seen = seen
+        return self.refs
+
+
+def _above(ref: str) -> list[str]:
+    parts = ref.split("/")
+    return ["/".join(parts[:n]) for n in range(1, len(parts))]
+
+
+def _remove_empty_parents(root: _StateDir, path: str) -> None:
+    """Remove the directories above `path` that its removal left empty, keeping `refs/<kind>` as git does."""
+    parts = path.split("/")[:-1]
+    keep = 3 if parts[0] == "logs" else 2
+    with suppress(OSError, GitError):  # not empty, or gone: nothing to do
+        while len(parts) > keep:
+            with _open_parts(root, tuple(parts[:-1]), "refs") as parent:
+                os.rmdir(parent._at(parts[-1]), dir_fd=parent.fd)
+            parts.pop()
+
+
+def _remove_empty_dirs(parent: _StateDir, name: str) -> None:
+    """Remove directory `name` and the directories in it; fails (OSError) as soon as one holds anything else."""
+    with parent.subdir(name) as sub:
+        for child in sub.names():
+            if sub.kind(child) != _DIR:
+                raise OSError(f"{name} is not empty")
+            _remove_empty_dirs(sub, child)
+    os.rmdir(parent._at(name), dir_fd=parent.fd)
+
+
+def _clear_empty_dir(directory: _StateDir, name: str, what: str) -> None:
+    """Make way for file `name` where git left an empty directory; a directory in use stays (`_RefConflict`)."""
+    if directory.kind(name) == _DIR:
+        try:
+            _remove_empty_dirs(directory, name)
+        except OSError as e:
+            raise _RefConflict(f"{what} is a directory of other refs there") from e
+
+
+def _write_back(call: _HostCall, root: _StateDir) -> None:
+    """Apply to workspace git dir `root` what a host call's git changed in its copy, and nothing else.
+
+    Git in the container takes no harness lock, so each entry is written the way git writes it: take its `.lock`,
+    check that it still holds what the host read, then rename. An entry that changed meanwhile keeps the container's
+    value, and the call ends with GitError once the rest is written, like git's own "cannot lock ref". Refs are
+    compared by value, so a host git that only packed its copy changes nothing. Links and special files are refused.
+    """
+    before, after = call.before, _RefState.read(call.git_dir)
+    packed = _Packed(root)
+    deadline = time.monotonic() + _REF_LOCK_WAIT  # one for all locks: many left by a killed git must not add up
+    conflicts: list[str] = []
+    changed = {ref for ref in before.refs.keys() | after.refs.keys() if before.refs.get(ref) != after.refs.get(ref)}
+    if bad := sorted(ref for ref in changed if "\0" in ref):
+        raise GitError(f"refusing ref name {bad[0]!r}")
+    changed = {ref for ref in changed if _under_refs(ref)}
+
+    def attempt(write, *args) -> None:
+        try:
+            write(*args)
+        except _RefConflict as e:
+            conflicts.append(str(e))
+
+    for ref in sorted(_moved_under_another_head(call, after, root) & changed):
+        conflicts.append(f"{ref}: HEAD changed")
+        changed.remove(ref)
+    _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
+    gone = sorted(ref for ref in changed if ref not in after.refs)
+    done = _delete_packed(root, packed, {ref: before.refs[ref] for ref in gone}, deadline)
+    conflicts.extend(dict.fromkeys(reason for reason in done.values() if reason))  # one message per reason
+    for ref in gone:  # deletions first: `a/b` must go before `a` can be a ref
+        if ref not in done:  # a ref packed-refs held is deleted already, or stays for the reason given
+            attempt(_delete_ref, root, packed, ref, before.refs[ref], deadline)
+    for ref in sorted(changed - set(gone)):
+        attempt(_update_ref, root, packed, ref, before.refs.get(ref), after.refs[ref], _new_log(call, after, ref),
+                deadline)
+    if not conflicts:  # HEAD follows the refs it names, and its log records their changes
+        attempt(_write_state_file, call, after, root, "HEAD", deadline)
+    if not conflicts and _read_if_file(root, "HEAD") == after.files.get("HEAD"):  # not switched in the container
+        _append_log(root, "HEAD", _new_log(call, after, "HEAD"))
+    for name in ("FETCH_HEAD", "ORIG_HEAD"):
+        with suppress(_RefConflict):  # scratch notes of the last command: the container's newer one stays
+            _write_state_file(call, after, root, name, deadline)
+    if conflicts:
+        raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not "
+                           "saved: " + "; ".join(conflicts))
+
+
+def _moved_under_another_head(call: _HostCall, after: _RefState, root: _StateDir) -> set[str]:
+    """The branches the host's git reached through HEAD (its HEAD reflog grew, or the workspace keeps none), if the
+    workspace's HEAD is another by now. The index is the workspace's own, so after a checkout there a host commit may
+    hold the other branch's files; git itself refuses to finish a commit whose HEAD changed."""
+    if _read_if_file(root, "HEAD") == call.before.files.get("HEAD"):
+        return set()
+    if "HEAD" in after.logs and not _new_log(call, after, "HEAD"):
+        return set()
+    heads = (state.files.get("HEAD", b"") for state in (call.before, after))
+    return {os.fsdecode(head.removeprefix(b"ref:").strip()) for head in heads if head.startswith(b"ref:")}
+
+
+def _new_log(call: _HostCall, after: _RefState, ref: str) -> bytes:
+    """What the host's git appended to the reflog of `ref`; nothing when it rewrote the log (an expiry)."""
+    now, old = after.logs.get(ref), call.before.logs.get(ref)
+    if now is None or old is not None and (now[0] != old[0] or now[1] <= old[1]):
+        return b""
+    with _StateDir.open(call.git_dir) as d, _open_parts(d, ("logs", *ref.split("/")[:-1]), "logs") as at:
+        return at.read_bytes(ref.rsplit("/", 1)[-1], old[1] if old else 0)
+
+
+def _append_log(root: _StateDir, ref: str, lines: bytes) -> None:
+    """Append `lines` to the reflog of `ref`. A log that can't exist there (another ref's log or log directory is in
+    the way) is skipped: the ref itself is what counts. A link is refused."""
+    if not lines:
+        return
+    opened: list[_StateDir] = []
+    at = root
+    *parents, name = ("logs", *ref.split("/"))
+    try:
+        for part in parents:
+            if at.kind(part) == _FILE:
+                return
+            at = at.open_or_create_subdir(part)
+            opened.append(at)
+        _clear_empty_dir(at, name, ref)
+        if at.kind(name) == _OTHER:
+            raise GitError(f"refusing symlinked or special git state logs/{ref}")
+        at.append(name, lines)
+    except (_RefConflict, FileExistsError, FileNotFoundError):
+        return
+    finally:
+        for state in reversed(opened):
+            state.close()
+
+
+def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: str, deadline: float) -> None:
+    """Write top-level state file `name` if the host's git changed it and the workspace's is still the one it read."""
+    old, new = call.before.files.get(name), after.files.get(name)
+    if new is None or new == old:
+        return
+    with _entry_lock(root, name, deadline) as lock:
+        if root.kind(name) == _DIR:
+            raise GitError(f"refusing git state {name}: a directory where a file belongs")
+        current = lock.current()
+        if current == new:
+            return
+        if current != old:
+            raise _RefConflict(f"{name} changed")
+        lock.commit(new)
+
+
+def _hold_lock_file(root: _StateDir, path: str, deadline: float, locked: list[str]) -> None:
+    """Create `<path>.lock`, git's lock on that ref, and keep only the file: its existence is the lock. No descriptor
+    stays open, so many refs can be locked at once. `path` joins `locked`, whose holder removes the file
+    (`_drop_lock_files`), only once the lock no longer removes it itself, so the file is never removed twice: the
+    second time by name, it could be another git process's new lock."""
+    with _entry_lock(root, path, deadline) as lock:
+        lock.held = False  # the file stays; only the descriptor closes when this block ends
+        locked.append(path)
+
+
+def _drop_lock_file(root: _StateDir, path: str) -> None:
+    *parents, name = path.split("/")
+    with _open_parts(root, tuple(parents), "refs") as directory:
+        directory.unlink_file(f"{name}.lock")
+
+
+def _drop_lock_files(root: _StateDir, locked: list[str]) -> Exception | None:
+    """Remove the lock file of each ref in `locked`, going on past a failure, so one failure leaves no other lock
+    behind. Returns the first failure."""
+    first: Exception | None = None
+    for path in locked:
+        try:
+            _drop_lock_file(root, path)
+        except (OSError, GitError) as e:
+            first = first or e
+    return first
+
+
+def _delete_packed(root: _StateDir, packed: _Packed, gone: dict[str, bytes], deadline: float) -> dict[str, str | None]:
+    """Delete the refs in `gone` (with the value the host read) that packed-refs holds, the way git deletes them: take
+    each ref's own lock, drop their entries from packed-refs in one rewrite, remove each ref's loose file and reflog,
+    and only then free its lock. No other git process can change a ref between those steps.
+
+    The ref locks share one wait as long as git's own for one ref (`_ONE_REF_LOCK_WAIT`): once it has passed, each
+    further ref is tried once, so however many refs have a leftover lock, the free refs stay locked about as long as
+    git would hold them. packed-refs gets git's wait for it (`_PACKED_REFS_LOCK_WAIT`). No wait goes past `deadline`.
+
+    Returns each of those refs with None once it is deleted, or with the reason it stays: its value is another by now,
+    another git process holds its lock, or packed-refs is locked. A loose file that holds the host's value hides the
+    packed entry, so both go."""
+    result: dict[str, str | None] = {}
+    candidates = sorted(packed.read().keys() & gone.keys())
+    if not candidates:
+        return result
+    locked: list[str] = []
+    try:
+        refs_deadline = min(deadline, time.monotonic() + _ONE_REF_LOCK_WAIT)
+        for ref in candidates:
+            try:
+                _hold_lock_file(root, ref, refs_deadline, locked)
+            except _RefConflict as e:
+                result[ref] = str(e)
+        try:
+            with _entry_lock(root, "packed-refs", min(deadline, time.monotonic() + _PACKED_REFS_LOCK_WAIT)) as lock:
+                data = lock.current() or b""
+                values, drop = _packed_refs(data), set()
+                for ref in values.keys() & set(locked):
+                    loose = _read_if_file(root, ref)
+                    if (values[ref] if loose is None else loose.strip()) == gone[ref]:
+                        drop.add(ref)
+                if drop:
+                    lock.commit(_without_packed(data, drop))
+        except _RefConflict as e:
+            result.update(dict.fromkeys(locked, str(e)))
+        else:
+            for ref in locked:  # still under the ref's lock
+                try:
+                    _delete_loose(root, packed, ref, gone[ref])
+                    result[ref] = None
+                except _RefConflict as e:
+                    result[ref] = str(e)
+    except BaseException:
+        _drop_lock_files(root, locked)  # the error already on its way out is the one to report
+        raise
+    if error := _drop_lock_files(root, locked):
+        raise error
+    for ref in locked:  # the directories the ref's lock and log needed, if they are empty now
+        _remove_empty_parents(root, ref)
+        _remove_empty_parents(root, f"logs/{ref}")
+    return result
+
+
+def _delete_loose(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> None:
+    """Remove the loose file of `ref`, if it still holds `old`, and its reflog. The caller holds the ref's lock."""
+    loose = _read_if_file(root, ref)
+    # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would read
+    # the packed value.
+    if ref in packed.read() or loose is not None and loose.strip() != old:
+        raise _RefConflict(f"{ref} changed")
+    if loose is not None:
+        *parents, name = ref.split("/")
+        with _open_parts(root, tuple(parents), "refs") as directory:
+            directory.unlink_file(name)
+    *parents, name = ("logs", *ref.split("/"))
+    with suppress(OSError, GitError), _open_parts(root, tuple(parents), "logs") as logs:
+        logs.unlink_file(name)
+
+
+def _delete_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes, deadline: float) -> None:
+    with _entry_lock(root, ref, deadline):
+        _delete_loose(root, packed, ref, old)
+    _remove_empty_parents(root, ref)
+    _remove_empty_parents(root, f"logs/{ref}")
+
+
+def _update_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes | None, new: bytes, log: bytes,
+                deadline: float) -> None:
+    with _entry_lock(root, ref, deadline) as lock:
+        loose = lock.current()
+        value = packed.read().get(ref) if loose is None else loose.strip()
+        if value == new:
+            return
+        if value != old:
+            raise _RefConflict(f"{ref} changed")
+        # A packed `a` or `a/b/c` rules out a new `a/b`, as a loose one does.
+        if value is None and (ref in packed.dirs or packed.refs.keys() & set(_above(ref))):
+            raise _RefConflict(f"{ref} clashes with another ref there")
+        _clear_empty_dir(lock.directory, lock.name, ref)
+        _append_log(root, ref, log)
+        lock.commit(new + b"\n")
+
+
+def _copy_index(src: Path, dst: Path) -> None:
+    """Copy the index from git dir `src` to directory `dst`, if there is one. The copy keeps the modification time,
+    which git compares with the files' to find those that changed in the same instant. A link is refused."""
+    try:
+        with _StateDir.open(src) as s, _StateDir.open(dst) as d:
+            if s.kind("index") != _MISSING:
+                _copy_state_file(s, d, "index", in_ref_tree=False)
+    except OSError as e:
+        raise GitError(f"could not copy the git index: {e.strerror or e}") from e
 
 
 def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
@@ -708,8 +1290,17 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
 
 
 def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool = True,
-        input_: str | None = None, trusted: bool = False) -> GitResult:
+        input_: str | None = None, trusted: bool = False, within: Path | None = None,
+        lossless: bool = False, read_only: bool = False, index: Path | None = None) -> GitResult:
     """Run git. Workspace repositories are isolated unless `trusted=True` (owner source repos only).
+
+    Pass `read_only=True` for a command that only reads: its git leaves the workspace's index alone and nothing is
+    written back to the workspace (see `isolated_git_dir`). Inside `shared_reads`, such commands on one repository
+    share one throwaway git dir. With `read_only`, `index` names an index file of the caller's own (`scratch_index`)
+    that git uses instead of the copy of the workspace's.
+
+    `within` is the outer workspace repository when `repo` is a submodule checked out inside it (its git dir lives
+    under the outer `.git/modules`). `lossless=True` keeps the output's bytes recoverable (see `_run`).
 
     Isolation uses a throwaway GIT_DIR with an allowlisted config, shared objects/index, and copied refs, so
     workspace hooks, filters, fsmonitor, credential helpers, and gitdir escapes cannot run on the host.
@@ -721,12 +1312,22 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         cmd = ["-c", "core.quotepath=off"]
         if repo is not None:
             cmd += ["-c", f"safe.directory={Path(repo).as_posix()}", "-C", str(repo)]
-        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_)
+        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
+    if index is not None and not read_only:
+        raise GitError("a scratch index is for read-only git commands only")
+    shared = _SHARED_READS.get() if read_only else None
     try:
-        with isolated_git_dir(Path(repo), _isolate_env()) as (flags, env, _tmp):
-            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_, env=env)
+        if shared is not None:
+            flags, env = shared.enter(Path(repo), within)
+            result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                          env=_with_index(env, index), lossless=lossless)
+        else:
+            with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
+                    (flags, env, _tmp):
+                result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                              env=_with_index(env, index), lossless=lossless)
     except GitError as e:
         if check:
             raise
@@ -736,37 +1337,109 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
     return result
 
 
+def _with_index(env: dict, index: Path | None) -> dict:
+    return env if index is None else {**env, "GIT_INDEX_FILE": str(index)}
+
+
+class _SharedReads:
+    """The throwaway git dirs that `shared_reads` keeps open, one per git metadata dir, made by the first read of each.
+
+    Keyed by the metadata dir, whose state lock each holds: two repositories whose git dirs lead to the same one (a
+    submodule's `.git` file may name the outer `.git`) would otherwise wait on a lock their own thread holds. The
+    second of them is refused instead (GitError), as a repository that can't be read."""
+
+    def __init__(self, stack: ExitStack):
+        self.stack = stack
+        self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
+
+    def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
+        # A GitError here is the call's own, as without sharing; the next read tries again.
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+        held = self.dirs.get(resolved[1])
+        if held is None:
+            flags, env, _tmp = self.stack.enter_context(
+                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
+            held = self.dirs[resolved[1]] = (resolved, flags, env)
+        elif held[0] != resolved:
+            raise GitError(f"{repo} shares its git metadata with another repository in this workspace")
+        return held[1], held[2]
+
+
+_SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_reads", default=None)
+
+
 @contextmanager
-def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True):
+def shared_reads():
+    """Inside this block, read-only git calls (`git(..., read_only=True)`) on one workspace repository share one
+    throwaway git dir: its ref state, config and index are copied once, by the first of them, rather than once per
+    call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
+
+    Each repository's state lock is held from its first read to the end of the block, so make no other host git call
+    on those repositories inside it. A block inside another adds nothing.
+    """
+    if _SHARED_READS.get() is not None:
+        yield
+        return
+    with ExitStack() as stack:
+        token = _SHARED_READS.set(_SharedReads(stack))
+        try:
+            yield
+        finally:
+            _SHARED_READS.reset(token)
+
+
+@contextmanager
+def scratch_index():
+    """The path of an index file that doesn't exist yet, in a private temp directory removed afterwards: for
+    read-only git commands that build an index of their own (`git(..., index=...)`)."""
+    with tempfile.TemporaryDirectory(prefix="harness-index-", dir=_temp_dir()) as raw_tmp:
+        yield _resolve(Path(raw_tmp)) / "index"
+
+
+@contextmanager
+def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, within: Path | None = None,
+                     read_only: bool = False, resolved: tuple[Path, Path, Path] | None = None):
     """Yield (git flags, env, temp git dir) that run git on workspace `repo` through a throwaway GIT_DIR.
 
     The temp git dir gets an allowlisted copy of the workspace config and an empty hooks dir; objects and the index
-    stay shared, and refs are copied back on exit (on an exception too, unless `keep_on_error` is False). `base_env`
+    stay shared, and the refs its git changed, those only, are written back on exit (on an exception too, unless
+    `keep_on_error` is False): see `_write_back`. With `read_only`, nothing is ever written back, and git reads a copy
+    of the index, so it never locks the one the agent may be using. `base_env`
     is the caller's environment: the owner's (global config kept for reviewed push credentials) or a member's (no
-    owner config at all). Raises GitError for a workspace whose git dir escapes it.
+    owner config at all). Raises GitError for a workspace whose git dir escapes it. `resolved` is what
+    `_resolve_workspace_git` gave for `repo` and `within`, when the caller has read it.
     """
-    index_dir, metadata, work_tree = _resolve_workspace_git(repo)
-    # Copy-in and copy-out are one transaction: concurrent readers also copy back
-    # stale refs and can collide with open files on Windows. Keep other repos independent.
+    if resolved is None:
+        resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+    index_dir, metadata, work_tree = resolved
+    # Copy-in and copy-out are one transaction among host callers (#426). Git in the container takes no part in this
+    # lock; `_write_back` handles what it changes meanwhile (#1164). Keep other repos independent.
     with _git_state_lock(metadata), tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()) as raw_tmp:
         base = _resolve(Path(raw_tmp))  # canonical: the state copy refuses links anywhere on its paths
         tmp, hooks = base / "git", base / "hooks"
         hooks.mkdir(parents=True)
         tmp.mkdir()
         _copy_git_state(metadata, tmp)
+        call = None if read_only else _HostCall(tmp, _RefState.read(tmp))
         _write_isolated_config(tmp / "config", hooks)
         env = dict(base_env)
         _inject_config(env, _allowlisted_config(metadata / "config"))
         env["GIT_INDEX_FILE"] = str(index_dir / "index")
         env["GIT_OBJECT_DIRECTORY"] = str(metadata / "objects")
         (metadata / "objects").mkdir(parents=True, exist_ok=True)
+        if read_only:
+            env["GIT_OPTIONAL_LOCKS"] = "0"  # for status; `git diff` ignores it and refreshes the index regardless
+            _copy_index(index_dir, base)
+            env["GIT_INDEX_FILE"] = str(base / "index")
         try:
             yield _isolated_flags(work_tree, tmp, hooks), env, tmp
         except BaseException:
-            if keep_on_error:
-                _copy_git_state(tmp, metadata)
+            if keep_on_error and call is not None:
+                with suppress(_RefConflict):  # the command's own error says more
+                    _copy_git_state(call, metadata)
             raise
-        _copy_git_state(tmp, metadata)
+        if call is not None:
+            _copy_git_state(call, metadata)
 
 
 def is_url(repo: str) -> bool:
@@ -809,8 +1482,8 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
         if project.base_branch and "Remote branch" in result.text and "not found" in result.text:
             raise GitError(f"base branch {project.base_branch} was deleted or is inaccessible")
         raise GitError(f"could not clone {src}: {result.text[-1500:]}")
-    base_branch = git(workspace, "rev-parse", "--abbrev-ref", "HEAD").out.strip()
-    base_commit = git(workspace, "rev-parse", "HEAD").out.strip()
+    base_branch = git(workspace, "rev-parse", "--abbrev-ref", "HEAD", read_only=True).out.strip()
+    base_commit = git(workspace, "rev-parse", "HEAD", read_only=True).out.strip()
     branch = branch_name(sid)
     git(workspace, "checkout", "-q", "-b", branch)
     cfg = workspace / ".git" / "config"  # real file: isolation would otherwise throw the identity away
@@ -835,7 +1508,7 @@ def snapshot(workspace: Path, message: str) -> bool:
     """Commit anything the agent left uncommitted, so the branch holds all of its work. Returns True if it did."""
     if not (workspace / ".git").exists():
         return False
-    if not git(workspace, "status", "--porcelain").out.strip():
+    if not git(workspace, "status", "--porcelain", read_only=True).out.strip():
         return False
     git(workspace, "add", "-A")
     git(workspace, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}",
@@ -844,11 +1517,12 @@ def snapshot(workspace: Path, message: str) -> bool:
 
 
 def head(workspace: Path, trusted: bool = False) -> str:
-    return git(workspace, "rev-parse", "HEAD", trusted=trusted).out.strip()
+    return git(workspace, "rev-parse", "HEAD", trusted=trusted, read_only=True).out.strip()
 
 
 def commits_ahead(workspace: Path, base_commit: str) -> list[str]:
-    out = git(workspace, "log", "--format=%h %s", "--no-color", f"{base_commit}..HEAD", check=False).out
+    out = git(workspace, "log", "--format=%h %s", "--no-color", f"{base_commit}..HEAD", check=False,
+              read_only=True).out
     return out.splitlines()
 
 
@@ -859,7 +1533,11 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
     not upload-pack inside the agent-writable clone.
     """
     src = source_path(project)
-    if src is None or not (workspace / ".git").exists():
+    if src is None:
+        return False
+    if not (workspace / ".git").exists():
+        if source_ref is not None:  # the scanned commit is what must be published, and it can't be
+            raise GitError("the workspace is not a git repository; nothing to publish")
         return False
     git(workspace, "push", "--quiet", "--no-verify", str(src), f"+{source_ref or branch}:refs/heads/{branch}")
     return True
@@ -872,7 +1550,8 @@ def push(project: Project, workspace: Path, branch: str, source_ref: str | None 
     """
     if not is_url(project.repo):
         raise GitError("push is for URL projects; local projects already have the branch", 400)
-    commit = git(workspace, "rev-parse", "--verify", f"{source_ref or branch}^{{commit}}").out.strip()
+    commit = git(workspace, "rev-parse", "--verify", f"{source_ref or branch}^{{commit}}",
+                 read_only=True).out.strip()
     result = git(workspace, "push", "--quiet", "--no-verify", "--", project.repo,
                  f"{commit}:refs/heads/{branch}", timeout=300, check=False)
     if result.code != 0:

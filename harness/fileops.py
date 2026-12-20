@@ -11,14 +11,18 @@ import difflib
 import errno
 import functools
 import hashlib
+import json
 import os
 import posixpath
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -44,6 +48,180 @@ CAPTURE_CAPPED_NOTE = f"[capture capped at {OUTPUT_CAP} characters per stream]"
 
 class ToolError(Exception):
     pass
+
+
+# File search matches a pattern the model wrote. The longest pattern it takes, and how long it may spend matching in
+# one call (harness/pattern_search.py, which the Server matches with, reads these too).
+MAX_PATTERN_CHARS = 8192
+FILE_SEARCH_SECONDS = 10.0
+
+
+class SearchTimeLimit(ToolError):
+    """A match ran past its time limit."""
+
+
+def search_time_limit(seconds: float) -> SearchTimeLimit:
+    return SearchTimeLimit(f"the pattern ran past its time limit ({seconds:g} seconds of matching); "
+                           "use a simpler or more specific pattern")
+
+
+def pattern_too_long() -> re.error:
+    return re.error(f"the pattern is longer than {MAX_PATTERN_CHARS} characters; use a shorter pattern")
+
+
+# The child process ProcessLineSearch runs: the pattern and the seconds of the time limit on the first line (re's
+# meaning, or its text as written when re refuses it, as file search has always done), then one JSON list of lines
+# per request, answered with the indexes of the lines re.search matches. Standard library only, and the Mac's own
+# Python 3.9.
+#
+# The child bounds its own time as well as the parent's watcher does, so it ends even when the process that started
+# it has gone: a SIGALRM timer, armed for each request at what is left of the limit and disarmed once it is answered,
+# and a CPU time limit (SIGXCPU) for its whole life. Both end it by their default action, in the middle of a match
+# too. Neither exists on Windows, where the Mac runner never runs; there the parent's watcher is the only bound.
+_LINE_SEARCH_CHILD = """
+import json, math, re, signal, sys, time
+source, sink = sys.stdin.buffer, sys.stdout.buffer
+def answer(value):
+    sink.write(json.dumps(value).encode("ascii") + b"\\n")
+    sink.flush()
+pattern, left = json.loads(source.readline())
+try:
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    timer = signal.setitimer
+except (AttributeError, OSError, ValueError):
+    timer = None
+try:
+    import resource
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    cpu = math.ceil(left) + 1
+    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    for limit in (soft, hard):  # never above a limit already in force
+        if limit != resource.RLIM_INFINITY:
+            cpu = min(cpu, limit)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, hard))
+except (ImportError, AttributeError, OSError, ValueError):
+    pass
+def arm():
+    if timer is not None:
+        timer(signal.ITIMER_REAL, max(left, 0.001))
+def disarm(started):
+    global left
+    if timer is not None:
+        timer(signal.ITIMER_REAL, 0)
+    left -= time.monotonic() - started
+started = time.monotonic()
+arm()
+try:
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+except Exception as e:
+    answer({"error": str(e) or type(e).__name__})
+    sys.exit(0)
+answer({"ready": True})
+disarm(started)
+for request in source:
+    started = time.monotonic()
+    arm()
+    answer([i for i, line in enumerate(json.loads(request)) if rx.search(line)])
+    disarm(started)
+"""
+# How the child ends when its own time limit stops it (_LINE_SEARCH_CHILD); not on Windows.
+_CHILD_TIME_LIMIT_CODES = {-getattr(signal, name) for name in ("SIGALRM", "SIGXCPU") if hasattr(signal, name)}
+
+
+class ProcessLineSearch:
+    """File search's matcher where the time-limited engine is not installed (the Mac runner, on the Mac's own Python
+    with the standard library alone): re, in a child process that is stopped once the search has spent
+    FILE_SEARCH_SECONDS matching. The runner's own threads never run the match, so a slow pattern holds up nothing
+    but its own search, which ends in the time limit error. Raises re.error for a pattern longer than
+    MAX_PATTERN_CHARS (before anything compiles it) or one the child can't compile."""
+
+    def __init__(self, pattern: str):
+        if len(pattern) > MAX_PATTERN_CHARS:
+            raise pattern_too_long()
+        self.seconds = self.left = FILE_SEARCH_SECONDS
+        self.lock = threading.Condition()
+        self.stop_at: float | None = None  # while a request is out: when the child is stopped
+        self.closed = False
+        self.proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _LINE_SEARCH_CHILD], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._watch, name="line-search-watch", daemon=True).start()
+        try:
+            ready = self._ask([pattern, self.left])
+        except BaseException:
+            self.close()
+            raise
+        if "error" in ready:
+            self.close()
+            raise re.error(ready["error"])
+
+    def _watch(self) -> None:
+        """Stop the child when a request runs past what is left of the time limit."""
+        with self.lock:
+            while not self.closed:
+                if self.stop_at is None:
+                    self.lock.wait()
+                elif time.monotonic() >= self.stop_at:
+                    self.proc.kill()
+                    self.stop_at = None
+                else:
+                    self.lock.wait(self.stop_at - time.monotonic())
+
+    def _ask(self, value):
+        if self.left <= 0:
+            raise search_time_limit(self.seconds)
+        started = time.monotonic()
+        with self.lock:
+            self.stop_at = started + self.left
+            self.lock.notify()
+        try:
+            stdin, stdout = self.proc.stdin, self.proc.stdout
+            assert stdin is not None and stdout is not None
+            stdin.write(json.dumps(value).encode("ascii") + b"\n")
+            stdin.flush()
+            reply = stdout.readline()
+        except OSError:  # the child was stopped while this was written
+            reply = b""
+        finally:
+            with self.lock:
+                self.stop_at = None
+            self.left -= time.monotonic() - started
+        if not reply:
+            if self.left <= 0 or self._ended() in _CHILD_TIME_LIMIT_CODES:  # the child's own bound can stop it first
+                raise search_time_limit(self.seconds)
+            raise ToolError("the search stopped before it finished")
+        return json.loads(reply)
+
+    def _ended(self) -> int | None:
+        """The child's exit code once it has closed its output, or None if it is still running a moment later."""
+        try:
+            return self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def lines(self, lines: list[str]) -> Iterator[int]:
+        """The indexes of the lines re.search(pattern, line) matches, in order."""
+        yield from self._ask(lines)
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.lock.notify()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+
+def regex_line_search(pattern: str):
+    """File search's matcher on the Server: harness/pattern_search.py, which needs the regex engine."""
+    from .pattern_search import LineSearch  # it imports this module
+    return LineSearch(pattern)
 
 
 class UntrustedToolError(ToolError):
@@ -703,30 +881,119 @@ def _names(name: str, dfd: int | None, fd: int) -> bool:
     return stat.S_ISREG(named.st_mode) and (named.st_dev, named.st_ino) == (mine.st_dev, mine.st_ino)
 
 
-class _Staged:
-    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`), and the new
-    contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename."""
+def _same_dirs(root: Path, names: tuple[str, ...], opened: list[os.stat_result]) -> bool:
+    """Whether `root`, then each of `names` in turn below it, opened again by name without following a link, are
+    still the directories `opened` recorded when they were first opened (root's first): the same st_dev and st_ino.
 
-    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None):
+    An open directory stays open when it is moved, so its descriptor alone can't say where it is now. A directory on
+    the path moved (out of `root` or within it), replaced, or swapped for a link fails this walk."""
+    try:
+        fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if not os.path.samestat(os.fstat(fd), opened[0]):
+            return False
+        for i, name in enumerate(names, 1):
+            fd, above = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd), fd
+            os.close(above)
+            if not os.path.samestat(os.fstat(fd), opened[i]):
+                return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _copy_beside(dfd: int, beside: str, data: bytes, mode: int | None) -> tuple[str, int, tuple[int, str, int]]:
+    """`data` in a new file next to `beside`, in the directory open on `dfd`: created O_EXCL without following a link,
+    given permission bits `mode` (None: kept as created), and kept open read-write. Returns its temporary name, that
+    descriptor, and what was written (size, sha256, and the permission bits it was given: `mode`, or those it was
+    created with, read from that descriptor as soon as it is created) for _intact."""
+    name = f".{beside[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"  # beside may be at the length limit
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=dfd)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        kept = mode if mode is not None else stat.S_IMODE(os.fstat(fd).st_mode)
+        _write_all(fd, data)
+    except BaseException:
+        _discard(dfd, name, fd)
+        raise
+    return name, fd, (len(data), hashlib.sha256(data).hexdigest(), kept)
+
+
+def _intact(dfd: int, name: str, fd: int, written: tuple[int, str, int]) -> bool:
+    """Whether `name`, in the directory open on `dfd`, still holds the very file open on `fd` (_copy_beside's), a
+    regular file with no other name, holding exactly the bytes and permission bits `written` records: checked through
+    `fd` (fstat, then its bytes read back and hashed)."""
+    size, digest, mode = written
+    try:
+        mine = os.fstat(fd)
+        named = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
+            and mine.st_size == size and stat.S_IMODE(mine.st_mode) == mode):
+        return False
+    sha, offset = hashlib.sha256(), 0
+    while chunk := os.pread(fd, 1 << 20, offset):
+        sha.update(chunk)
+        offset += len(chunk)
+    return offset == size and sha.hexdigest() == digest
+
+
+def _discard(dfd: int, name: str | None, fd: int) -> None:
+    """Close `fd`, first removing `name` from the directory open on `dfd` while it still holds the file open on `fd`:
+    a file another writer put under the name is left alone. `name` None: nothing to remove (it was renamed in)."""
+    try:
+        if name is not None and _names(name, dfd, fd):
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dfd)
+    finally:
+        os.close(fd)
+
+
+class _Staged:
+    """One file of FileOps.replace_bound: what was read through its pinned directory (open on `dfd`, reached from
+    `root` through the directories `dirs`, whose stats `opened` recorded as they were opened, root's first), and the
+    new contents waiting beside it in a file this step created (O_EXCL) and keeps open until the rename
+    (_copy_beside). A file put back after a later file failed goes through a copy made and checked the same way."""
+
+    def __init__(self, rel: str, shown: str, dfd: int, path: Path, data: bytes | None, st: os.stat_result | None,
+                 root: Path, dirs: tuple[str, ...], opened: list[os.stat_result]):
         self.rel, self.shown, self.path, self.data, self.st = rel, shown, path, data, st
+        self.root, self.dirs, self.opened = root, dirs, opened
         self.dfd: int | None = dfd
         self.tmp: str | None = None
         self.tmp_fd: int | None = None
-        self.staged: tuple[int, str, int | None] | None = None  # size, sha256 and mode of what was staged
+        self.staged: tuple[int, str, int] | None = None  # size, sha256 and mode of what was staged
+
+    def in_place(self) -> bool:
+        """Whether the directory the file is read and written through is, as of this look, still where the approved
+        path names it: walked again from the workspace root without following a link, each directory on the way is
+        the very one this step opened (_same_dirs)."""
+        return _same_dirs(self.root, self.dirs, self.opened)
 
     def stage(self, data: bytes) -> None:
-        """Write `data` to a new file beside the target, with the target's permission bits."""
-        self.tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        self.tmp_fd = os.open(self.tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666,
-                              dir_fd=self.dfd)
-        mode = stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
-        if mode is not None:
-            os.fchmod(self.tmp_fd, mode)
-        _write_all(self.tmp_fd, data)
-        self.staged = (len(data), hashlib.sha256(data).hexdigest(), mode)
+        """Write `data` to a new file beside the target, with the target's permission bits (for a target that was
+        missing, those the new file is created with), once its directory is shown to be still where the approved path
+        names it (in_place). Either way the bits are recorded, and intact checks them."""
+        if not self.in_place():
+            raise ToolError(FileOps._changed(self.shown))
+        assert self.dfd is not None
+        self.tmp, self.tmp_fd, self.staged = _copy_beside(self.dfd, self.path.name, data, self._mode())
+
+    def _mode(self) -> int | None:
+        """The permission bits a file put in the target's place keeps: those the target had when read."""
+        return stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
 
     def unchanged(self) -> bool:
-        """Whether the target is still the file that was read, as it was read (or is still missing)."""
+        """Whether the target is still the file that was read, as it was read (or is still missing), in a directory
+        still where the approved path names it (in_place)."""
+        if not self.in_place():
+            return False
         try:
             now = os.stat(self.path.name, dir_fd=self.dfd, follow_symlinks=False)
         except FileNotFoundError:
@@ -737,69 +1004,59 @@ class _Staged:
 
     def intact(self) -> bool:
         """Whether the temporary name still holds the very file this step created, with exactly the bytes and mode
-        it staged: checked through the descriptor kept open on it (fstat, then its bytes read back and hashed)."""
-        if self.tmp is None or self.tmp_fd is None or self.staged is None:
+        it staged and no other name (_intact): checked through the descriptor kept open on it."""
+        if self.tmp is None or self.tmp_fd is None or self.staged is None or self.dfd is None:
             return False
-        size, digest, mode = self.staged
-        try:
-            mine = os.fstat(self.tmp_fd)
-            named = os.stat(self.tmp, dir_fd=self.dfd, follow_symlinks=False)
-        except FileNotFoundError:
+        return _intact(self.dfd, self.tmp, self.tmp_fd, self.staged)
+
+    def _rename_in(self, tmp: str, fd: int) -> bool:
+        """Rename `tmp` over the target if, immediately before, the directory is still where the approved path names it
+        (in_place) and `tmp` still holds the very file open on `fd` (_names); False, renaming nothing, otherwise.
+        Those last looks narrow the window in which another writer could move the directory or put a different file
+        under the name; they do not close it: the names are looked at, then renamed, as separate steps."""
+        if not self.in_place() or not _names(tmp, self.dfd, fd):
             return False
-        if not (os.path.samestat(mine, named) and stat.S_ISREG(mine.st_mode) and mine.st_nlink == 1
-                and mine.st_size == size and (mode is None or stat.S_IMODE(mine.st_mode) == mode)):
-            return False
-        sha, offset = hashlib.sha256(), 0
-        while chunk := os.pread(self.tmp_fd, 1 << 20, offset):
-            sha.update(chunk)
-            offset += len(chunk)
-        return offset == size and sha.hexdigest() == digest
+        os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        return True
 
     def commit(self) -> None:
-        """Rename the staged file over the target, once it is shown intact and, immediately before the rename, its
-        temporary name still holds the very file the descriptor verified (_names). That last look narrows the window
-        in which another writer could put a different file under the name; it does not close it: the name is
-        looked at, then renamed, as two steps."""
+        """Rename the staged file over the target, once it is shown intact, through _rename_in's last looks."""
         if not self.intact():
             raise ToolError(FileOps._changed(self.shown))
         assert self.tmp is not None and self.tmp_fd is not None
-        if not _names(self.tmp, self.dfd, self.tmp_fd):
+        if not self._rename_in(self.tmp, self.tmp_fd):
             raise ToolError(FileOps._changed(self.shown))
-        os.replace(self.tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
         self.tmp = None
 
     def restore(self) -> None:
-        """Put back what was read, after a later file of the same change failed to go in: staged and looked at as
-        commit does (the same narrowing, not a closing, of the window before the rename)."""
+        """Undo commit, after a later file of the same change failed to go in. The bytes and mode that were read go
+        to a new file beside the target, made and checked as the staged contents were (_copy_beside, then _intact:
+        read back through its own descriptor), then renamed in through _rename_in's last looks. A target that was
+        missing is removed again only while its name still holds the file commit renamed in. Nothing is put back
+        through a directory no longer where the approved path names it. ToolError, putting nothing back, when another
+        writer changed or replaced the copy or the file, or moved the directory."""
+        if not self.in_place():
+            raise ToolError(f"{self.shown} could not be put back: its directory was moved")
+        assert self.dfd is not None
         if self.data is None:
+            if self.tmp_fd is None or not _names(self.path.name, self.dfd, self.tmp_fd):
+                raise ToolError(f"{self.shown} could not be removed again: another writer replaced it")
             os.unlink(self.path.name, dir_fd=self.dfd)
             return
-        tmp = f".{self.path.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o666, dir_fd=self.dfd)
+        tmp, fd, written = _copy_beside(self.dfd, self.path.name, self.data, self._mode())
         try:
-            if self.st is not None and _KEEP_MODE:
-                os.fchmod(fd, stat.S_IMODE(self.st.st_mode))
-            _write_all(fd, self.data)
-            if not _names(tmp, self.dfd, fd):
-                raise ToolError(f"{self.shown} could not be put back: its copy was replaced by another writer")
-            os.replace(tmp, self.path.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
-        except BaseException:
-            if _names(tmp, self.dfd, fd):  # clean up only a file this step created
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp, dir_fd=self.dfd)
-            raise
+            if not _intact(self.dfd, tmp, fd, written):
+                raise ToolError(f"{self.shown} could not be put back: another writer changed the copy of what was read")
+            if not self._rename_in(tmp, fd):
+                raise ToolError(f"{self.shown} could not be put back: its directory was moved or its copy replaced")
+            tmp = None  # renamed in: nothing is left under that name
         finally:
-            os.close(fd)
+            _discard(self.dfd, tmp, fd)
 
     def close(self) -> None:
-        if self.tmp is not None:
-            if self.tmp_fd is not None and _names(self.tmp, self.dfd, self.tmp_fd):  # only a file this step made
-                with contextlib.suppress(OSError):
-                    os.unlink(self.tmp, dir_fd=self.dfd)
-            self.tmp = None
-        if self.tmp_fd is not None:
-            os.close(self.tmp_fd)
-            self.tmp_fd = None
+        if self.tmp_fd is not None and self.dfd is not None:
+            _discard(self.dfd, self.tmp, self.tmp_fd)  # a staged file not renamed in: removed only while it is ours
+        self.tmp, self.tmp_fd = None, None
         if self.dfd is not None:
             os.close(self.dfd)
             self.dfd = None
@@ -808,8 +1065,13 @@ class _Staged:
 class FileOps:
     def __init__(self, root: Path, context_tokens: int, prefixes: tuple[str, ...] = ("/workspace",),
                  read_lines: int = 400, read_lines_max: int = 2000,
-                 search_matches: int = 100, search_matches_max: int = 500):
+                 search_matches: int = 100, search_matches_max: int = 500,
+                 line_search: Callable[[str], Any] = regex_line_search):
+        """`line_search(pattern)` makes search's matcher: an object with `lines(lines)`, the indexes of the lines the
+        pattern matches, and `close()`, raising re.error for a bad pattern. The Server's (the default) matches with the
+        time-limited regex engine; the Mac runner passes ProcessLineSearch."""
         self.root = resolve_path(root)
+        self.line_search = line_search
         self.prefixes = prefixes
         self.read_lines = read_lines
         self.read_lines_max = read_lines_max
@@ -963,18 +1225,16 @@ class FileOps:
         return found
 
     def search(self, pattern: str, path: str = ".", offset: int = 0, max_matches=None) -> str:
-        from .pattern_search import Budget, check_length, compile_pattern, matching_lines  # they import ToolError
-        escaped = False
         try:
-            check_length(pattern)  # before any compile, this one included
-            try:
-                re.compile(pattern)
-            except re.error:  # only a pattern re itself refuses is searched as literal text
-                pattern, escaped = re.escape(pattern), True
-            regex = compile_pattern(pattern, escaped=escaped)
+            matcher = self.line_search(pattern)  # a pattern re itself refuses is searched as literal text
         except re.error as e:  # too long, or re accepts it but it can't be matched with its standard meaning here
             raise ToolError(f"bad search pattern: {e}") from e
-        budget = Budget.for_files()
+        try:
+            return self._search(matcher, path, offset, max_matches)
+        finally:
+            matcher.close()
+
+    def _search(self, matcher, path: str, offset, max_matches) -> str:
         try:
             skip = max(0, int(offset))
         except (TypeError, ValueError):
@@ -991,7 +1251,7 @@ class FileOps:
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
             lines = split_file_lines(text)
-            for i in matching_lines(regex, lines, budget):
+            for i in matcher.lines(lines):
                 n, line = i + 1, lines[i]
                 if seen < skip:
                     seen += 1
@@ -1090,12 +1350,15 @@ class FileOps:
         none, only while each is in its `binding` state (file_state). One step: under every target's lock (which
         all harness writes take), each file is read through descriptors pinned from the root without following a
         link, compared with its binding, and its new bytes go to a new file beside it, created O_EXCL and kept open.
+        An open directory can be moved while it is open, so whenever a file is read, staged, looked at or renamed
+        through its directory, that directory must still be where the approved path names it: walked again from the
+        root without following a link, each directory on the way is the one first opened (_Staged.in_place).
         Before the first rename, every target must still be the very file that was read, unchanged (or still
         missing), and every staged file intact: the file this step created under its temporary name, holding exactly
         the staged bytes and mode, read back through that descriptor. Each staged file is shown intact again just
-        before its own rename. Any difference writes nothing. Another process that writes to a target or a staged
-        file in the moment between those last looks and the rename is not excluded: these locks bind only this
-        process's writers."""
+        before its own rename. Any difference writes nothing. Another process that moves a directory or writes to a
+        target or a staged file in the moment between those last looks and the rename is not excluded: these locks
+        bind only this process's writers."""
         require_bound_writes()
         if set(binding) != set(targets):
             raise ToolError(self._changed(", ".join(sorted(targets))))
@@ -1136,13 +1399,22 @@ class FileOps:
 
     def _read_pinned(self, rel: str, p: Path, shown: str, expected: dict) -> _Staged:
         """The file at `p` (from target), read through its directory pinned from the root, and checked against
-        `expected`. Missing directories are made only for a file the approval expects to be new."""
+        `expected`. Missing directories are made only for a file the approval expects to be new. Before each directory
+        is made or opened below the one open now, and before the file is read, the directories opened so far must
+        still be where the approved path names them (_same_dirs): a directory moved away after it was opened gets
+        nothing made in it. Once the file is read, its directory must still be there too (_Staged.in_place), so the
+        bytes checked are the ones at that path. Each look and the step after it are separate steps, so a directory
+        moved in the moment between them is not excluded."""
         link = (f"{shown} is a link or is inside a linked directory. Nothing was written: an approved change is "
                 "made only to the file it names, so use the real path.")
         parts = p.relative_to(self.root).parts
         dfd = _open_dir(self.root, link)
+        opened: list[os.stat_result] = []
         try:
-            for part in parts[:-1]:
+            opened.append(os.fstat(dfd))
+            for depth, part in enumerate(parts[:-1]):
+                if not _same_dirs(self.root, parts[:depth], opened):
+                    raise ToolError(self._changed(shown))
                 if not expected.get("exists"):
                     with contextlib.suppress(FileExistsError):
                         os.mkdir(part, dir_fd=dfd)
@@ -1156,13 +1428,16 @@ class FileOps:
                     raise
                 os.close(dfd)
                 dfd = nfd
+                opened.append(os.fstat(dfd))
+            if not _same_dirs(self.root, parts[:-1], opened):
+                raise ToolError(self._changed(shown))
             data, st = _read_at(dfd, parts[-1], shown, link)
         except BaseException:
             os.close(dfd)
             raise
-        staged = _Staged(rel, shown, dfd, p, data, st)
+        staged = _Staged(rel, shown, dfd, p, data, st, self.root, parts[:-1], opened)
         state = file_state(rel, data, stat.S_IMODE(st.st_mode) if st is not None else None)
-        if state != expected:
+        if not staged.in_place() or state != expected:
             staged.close()
             raise ToolError(self._changed(shown))
         return staged

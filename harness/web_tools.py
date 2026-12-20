@@ -120,9 +120,13 @@ async def _resolve(host: str, port: int) -> list[str]:
 
 
 def strip_base64_images(text: str) -> str:
-    text = re.sub(r"!\[([^\]]*)\]\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)",
+    """Replace inline base64 images with [IMAGE] markers, in time linear in the text.
+
+    The media type is at most 40 characters and alt text stops at the next `![`.
+    """
+    text = re.sub(r"!\[((?:[^\]!]|!(?!\[))*)\]\(\s*data:image/[^;]{1,40};base64,[A-Za-z0-9+/=\s]+\)",
                   lambda m: f"[IMAGE: {m.group(1).strip()}]" if m.group(1).strip() else "[IMAGE]", text)
-    return re.sub(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
+    return re.sub(r"data:image/[^;]{1,40};base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
 
 
 def html_to_text(html: str, url: str) -> tuple[str, str]:

@@ -25,8 +25,8 @@ from typing import Callable
 
 from .. import cli_domains
 from .. import cli_backends as shared  # run_cmd and ready_domain are looked up there at call time
-from ..cli_backends import (HARDENING, WORKSPACE, CliBackendError, TurnProcess, container_limits, jsonl_record,
-                            provider_run)
+from ..cli_backends import (CURSOR_SANDBOX_SECCOMP, HARDENING, WORKSPACE, CliBackendError, TurnProcess,
+                            container_limits, jsonl_record, provider_run)
 from ..config import BackendConfig, SandboxConfig
 from .events import (FAILED_SUBTYPES, Assistant, Delta, Event, Result, Session, ToolCall, ToolResult, obj,
                      text_of)
@@ -159,12 +159,13 @@ class CursorSession(TurnProcess):
             "--mount", f"type=bind,source={self.workspace},target=/workspace",
             "-w", WORKSPACE,
             *container_limits(self.sandbox),
-            # Cursor's Linux sandbox creates its own unprivileged user
-            # namespace. Docker's default seccomp and AppArmor profiles block
-            # that setup; relax only those outer profiles while keeping the
-            # inner Cursor sandbox, no-new-privileges, dropped capabilities,
-            # resource limits, workspace-only mount and provider-only network.
-            "--security-opt", "seccomp=unconfined",
+            # Cursor's Linux sandbox starts in new user, mount, UTS, IPC and
+            # network namespaces. Seccomp: its pinned profile, Docker's
+            # default plus only the namespace and mount syscalls that sandbox
+            # needs (harness/seccomp/cursor.json). AppArmor stays unconfined
+            # until a Cursor AppArmor profile is loaded on the Docker host, a
+            # separate host install step (docs/INSTALL.md).
+            *CURSOR_SANDBOX_SECCOMP,
             "--security-opt", "apparmor=unconfined",
             *HARDENING,
             self.backend.image,
@@ -187,8 +188,11 @@ class CursorSession(TurnProcess):
         if self._command_override is None:
             await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             await shared.ready_domain("cursor", self.backend, self.app_id, self.api_key)
+            await shared.check_network(self.backend.network, "cursor")
 
-    def _turn(self, prompt: str) -> None:
+    async def _turn(self, prompt: str) -> None:
+        if self._command_override is None:   # each turn is a new container: check its network every time
+            await shared.check_network(self.backend.network, "cursor")
         child_env = os.environ.copy()
         if self.api_key:
             child_env["CURSOR_API_KEY"] = self.api_key
@@ -196,13 +200,13 @@ class CursorSession(TurnProcess):
 
     async def initialize(self, prompt: str) -> None:
         first_prompt = prompt if self.backend_session_id else f"{self.system_prompt}\n\nUser task:\n{prompt}"
-        self._turn(first_prompt)
+        await self._turn(first_prompt)
 
     def user_message(self, content: str) -> dict:
         return {"type": "cursor_followup", "content": content}
 
     async def continue_followups(self) -> None:
-        self._turn(await self._take_followups())
+        await self._turn(await self._take_followups())
 
     async def receive(self, timeout: float | None = None) -> dict | None:
         line = await self._next_line(timeout)
