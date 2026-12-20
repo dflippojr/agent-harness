@@ -21,10 +21,13 @@ What goes, for the conversation id (Claude's session id, Codex's thread id, Curs
   another name (a hard link) is left alone and makes the erase incomplete. A copy an interrupted erase left beside an
   index (`.<index>.<random>.erase`) is removed first; one that cannot be removed makes the erase incomplete;
 - its rows in the top-level SQLite stores (Codex `state_*.sqlite`, `logs_*`, `goals_*`, `memories_*`, `queue_*`), by
-  the thread-keyed tables of Codex 0.154.0 (`ROW_DELETES`; recheck them when the pin moves).
+  the thread-keyed tables of Codex 0.154.0 (`THREAD_ROWS`; recheck them when the pin moves). Once the deletes
+  are committed, the same tables are counted again with the same conditions: a row of the conversation still there,
+  or a store that cannot be read or changed, makes the erase incomplete.
 
 The erase fails (`EraseIncomplete`, a non-zero exit) when any of those paths is left afterwards, when a file of
-the conversation keeps another name in the state (a hard link), when one of those paths or a prompt index is a
+the conversation has a name outside the conversation's paths (a hard link; that path is then kept, so that a retry
+finds the other name again and stays incomplete until it is gone), when one of those paths or a prompt index is a
 symbolic link (a link, dangling or not, is left in place: removing it would not remove what it points to), or when
 some part of the state could not be read or removed, so that the caller does not report a removal of these paths that
 it cannot confirm.
@@ -53,17 +56,17 @@ STATE_DIR = "/state"  # where erase_history mounts the state volume; never taken
 INDEX_ID_FIELDS = {"history.jsonl": ("sessionId", "session_id"),  # Claude's, Codex's
                    "session_index.jsonl": ("id",)}                  # Codex's
 INDEXES = tuple(INDEX_ID_FIELDS)
-ROW_DELETES = {
-    "threads": "DELETE FROM threads WHERE id = ?",
-    "thread_dynamic_tools": "DELETE FROM thread_dynamic_tools WHERE thread_id = ?",
-    "thread_artifacts": "DELETE FROM thread_artifacts WHERE thread_id = ?",
-    "thread_spawn_edges": "DELETE FROM thread_spawn_edges WHERE parent_thread_id = ?1 OR child_thread_id = ?1",
-    "thread_goals": "DELETE FROM thread_goals WHERE thread_id = ?",
-    "thread_goal_continuation_deferrals": "DELETE FROM thread_goal_continuation_deferrals WHERE thread_id = ?",
-    "logs": "DELETE FROM logs WHERE thread_id = ?",
-    "stage1_outputs": "DELETE FROM stage1_outputs WHERE thread_id = ?",
-    "queued_items": "DELETE FROM queued_items WHERE thread_id = ?",
-    "queued_thread_revisions": "DELETE FROM queued_thread_revisions WHERE thread_id = ?",
+THREAD_ROWS = {  # each thread-keyed table and the rows of the conversation in it (`?1` is its id)
+    "threads": "id = ?1",
+    "thread_dynamic_tools": "thread_id = ?1",
+    "thread_artifacts": "thread_id = ?1",
+    "thread_spawn_edges": "parent_thread_id = ?1 OR child_thread_id = ?1",
+    "thread_goals": "thread_id = ?1",
+    "thread_goal_continuation_deferrals": "thread_id = ?1",
+    "logs": "thread_id = ?1",
+    "stage1_outputs": "thread_id = ?1",
+    "queued_items": "thread_id = ?1",
+    "queued_thread_revisions": "thread_id = ?1",
 }
 # What Cursor Agent 2026.11.22 writes a transcript as: <id>.jsonl, <id>.txt or <id>.json, in a directory <id>/ (beside
 # its subagents' transcripts in <id>/subagents/) or, in the older layout, flat in agent-transcripts.
@@ -176,11 +179,11 @@ def _remove(path: str, errors: list) -> int:
         return 0
 
 
-def _shared_files(path: str, errors: list) -> set | None:
-    """The (device, inode) of each file under conversation path `path` that has another name too. None when `path`
-    is or holds a link: removing a link would not remove what it points to, so the path is left and the erase is
-    incomplete."""
-    shared: set = set()
+def _linked_files(path: str, errors: list) -> dict | None:
+    """The lstat of each file under conversation path `path` that has another name too, by its path. None when
+    `path` is or holds a link: removing a link would not remove what it points to, so the path is left and the erase
+    is incomplete."""
+    linked: dict = {}
     entries = [path]
     if os.path.isdir(path) and not os.path.islink(path):
         for dirpath, dirnames, filenames in os.walk(path, onerror=errors.append):
@@ -195,8 +198,35 @@ def _shared_files(path: str, errors: list) -> set | None:
             errors.append(ValueError("a conversation path is or holds a link"))
             return None
         if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-            shared.add((st.st_dev, st.st_ino))
-    return shared
+            linked[os.path.normpath(entry)] = st
+    return linked
+
+
+def _removable(targets: list, errors: list) -> tuple[list, set]:
+    """The conversation paths that can go, and the (device, inode) of their files that have more than one name.
+
+    A path is kept when it is or holds a link, or when one of its files has a name outside the conversation's paths
+    (more names than the paths hold, wherever the others are): removing the path would leave the file under that
+    name, and keeping it lets every later erase find that name again."""
+    found = {path: _linked_files(path, errors) for path in targets}
+    names: dict = {}  # (device, inode) -> the conversation's own names of it
+    links: dict = {}  # (device, inode) -> how many names it has
+    for files in found.values():
+        for entry, st in (files or {}).items():
+            names.setdefault((st.st_dev, st.st_ino), set()).add(entry)
+            links[(st.st_dev, st.st_ino)] = st.st_nlink
+    elsewhere = {key for key, own in names.items() if links[key] > len(own)}
+    removable, shared = [], set()
+    for path, files in found.items():
+        if files is None:
+            continue
+        keys = {(st.st_dev, st.st_ino) for st in files.values()}
+        if keys & elsewhere:
+            errors.append(ValueError("a file of the conversation has another name"))
+            continue
+        removable.append(path)
+        shared |= keys
+    return removable, shared
 
 
 def _left_over(root: str, shared: set, errors: list) -> int:
@@ -324,16 +354,28 @@ def _filter_index(path: str, conv_id: str, fields: tuple, errors: list) -> int:
     return len(lines) - len(kept) if _replace(path, kept, st, errors) else 0
 
 
-def _delete_rows(path: str, conv_id: str) -> int:
+def _delete_rows(path: str, conv_id: str, errors: list) -> int:
+    """Delete the conversation's rows from the thread-keyed tables of SQLite store `path`, commit, and count them
+    again: a row still there (put back or kept by the store itself) is an error. So is a store that cannot be read or
+    changed; its message is not passed on."""
     removed = 0
-    conn = sqlite3.connect(path, timeout=10)
     try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        for table in sorted(tables & ROW_DELETES.keys()):
-            removed += conn.execute(ROW_DELETES[table], (conv_id,)).rowcount
-        conn.commit()
-    finally:
-        conn.close()
+        conn = sqlite3.connect(path, timeout=10)
+        try:
+            tables = sorted({r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                            & THREAD_ROWS.keys())
+            for table in tables:
+                removed += conn.execute(f'DELETE FROM "{table}" WHERE {THREAD_ROWS[table]}', (conv_id,)).rowcount
+            conn.commit()
+            left = sum(conn.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {THREAD_ROWS[table]}',
+                                    (conv_id,)).fetchone()[0] for table in tables)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        errors.append(ValueError("a SQLite store could not be read or changed"))
+        return 0
+    if left:
+        errors.append(ValueError("a row of the conversation remains in a SQLite store"))
     return removed
 
 
@@ -343,12 +385,10 @@ def erase(root: str, conv_id: str) -> int:
         raise ValueError(f"refusing to erase by an unsafe conversation id {conv_id!r}")
     errors: list = []
     _remove_copies(root, errors)
-    removed, shared = 0, set()
-    for path in _targets(root, conv_id, errors):
-        files = _shared_files(path, errors)
-        if files is not None:
-            shared |= files
-            removed += _remove(path, errors)
+    removed = 0
+    removable, shared = _removable(_targets(root, conv_id, errors), errors)
+    for path in removable:
+        removed += _remove(path, errors)
     for name in INDEXES:
         path = os.path.join(root, name)
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
@@ -358,7 +398,7 @@ def erase(root: str, conv_id: str) -> int:
     for name in sorted(os.listdir(root)):
         path = os.path.join(root, name)
         if name.endswith((".sqlite", ".db")) and os.path.isfile(path):
-            removed += _delete_rows(path, conv_id)
+            removed += _delete_rows(path, conv_id, errors)
     left = len(_targets(root, conv_id, errors)) + _left_over(root, shared, errors)
     left += sum(bool(COPY_NAME.fullmatch(name)) for name in _children(root, errors))
     if left or errors:
