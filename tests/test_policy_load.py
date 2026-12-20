@@ -7,7 +7,9 @@ call reaches it; every other rule decides as before. Synthetic data only.
 """
 from __future__ import annotations
 
+import contextlib
 import time
+import types
 import uuid
 
 import pytest
@@ -161,3 +163,83 @@ def test_the_runner_loads_a_policy_before_deciding_so_its_decisions_only_match(t
     assert (write.action, write.reason) == (DENY, "rule"), write
     assert loads, "the rule set was never loaded"
     assert prepared_inside == [], "a decision prepared the rule set's patterns"
+
+
+@pytest.fixture
+def short_load(monkeypatch):
+    """A short load limit, so a load that waits for the turn to prepare gives up quickly."""
+    monkeypatch.setattr(policy_module, "LOAD_SECONDS", 0.3, raising=False)
+
+
+@contextlib.contextmanager
+def turn_to_prepare_held():
+    """Another preparation holds pattern_search's one turn to prepare until the block ends."""
+    assert pattern_search._PREPARING.acquire(timeout=30), "the turn to prepare was not free"
+    try:
+        yield
+    finally:
+        pattern_search._PREPARING.release()
+
+
+def _rules(token):
+    return [{"tool": "write_file", "args": {"content": f"^{token}-ok$"}, "action": "allow"},
+            {"tool": "write_file", "action": "deny", "reason": "fallback"}]
+
+
+def test_a_rule_set_loaded_while_the_turn_to_prepare_was_held_is_prepared_again_once_it_is_free(
+        monkeypatch, short_load, token):
+    """The runner's path: a load that waits past the load limit for the turn to prepare denies the rules it could
+    not prepare, and a later decision loads the rule set again and decides by them."""
+    import asyncio
+
+    from harness.policy_checks import PolicyChecks
+
+    monkeypatch.setattr(policy_module, "RETRY_SECONDS", 0.0, raising=False)
+    args = {"path": "a.txt", "content": f"{token}-ok"}
+    checks = PolicyChecks(workers=1)
+
+    def decide(policy):
+        return asyncio.run(checks.decide("s-held", lambda budget: policy.decide("write_file", args, budget), policy))
+
+    try:
+        with turn_to_prepare_held():
+            held = decide(Policy(_rules(token)))
+        assert held.action == DENY and held.undecided, held
+        after = decide(Policy(_rules(token)))
+        assert after.action == ALLOW, after
+    finally:
+        checks.close()
+    assert Policy(_rules(token)).decide("write_file", args).action == ALLOW
+    assert not Policy(_rules(token)).load().failed
+
+
+def test_patterns_not_prepared_within_the_load_limit_are_tried_again_after_the_retry_interval(monkeypatch, token):
+    """Within the retry interval a load keeps what it could not prepare as denied; after it, a load prepares only
+    those patterns again. A pattern the matcher refused stays refused without being prepared again."""
+    clock, slow, prepared = [5000.0], [True], []
+    monkeypatch.setattr(policy_module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]), raising=False)
+    monkeypatch.setattr(policy_module, "RETRY_SECONDS", 30.0, raising=False)
+    real_prepare = pattern_search._prepare
+
+    def prepare(pattern, *rest):
+        prepared.append(pattern)
+        if slow[0] and token in pattern:
+            raise pattern_search.SearchTimeLimit("the pattern ran past its time limit")
+        return real_prepare(pattern, *rest)
+
+    monkeypatch.setattr(pattern_search, "_prepare", prepare)
+    rules = _rules(token) + [{"tool": "edit_file", "args": {"new_text": REFUSED}, "action": "allow"}]
+    args = {"path": "a.txt", "content": f"{token}-ok"}
+    first = Policy(rules)
+    assert first.decide("write_file", args).undecided
+    assert list(first.load().failed) == [f"^{token}-ok$", REFUSED]
+    slow[0] = False
+    clock[0] += 10.0
+    prepared.clear()
+    assert Policy(rules).decide("write_file", args).undecided, "the load was tried again within the retry interval"
+    assert prepared == [], prepared
+    clock[0] += 30.0
+    later = Policy(rules)
+    assert later.decide("write_file", args).action == ALLOW
+    assert list(later.load().failed) == [REFUSED]
+    assert prepared == [f"^{token}-ok$"], prepared
