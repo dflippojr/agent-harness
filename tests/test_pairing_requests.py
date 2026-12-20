@@ -10,6 +10,7 @@ import threading
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from harness import cli
 from harness import pairing_requests as pr
@@ -709,3 +710,21 @@ def test_a_422_that_encodes_is_byte_identical_to_fastapis_default(hh, path, body
         request, RequestValidationError(r.json()["detail"])))
     assert (r.status_code, r.content, r.headers["content-type"]) == (
         default.status_code, bytes(default.body), default.headers["content-type"])
+
+
+@pytest.mark.parametrize("extra,loc", [
+    (b'"name": "Shop \\ud800"', ["body", "name"]),            # a length-limited field: refused by the model too
+    (b'"name": "\xed\xb0\x80"', ["body", "name"]),             # the UTF-8 bytes of a low surrogate
+    (b'"name": "Shop", "catalog_app_id": "a\\ud800"', ["body", "catalog_app_id"]),  # a plain str field
+    (b'"name": "Shop", "note": {"\\ud800": "x"}', ["body", "note", "\ud800"]),     # a key the model ignores
+], ids=["name", "name-raw-bytes", "catalog-app-id", "ignored-key"])
+def test_a_pairing_request_with_an_unpaired_surrogate_gets_a_422_and_stores_nothing(hh, extra, loc):
+    client, m = hh
+    loose = TestClient(client.app, raise_server_exceptions=False)
+    body = b'{' + extra + b', "code_challenge": "' + _pkce()[1].encode() + b'"}'
+    r = loose.post("/api/v1/pair/requests", content=body, headers={"Content-Type": "application/json"})
+    assert r.status_code == 422, r.text
+    assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", loc)]
+    assert r.content.isascii()
+    assert m.db.credentials.list_pairing_requests() == []
+    assert _ask(client)[0].status_code == 201  # the same route still takes a well-formed request

@@ -559,3 +559,57 @@ def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothi
 def test_refusal_logs_leave_the_one_tap_link_out(path, logged):
     from harness.api import _logged_path
     assert _logged_path(path) == logged
+
+
+SESSION_JSON = {"Content-Type": "application/json"}
+
+
+def _post_raw(client, path: str, body: bytes):
+    loose = TestClient(client.app, raise_server_exceptions=False)  # a 500 shows as a status, not a raised error
+    return loose.post(path, content=body, headers=SESSION_JSON)
+
+
+@pytest.mark.parametrize("prompt", [
+    b'"\\ud800"',                  # an escaped high surrogate
+    b'"\\udc00"',                  # an escaped low surrogate
+    b'"ok \\ude00\\ud83d"',        # a pair in the wrong order is two lone surrogates
+    b'"\\ud83d."',                 # a high surrogate followed by something other than a low one
+    b'"\xed\xa0\x80"',             # the UTF-8 bytes of a surrogate, which json decodes as one
+], ids=["high", "low", "reversed-pair", "unpaired-high", "raw-bytes"])
+def test_a_prompt_with_an_unpaired_surrogate_gets_a_422_and_creates_no_session(tmp_path, prompt):
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": ' + prompt + b'}')
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", ["body", "prompt"])]
+        assert r.content.isascii()  # the rejected input is echoed with ASCII escapes
+        assert m.db.sessions.list_sessions() == []
+
+
+@pytest.mark.parametrize("body,loc", [
+    (b'{"prompt": "hi", "extra": {"list": [1, {"deep": "\\ud800"}]}}', ["body", "extra", "list", 1, "deep"]),
+    (b'{"prompt": "hi", "extra": {"\\udfff": 1}}', ["body", "extra", "\udfff"]),
+    (b'{"\\ud800": "hi", "prompt": "hi"}', ["body", "\ud800"]),
+], ids=["nested-value", "nested-key", "top-level-key"])
+def test_an_unpaired_surrogate_anywhere_in_a_body_gets_a_422(tmp_path, body, loc):
+    """Even in a key or a field the model ignores: the body is refused while it is decoded, before validation."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", body)
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", loc)]
+        assert r.content.isascii()
+        assert m.db.sessions.list_sessions() == []
+
+
+@pytest.mark.parametrize("prompt", [
+    b'"\\ud83d\\ude00"',               # an escaped surrogate pair
+    '"\U0001F600"'.encode("utf-8"),    # the same character, sent as UTF-8
+    b'"\\uD83D\\uDE00"',               # an escaped pair in capitals
+], ids=["escaped-pair", "literal", "escaped-pair-upper"])
+def test_a_prompt_with_a_valid_surrogate_pair_still_creates_the_session(tmp_path, prompt):
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": ' + prompt + b', "title": ' + prompt + b'}')
+        assert r.status_code == 201, r.text
+        assert m.db.sessions.get_session(r.json()["id"])["title"] == "\U0001F600"
