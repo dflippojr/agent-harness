@@ -36,7 +36,8 @@ from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
 from .policy import TOOLS_ONLY
-from .request_body import json_body
+from .body_limit import body_limit
+from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
 from . import audit_context, catalog_ids, compat, credential_audit, idempotency, namespace_audit
 
 NO_SUCH_SESSION = "no session matches that id"
@@ -557,6 +558,7 @@ async def revoke_pairing_code(pid: str, request: Request):
 
 
 @route_table.post("/api/v1/pair", status_code=201, response_model=PairResponse)
+@body_limit(UNAUTHENTICATED_BODY_BYTES)
 async def pair_browser(body: PairRequest, request: Request):
     """Redeem a single-use pairing code from this browser's origin for a token, returned once; a spent, expired or other-origin code gets 400."""
     raw_origin = request.headers.get("origin", "")
