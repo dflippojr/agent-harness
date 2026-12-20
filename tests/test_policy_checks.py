@@ -40,6 +40,26 @@ def fast(budget):
     return FAST_POLICY.decide("write_file", {"path": "a.txt", "content": "hello"}, budget)
 
 
+async def _until_state(state, expected, seconds: float = 5.0):
+    """Wait, without blocking the event loop, until state() == expected; fail naming both if it never is."""
+    deadline = time.monotonic() + seconds
+    while (actual := state()) != expected and time.monotonic() < deadline:
+        await asyncio.sleep(0.005)
+    assert actual == expected, f"after {seconds:.0f}s the state was {actual!r}, not {expected!r}"
+
+
+def _held_work():
+    """Work that holds its worker until the gate is set, and the event it sets once a worker is running it."""
+    started, gate = threading.Event(), threading.Event()
+
+    def held(budget):
+        started.set()
+        gate.wait(10)
+        return fast(budget)
+
+    return held, started, gate
+
+
 def test_the_pool_has_at_most_four_workers():
     checks = PolicyChecks()
     try:
@@ -54,7 +74,8 @@ def test_slow_decisions_do_not_hold_up_another_sessions_decision_or_the_default_
 
     async def body():
         slow_ones = [asyncio.create_task(checks.decide("session-a", slow)) for _ in range(6)]
-        await asyncio.sleep(0.02)
+        # the session's 4 are queued and the 2 past them already refused
+        await _until_state(lambda: (checks.outstanding, sum(t.done() for t in slow_ones)), (4, 2))
         started = time.monotonic()
         other = await checks.decide("session-b", fast)
         other_seconds = time.monotonic() - started
@@ -75,15 +96,19 @@ def test_slow_decisions_do_not_hold_up_another_sessions_decision_or_the_default_
     assert default_seconds < 0.1, f"the default executor was held up for {default_seconds:.2f}s"
 
 
-def test_a_full_queue_denies_with_the_reason(short_limit):
+def test_a_full_queue_denies_with_the_reason():
+    # the default time limit: the 32 must still hold their places when the next one comes, however slow the machine
     checks = PolicyChecks(workers=1)
+    held, started, gate = _held_work()
 
     async def body():
-        held = [asyncio.create_task(checks.decide(f"session-{i}", slow)) for i in range(32)]
-        await asyncio.sleep(0.02)
-        refused = await checks.decide("one-more", fast)
-        await asyncio.gather(*held)
-        return refused
+        held_ones = [asyncio.create_task(checks.decide(f"session-{i}", held)) for i in range(32)]
+        try:
+            await _until_state(lambda: (started.is_set(), checks.outstanding), (True, 32))
+            return await checks.decide("one-more", fast)
+        finally:
+            gate.set()
+            await asyncio.gather(*held_ones)
 
     try:
         refused = asyncio.run(body())
@@ -150,23 +175,22 @@ async def _gather(*aws):
     return await asyncio.gather(*aws)
 
 
-def test_the_caps_hold_under_load_and_every_token_comes_back(short_limit):
+def test_the_caps_hold_under_load_and_every_token_comes_back():
+    # the default time limit: the 32 must still hold their places when the next ones come, however slow the machine
     checks = PolicyChecks(workers=1)
-    gate = threading.Event()
-
-    def held(budget):
-        gate.wait(5)
-        return fast(budget)
+    held, started, gate = _held_work()
 
     async def body():
         mine = [asyncio.create_task(checks.decide("session-a", held)) for _ in range(4)]
         others = [asyncio.create_task(checks.decide(f"session-{i}", held)) for i in range(28)]
-        await asyncio.sleep(0.02)
-        fifth = await checks.decide("session-a", fast)
-        thirty_third = await checks.decide("session-z", fast)
-        at_peak = checks.outstanding
-        gate.set()
-        await asyncio.gather(*mine, *others)
+        try:
+            await _until_state(lambda: (started.is_set(), checks.outstanding), (True, 32))
+            fifth = await checks.decide("session-a", fast)
+            thirty_third = await checks.decide("session-z", fast)
+            at_peak = checks.outstanding
+        finally:
+            gate.set()
+            await asyncio.gather(*mine, *others)
         return fifth, thirty_third, at_peak
 
     try:
@@ -215,7 +239,7 @@ def test_stop_then_start_while_slow_decisions_run_never_exceeds_the_worker_ceili
 
     async def body():
         first = [asyncio.create_task(checks.decide(f"session-{i}", stuck)) for i in range(workers + 2)]
-        await asyncio.sleep(0.05)
+        await _until_state(lambda: running[0], workers)  # every worker is inside a slow decision
         for task in first:  # the daemon stopping cancels the runs that wait on them
             task.cancel()
         checks.close()
