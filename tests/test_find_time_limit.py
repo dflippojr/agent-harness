@@ -326,21 +326,24 @@ def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, 
 
 def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_compiles_it(monkeypatch, tmp_path):
     """re.compile visits each code point of a range below U+10000, so a pattern whose ranges span more than
-    MAX_RANGE_POINTS of them together is refused as a bad pattern first; one at the limit is prepared as usual."""
+    MAX_RANGE_POINTS of them together (a case-insensitive one counting three times) is refused as a bad pattern
+    first; one at the limit is prepared as usual."""
     from harness import pattern_search
-    assert pattern_search.MAX_RANGE_POINTS == 1 << 22
-    at_limit, over = "[\\x00-\\uffff]" * 64, "[\\x00-\\uffff]" * 64 + "[a-b]"
-    assert pattern_search.compile_pattern(at_limit, ignore_case=True).line.search("x" * 64)
+    assert (pattern_search.MAX_RANGE_POINTS, pattern_search._CASELESS_POINT_COST) == (1 << 22, 3)
+    # 21 ranges of 65,536 code points and one of 21,845: 1,398,101 code points, 4,194,303 counted three times
+    at_limit = "[\\x00-\\uffff]" * 21 + "[\\x00-\\u5554]"
+    over = at_limit + "[a-a]"
+    assert pattern_search.compile_pattern(at_limit, ignore_case=True).line.search("x" * 22)
     _clear_compiled()
     seen: list[str] = []
     real_compile = re.compile
     monkeypatch.setattr(re, "compile", lambda p, *a, **k: seen.append(p) or real_compile(p, *a, **k))
-    with pytest.raises(re.error, match="ranges in the pattern span more than 4194304"):
+    with pytest.raises(re.error, match="ranges in the pattern span too many characters"):
         pattern_search.compile_pattern(over, ignore_case=True)
     (tmp_path / "notes.txt").write_text("x\n", encoding="utf-8")
     with pytest.raises(ToolError, match="bad search pattern: the character ranges"):  # not searched as text
-        FileOps(tmp_path, context_tokens=32000).search(over)
-    assert over not in seen
+        FileOps(tmp_path, context_tokens=32000).search("(?i)" + over)  # file search is case-sensitive unless asked
+    assert over not in seen and "(?i)" + over not in seen
 
 
 WIDE = "[\\x00-\\uffff]" * 64  # 64 ranges of 65,536 code points: MAX_RANGE_POINTS case-sensitive
