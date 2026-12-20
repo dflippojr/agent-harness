@@ -133,6 +133,10 @@ class StdioClient:
     def _expire(self):
         # The server is still busy with the timed-out call and may still act on it; it is never sent again.
         self.timed_out = True
+        self.stop()
+
+    def stop(self):
+        """Never use this server again; close() still reaps it."""
         self.failed.set()
         self._kill()
 
@@ -177,8 +181,10 @@ class StdioClient:
         self.proc.stdout.close()
 
 
-def _listing(tools):
-    return [(tool.get("name"), str(tool.get("description", "")), tool.get("inputSchema")) for tool in tools]
+def _tool_signatures(tools):
+    """An order-free key for a tool list: MCP does not promise the same order or pages after a restart."""
+    return sorted((str(tool.get("name")), str(tool.get("description", "")),
+                   json.dumps(tool.get("inputSchema"), sort_keys=True)) for tool in tools)
 
 
 class SessionTools:
@@ -187,7 +193,7 @@ class SessionTools:
         self.clients = {}  # server name -> (server, current client)
         self.tools = {}
         self.mutating_tools = set()
-        self._listings = {}  # server name -> the tool list it offered at start
+        self._signatures = {}  # server name -> the tools it offered at start
         self._restart_locks = {}
         self._stopped = {}  # server name -> why it cannot be started again in this run
         self._closed = False
@@ -198,23 +204,24 @@ class SessionTools:
 
     async def start(self):
         for server in self.servers:
-            tools = await self._connect(server)
+            _, tools = await self._connect(server)
             for tool in tools:
                 self._add_tool(server, tool)
-            self._listings[server["name"]] = _listing(tools)
+            self._signatures[server["name"]] = _tool_signatures(tools)
 
     async def _connect(self, server):
-        """Start the server's container, initialize it and return its tool list."""
+        """Start the server's container, initialize it and return the client and its tool list."""
         secrets = {key: Path(value["secret_file"]).read_text(encoding="utf-8").strip()
                    for key, value in server.get("env", {}).items()}
         # A daemon crash may have left this session's old sidecar running, and a killed `docker run` client
         # may leave its container behind.
         await run_cmd(["docker", "rm", "-f", container_name(self.session["id"], server)], timeout=30)
+        if self._closed:
+            # close() ran while the old container was being removed. Start nothing: close() has already removed
+            # this name, and no await falls between this check, the start and the registration close() reads.
+            raise ToolError("MCP session is closed")
         client = StdioClient(container_argv(self.session, server, self.cfg), secrets,
                              timeout=server.get("timeout_seconds"))
-        if self._closed:  # close() ran while the old container was being removed
-            await asyncio.to_thread(client.close)
-            raise ToolError("MCP session is closed")
         self.clients[server["name"]] = (server, client)
         try:
             initialized = await asyncio.to_thread(client.request, "initialize", {
@@ -223,11 +230,10 @@ class SessionTools:
             if initialized.get("protocolVersion") != "2024-11-05":
                 raise ToolError("unsupported MCP protocol version")
             client.notify("notifications/initialized")
-            return await self._list_tools(client)
+            return client, await self._list_tools(client)
         except BaseException:
             # Never hand out a server that did not finish starting; a later call starts it again.
-            client.failed.set()
-            client._kill()
+            client.stop()
             raise
 
     async def _list_tools(self, client):
@@ -262,15 +268,21 @@ class SessionTools:
                 return client
             await asyncio.to_thread(client.close)
             try:
-                tools = await self._connect(server)
+                client, tools = await self._connect(server)
             except Exception as exc:
+                if self._closed:
+                    raise ToolError("MCP session is closed") from None
                 # Stays dead: the next call tries once more.
                 raise ToolError(f"MCP server could not be started again: {exc}"[:500]) from None
-            if _listing(tools) != self._listings[name]:
+            if self._closed:
+                # close() ran during initialize or tools/list and has already taken this client to close.
+                client.stop()
+                raise ToolError("MCP session is closed")
+            if _tool_signatures(tools) != self._signatures[name]:
                 self._stopped[name] = "MCP server offered a different tool list after a restart; it stays stopped"
-                await asyncio.to_thread(self.clients[name][1].close)
+                await asyncio.to_thread(client.close)
                 raise ToolError(self._stopped[name])
-            return self.clients[name][1]
+            return client
 
     def _add_tool(self, server, tool):
         name = tool.get("name", "")

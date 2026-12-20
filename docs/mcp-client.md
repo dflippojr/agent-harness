@@ -64,7 +64,8 @@ any of that server's tools starts the server again: the client removes its conta
 `initialize` and `tools/list` again before sending the call (#1173). The same restart follows any other failure that
 stopped the server, such as output that is not a valid message (#1104) or a server that exited. If the restart fails,
 that call fails and the next one tries again. If the restarted server offers a different tool list from the one
-the run started with, the server stays stopped for the rest of the run and its calls say so.
+the run started with, the server stays stopped for the rest of the run and its calls say so. Only the tools'
+names, descriptions and schemas count, not their order.
 Arguments are validated against the complete input schema before approval. Local schema references are supported;
 external schema retrieval is disabled, so schemas cannot cause network requests from the daemon.
 Every tool on a server with a rw workspace grant participates in native workspace checkpoints, rewind and quota checks, even if its schema claims it is read-only.
