@@ -1004,7 +1004,7 @@ class Policy:
             try:
                 with _LOADED_LOCK:
                     found = _LOADED.get(key)
-                if found is None or found.due():
+                if found is None or (found.due() and wait is None):
                     fresh = _prepare_all(patterns if found is None else [p for p in patterns if p in found.retry])
                     if fresh.failed:
                         log.warning("policy load: %d rule pattern(s) not prepared; their rules deny: %s",
