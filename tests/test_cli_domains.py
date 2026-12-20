@@ -424,7 +424,7 @@ def _thread_rows(path: Path, conv: str) -> int:
     "CREATE TRIGGER keep_threads BEFORE DELETE ON threads BEGIN SELECT RAISE(IGNORE); END",
     # a later table's delete puts a row back into a table cleared before it
     "CREATE TRIGGER refill AFTER DELETE ON threads BEGIN INSERT INTO thread_goals VALUES (old.id, 'r'); END",
-])
+], ids=["kept-by-the-store", "put-back-by-the-store"])
 def test_erase_is_incomplete_while_a_row_of_the_conversation_remains_after_the_delete(tmp_path, trigger):
     keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
     path = _thread_store(tmp_path, keep, gone, trigger)
