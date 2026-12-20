@@ -795,3 +795,59 @@ def test_close_during_the_restarts_container_removal_starts_no_new_server(tmp_pa
         assert [argv[:3] for argv in commands] == [["docker", "rm", "-f"]] * 3
         assert _calls(tmp_path) == ["first"]
     asyncio.run(body())
+
+
+def test_request_on_a_failed_client_is_refused_without_being_sent(tmp_path, fake_transport):
+    # Review r2: the reader marks the client failed before it kills the server; a queued call must not write then.
+    async def body():
+        kit = _slow_kit(tmp_path, "bad_once")
+        await kit.start()
+        try:
+            client = fake_transport[0][0]
+            client.failed.set()  # the reader's first step after bad output, before its kill lands
+            with pytest.raises(ToolError, match="earlier failure"):
+                await asyncio.to_thread(client.request, "tools/call", {"name": "echo", "arguments": {"text": "x"}})
+            assert not (tmp_path / "calls.log").exists()
+        finally:
+            await kit.close()
+    asyncio.run(body())
+
+
+def test_call_queued_behind_bad_output_fails_at_once_and_the_next_call_restarts(tmp_path, fake_transport):
+    async def body():
+        kit = _slow_kit(tmp_path, "bad_once", timeout_seconds=5)
+        await kit.start()
+        try:
+            first = asyncio.create_task(kit.call(NAME, {"text": "first"}))
+            while not (tmp_path / "calls.log").exists():
+                await asyncio.sleep(0.01)
+            began = time.monotonic()
+            with pytest.raises(ToolError) as queued:
+                await kit.call(NAME, {"text": "queued"})
+            assert time.monotonic() - began < 2  # not the server's whole timeout_seconds
+            assert "timed out" not in str(queued.value)
+            with pytest.raises(ToolError, match="Expecting value"):  # the bad output's parse error (#1104)
+                await first
+            assert json.loads(await kit.call(NAME, {"text": "third"}))["content"][0]["text"] == "third"
+        finally:
+            await kit.close()
+        assert _calls(tmp_path) == ["first", "third"]
+    asyncio.run(body())
+
+
+def test_failed_write_to_a_dead_server_does_not_block_the_restart(tmp_path, fake_transport):
+    # Review r2: EPIPE leaves the request in stdin's buffer, and closing stdin flushes it again.
+    async def body():
+        kit = service.SessionTools(SESSION, [SERVER], config.SandboxConfig())
+        await kit.start()
+        try:
+            client = fake_transport[0][0]
+            client.proc.kill()
+            client.proc.wait(timeout=5)
+            with pytest.raises(ToolError, match="stdin is closed"):
+                client._send({"id": 99, "method": "tools/call", "params": {"name": "echo", "arguments": {}}})
+            assert json.loads(await kit.call(NAME, {"text": "after"}))["content"][0]["text"] == "after"
+            assert len(fake_transport[0]) == 2
+        finally:
+            await kit.close()
+    asyncio.run(body())
