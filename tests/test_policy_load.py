@@ -214,8 +214,9 @@ def test_a_rule_set_loaded_while_the_turn_to_prepare_was_held_is_prepared_again_
 
 
 def test_patterns_not_prepared_within_the_load_limit_are_tried_again_after_the_retry_interval(monkeypatch, token):
-    """Within the retry interval a load keeps what it could not prepare as denied; after it, a load prepares only
-    those patterns again. A pattern the matcher refused stays refused without being prepared again."""
+    """Within the retry interval a load keeps what it could not prepare as denied; after it, a load (never a
+    decision) prepares only those patterns again. A pattern the matcher refused stays refused without being prepared
+    again."""
     clock, slow, prepared = [5000.0], [True], []
     monkeypatch.setattr(policy_module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]), raising=False)
     monkeypatch.setattr(policy_module, "RETRY_SECONDS", 30.0, raising=False)
@@ -236,10 +237,14 @@ def test_patterns_not_prepared_within_the_load_limit_are_tried_again_after_the_r
     slow[0] = False
     clock[0] += 10.0
     prepared.clear()
-    assert Policy(rules).decide("write_file", args).undecided, "the load was tried again within the retry interval"
+    soon = Policy(rules)
+    assert list(soon.load().failed) == [f"^{token}-ok$", REFUSED], "a load within the retry interval prepared again"
+    assert soon.decide("write_file", args).undecided
     assert prepared == [], prepared
     clock[0] += 30.0
+    assert Policy(rules).decide("write_file", args).undecided, "a decision prepared the rule set's patterns"
+    assert prepared == [], prepared
     later = Policy(rules)
-    assert later.decide("write_file", args).action == ALLOW
     assert list(later.load().failed) == [REFUSED]
+    assert later.decide("write_file", args).action == ALLOW
     assert prepared == [f"^{token}-ok$"], prepared
