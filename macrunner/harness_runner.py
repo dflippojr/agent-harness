@@ -44,7 +44,8 @@ from harness import projects  # noqa: E402
 from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
                              workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION  # noqa: E402
-from harness.fileops import FILE_TOOLS, FileOps, ToolError, cap_command_output, dir_size, remove_tree, resolve_path  # noqa: E402
+from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
+                             dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, schedule_launchd_handoff  # noqa: E402
 
 VERSION = MAC_CLIENT_VERSION
@@ -250,7 +251,8 @@ class Executor:
                         read_lines=int(p.get("read_lines") or 400),
                         read_lines_max=int(p.get("read_lines_max") or 2000),
                         search_matches=int(p.get("search_matches") or 100),
-                        search_matches_max=int(p.get("search_matches_max") or 500))
+                        search_matches_max=int(p.get("search_matches_max") or 500),
+                        line_search=ProcessLineSearch)  # the Mac's Python has no time-limited regex engine
         return getattr(files, p["name"])(**p["args"])
 
     def op_file_bound(self, p: dict):

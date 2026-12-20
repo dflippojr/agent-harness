@@ -11,14 +11,18 @@ import difflib
 import errno
 import functools
 import hashlib
+import json
 import os
 import posixpath
 import re
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -44,6 +48,180 @@ CAPTURE_CAPPED_NOTE = f"[capture capped at {OUTPUT_CAP} characters per stream]"
 
 class ToolError(Exception):
     pass
+
+
+# File search matches a pattern the model wrote. The longest pattern it takes, and how long it may spend matching in
+# one call (harness/pattern_search.py, which the Server matches with, reads these too).
+MAX_PATTERN_CHARS = 8192
+FILE_SEARCH_SECONDS = 10.0
+
+
+class SearchTimeLimit(ToolError):
+    """A match ran past its time limit."""
+
+
+def search_time_limit(seconds: float) -> SearchTimeLimit:
+    return SearchTimeLimit(f"the pattern ran past its time limit ({seconds:g} seconds of matching); "
+                           "use a simpler or more specific pattern")
+
+
+def pattern_too_long() -> re.error:
+    return re.error(f"the pattern is longer than {MAX_PATTERN_CHARS} characters; use a shorter pattern")
+
+
+# The child process ProcessLineSearch runs: the pattern and the seconds of the time limit on the first line (re's
+# meaning, or its text as written when re refuses it, as file search has always done), then one JSON list of lines
+# per request, answered with the indexes of the lines re.search matches. Standard library only, and the Mac's own
+# Python 3.9.
+#
+# The child bounds its own time as well as the parent's watcher does, so it ends even when the process that started
+# it has gone: a SIGALRM timer, armed for each request at what is left of the limit and disarmed once it is answered,
+# and a CPU time limit (SIGXCPU) for its whole life. Both end it by their default action, in the middle of a match
+# too. Neither exists on Windows, where the Mac runner never runs; there the parent's watcher is the only bound.
+_LINE_SEARCH_CHILD = """
+import json, math, re, signal, sys, time
+source, sink = sys.stdin.buffer, sys.stdout.buffer
+def answer(value):
+    sink.write(json.dumps(value).encode("ascii") + b"\\n")
+    sink.flush()
+pattern, left = json.loads(source.readline())
+try:
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    timer = signal.setitimer
+except (AttributeError, OSError, ValueError):
+    timer = None
+try:
+    import resource
+    signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+    cpu = math.ceil(left) + 1
+    soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    for limit in (soft, hard):  # never above a limit already in force
+        if limit != resource.RLIM_INFINITY:
+            cpu = min(cpu, limit)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, hard))
+except (ImportError, AttributeError, OSError, ValueError):
+    pass
+def arm():
+    if timer is not None:
+        timer(signal.ITIMER_REAL, max(left, 0.001))
+def disarm(started):
+    global left
+    if timer is not None:
+        timer(signal.ITIMER_REAL, 0)
+    left -= time.monotonic() - started
+started = time.monotonic()
+arm()
+try:
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        rx = re.compile(re.escape(pattern))
+except Exception as e:
+    answer({"error": str(e) or type(e).__name__})
+    sys.exit(0)
+answer({"ready": True})
+disarm(started)
+for request in source:
+    started = time.monotonic()
+    arm()
+    answer([i for i, line in enumerate(json.loads(request)) if rx.search(line)])
+    disarm(started)
+"""
+# How the child ends when its own time limit stops it (_LINE_SEARCH_CHILD); not on Windows.
+_CHILD_TIME_LIMIT_CODES = {-getattr(signal, name) for name in ("SIGALRM", "SIGXCPU") if hasattr(signal, name)}
+
+
+class ProcessLineSearch:
+    """File search's matcher where the time-limited engine is not installed (the Mac runner, on the Mac's own Python
+    with the standard library alone): re, in a child process that is stopped once the search has spent
+    FILE_SEARCH_SECONDS matching. The runner's own threads never run the match, so a slow pattern holds up nothing
+    but its own search, which ends in the time limit error. Raises re.error for a pattern longer than
+    MAX_PATTERN_CHARS (before anything compiles it) or one the child can't compile."""
+
+    def __init__(self, pattern: str):
+        if len(pattern) > MAX_PATTERN_CHARS:
+            raise pattern_too_long()
+        self.seconds = self.left = FILE_SEARCH_SECONDS
+        self.lock = threading.Condition()
+        self.stop_at: float | None = None  # while a request is out: when the child is stopped
+        self.closed = False
+        self.proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _LINE_SEARCH_CHILD], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        threading.Thread(target=self._watch, name="line-search-watch", daemon=True).start()
+        try:
+            ready = self._ask([pattern, self.left])
+        except BaseException:
+            self.close()
+            raise
+        if "error" in ready:
+            self.close()
+            raise re.error(ready["error"])
+
+    def _watch(self) -> None:
+        """Stop the child when a request runs past what is left of the time limit."""
+        with self.lock:
+            while not self.closed:
+                if self.stop_at is None:
+                    self.lock.wait()
+                elif time.monotonic() >= self.stop_at:
+                    self.proc.kill()
+                    self.stop_at = None
+                else:
+                    self.lock.wait(self.stop_at - time.monotonic())
+
+    def _ask(self, value):
+        if self.left <= 0:
+            raise search_time_limit(self.seconds)
+        started = time.monotonic()
+        with self.lock:
+            self.stop_at = started + self.left
+            self.lock.notify()
+        try:
+            stdin, stdout = self.proc.stdin, self.proc.stdout
+            assert stdin is not None and stdout is not None
+            stdin.write(json.dumps(value).encode("ascii") + b"\n")
+            stdin.flush()
+            reply = stdout.readline()
+        except OSError:  # the child was stopped while this was written
+            reply = b""
+        finally:
+            with self.lock:
+                self.stop_at = None
+            self.left -= time.monotonic() - started
+        if not reply:
+            if self.left <= 0 or self._ended() in _CHILD_TIME_LIMIT_CODES:  # the child's own bound can stop it first
+                raise search_time_limit(self.seconds)
+            raise ToolError("the search stopped before it finished")
+        return json.loads(reply)
+
+    def _ended(self) -> int | None:
+        """The child's exit code once it has closed its output, or None if it is still running a moment later."""
+        try:
+            return self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def lines(self, lines: list[str]) -> Iterator[int]:
+        """The indexes of the lines re.search(pattern, line) matches, in order."""
+        yield from self._ask(lines)
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            self.lock.notify()
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+
+def regex_line_search(pattern: str):
+    """File search's matcher on the Server: harness/pattern_search.py, which needs the regex engine."""
+    from .pattern_search import LineSearch  # it imports this module
+    return LineSearch(pattern)
 
 
 class UntrustedToolError(ToolError):
@@ -887,8 +1065,13 @@ class _Staged:
 class FileOps:
     def __init__(self, root: Path, context_tokens: int, prefixes: tuple[str, ...] = ("/workspace",),
                  read_lines: int = 400, read_lines_max: int = 2000,
-                 search_matches: int = 100, search_matches_max: int = 500):
+                 search_matches: int = 100, search_matches_max: int = 500,
+                 line_search: Callable[[str], Any] = regex_line_search):
+        """`line_search(pattern)` makes search's matcher: an object with `lines(lines)`, the indexes of the lines the
+        pattern matches, and `close()`, raising re.error for a bad pattern. The Server's (the default) matches with the
+        time-limited regex engine; the Mac runner passes ProcessLineSearch."""
         self.root = resolve_path(root)
+        self.line_search = line_search
         self.prefixes = prefixes
         self.read_lines = read_lines
         self.read_lines_max = read_lines_max
@@ -1043,9 +1226,15 @@ class FileOps:
 
     def search(self, pattern: str, path: str = ".", offset: int = 0, max_matches=None) -> str:
         try:
-            regex = re.compile(pattern)
-        except re.error:
-            regex = re.compile(re.escape(pattern))
+            matcher = self.line_search(pattern)  # a pattern re itself refuses is searched as literal text
+        except re.error as e:  # too long, or re accepts it but it can't be matched with its standard meaning here
+            raise ToolError(f"bad search pattern: {e}") from e
+        try:
+            return self._search(matcher, path, offset, max_matches)
+        finally:
+            matcher.close()
+
+    def _search(self, matcher, path: str, offset, max_matches) -> str:
         try:
             skip = max(0, int(offset))
         except (TypeError, ValueError):
@@ -1061,9 +1250,9 @@ class FileOps:
                 text = self.read_checked(resolve_path(f) if f.is_symlink() else f, str(f))
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
-            for n, line in enumerate(split_file_lines(text), 1):
-                if not regex.search(line):
-                    continue
+            lines = split_file_lines(text)
+            for i in matcher.lines(lines):
+                n, line = i + 1, lines[i]
                 if seen < skip:
                     seen += 1
                     continue

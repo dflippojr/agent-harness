@@ -661,3 +661,102 @@ def test_remote_merge_refuses_a_head_tree_diff_of_the_wrong_type(tmp_path, monke
             assert "merge" not in runner.seen_ops
             assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
     asyncio.run(body())
+
+
+@needs_host_git
+def test_merge_scan_input_states_a_net_diff_equal_to_the_working_diff(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    ws = ex.workspace(sid)
+    branch = projects.prepare(harness_runner.Project(str(src)), ws, sid)
+    (ws / "app.py").write_text("VALUE = 2\n")
+    projects.snapshot(ws, "work")  # the working tree matches the head: the net diff is the working diff
+    base = branch["base_commit"]
+    gate = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False, "net": True})
+    [root] = [d for d in gate["diffs"] if d["path"] == "."]
+    assert root["net_same"] is True and "net" not in root
+    view = ex.op_scan_input({"session": sid, "base_commit": base, "snapshot": False})
+    assert all("net" not in d and "net_same" not in d for d in view["diffs"])
+
+
+@needs_host_git
+def test_merge_scan_input_sends_a_net_diff_that_differs_without_the_marker(tmp_path):
+    ex = executor(tmp_path, [tmp_path])
+    sid = "0123456789"
+    src = make_repo(tmp_path / "source")
+    ws = ex.workspace(sid)
+    branch = projects.prepare(harness_runner.Project(str(src)), ws, sid)
+    _commit_file_without_checkout(ws, branch["branch"], b"VALUE = 1\n")
+    gate = ex.op_scan_input({"session": sid, "base_commit": branch["base_commit"], "snapshot": False, "net": True})
+    [root] = [d for d in gate["diffs"] if d["path"] == "."]
+    assert "+VALUE = 1" in root["net"] and "net_same" not in root
+
+
+def _stated(sent: list, change):
+    """A `hub.call` stand-in that applies `change` to each repository entry of a Merge's scan input."""
+    async def call(real_call, name, op, params, **kwargs):
+        data = await real_call(name, op, params, **kwargs)
+        if op == "scan_input" and params.get("net"):
+            for d in data["diffs"]:
+                change(d)
+                sent.append(d["path"])
+        return data
+    return call
+
+
+@pytest.mark.parametrize("stated", ["marker", "net"])
+@needs_host_git
+def test_remote_merge_accepts_a_runner_that_states_its_net_diff(tmp_path, monkeypatch, stated):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            real_call, sent = m.hub.call, []
+
+            def change(d):
+                assert d.get("net_same") is True and "net" not in d
+                if stated == "net":  # the same answer, stated as the net diff itself
+                    del d["net_same"]
+                    d["net"] = d["diff"]
+            stand_in = _stated(sent, change)
+
+            async def call(*args, **kwargs):
+                return await stand_in(real_call, *args, **kwargs)
+
+            monkeypatch.setattr(m.hub, "call", call)
+            (ws / "app.py").write_text("VALUE = 2\n")
+            assert (await m.review(s["id"], "merge"))["review"] == "merged"
+            assert sent == ["."] and "merge" in runner.seen_ops
+            assert (src / "app.py").read_text() == "VALUE = 2\n"
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("entry", [{}, {"net_same": "yes"}, {"net_same": False}, {"net_same": True, "net": ""}],
+                         ids=["neither", "marker-not-true", "marker-false", "both"])
+@needs_host_git
+def test_remote_merge_refuses_a_runner_that_does_not_state_its_net_diff(tmp_path, monkeypatch, entry):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            refs = sh(src, "for-each-ref", "--format=%(refname) %(objectname)")
+            real_call, sent = m.hub.call, []
+
+            def change(d):
+                d.pop("net_same", None)
+                d.pop("net", None)
+                d.update(entry)
+            stand_in = _stated(sent, change)
+
+            async def call(*args, **kwargs):
+                return await stand_in(real_call, *args, **kwargs)
+
+            monkeypatch.setattr(m.hub, "call", call)
+            (ws / "app.py").write_text("VALUE = 2\n")
+            with pytest.raises(HarnessError) as error:
+                await m.review(s["id"], "merge")
+            assert sent == ["."]
+            assert (error.value.status, error.value.code) == (503, "secret_scan_unavailable")
+            assert "net diff" in str(error.value) and "update the runner" in str(error.value)
+            assert "merge" not in runner.seen_ops
+            assert sh(src, "for-each-ref", "--format=%(refname) %(objectname)") == refs
+            # Changes and Push never ask for the net diff, so they don't need the statement.
+            assert (await m.changes(s["id"]))["secret_scan"]["status"] == "ok"
+    asyncio.run(body())

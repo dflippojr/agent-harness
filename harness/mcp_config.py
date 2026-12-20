@@ -2,6 +2,8 @@
 
 import re
 
+MAX_TIMEOUT_SECONDS = 3600
+
 
 def validate_servers(raw, owner_id="owner") -> list[dict]:
     if not isinstance(raw, list):
@@ -29,7 +31,7 @@ def _validate_server(server):
         raise ValueError("each MCP server must be a mapping")
     if "url" in server:
         raise ValueError("remote HTTP MCP servers are not supported in v1")
-    if set(server) - {"name", "image", "command", "env", "mount_workspace", "rules"}:
+    if set(server) - {"name", "image", "command", "env", "mount_workspace", "rules", "timeout_seconds"}:
         raise ValueError("unknown MCP server configuration key")
     name = server.get("name", "")
     if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name) or name == "harness":
@@ -49,6 +51,9 @@ def _validate_launch(server):
     mount = server.get("mount_workspace", False)
     if mount is not False and mount not in ("ro", "rw"):
         raise ValueError("MCP mount_workspace must be false, ro or rw")
+    timeout = server.get("timeout_seconds", 30)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+        raise ValueError(f"MCP timeout_seconds must be a whole number from 1 to {MAX_TIMEOUT_SECONDS}")
 
 
 def _secret_reference(value):

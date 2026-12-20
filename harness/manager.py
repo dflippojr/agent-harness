@@ -159,6 +159,12 @@ class HarnessError(Exception):
         self.details = details or {}
 
 
+def _net_stated(entry: dict) -> bool:
+    """Whether a repository of a Merge's scan input states its net diff: as `net`, or as `net_same: True` when it is
+    the working diff. A runner that states neither, or both, is refused rather than read as having no net diff."""
+    return "net_same" not in entry if "net" in entry else entry.get("net_same") is True
+
+
 class _OlderRunnerScan(HarnessError):
     """A runner whose scan input doesn't state that it reads everything `SCAN_COVERS` names: a build from before
     then. Push and Merge are blocked as for any scan that could not run; Changes reports the scan unsupported."""
@@ -1561,6 +1567,10 @@ class Manager:
                 and set(SCAN_COVERS) <= set(covers)):
             raise _OlderRunnerScan(503, "the secret scan could not run on this runner's build; update the runner "
                                         "with harness update and review again", code="secret_scan_unavailable")
+        if net and not all(_net_stated(d) for d in data["diffs"]):
+            raise _OlderRunnerScan(503, "merge is blocked: this runner's build does not state the net diff a merge "
+                                        "applies; update the runner with harness update and review again",
+                                   code="secret_scan_unavailable")
         return data
 
     # secret scanning before push/merge (issue #263)
