@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from harness.modules import (HarnessError, RouteTable, documented, response_docs, manager as mgr, runtime,
                              require_admin, log_safe, compat, API_VERSION, credential_audit,
-                             refuse_hub_owner_key, repo_file)
+                             refuse_hub_owner_key, repo_file, body_limit, UNAUTHENTICATED_BODY_BYTES)
 
 from .store import RunnerPairingStore
 
@@ -78,11 +78,10 @@ async def runner_poll(name: str, body: RunnerPoll, request: Request):
 
 
 @owner_routes.post("/runners/{name}/results")
+@body_limit(RUNNER_BODY_LIMIT)  # counted while the result streams in, before it is parsed
 async def runner_result(name: str, body: RunnerResult, request: Request):
     """Report one request's result; accepted is false if it is no longer pending, and 413 for results over 16 MiB."""
     m = runner_auth(request, name)
-    if int(request.headers.get("content-length") or 0) > RUNNER_BODY_LIMIT:
-        raise HarnessError(413, "result too large")
     return {"accepted": m.hub.result(name, body.id, body.ok, body.value, body.error, body.kind)}
 
 
@@ -144,6 +143,7 @@ async def revoke_runner_pairing_code(pid: str, request: Request):
 
 
 @public_routes.post("/api/v1/runner-pair", status_code=201, response_model=RunnerPairResponse)
+@body_limit(UNAUTHENTICATED_BODY_BYTES)
 async def pair_runner(body: RunnerPairRequest, request: Request):
     """Redeem an owner-approved native Mac code without browser-origin authority."""
     paired, error = runtime(request, "runners").redeem_runner_pairing_code(body.code, str(request.base_url))
