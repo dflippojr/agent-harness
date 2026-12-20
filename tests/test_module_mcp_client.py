@@ -511,7 +511,7 @@ def test_mcp_arguments_use_full_schema_without_external_retrieval():
     schema = {"type": "object", "$defs": {"choice": {"enum": ["yes"]}},
               "properties": {"text": {"$ref": "#/$defs/choice"}}, "required": ["text"],
               "additionalProperties": False}
-    kit._add_tool(SERVER, None, {"name": "echo", "inputSchema": schema})
+    kit._add_tool(SERVER, {"name": "echo", "inputSchema": schema})
     assert kit.validate_args(NAME, {"text": "yes"}) == {"text": "yes"}
     for args in ({"text": "no"}, {}, {"text": "yes", "extra": True}):
         with pytest.raises(ToolError, match="invalid MCP arguments"):
