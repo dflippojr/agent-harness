@@ -24,7 +24,8 @@ refused as a bad pattern; so is any parse node this module does not know. Prepar
 with re, building the sets and writing it out) counts against the same time limit as matching, and none of it holds
 the interpreter lock for long: re builds a set by asking which of all code points it matches, in slices of a few
 milliseconds each with the deadline checked between them, and re.compile, which visits every code point of each range
-in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points. `regex`
+in a set one by one, only sees a pattern whose ranges together span at most MAX_RANGE_POINTS code points (a
+case-insensitive one, whose case re.compile folds too, counting three times). `regex`
 compiles a repeat by writing out copies of its body, so nested repeats multiply; it only sees a pattern whose size,
 with its repeats unrolled as it unrolls them, is at most MAX_UNROLLED_SIZE. One pattern is prepared at a time, and the
 wait for that turn counts against the same time limit.
@@ -76,8 +77,11 @@ MAX_WRITTEN_CHARS = 128 * 1024
 # The longest pattern a tool takes, MAX_PATTERN_CHARS (8192, from harness/fileops.py), is checked before re.compile
 # sees it: the parse and the writing out are linear in it.
 # The most code points the ranges of a pattern's sets may span together (the part below U+10000, which re.compile
-# visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern.
+# visits one by one, about 35 ns each), checked on re's parse tree before re.compile sees the pattern. Under
+# case-insensitivity re.compile also folds each code point's case in Python, 2.7-2.9 times the work (measured on
+# Python 3.12 and 3.14, #1206), so a code point of a range there counts _CASELESS_POINT_COST times.
 MAX_RANGE_POINTS = 1 << 22
+_CASELESS_POINT_COST = 3
 _BMP_END = 0xFFFF
 # The largest a pattern may be with its repeats unrolled, in parse nodes, where a set counts one more for each item
 # (_unrolled_size). regex.compile makes one copy of a repeat's body when the least count is 0 or the count is exactly
@@ -441,25 +445,28 @@ def _line_safe(items) -> bool:
 
 
 def _range_points(tree) -> int:
-    """How many code points below U+10000 the ranges in the sets of a parse tree span together."""
-    total, pending = 0, [tree]
+    """How many code points below U+10000 the ranges in the sets of a parse tree span together, each counted
+    _CASELESS_POINT_COST times where case-insensitivity is in force (the pattern's flags, or a scoped group's)."""
+    total, pending = 0, [(tree, tree.state.flags)]
     while pending:
-        for op, av in pending.pop():
+        nodes, flags = pending.pop()
+        for op, av in nodes:
             if op is C.IN:
-                total += sum(min(item[1], _BMP_END) - item[0] + 1
-                             for kind, item in av if kind is C.RANGE and item[0] <= _BMP_END)
+                cost = _CASELESS_POINT_COST if flags & re.IGNORECASE else 1
+                total += cost * sum(min(item[1], _BMP_END) - item[0] + 1
+                                    for kind, item in av if kind is C.RANGE and item[0] <= _BMP_END)
             elif op is C.SUBPATTERN:
-                pending.append(av[3])
+                pending.append((av[3], _combine_flags(flags, av[1], av[2])))
             elif op is C.BRANCH:
-                pending.extend(av[1])
+                pending.extend((branch, flags) for branch in av[1])
             elif op in (C.MAX_REPEAT, C.MIN_REPEAT, C.POSSESSIVE_REPEAT):
-                pending.append(av[2])
+                pending.append((av[2], flags))
             elif op in (C.ASSERT, C.ASSERT_NOT):
-                pending.append(av[1])
+                pending.append((av[1], flags))
             elif op is C.ATOMIC_GROUP:
-                pending.append(av)
+                pending.append((av, flags))
             elif op is C.GROUPREF_EXISTS:
-                pending.extend(branch for branch in av[1:] if branch is not None)
+                pending.extend((branch, flags) for branch in av[1:] if branch is not None)
     return total
 
 
@@ -510,10 +517,12 @@ def _unrolled_size(tree) -> int:
 
 
 def _check_tree(tree) -> None:
-    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points, or whose size with its
-    repeats unrolled is over MAX_UNROLLED_SIZE; for any other, re.compile and regex.compile are quick."""
+    """re.error for a parse tree whose set ranges span more than MAX_RANGE_POINTS code points (a case-insensitive one
+    counting _CASELESS_POINT_COST times, _range_points), or whose size with its repeats unrolled is over
+    MAX_UNROLLED_SIZE; for any other, re.compile and regex.compile are quick."""
     if _range_points(tree) > MAX_RANGE_POINTS:
-        raise re.error(f"the character ranges in the pattern span more than {MAX_RANGE_POINTS} characters; "
+        raise re.error(f"the character ranges in the pattern span too many characters (more than "
+                       f"{MAX_RANGE_POINTS}, a case-insensitive one counting {_CASELESS_POINT_COST} times); "
                        "use fewer or narrower ranges")
     if _unrolled_size(tree) > MAX_UNROLLED_SIZE:
         raise re.error(f"the pattern is too large once its repeats are unrolled (more than {MAX_UNROLLED_SIZE} "
