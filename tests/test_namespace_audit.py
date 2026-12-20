@@ -187,6 +187,29 @@ def test_erase_fails_and_keeps_the_session_while_cli_history_remains_then_a_retr
     assert all(r["target_id"] == apps[0][0]["id"] for r in receipts)
 
 
+def test_erase_keeps_the_session_while_a_codex_thread_row_remains_after_the_delete(setup, monkeypatch, tmp_path):
+    import sqlite3
+    m, client, _, _, headers = setup
+    m.cfg.backends["codex"] = BackendConfig(enabled=True)
+    sid = create(client, headers[0])
+    conversation = _hosted(m, sid, backend="codex")
+    state = tmp_path / "cli-state"
+    state.mkdir()
+    db = sqlite3.connect(state / "state_5.sqlite")
+    db.execute("CREATE TABLE threads (id TEXT)")
+    db.execute("INSERT INTO threads VALUES (?)", (conversation,))
+    db.execute("CREATE TRIGGER keep_threads BEFORE DELETE ON threads BEGIN SELECT RAISE(IGNORE); END")
+    db.commit()
+    db.close()
+    monkeypatch.setattr(cli_domains, "run_cmd", _eraser_in(state))
+    response = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "erase_incomplete"
+    assert m.db.sessions.get_session(sid) is not None
+    receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
+    assert [r["outcome"] for r in receipts] == ["failure", "started"]
+
+
 def test_erase_keeps_a_session_whose_cli_backend_is_no_longer_configured(setup, monkeypatch):
     m, client, _, _, headers = setup
     sid = create(client, headers[0])
