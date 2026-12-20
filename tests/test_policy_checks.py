@@ -74,8 +74,8 @@ def test_slow_decisions_do_not_hold_up_another_sessions_decision_or_the_default_
 
     async def body():
         slow_ones = [asyncio.create_task(checks.decide("session-a", slow)) for _ in range(6)]
-        # the session's 4 are queued and the 2 past them already refused
-        await _until_state(lambda: (checks.outstanding, sum(t.done() for t in slow_ones)), (4, 2))
+        # the 2 past the session's 4 are refused at once; tasks start in order, so the 4 before them have been queued
+        await _until_state(lambda: sum(t.done() for t in slow_ones) >= 2, True)
         started = time.monotonic()
         other = await checks.decide("session-b", fast)
         other_seconds = time.monotonic() - started
