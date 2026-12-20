@@ -2,6 +2,8 @@
 
 import json
 import sys
+import time
+from pathlib import Path
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "normal"
 for line in sys.stdin:
@@ -33,18 +35,28 @@ for line in sys.stdin:
             result = {"tools": [], "nextCursor": "next"}
         elif mode == "invalid_list":
             result = {"tools": ["bad"]}
+        elif mode == "slow_once_retool" and (Path(sys.argv[2]) / "calls.log").exists():
+            tool["name"] = "renamed"
+    elif method == "tools/call" and mode in ("slow_once", "slow_once_retool"):
+        # #1173: record every call it receives; the first one in this workspace never gets an answer.
+        log = Path(sys.argv[2]) / "calls.log"
+        first = not log.exists()
+        with log.open("a", encoding="utf-8") as calls:
+            calls.write(request["params"]["arguments"]["text"] + "\n")
+        if first:
+            time.sleep(10)
+            continue
+        result = {"content": [{"type": "text", "text": request["params"]["arguments"]["text"]}]}
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": request["params"]["arguments"].get("text", "")}],
                   "isError": mode == "tool_error"}
         if mode in ("write", "large_write"):
-            from pathlib import Path
             text = request["params"]["arguments"]["text"]
             (Path(sys.argv[2]) / "mcp.txt").write_text(text if mode == "write" else "x" * 2**21)
         if mode == "env":
             import os
             result["content"][0]["text"] = os.environ.get("TOKEN", "") + ":" + os.environ.get("DAEMON_SECRET", "")
     elif mode == "timeout":
-        import time
         time.sleep(10)
         continue
     if mode in ("notification", "noisy"):

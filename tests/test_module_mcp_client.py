@@ -32,11 +32,11 @@ def fake_transport(monkeypatch):
     clients, commands = [], []
     real = service.StdioClient
 
-    def spawn(argv, secrets=None):
+    def spawn(argv, secrets=None, **kwargs):
         mode = argv[-1] if argv[-1] != "--stdio" else "normal"
         binding = argv[argv.index("--mount") + 1] if "--mount" in argv else ""
         workspace = binding.split("source=", 1)[-1].split(",target=", 1)[0]
-        client = real([sys.executable, "-u", str(FAKE), mode, workspace], secrets)
+        client = real([sys.executable, "-u", str(FAKE), mode, workspace], secrets, **kwargs)
         clients.append(client)
         return client
 
@@ -611,3 +611,26 @@ def test_deeply_nested_json_fails_the_call_at_once(monkeypatch):
     assert took < 2
     assert "timed out" not in str(caught.value)
     assert "nested" in str(caught.value)
+
+
+def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch):
+    # #1173: a call over the timeout used to kill the server for the rest of the run ("stdin is closed").
+    monkeypatch.setattr(service, "RPC_TIMEOUT", 0.5)
+    server = SERVER | {"command": ["slow_once"], "mount_workspace": "ro"}
+
+    async def body():
+        kit = service.SessionTools(SESSION | {"workspace": str(tmp_path)}, [server], config.SandboxConfig())
+        await kit.start()
+        try:
+            with pytest.raises(ToolError, match="timed out"):
+                await kit.call(NAME, {"text": "first"})
+            assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
+            assert json.loads(await kit.call(NAME, {"text": "third"}))["content"][0]["text"] == "third"
+        finally:
+            await kit.close()
+        # The timed-out call is never sent again; the server was started once more, not once per call.
+        assert (tmp_path / "calls.log").read_text(encoding="utf-8").split() == ["first", "second", "third"]
+        assert len(fake_transport[0]) == 2
+        removals = [argv for argv in fake_transport[1] if argv[:3] == ["docker", "rm", "-f"]]
+        assert len(removals) == 3  # before the first start, before the restart, and at close
+    asyncio.run(body())
