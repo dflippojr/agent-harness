@@ -117,6 +117,12 @@ class StdioClient:
             if self.timed_out:
                 # A call queued behind one that timed out; SessionTools starts the server again on the next call.
                 raise ToolError("MCP server was stopped after an earlier call timed out")
+            stdin = self.proc.stdin
+            if stdin is None or stdin.closed:
+                raise ToolError("MCP server stdin is closed")  # close() ran
+            if self.failed.is_set():
+                # Bad output (#1104) or an exit: the server is dying, and a write could sit unanswered until the timer.
+                raise ToolError("MCP server was stopped after an earlier failure")
             timeout = RPC_TIMEOUT if self.timeout is None else self.timeout
             timer = threading.Timer(timeout, self._expire)
             timer.daemon = True
@@ -177,8 +183,11 @@ class StdioClient:
         self._kill()
         self.proc.wait(timeout=10)
         self.reader.join(timeout=2)
-        self.proc.stdin.close()
-        self.proc.stdout.close()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass  # stdin flushes a request a failed write left in its buffer; the server is already gone
 
 
 def _tool_signatures(tools):

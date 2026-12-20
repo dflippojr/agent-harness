@@ -62,8 +62,8 @@ A call that runs past the timeout fails on its own, and the client stops that se
 because the server may already have acted on it. A call queued behind it fails without being sent. The next call to
 any of that server's tools starts the server again: the client removes its container, starts a new one, and runs
 `initialize` and `tools/list` again before sending the call (#1173). The same restart follows any other failure that
-stopped the server, such as output that is not a valid message (#1104) or a server that exited. If the restart fails,
-that call fails and the next one tries again. If the restarted server offers a different tool list from the one
+stopped the server, such as output that is not a valid message (#1104) or a server that exited. A call queued behind
+such a failure also fails at once without being sent. If the restart fails, that call fails and the next one tries again. If the restarted server offers a different tool list from the one
 the run started with, the server stays stopped for the rest of the run and its calls say so. Only the tools'
 names, descriptions and schemas count, not their order.
 Arguments are validated against the complete input schema before approval. Local schema references are supported;
