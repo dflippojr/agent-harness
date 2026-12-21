@@ -1251,7 +1251,7 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
             if name == "local" or name in BUILTIN_BACKENDS:
                 raise ValueError(f"backends.{name}: a built-in backend name can't be kind: cli")
             _validate_cli_backend(name, raw_backends[name] or {}, backend)
-        if backend.volume and not is_volume_name(backend.volume):  # "" is no volume (a disabled backend's)
+        if not is_volume_name(backend.volume) and (backend.volume or backend.enabled):  # "": a disabled one's
             raise ValueError(f"backends.{name}.volume must be a Docker volume name (letters, digits, '_', '.' and "
                              "'-', starting with a letter or digit), not a path")
         if backend.tool_mode not in TOOL_MODES:
