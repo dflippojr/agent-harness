@@ -270,6 +270,10 @@ def _measured(work):
 
 def _assert_prepared_in_time(elapsed: float, gap: float) -> None:
     assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
+    _assert_loop_free(gap)
+
+
+def _assert_loop_free(gap: float) -> None:
     assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
@@ -366,7 +370,10 @@ def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, 
     outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
     assert isinstance(outcome, ToolError), outcome
     with pytest.raises(AssertionError, match=failure):
-        _assert_prepared_in_time(elapsed, gap)
+        if slow == "sleep":
+            _assert_prepared_in_time(elapsed, gap)
+        else:  # the lock's stand-in runs past the bound on any host: its elapsed time is not what is tested
+            _assert_loop_free(gap)
 
 
 def test_a_well_behaved_call_on_a_slow_host_leaves_the_loop_free(tmp_path, monkeypatch):
@@ -421,7 +428,7 @@ def test_a_slow_step_on_an_uneven_host_still_fails_the_bounds(tmp_path, short_li
     outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
     assert isinstance(outcome, ToolError), outcome
     with pytest.raises(AssertionError, match="the event loop was held"):
-        _assert_prepared_in_time(elapsed, gap)
+        _assert_loop_free(gap)
 
 
 def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_compiles_it(monkeypatch, tmp_path):
