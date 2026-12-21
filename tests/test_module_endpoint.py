@@ -210,7 +210,8 @@ def test_logging_a_request_never_marks_a_revoked_key_used(tmp_path):
 @pytest.mark.parametrize("content", [
     b'{"model": "fake", "messages": [{"role": "user", "content": "\\ud800"}]}',
     b'{"model": "fake", "messages": [], "\xed\xa0\x80": 1}',
-], ids=["escaped-value", "raw-bytes-key"])
+    b'{"model": "fake", "messages": [], "pad": [' + b"0," * 2**17 + b'"\\ud800"]}',
+], ids=["escaped-value", "raw-bytes-key", "too-wide-to-name"])
 def test_a_body_holding_an_unpaired_surrogate_is_the_flavor_400_and_is_not_forwarded(tmp_path, content):
     m = endpoint_manager(tmp_path)
     forwarded: list[httpx.Request] = []

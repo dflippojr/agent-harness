@@ -602,6 +602,21 @@ def test_an_unpaired_surrogate_anywhere_in_a_body_gets_a_422(tmp_path, body, loc
         assert m.db.sessions.list_sessions() == []
 
 
+
+def test_a_body_too_wide_to_name_its_unpaired_surrogate_gets_a_422_for_the_whole_body(tmp_path):
+    """Naming the string costs a walk of the body; past a fixed number of items the walk stops and the body is refused
+    for the body as a whole, with the same 422 type, so a wide body cannot make the refusal costly."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": [' + b"0," * 2**17 + b'"\\ud800"]}')
+        assert r.status_code == 422, r.text[:300]
+        [error] = r.json()["detail"]
+        assert (error["type"], error["loc"], error["input"]) == ("string_unicode", ["body"], None)
+        assert "unpaired surrogate" in error["msg"]
+        assert m.db.sessions.list_sessions() == []
+        assert len(r.content) < 1000   # nothing of the body is echoed back
+
+
 @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])
 @pytest.mark.parametrize("prompt", ['"\\ud800"', '"\ud800"'], ids=["escaped", "code-unit"])
 def test_a_utf16_or_utf32_body_holding_a_lone_surrogate_is_refused(tmp_path, encoding, prompt):

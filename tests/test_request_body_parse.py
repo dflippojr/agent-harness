@@ -514,6 +514,94 @@ def test_loads_body_walks_the_body_when_the_encoder_check_cannot_run(monkeypatch
     assert loads_body(b'{"a": ["\\ud83d\\ude00"]}') == {"a": ["\U0001F600"]}
 
 
+
+WALK_BUDGET = 2**16   # the most items the walk looks at; past it the body is refused without naming the string
+
+
+def _count_walk(monkeypatch) -> list[int]:
+    """Counts the items the walk looks at: every (step, child) it takes from an open container."""
+    from harness import request_body
+    seen = [0]
+    children = request_body._children
+
+    def counted(item):
+        for pair in children(item):
+            seen[0] += 1
+            yield pair
+    monkeypatch.setattr(request_body, "_children", counted)
+    return seen
+
+
+def test_loads_body_walks_no_more_than_its_budget_to_name_a_surrogate(monkeypatch):
+    """A body with a surrogate placed last makes the walk run. It looks at a bounded number of items, however wide the
+    body: past the budget the body is still refused, but for the body as a whole (an empty path, no string)."""
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (4 * WALK_BUDGET) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == ((), None)
+    assert seen[0] <= WALK_BUDGET, f"the walk looked at {seen[0]} items"
+    assert "unpaired surrogate" in str(refused.value)
+
+
+def test_loads_body_still_names_a_surrogate_within_the_budget(monkeypatch):
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (WALK_BUDGET - 1) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == ((WALK_BUDGET - 1,), "\ud800")
+    assert seen[0] == WALK_BUDGET
+
+
+def test_loads_body_never_walks_a_body_without_a_surrogate_that_the_encoder_check_takes(monkeypatch):
+    """The check at C speed decides a body that holds no unpaired surrogate: the walk is not run at all."""
+    from harness import request_body
+    walked: list[object] = []
+    monkeypatch.setattr(request_body, "unpaired_surrogate", lambda value: walked.append(value))
+    for raw in (WIDE_BODIES["zeros"], WIDE_BODIES["empty lists"], b'{"a": ["\\ud83d\\ude00", {"\xc3\xa9": 1}]}'):
+        assert request_body.loads_body(raw) == json.loads(raw)
+    assert walked == []
+
+
+def _deeper_than_the_encoder() -> int:
+    """A depth the parser accepts and the C encoder does not; 0 where the two limits are equal (Python 3.12: both
+    stop near 10,000), so no body without a surrogate reaches the walk there."""
+    for depth in (20_000, 35_000, 45_000, 55_000):
+        try:
+            value = json.loads(b'{"a":' * depth + b"1" + b"}" * depth)
+        except RecursionError:
+            return 0
+        try:
+            json.dumps(value, ensure_ascii=False)
+        except RecursionError:
+            return depth
+    return 0
+
+
+def test_loads_body_bounds_the_walk_for_a_body_too_deep_for_the_encoder_check(monkeypatch):
+    """Where the encoder's stack limit is below the parser's (Python 3.14), a body nested between the two holds no
+    surrogate and still makes the walk run. A narrow one is walked to the end (the budget is above the deepest nesting
+    the parser accepts) and taken; one that is also wide is refused at the budget, never walked to the end."""
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    narrow = b'{"a":' * depth + b'"ok"' + b"}" * depth
+    assert loads_body(narrow) == json.loads(narrow)
+    assert seen[0] == depth
+    seen[0] = 0
+    with pytest.raises(json.JSONDecodeError) as refused:
+        loads_body(b'{"a":' * depth + b"[" + b"0," * (2 * WALK_BUDGET) + b"0]" + b"}" * depth)
+    assert not isinstance(refused.value, UnpairedSurrogate), "no string in it holds an unpaired surrogate"
+    assert (refused.value.loc, refused.value.text) == ((), None)
+    assert seen[0] <= WALK_BUDGET, f"the walk looked at {seen[0]} items"
+    seen[0] = 0
+    with pytest.raises(UnpairedSurrogate) as named:
+        loads_body(b'{"a":' * depth + b'"\\ud800"' + b"}" * depth)
+    assert named.value.loc == ("a",) * depth
+
+
 WIDE = 2**19   # a list this long, of one-byte items, is a 1 MiB body: the default body limit
 WIDE_BODIES = {
     "zeros": b"[" + b"0," * (WIDE - 1) + b"0]",
@@ -571,7 +659,8 @@ def test_loads_body_on_a_wide_body_without_a_surrogate_takes_little_more_time_th
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a\\ud800"}}}',
     '{"jsonrpc":"2.0","id":1,"method":"ping","\\udc00":1}',
     '[{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}]',
-], ids=["argument", "key", "batch-id"])
+    '{"jsonrpc":"2.0","id":1,"method":"ping","pad":[' + "0," * 2**17 + '"\\ud800"]}',
+], ids=["argument", "key", "batch-id", "too-wide-to-name"])
 def test_an_mcp_body_holding_an_unpaired_surrogate_is_the_parse_error(body):
     """The relayed `POST /mcp` body is decoded like every other request body: a string holding an unpaired surrogate
     is the same 400 parse error as a body that is not JSON, and no call runs."""
