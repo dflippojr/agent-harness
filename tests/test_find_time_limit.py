@@ -384,6 +384,20 @@ def test_a_well_behaved_call_on_a_slow_host_leaves_the_loop_free(tmp_path, monke
     assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
 
 
+async def _block_the_loop():
+    time.sleep(0.1)  # a step that holds the loop for 100 ms, as a call on a coarse clock would
+
+
+def test_a_gap_is_counted_in_ticks_of_a_coarse_loop_clock(monkeypatch):
+    """Windows' clock resolution is about 15.6 ms, and its loop runs a timer due within that as due now: a 5 ms
+    heartbeat is not what such a loop keeps. A 100 ms stall is about 6 ticks of that clock, whatever an idle loop
+    does on the host, so the gap is counted in the loop clock's ticks, not in idle ticks measured beside it."""
+    monkeypatch.setitem(globals(), "_clock_resolution", lambda: 0.015625)
+    outcome, gap = asyncio.run(_beside_heartbeat(_block_the_loop))
+    assert outcome is None, outcome
+    assert 5 <= gap <= 10, f"a 100 ms stall read as {gap:.1f} ticks of 15.6 ms"
+
+
 def test_a_slow_step_on_an_uneven_host_still_fails_the_bounds(tmp_path, short_limit, monkeypatch):
     """One calibration reading on a host that stalls once (ten times too long) must not shrink the step that holds
     the interpreter lock under the bound: the step is still over it by a margin."""
