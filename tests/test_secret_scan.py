@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -548,34 +547,41 @@ def test_daemon_start_fetches_a_missing_scanner(tmp_path, gitleaks_tools, monkey
     asyncio.run(body())
 
 
+# How long the stand-in fetch blocks unless the test releases it first. A stop takes milliseconds, so a stop that waits
+# for the fetch cannot return in time; the checks below ask whether the fetch had finished, not how long a stop took.
+FETCH_HOLD = 30
+
+
 def test_stop_during_the_start_up_fetch_returns_and_installs_nothing(tmp_path, gitleaks_tools, monkeypatch):
     cfg = project_cfg(tmp_path, str(make_repo(tmp_path / "src")))
     monkeypatch.setattr(secret_scan, "tools_dir", lambda cfg: tmp_path / "tools")
-    fetching, release = threading.Event(), threading.Event()
+    fetching, release, returned = threading.Event(), threading.Event(), threading.Event()
 
     def fetch(url):
-        fetching.set()
-        release.wait(30)
-        return _real_archive(gitleaks_tools)
+        try:
+            fetching.set()
+            release.wait(FETCH_HOLD)
+            return _real_archive(gitleaks_tools)
+        finally:
+            returned.set()  # the fetch has finished on its own, whatever the stop did
     monkeypatch.setattr(secret_scan, "_download", fetch)
 
     async def body():
         m = Manager(cfg, chat=edit_steps())
         await m.start(maintenance=False)
-        assert await asyncio.to_thread(fetching.wait, 10)
-        started = time.monotonic()
-        await asyncio.wait_for(m.stop(), 10)
-        assert time.monotonic() - started < 5
+        assert await asyncio.to_thread(fetching.wait, FETCH_HOLD)
+        # A stop that waits for the fetch can only end when the fetch does, at FETCH_HOLD: wait_for then times out.
+        await asyncio.wait_for(m.stop(), FETCH_HOLD)
+        assert not returned.is_set()  # the stop returned while the fetch was still blocked
         assert m._scanner_boot.done()
         assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task()] == []
         return m
 
-    started = time.monotonic()
     m = asyncio.run(body())
-    assert time.monotonic() - started < 15  # asyncio.run doesn't wait for the fetch either
+    assert not returned.is_set()  # asyncio.run ended without waiting for the fetch either
     release.set()
     for t in [t for t in threading.enumerate() if t.name == "secret-scanner-fetch"]:
-        t.join(30)
+        t.join(FETCH_HOLD)
     # the fetch finished after stop(): nothing was installed or recorded
     assert not m.secret_scanner.binary.exists() and not m.secret_scanner.error_file.exists()
     assert not list((tmp_path / "tools").rglob("*.part"))
