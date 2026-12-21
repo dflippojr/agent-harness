@@ -283,10 +283,15 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   removes its state volumes (and so its Codex login) with `docker volume rm`. Neither ever removes Web's state or a
   shared login. Conversations erased by earlier versions can remain in an end user's own volume until that volume is
   removed: when the end user signs out of that backend (`DELETE /api/v1/end-users/{end_user}/logins/{backend}`), when
-  a household member's key for it is removed, or when the App is erased. An erase never creates a volume: when the
-  session's volume is already gone (its end user unlinked, its household member's key removed, or its App erased),
-  the history erase finds nothing to erase and succeeds; when Docker cannot confirm that the volume exists, no eraser
-  runs and the session is kept for a retry.
+  a household member's key for it is removed, or when the App is erased. A session erase checks that the session's
+  volume exists before its eraser mounts it. When the volume is already gone (its end user unlinked, its household
+  member's key removed or keys purged, or its App erased), the history erase finds nothing to erase, succeeds and
+  creates no volume. When Docker cannot confirm that the volume exists, or the backend's `volume` setting is not a
+  Docker volume name (a path is refused when the config loads), no eraser runs and the session is kept for a retry.
+  The harness's own removals of that volume (the unlink, the key removal or purge, the App erase) and the session's
+  erase take turns under one lock per App or household member, so none of them runs between the check and the
+  eraser's run. A volume removed outside the harness in that window (`docker volume rm` by hand) can still be
+  re-created, empty, by the eraser's mount.
 - **Migration (owner, once):** `ops/backends/migrate-cli-state.ps1` (or `.sh`) moves the Claude and Cursor
   credentials out of `harness-auth-claude` / `harness-auth-cursor` into the login volumes. Everything else stays: the
   old volumes are Web's state. App sessions start with fresh CLI state; the history of App sessions that ran before

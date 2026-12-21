@@ -110,6 +110,7 @@ def _app_session(setup, monkeypatch):
     app_id = apps[0][0]["id"]
     sid = create(client, headers[0])
     _hosted(m, sid, end_user="alice")
+    m.db.for_app(app_id).sessions.register_end_user("alice")  # as their sign-in does: an App erase removes theirs
     volume = cli_domains.end_user_volume("claude", app_id, "alice")
     return m, app_id, sid, volume, _docker(monkeypatch, m, volume)
 

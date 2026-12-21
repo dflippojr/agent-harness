@@ -353,8 +353,10 @@ async def _volume_present(volume: str) -> bool:
 async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
     """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
     volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not. A cancel ends only
-    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too. An
-    erase never creates the volume: when it is already gone there is nothing to erase, and that is a success."""
+    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too. A volume
+    that is already gone is not mounted (which would create it): there is nothing to erase, and that is a success.
+    The harness's own removals of the volume wait for the erase (`Manager.erase_locks`); only a removal outside the
+    harness between the check and the run can still be undone, empty, by the run's mount."""
     from . import cli_erase
     volume = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
     if not await _volume_present(volume):
