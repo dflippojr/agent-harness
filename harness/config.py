@@ -205,6 +205,15 @@ class BackendConfig:
         return self.kind == "cli"
 
 
+# What Docker accepts as a named volume. Anything else in `-v <source>:<target>` (a path, `~`, a drive letter) would be
+# a bind mount of the host's files, which no backend volume may be.
+_VOLUME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]+")
+
+
+def is_volume_name(value: str) -> bool:
+    return isinstance(value, str) and _VOLUME_NAME.fullmatch(value) is not None
+
+
 BUILTIN_BACKENDS = ("claude", "codex", "cursor")
 BACKEND_KINDS = ("", "cli")
 CLI_PLACEHOLDERS = ("{model}", "{session_id}", "{prompt}")
@@ -1242,6 +1251,9 @@ def load(config_dir: Path | None = None, data_dir: Path | None = None) -> Config
             if name == "local" or name in BUILTIN_BACKENDS:
                 raise ValueError(f"backends.{name}: a built-in backend name can't be kind: cli")
             _validate_cli_backend(name, raw_backends[name] or {}, backend)
+        if backend.volume and not is_volume_name(backend.volume):  # "" is no volume (a disabled backend's)
+            raise ValueError(f"backends.{name}.volume must be a Docker volume name (letters, digits, '_', '.' and "
+                             "'-', starting with a letter or digit), not a path")
         if backend.tool_mode not in TOOL_MODES:
             raise ValueError(f"backends.{name}.tool_mode must be one of {', '.join(TOOL_MODES)}")
         if backend.tool_mode == "split" and (name not in ("claude", "codex") or not backend.mcp):

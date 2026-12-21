@@ -330,8 +330,8 @@ NOT_VOLUME_NAMES = ["/var/lib/claude-state", "./state", "../state", "state/sub",
                     "state:/elsewhere", ".state", "-state", "_state", "s", "", "two words", "state\n"]
 
 
-@pytest.mark.parametrize("app_id", ["", "app-a"])
-@pytest.mark.parametrize("volume", NOT_VOLUME_NAMES)
+@pytest.mark.parametrize("volume, app_id", [(v, "") for v in NOT_VOLUME_NAMES]
+                         + [(v, "app-a") for v in NOT_VOLUME_NAMES if v != "s"])  # an App's "s-app-…" is a name
 def test_an_erase_on_a_volume_setting_that_is_no_volume_name_fails_before_any_docker_call(monkeypatch, volume,
                                                                                            app_id):
     cfg = BackendConfig(enabled=True, volume=volume, network="harness-cli-claude")
@@ -356,7 +356,7 @@ def _load_backends(tmp_path, backends: dict):
     return config_mod.load(tmp_path)
 
 
-@pytest.mark.parametrize("volume", NOT_VOLUME_NAMES)
+@pytest.mark.parametrize("volume", [v for v in NOT_VOLUME_NAMES if v])  # "" is no volume, as staging sets it
 def test_a_backend_volume_that_is_not_a_docker_volume_name_is_refused_at_load(tmp_path, volume):
     with pytest.raises(ValueError, match=r"backends\.claude\.volume") as refused:
         _load_backends(tmp_path, {"claude": {"enabled": True, "volume": volume}})
@@ -366,6 +366,14 @@ def test_a_backend_volume_that_is_not_a_docker_volume_name_is_refused_at_load(tm
 @pytest.mark.parametrize("volume", ["harness-auth-claude", "harness-state-claude", "auth", "my_state.v2", "0state"])
 def test_a_backend_volume_that_is_a_docker_volume_name_loads(tmp_path, volume):
     assert _load_backends(tmp_path, {"claude": {"volume": volume}}).backends["claude"].volume == volume
+
+
+def test_a_disabled_backend_without_a_volume_loads_and_its_erase_fails_before_any_docker_call(tmp_path):
+    cfg = _load_backends(tmp_path, {"claude": {"enabled": False, "volume": ""}}).backends["claude"]
+    assert cfg.volume == ""
+    with pytest.raises(cli_domains.EraseFailed) as failed:  # no Docker answer is needed: there is nothing to inspect
+        asyncio.run(cli_domains.erase_history("claude", cfg, "", str(uuid.uuid4())))
+    assert failed.value.stopped
 
 
 def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):

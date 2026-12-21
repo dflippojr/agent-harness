@@ -36,6 +36,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .config import is_volume_name
 from .sandbox import CLIENT_DRAIN, run_cmd
 
 log = logging.getLogger("harness.cli_domains")
@@ -337,7 +338,10 @@ def _no_such_volume(volume: str, err: str) -> bool:
 async def _volume_present(volume: str) -> bool:
     """Whether Docker confirms that `volume` exists. False only when Docker itself says no volume of that name does.
     Any other answer (Docker unreachable, a timeout) raises `EraseFailed` with nothing started: a `docker run` on the
-    volume would create it."""
+    volume would create it. A name that is not a Docker volume name raises before Docker is asked: Docker would bind
+    it as a host path, so its answer about a volume of that name says nothing about where the history is."""
+    if not is_volume_name(volume):
+        raise EraseFailed("the CLI volume setting of this session is not a Docker volume name", stopped=True)
     code, _out, err = await run_cmd(["docker", "volume", "inspect", volume], timeout=60)
     if code == 0:
         return True
