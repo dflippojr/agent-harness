@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:   # the runner imports this through mcp_server and stays free of the web stack (test_tracing)
@@ -57,37 +58,51 @@ def _holds_surrogate(text: str) -> bool:
 
 def unpaired_surrogate(value: Any) -> UnpairedSurrogate | None:
     """The refusal for the first string, in document order, that holds an unpaired surrogate; None when none does.
-    The walk keeps its own stack, so a body nested as deep as the parser allows is walked without recursion, and
-    each step keeps only a link to its parent: the path is built for the string it finds, never for the others."""
-    stack: list[tuple[Any, Any, bool]] = [(None, value, False)]  # (path node, item, whether its key is checked)
+    The walk keeps one iterator for each open container, not a frame for each item, so it holds memory in proportion
+    to the depth, never the width, and a body nested as deep as the parser allows is walked without recursion. The
+    path is built only for the string it finds."""
+    if isinstance(value, str):
+        return UnpairedSurrogate((), value) if _holds_surrogate(value) else None
+    if not isinstance(value, (dict, list)):
+        return None
+    path: list[str | int] = []            # the steps to the innermost open container
+    stack = [_children(value)]            # one iterator over (step, child) per open container
     while stack:
-        node, item, keyed = stack.pop()
-        if keyed and _holds_surrogate(node[1]):
-            return UnpairedSurrogate(_path(node), node[1])
-        if isinstance(item, str):
-            if _holds_surrogate(item):
-                return UnpairedSurrogate(_path(node), item)
-        elif isinstance(item, dict):
-            stack.extend(((node, key), child, True) for key, child in reversed(item.items()))
-        elif isinstance(item, list):
-            stack.extend(((node, index), item[index], False) for index in range(len(item) - 1, -1, -1))
+        for step, child in stack[-1]:
+            if isinstance(step, str) and _holds_surrogate(step):  # an object key, before its value
+                return UnpairedSurrogate((*path, step), step)
+            if isinstance(child, str):
+                if _holds_surrogate(child):
+                    return UnpairedSurrogate((*path, step), child)
+            elif isinstance(child, (dict, list)):
+                path.append(step)
+                stack.append(_children(child))
+                break
+        else:   # this container is done
+            stack.pop()
+            if path:
+                path.pop()
     return None
 
 
-def _path(node: Any) -> tuple[str | int, ...]:
-    steps: list[str | int] = []
-    while node is not None:
-        node, step = node
-        steps.append(step)
-    return tuple(reversed(steps))
+def _children(item: dict[str, Any] | list[Any]) -> Iterator[tuple[str | int, Any]]:
+    return iter(item.items()) if isinstance(item, dict) else enumerate(item)
 
 
 def loads_body(raw: bytes | str) -> Any:
-    """`json.loads` for a request body, refusing one that holds an unpaired surrogate (UnpairedSurrogate)."""
+    """`json.loads` for a request body, refusing one that holds an unpaired surrogate (UnpairedSurrogate).
+
+    Encoding the decoded value back to UTF-8 is a check at C speed: it writes every string (keys too) as it is, so
+    it fails on an unpaired surrogate and on nothing else a decoded body holds. A body it accepts holds none and is
+    not walked. Only when it fails (or nests too deep for the encoder) does the walk run, to find and name the
+    string."""
     value = json.loads(raw)
-    refusal = unpaired_surrogate(value)
-    if refusal is not None:
-        raise refusal
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):   # UnicodeEncodeError is a ValueError
+        refusal = unpaired_surrogate(value)
+        if refusal is not None:
+            raise refusal from None
     return value
 
 
