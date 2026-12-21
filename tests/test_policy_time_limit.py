@@ -17,7 +17,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
 from test_daemon import Script, call, make_cfg, wait_status
-from test_find_time_limit import MAX_GAP_SECONDS, SLOW_PATTERN, SLOW_TEXT, _beside_heartbeat
+from test_find_time_limit import MAX_GAP_TICKS, SLOW_PATTERN, SLOW_TEXT, _beside_heartbeat
 
 LIMIT_SECONDS = 0.3
 
@@ -73,7 +73,7 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
     results, gap = asyncio.run(body())
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while the policy decided"
+    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} idle ticks while the policy decided"
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
@@ -124,4 +124,4 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
     status, available, gap = asyncio.run(body())
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while read_artifact's availability was decided"
+    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} idle ticks while read_artifact's availability was decided"
