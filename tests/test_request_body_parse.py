@@ -465,6 +465,59 @@ def test_loads_body_walks_a_body_as_deep_as_the_parser_allows_without_recursing(
     assert unpaired_surrogate(json.loads(b'{"a":' * deepest + b'"ok"' + b"}" * deepest)) is None
 
 
+WIDE = 2**19   # a list this long, of one-byte items, is a 1 MiB body: the default body limit
+WIDE_BODIES = {
+    "zeros": b"[" + b"0," * (WIDE - 1) + b"0]",
+    "zeros, a surrogate last": b"[" + b"0," * (WIDE - 1) + b'"\\ud800"]',
+    "empty lists": b"[" + b"[]," * (WIDE // 2 - 1) + b"[]]",
+    "small objects, a surrogate last": b"[" + b'{"a":1},' * (WIDE // 4 - 1) + b'{"a":"\\ud800"}]',
+}
+
+
+def _decode(raw: bytes, decoder) -> None:
+    from harness.request_body import UnpairedSurrogate
+    try:
+        decoder(raw)
+    except UnpairedSurrogate:
+        pass
+
+
+@pytest.mark.parametrize("name", WIDE_BODIES)
+def test_loads_body_on_a_wide_body_holds_little_more_memory_than_json_loads(name):
+    """The surrogate check costs a small part of what decoding the body costs, whether or not the body holds one: a
+    wide body is not walked with a frame kept for every item before any is looked at."""
+    import tracemalloc
+    from harness.request_body import loads_body
+    raw = WIDE_BODIES[name]
+
+    def peak(decoder) -> int:
+        tracemalloc.start()
+        try:
+            _decode(raw, decoder)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    alone, checked = peak(json.loads), peak(loads_body)
+    assert checked <= 3 * alone, f"loads_body peaked at {checked >> 10} KiB, json.loads alone at {alone >> 10} KiB"
+
+
+def test_loads_body_on_a_wide_body_without_a_surrogate_takes_little_more_time_than_json_loads():
+    """Timed as a ratio to json.loads on the same body, in the same process, so the host's speed and load cancel out;
+    each side's best of several interleaved runs drops the runs another process slowed. The check on a body with no
+    surrogate runs at C speed (about json.loads's own time, so about 2x in all); 6x leaves room for a busy host and a
+    coverage tracer, and the walk it replaces took about 12x."""
+    import time
+    from harness.request_body import loads_body
+    raw = WIDE_BODIES["zeros"]
+    best = {json.loads: float("inf"), loads_body: float("inf")}
+    for _ in range(7):
+        for decoder in best:
+            start = time.perf_counter()
+            decoder(raw)
+            best[decoder] = min(best[decoder], time.perf_counter() - start)
+    assert best[loads_body] <= 6 * best[json.loads], f"{best[loads_body]:.3f}s against {best[json.loads]:.3f}s"
+
+
 @pytest.mark.parametrize("body", [
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a\\ud800"}}}',
     '{"jsonrpc":"2.0","id":1,"method":"ping","\\udc00":1}',
