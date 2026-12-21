@@ -17,6 +17,7 @@ import logging
 import secrets
 import threading
 import time
+from types import SimpleNamespace
 
 import outbound_stub
 import pytest
@@ -24,6 +25,8 @@ from outbound_registry import REGISTRY, Ctx, Outcome
 from outbound_scan import scan
 
 CASE_SECONDS = 15  # a call still running after this is waiting or retrying without end
+
+LATE_SECONDS = 16  # a call that returns just past CASE_SECONDS, as a loaded CI host can make an honest one (#1217)
 
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
@@ -91,6 +94,18 @@ def test_outbound_failure_is_reported(entry, mode, stub, tmp_path, monkeypatch, 
         for where, text in shown.items():
             assert value not in text, f"{entry.what} leaked a secret into {where} ({mode})"
     assert seconds < CASE_SECONDS
+
+
+def test_a_call_that_returns_late_is_not_a_failure(tmp_path, monkeypatch):
+    """The verdict on a call that returns comes from what it returned, not from how long the host took (#1217)."""
+    def late(_ctx):
+        time.sleep(LATE_SECONDS)
+        return "reported"
+
+    entry = SimpleNamespace(site="stand-in/late", what="a call that returns late", invoke=late)
+    ctx = Ctx(mode="timeout", stub=None, tmp=tmp_path, monkeypatch=monkeypatch, secret="unused", port=0)
+    outcome, _ = _run(entry, ctx)
+    assert outcome.value == "reported"
 
 
 def test_every_outbound_call_site_is_registered():
