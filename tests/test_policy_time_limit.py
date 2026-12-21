@@ -76,7 +76,7 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
     results, gap = asyncio.run(body())
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} idle ticks while the policy decided"
+    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} ticks while the policy decided"
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
@@ -130,4 +130,4 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
     status, available, gap = asyncio.run(body())
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} idle ticks while read_artifact's availability was decided"
+    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} ticks while read_artifact's availability was decided"

@@ -12,7 +12,6 @@ import contextlib
 import gc
 import importlib
 import re
-import statistics
 import time
 from unittest import mock
 
@@ -32,9 +31,9 @@ from test_daemon import make_cfg
 SLOW_PATTERN = r"(a|aa)+$"
 SLOW_TEXT = "a" * 40 + "b"
 LIMIT_SECONDS = 0.3
-HEARTBEAT_SECONDS = 0.005
-IDLE_TICKS = 20  # heartbeats an idle loop runs first: the median gap between them is this host's idle tick
-MAX_GAP_TICKS = 30  # a gap may run to this many idle ticks: a held loop runs far past it, an unheld one far under
+HEARTBEAT_SECONDS = 0.005  # the shortest tick: a loop's tick is never shorter than this, nor than its clock's resolution
+MAX_GAP_TICKS = 30  # the longest stall a call may cause, in ticks: a held loop runs far past it, an unheld one far under
+STAND_IN_MARGIN = 1.5  # a step that stands in for a stall runs this many times the bound, so it is clearly over it
 SLOW_HOST_TICK_SECONDS = 0.125  # a host whose loop ticks 25 times slower than HEARTBEAT_SECONDS
 
 
@@ -53,64 +52,58 @@ def short_limit(monkeypatch):
     monkeypatch.setattr(fileops, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
 
 
-async def _heartbeat(gaps: list[float], stop: asyncio.Event) -> None:
-    """Appends the gap before each tick of the loop to `gaps`, until `stop` is set."""
-    last = time.perf_counter()
-    while not stop.is_set():
-        await asyncio.sleep(HEARTBEAT_SECONDS)
+def _clock_resolution() -> float:
+    """The resolution of the clock asyncio times its timers by (time.monotonic, the loop's _clock_resolution)."""
+    return time.get_clock_info("monotonic").resolution
+
+
+def _tick() -> float:
+    """The heartbeat's tick in seconds: HEARTBEAT_SECONDS, or the loop's clock resolution where that is coarser (about
+    15.6 ms on Windows). A loop runs a timer due within its clock's resolution as due now, so a shorter sleep is not a
+    tick the loop keeps: gaps are counted in these ticks, which the host's speed does not change."""
+    return max(HEARTBEAT_SECONDS, _clock_resolution())
+
+
+async def _heartbeat(gaps: list[float], stop: asyncio.Event, last: float) -> None:
+    """Appends the gap before each tick of the loop to `gaps`, from `last`, until `stop` is set."""
+    tick = _tick()
+    while True:
+        await asyncio.sleep(tick)
+        if stop.is_set():
+            return
         now = time.perf_counter()
         gaps.append(now - last)
         last = now
 
 
-async def _idle_gaps(gaps: list[float]) -> float:
-    """Lets the loop tick on its own for IDLE_TICKS ticks and returns this host's idle tick, the median gap.
-
-    The first gap (the loop's start-up) is left out. The median, not the longest gap, so one stall while it is
-    measured does not raise the bound for the whole call."""
-    while len(gaps) <= IDLE_TICKS:
-        await asyncio.sleep(HEARTBEAT_SECONDS)
-    idle = statistics.median(gaps[1:])
-    gaps.clear()
-    return idle
-
-
 @contextlib.asynccontextmanager
 async def _heartbeat_running(gaps: list[float]):
-    """Runs a heartbeat appending to `gaps` for as long as the block runs."""
+    """Runs a heartbeat appending to `gaps` for as long as the block runs, from the moment it starts. The time from the
+    last tick to the end of the block is a gap too, so a step that holds the loop without awaiting still counts."""
     stop = asyncio.Event()
-    beat = asyncio.create_task(_heartbeat(gaps, stop))
+    started = time.perf_counter()
+    beat = asyncio.create_task(_heartbeat(gaps, stop, started))
     try:
         yield
     finally:
         stop.set()
+        gaps.append(time.perf_counter() - started - sum(gaps))
         await beat
 
 
 async def _beside_heartbeat(work):
-    """(the work's result or exception, the longest gap between heartbeats while it ran, in idle ticks of this host).
+    """(the work's result or exception, the longest gap between heartbeats while it ran, in ticks of the loop's clock).
 
-    The idle tick is measured on the same loop before `work` is called, so the bound scales with the host and not with
-    its speed: a slow host ticks slowly when idle and while the work runs. Nothing may start before this call, or the
-    idle ticks would not be measured alongside it: start the work inside `work`."""
+    The heartbeat starts before the work does, so a step that holds the loop before the work's first await counts as
+    well. Nothing is calibrated here: the gap is read against the tick alone, so a host's speed does not move the bound.
+    """
     gaps: list[float] = []
     async with _heartbeat_running(gaps):
-        idle = await _idle_gaps(gaps)
         try:
             outcome = await work()
         except Exception as e:  # noqa: BLE001 - the test inspects what came back
             outcome = e
-    return outcome, max(gaps, default=0.0) / idle
-
-
-def _idle_tick() -> float:
-    """This host's idle tick, measured now in a loop of its own."""
-    async def measure():
-        gaps: list[float] = []
-        async with _heartbeat_running(gaps):
-            return await _idle_gaps(gaps)
-
-    return asyncio.run(measure())
+    return outcome, max(gaps, default=0.0) / _tick()
 
 
 def _web_fetch(text):
@@ -162,7 +155,7 @@ def test_a_slow_pattern_ends_in_a_time_limit_error_and_the_loop_keeps_running(to
     outcome, _, gap = _measured(lambda: run(SLOW_PATTERN))
     assert isinstance(outcome, ToolError), f"expected a time limit error, got {outcome!r}"
     assert "time limit" in str(outcome)
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
@@ -171,7 +164,7 @@ def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
     run = _web_fetch("x" * 1_000_000)
     outcome, _, gap = _measured(lambda: run("."))
     assert isinstance(outcome, (str, ToolError)), outcome
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path):
@@ -209,7 +202,7 @@ def test_a_slow_pattern_that_looks_past_line_edges_also_ends_in_a_time_limit_err
     run = _file_search(SLOW_TEXT, tmp_path)
     outcome, _, gap = _measured(lambda: run(r"(?:(?=a))?(a|aa)+$"))
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 FAST_PATH_CASES = [
@@ -236,7 +229,7 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
     run = _web_fetch("intro text " * 1000)
     outcome, _, gap = _measured(lambda: run(r"\bMarker\w*\b"))
     assert isinstance(outcome, str), outcome
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 # Character sets that are slow to prepare: re must say which code points the first holds, and its single scan over
@@ -267,8 +260,8 @@ def _heap_frozen():
 
 
 def _measured(work):
-    """(the work's result or exception, how long it took, the longest gap between heartbeats in idle ticks of this
-    host), with the work beside a heartbeat in a new event loop and the process's heap frozen for the call."""
+    """(the work's result or exception, how long it took, the longest gap between heartbeats in ticks of the
+    loop's clock), with the work beside a heartbeat in a new event loop and the process's heap frozen for the call."""
     with _heap_frozen():
         started = time.perf_counter()
         outcome, gap = asyncio.run(_beside_heartbeat(work))
@@ -277,7 +270,7 @@ def _measured(work):
 
 def _assert_prepared_in_time(elapsed: float, gap: float) -> None:
     assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 def _clear_compiled():
@@ -347,8 +340,9 @@ def _holding_the_interpreter_lock(seconds: float):
 
 
 def _stand_in_seconds() -> float:
-    """How long a step that holds the interpreter lock must run to read 3 times the bound on this host now."""
-    return 3 * MAX_GAP_TICKS * _idle_tick()
+    """How long a step that holds the interpreter lock must run to stand in for a stall past the bound: STAND_IN_MARGIN
+    times MAX_GAP_TICKS of this loop's ticks."""
+    return STAND_IN_MARGIN * MAX_GAP_TICKS * _tick()
 
 
 @pytest.mark.parametrize(("slow", "failure"), [("sleep", "preparing the pattern took"),
@@ -381,7 +375,7 @@ def test_a_well_behaved_call_on_a_slow_host_leaves_the_loop_free(tmp_path, monke
     run = _web_fetch("intro text " * 100)
     outcome, _, gap = _measured(lambda: run("intro"))
     assert isinstance(outcome, str), outcome
-    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} idle ticks"
+    assert gap < MAX_GAP_TICKS, f"the event loop was held for {gap:.1f} ticks"
 
 
 async def _block_the_loop():
@@ -390,8 +384,8 @@ async def _block_the_loop():
 
 def test_a_gap_is_counted_in_ticks_of_a_coarse_loop_clock(monkeypatch):
     """Windows' clock resolution is about 15.6 ms, and its loop runs a timer due within that as due now: a 5 ms
-    heartbeat is not what such a loop keeps. A 100 ms stall is about 6 ticks of that clock, whatever an idle loop
-    does on the host, so the gap is counted in the loop clock's ticks, not in idle ticks measured beside it."""
+    heartbeat is not what such a loop keeps. A 100 ms stall is about 6 ticks of that clock, so the gap is counted in
+    the loop clock's ticks, and a 5 ms tick would read it as about 20."""
     monkeypatch.setitem(globals(), "_clock_resolution", lambda: 0.015625)
     outcome, gap = asyncio.run(_beside_heartbeat(_block_the_loop))
     assert outcome is None, outcome
