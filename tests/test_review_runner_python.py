@@ -7,14 +7,17 @@ string helpers themselves, and the defaults. It needs no pwsh, so the package ke
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "ops" / "review"))
-from review_runner import _dotnet, budgets, config, markers, verdict
+from review_runner import _dotnet, _dotnet_tables, budgets, config, markers, scan, verdict, withhold
 from review_runner.errors import ReviewConfigError
 
 SHA_A = "0123456789abcdef0123456789abcdef01234567"
@@ -204,3 +207,373 @@ def test_the_package_is_measured_linted_and_not_excluded_from_coverage():
     for path in ("ops/mitsuba_study.py", "ops/app-api/harness_app_api_proxy.py", "ops/egress/probe_sandbox_egress.py"):
         assert any(_sonar_glob(path, glob) for glob in exclusions), path
     assert "ops/review" in json.loads((root / "pyrightconfig.json").read_text(encoding="utf-8"))["include"]
+
+
+# ------------------------------------------------------------------- stage 2: the publication scan (#993)
+#
+# tests/test_review_runner.py compares every layer of the scan and Write-ReviewResult's decision with PowerShell. These
+# need no pwsh: the rendered fixtures' verdicts, the decision's paths, the .NET helpers, and the places where the port
+# answers differently from PowerShell, always by rejecting more.
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "review_markdown"
+MARKER = f"\r\n\r\n<!-- agent-review: sha={SHA_A} mode=full -->"
+
+
+def _echo_renderer(text: str) -> str:
+    return "<p>" + text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + "</p>"
+
+
+@pytest.mark.parametrize("row", json.loads((FIXTURES / "rendered.json").read_text(encoding="utf-8")),
+                         ids=lambda row: row["set"])
+def test_rendered_fixtures_pass_or_fail_the_scan_as_recorded(row):
+    # Each fixture holds GitHub's real rendering of the text; the published set passes and the rejected set fails.
+    if row["set"] == "published":
+        scan.assert_output_safe(row["text"], renderer=lambda _text: row["html"])
+    else:
+        with pytest.raises(scan.PublicationFailure) as failure:
+            scan.assert_output_safe(row["text"], renderer=lambda _text: row["html"])
+        assert all(line.startswith("Publication safety scan: rule ") for line in failure.value.warnings)
+        assert str(failure.value) == scan.PUBLICATION_FAILURE
+
+
+def test_a_clean_review_is_published_with_its_marker():
+    published = withhold.publish_review("Looks good.\n\nREVIEW_VERDICT: CLEAN", " Reviewed the full diff ", "codex",
+                                        MARKER, renderer=_echo_renderer, withhold_unsafe_lines=True)
+    assert published.body == (
+        "Reviewed the full diff\r\n\r\nLooks good.\n\nREVIEW_VERDICT: CLEAN\r\n\r\n---\r\nAutomated review backend: "
+        f"**codex**.{MARKER}"
+    )
+    assert (published.withheld_lines, published.escaped_entities, published.log) == (0, 0, [])
+
+
+def test_a_line_with_a_token_is_withheld_and_the_marker_dropped():
+    review = "- app.py:1: keep this finding\n- app.py:2: exposed sk-synthetic12345678\n\nREVIEW_VERDICT: FINDINGS 2"
+    published = withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                        withhold_unsafe_lines=True)
+    assert "- (line withheld by the publication safety scan)" in published.body
+    assert "sk-synthetic" not in published.body and "agent-review" not in published.body
+    assert published.withheld_lines == 1
+    assert ("host", "Publication safety scan: withheld 1 line of the review (line 2); scanning the rest again.") in (
+        published.log
+    )
+    assert published.log[0][0] == "warning" and "known-token-prefix" in published.log[0][1]
+    # Without withholding, the same review is refused and nothing is published.
+    with pytest.raises(withhold.PublicationRefused) as refused:
+        withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer)
+    assert all(stream == "warning" for stream, _line in refused.value.log)
+
+
+def test_an_unknown_entity_reference_is_escaped_and_keeps_the_marker():
+    published = withhold.publish_review("Quotes &NoBreak; here.", "Reviewed the full diff", "codex", MARKER,
+                                        renderer=_echo_renderer, withhold_unsafe_lines=True)
+    assert "Quotes (entity: NoBreak) here." in published.body and published.body.endswith(MARKER)
+    assert published.escaped_entities == 1 and published.withheld_lines == 0
+    assert published.log[-1] == ("host", "Publication safety scan: the review passed with 1 entity reference escaped "
+                                         "and is posted with its marker.")
+
+
+@pytest.mark.parametrize(("review", "warning"), [
+    ("only sk-synthetic12345678", "would leave no review content"),
+    ("a <b\nc=d> tag across lines", "a rejection is not a path, credential or token on one line"),
+    ("password =\n'abc12345'\nmore text here", "a rejection is not a path, credential or token on one line"),
+    ("x <!-- agent-review\nsha=1 -->", "crosses a line or never closes"),
+])
+def test_a_review_that_cannot_be_withheld_is_refused(review, warning):
+    with pytest.raises(withhold.PublicationRefused) as refused:
+        withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                withhold_unsafe_lines=True)
+    assert warning in refused.value.log[-1][1]
+    assert str(refused.value) == scan.PUBLICATION_FAILURE
+
+
+def test_supplied_markers_are_removed_and_logged():
+    published = withhold.publish_review("Fine. <!-- AGENT review: sha=1 -->", "c", "codex", "",
+                                        renderer=_echo_renderer)
+    assert "agent" not in published.body.lower()
+    assert published.log == [("host", "Removed review markers from the review text; only the job writes them.")]
+
+
+def test_a_failing_or_missing_renderer_fails_closed_without_the_text():
+    def timeout(_text):
+        raise scan.RendererError("GitHub's renderer did not answer within 30 s")
+
+    def broken(text):
+        raise RuntimeError(f"failed on {text}")
+
+    for renderer, reason in ((timeout, "did not answer within 30 s"), (broken, "GitHub's renderer failed"),
+                             (None, "could not be started")):
+        with pytest.raises(scan.ScanRejected) as failure:
+            scan.assert_output_safe("secret text", renderer=renderer)
+        assert len(failure.value.warnings) == 1 and reason in failure.value.warnings[0]
+        assert "secret text" not in failure.value.warnings[0]
+    # Validated metadata is never rendered.
+    scan.assert_output_safe("main", credentials_only=True)
+
+
+def test_the_github_form_is_scanned_after_the_local_forms_pass():
+    with pytest.raises(scan.ScanRejected) as failure:
+        scan.assert_output_safe("plain words", renderer=lambda _text: "<p>/home/someone \u202e</p>")
+    assert [line.split(" form")[0] for line in failure.value.warnings] == [
+        "Publication safety scan: rule bidi-control matched the github",
+        "Publication safety scan: rule bidi-control matched the github-decoded",
+        "Publication safety scan: rule profile-segment matched the github",
+        "Publication safety scan: rule profile-segment matched the github-decoded",
+    ]
+
+
+def test_local_scan_hits_name_rule_form_and_offset_only():
+    hits = scan.local_scan_hits("x " + "Ab1" * 20 + " C:\\x\n\u202e")
+    assert "rule long-token matched the raw form at offset 2 (length 60, classes lowercase+uppercase+digit)" in hits
+    assert "rule absolute-root matched the raw form at offset 63 (length 3)" in hits
+    assert "rule bidi-control matched the raw form at offset 68 (length 1)" in hits
+    assert scan.local_scan_hits("\U0001f600 /home/x") == [
+        "rule profile-segment matched the raw form at offset 3 (length 5)",
+    ]
+    assert scan.local_scan_hits("token: abc12345", credentials_only=True) == [
+        "rule credential-assignment matched the raw form at offset 0 (length 15)",
+    ]
+
+
+def test_known_paths_mask_citations(tmp_path):
+    known = scan.repository_paths([], ["a/home/x.md"])
+    assert scan.local_scan_hits("see a/home/x.md.", known_paths=known) == []
+    assert scan.local_scan_hits("see a/home/x.md.") and scan.local_scan_hits("see a/home/x.mdx", known_paths=known)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "Users").mkdir()
+    (tmp_path / "Users" / "caf\u00e9.md").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    index = scan.list_index_paths(str(tmp_path))
+    assert index == ['"Users/caf\\303\\251.md"']
+    assert "Users/caf\u00e9.md" in scan.repository_paths(index)
+    assert scan.list_index_paths("") == [] and scan.list_index_paths(str(tmp_path / "missing")) == []
+
+
+@pytest.mark.parametrize(("quoted", "decoded"), [
+    ("plain/name.py", "plain/name.py"),
+    ('"tab\\there"', "tab\there"),
+    ('"caf\\303\\251"', "caf\u00e9"),
+    ('"latin\\351"', "latin\ufffd"),
+    ('"bad\\q"', '"bad\\q"'),
+    ('"trailing\\"', '"trailing\\"'),
+    ('"\\777"', '"\\777"'),
+    ('"unclosed', '"unclosed'),
+    ('"', '"'),
+])
+def test_git_quoted_paths_decode_or_stay_as_they_are(quoted, decoded):
+    assert scan.git_quoted_path(quoted) == decoded
+
+
+def test_repository_paths_skip_names_that_could_hide_an_absolute_path():
+    assert scan.repository_paths([], ["/etc/x", "a:b", "../up", "", "ok/\u2215x"]) == ["ok/\u2215x"]
+    assert scan.repository_paths([], ["notes/[x].md"]) == ["notes/[x].md", "notes/x.md"]
+
+
+def test_diagnostic_tails_are_redacted():
+    stderr = "\n".join(["line"] * 30 + ["error at C:\\Users\\me\\file", "token=abc12345 here", "see &#47;home&#47;me"])
+    tail = scan.diagnostic_tail(stderr, max_lines=4, max_characters=200, newline="\n")
+    assert scan.diagnostic_tail("a\nb") == f"a{os.linesep}b"
+    assert tail.split("\n") == ["line", "error at [REDACTED PATH]", "token=[REDACTED] here", "[REDACTED LINE]"]
+    assert scan.diagnostic_tail("  ") == "" and scan.diagnostic_tail(None) == ""
+    assert len(scan.diagnostic_tail("x" * 50, max_characters=10)) == 10
+
+
+def test_withheld_output_keeps_markers_and_counts_what_is_left():
+    found = withhold.withheld_output("> - item sk-synthetic12345678\n\nReal text.")
+    assert found is not None
+    assert found.text == "> - (line withheld by the publication safety scan)\n\nReal text."
+    assert (found.lines, found.kept_lines) == ([1], 1)
+    # A form that moves text between lines makes the lines impossible to tell apart.
+    assert withhold.withheld_output("[a](b\n'x') /home/y") is None
+    assert withhold.escaped_entity_output("no references") == withhold.Escaped("no references", 0, [])
+
+
+@pytest.mark.parametrize(("text", "count"), [
+    ("", 0), ("---\n***\n| - |", 0), ("# Heading\n\nText", 1), ("Title\n===", 0), ("- [ ] \n> >", 0),
+    ("[a]: /x 'title'\n[^1]: note\n    more\n\nreal", 1), ("[a]:\n/x\n'multi\nline'\ntext", 1),
+    ("<script>\nx\n</SCRIPT>\ny", 1), ("&#x3164;\u115f &nbsp;", 0), ("```\n<b>code</b>\n```", 1), ("`<x>` y", 1),
+    ("- a\n---", 1), ("[a]: <x>\n(title)", 0), ("[a]: x \"open\ncontinues\"\nafter", 1),
+])
+def test_substantive_lines_count_only_visible_text(text, count):
+    assert withhold.substantive_lines(_dotnet.to_units(text)) == count
+
+
+def test_rule_matches_that_cross_a_line_break_are_found():
+    assert not withhold.rule_matches_stay_on_lines("password =\n'abc12345'")
+    assert withhold.rule_matches_stay_on_lines("password = 'abc12345'\nnext")
+    # An earlier match on the first line does not hide a later one that crosses the break.
+    assert not withhold.rule_matches_stay_on_lines("token=abc12345 password =\n'abc12345'")
+    assert not withhold.rule_matches_stay_on_lines("[a](b\n'x')")
+
+
+def test_the_entity_table_fails_closed_when_it_cannot_be_read(tmp_path, monkeypatch):
+    for content in (None, "", "bad line\n", "x;\tzz\n"):
+        path = tmp_path / "entities.tsv"
+        if content is not None:
+            path.write_text(content, encoding="utf-8")
+        monkeypatch.setattr(scan, "HTML5_ENTITY_TABLE_PATH", path)
+        scan.html5_entity_table.cache_clear()
+        assert scan.html5_entity_table() is None
+        assert withhold.escaped_entity_output("&NoBreak; x") is None
+        path.unlink(missing_ok=True)
+    monkeypatch.undo()
+    scan.html5_entity_table.cache_clear()
+    table = scan.html5_entity_table()
+    assert table is not None
+    assert scan.rendered_entity_text("nbspX", table) == "\xa0X;"
+    assert scan.rendered_entity_text("NoBreak", table) == "\u2060"
+    assert scan.rendered_entity_text("unknownname", table) == "&unknownname;"
+
+
+# ---------------------------------------------------- stage 2: where the port rejects more than PowerShell
+
+def test_link_destinations_nested_past_the_modelled_depth_fail_closed():
+    # PowerShell's balancing group reads any depth; the port spells out DESTINATION_DEPTH levels and rejects deeper.
+    depth = scan.DESTINATION_DEPTH
+    # The link's own parenthesis counts as the first level.
+    assert scan.find_unmodeled_markup("[a](" + "(" * (depth - 1) + "x" + ")" * (depth - 1) + ")") is None
+    deeper = "[a](" + "(" * depth + "x" + ")" * depth + ")"
+    assert scan.find_unmodeled_markup(deeper) == scan.Find("link-depth", 3 + depth, 1)
+
+
+@pytest.mark.parametrize("name", ["rub\u00ady", "ru\u200bby", "d\u0131r"])
+def test_hidden_elements_and_dir_compare_at_least_as_loosely_as_collation(name):
+    # PowerShell's -contains ignores what ICU collation ignores; the port also reads a dotless i as i.
+    text = f"<b {name}=rtl>x" if name.startswith("d") else f"<{name}>x"
+    found = scan.find_unmodeled_markup(text)
+    assert found is not None and found.rule == "raw-html"
+
+
+# ---------------------------------------------------- stage 2: the .NET helpers
+
+def test_translate_follows_dotnet_classes_and_case():
+    assert _dotnet.regex("(?i)k").fullmatch("\u212a")
+    assert _dotnet.regex("(?i)[a-z]").fullmatch("\u212a") and not _dotnet.regex("[a-z]").fullmatch("\u212a")
+    assert _dotnet.regex("(?i:ab)c").fullmatch("ABc") and not _dotnet.regex("(?i:ab)c").fullmatch("ABC")
+    assert _dotnet.regex("\\p{L}").fullmatch("\u00e9") and not _dotnet.regex("\\p{L}").search("\U0001d400")
+    assert _dotnet.regex("\\bx\\b").search("a x b") and not _dotnet.regex("\\bx\\b").search("\u200dx")
+    assert _dotnet.regex("(?<n>[\\s\\S])\\z").fullmatch("\n")
+    assert _dotnet.regex("[^\\d\\x41-\\x42\\u0043\\t]").fullmatch("D")
+    assert not _dotnet.regex("\\S").search("\u3000") and _dotnet.regex("\\W\\D").fullmatch("--")
+    assert _dotnet.regex("[\\x00-\\x1f]").fullmatch("\x1c")
+    assert _dotnet.regex("[\\n\\r-\\u000f]").fullmatch("\x0e")
+    assert _dotnet.regex("[a\\-]").fullmatch("-") and _dotnet.regex("[\\]x]").fullmatch("]")
+    assert _dotnet.regex("[+-\\x2f]").fullmatch(".")
+
+
+def test_culture_comparisons_skip_ignorable_and_respect_combining_characters():
+    assert _dotnet.culture_index_of("a\u00ad<b", "<") == 2
+    assert _dotnet.culture_index_of("a<\u0338b<", "<") == 4
+    assert _dotnet.culture_index_of("x\n\u0301", "\n") == 1
+    assert _dotnet.culture_starts_with("\u00ad<div>", "<") and not _dotnet.culture_starts_with("<\u0301", "<")
+    assert not _dotnet.culture_starts_with("x<", "<") and _dotnet.culture_starts_with("<", "<")
+    assert _dotnet.culture_ends_with('x"\u00ad', '"') and not _dotnet.culture_ends_with('x"\u0301', '"')
+    assert _dotnet._in_ranges(_dotnet_tables.EQUALS_IGNORED, "\u00ad")
+
+
+@pytest.mark.parametrize(("escaped", "decoded"), [
+    ("%41%c3%a9", "A\u00e9"), ("%E2%82%AC%F0%9F%98%80", "\u20ac\U0001f600"), ("%C3%28", "%C3("), ("%ED%A0%80", "%ED%A0%80"),
+    ("%C0%AF", "%C0%AF"), ("%E0%80%AF", "%E0%80%AF"), ("%F4%90%80%80", "%F4%90%80%80"), ("%E2%82", "%E2%82"),
+    ("%2", "%2"), ("%%41", "%A"), ("100%", "100%"), ("%FF", "%FF"),
+])
+def test_unescape_data_string_keeps_invalid_utf8_escaped(escaped, decoded):
+    assert _dotnet.from_units(_dotnet.unescape_data_string(_dotnet.to_units(escaped))) == decoded
+
+
+@pytest.mark.parametrize(("encoded", "decoded"), [
+    ("&amp;&lt;&apos;&nbsp;", "&<'\xa0"), ("&#65;&#x42;&# 67;&#+68;&#-0;", "ABCD\x00"), ("&#xD800;&#1114112;", "&#xD800;&#1114112;"),
+    ("&#128512;", "\U0001f600"), ("&amp", "&amp"), ("&a&amp;", "&a&"), ("&NoBreak;&#x;", "&NoBreak;&#x;"),
+    ("&#99999999999;&#x1FFFFFFFF;", "&#99999999999;&#x1FFFFFFFF;"), ("&#-1;", "&#-1;"), ("&#xZ;", "&#xZ;"),
+])
+def test_html_decode_reads_only_terminated_html4_references(encoded, decoded):
+    assert _dotnet.from_units(_dotnet.html_decode(_dotnet.to_units(encoded))) == decoded
+
+
+def test_utf16_units_round_trip_and_normalize():
+    units = _dotnet.to_units("a\U0001f600")
+    assert units == "a\ud83d\ude00" and _dotnet.from_units(units) == "a\U0001f600"
+    assert _dotnet.normalize_kc("\ufb01\uff0f") == "fi/"
+    with pytest.raises(ValueError, match="Invalid Unicode"):
+        _dotnet.normalize_kc("\ud83d")
+    assert _dotnet.replace_ci("ABC", "b", "x") == "AxC" and _dotnet.loosely_in(["codex"], "CODEX")
+
+
+# ------------------------------------------------- visible content: the allowlist (#986), no pwsh needed
+#
+# A kept line is content only when PowerShell's denylist reading counts it AND it holds a letter (Lu, Ll, Lt, Lm,
+# Lo) or decimal digit (Nd) in text a reader sees. Each row: the line, whether the port counts it, and whether
+# PowerShell's reading (powershell_parity=True) does. A row never has the port counting what PowerShell does not.
+
+VISIBLE_CONTENT_TABLE = [
+    # letters and digits in normal text
+    ("Plain text.", True, True),
+    ("42", True, True),
+    ("caf\u00e9 \u0436 \u4e2d \u0663", True, True),
+    ("\u02b0 modifier letter", True, True),
+    ("- [x] done", True, True),
+    ("[visible label](https://example.com/x)", True, True),
+    ("`code`", True, True),
+    ("| a | b |", True, True),
+    # no letter or digit at all
+    ("--- *** ___", False, False),
+    ("| --- | :-: |", False, False),
+    ("&nbsp; &#160;", False, False),
+    # PowerShell counts these, but a reader sees no letter or digit
+    ("[\u00a0](https://example.com/only-the-destination-has-letters)", False, True),
+    ("![\u00a0](diagram.png \"a title\")", False, True),
+    ("[\u00a0][reference]", False, True),
+    ("&ZeroWidthSpace;", False, True),
+    ("&NoBreak;&InvisibleTimes;", False, True),
+    ("\u00b2 \u2460 \u2167", False, True),   # superscript two, circled one, Roman numeral eight: numbers, not digits
+    ("\u00bd", False, True),                # vulgar fraction one half
+]
+
+
+@pytest.mark.parametrize(("line", "counts", "powershell_counts"), VISIBLE_CONTENT_TABLE)
+def test_visible_content_is_an_allowlist_of_letters_and_digits(line, counts, powershell_counts):
+    units = _dotnet.to_units(line)
+    assert withhold.substantive_lines(units) == int(counts)
+    assert withhold.substantive_lines(units, powershell_parity=True) == int(powershell_counts)
+    assert counts <= powershell_counts
+
+
+@pytest.mark.parametrize("char", ["\u0300", "\u20dd", "\u2800", "\ue000", "\U0001d400", "\U0001f600", "\u3000"])
+def test_visible_content_ignores_marks_symbols_private_use_and_astral_letters(char):
+    # A combining mark, an enclosing mark, a blank braille pattern, a private-use character, a mathematical bold A
+    # and an emoji: none is a letter or digit as the scan reads UTF-16 code units, alone or around punctuation.
+    assert not withhold.has_visible_content(_dotnet.to_units(f"* {char} *"))
+
+
+def test_visible_content_counts_nothing_without_the_entity_table(monkeypatch):
+    monkeypatch.setattr(withhold.scan, "html5_entity_table", lambda: None)
+    assert withhold.substantive_lines(_dotnet.to_units("Plain text.")) == 0
+    assert withhold.substantive_lines(_dotnet.to_units("Plain text."), powershell_parity=True) == 1
+
+
+def test_a_review_withheld_down_to_invisible_text_is_refused():
+    # PowerShell would publish the second line as the review's content; it shows no letter or digit.
+    review = "- app.py:1: exposed sk-synthetic12345678\n[\u00a0](https://example.com/hidden-words)"
+    with pytest.raises(withhold.PublicationRefused) as refused:
+        withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                withhold_unsafe_lines=True)
+    assert any("would leave no review content" in line for _, line in refused.value.log)
+    published = withhold.publish_review(review, "Reviewed the full diff", "codex", MARKER, renderer=_echo_renderer,
+                                        withhold_unsafe_lines=True, powershell_parity=True)
+    assert published.withheld_lines == 1
+
+
+def test_code_span_markup_blanking_matches_the_powershell_regex_without_backtracking():
+    # Measure-ReviewSubstantiveLines' -replace, which backtracks quadratically on a long line of backticks; the port
+    # scans the runs instead and must give the same answer.
+    import random
+
+    spans = re.compile("(?<![\\\\`])(`+)(?!`)(.+?)(?<!`)\\1(?!`)")
+
+    def powershell(line: str) -> str:
+        return spans.sub(lambda m: m.group(1) + re.sub("[<>&]", " ", m.group(2)) + m.group(1), line)
+
+    rng = random.Random(993)
+    lines = ["".join(rng.choice("``\\<a&> ") for _ in range(rng.randint(0, 24))) for _ in range(5000)]
+    lines += ["`<a>` and ``<b>`` \\`<c>` ```<d>```", "``x`` `y` ``z", "\\``<e>``"]
+    assert [withhold._blank_code_span_markup(line) for line in lines] == [powershell(line) for line in lines]
+    assert withhold._blank_code_span_markup("`x" * 50000 + "``").count("`") == 50002
