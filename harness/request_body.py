@@ -44,17 +44,19 @@ class BodyTooLarge(Exception):
 
 
 WALK_ITEMS = 2**16
-"""The most items (a list entry, or an object entry: its key with its value) the walk looks at to name an unpaired
-surrogate. It counts items, not time, so a body is refused or taken the same way on any host. It is above the deepest
-nesting the parser accepts (about 58,000 on Python 3.14, 10,000 on 3.12), so a body that is only deep is always walked
-to the end. A body of 64 KiB or less holds fewer items than this (each takes two bytes at least), so the unauthenticated
-routes always name the string; the walk costs a few milliseconds at most, however large the body."""
+"""The most items (a list entry, or an object entry: its key with its value) the walk looks at. A body of at most this
+many items is walked to the end; one of more is refused as a whole. It counts items, not time, so a body is refused or
+taken the same way on any host. With the default 8 MiB C stack it is above the deepest nesting the parser accepts
+(about 58,000 on Python 3.14, 10,000 on 3.12 and 3.13), so there a body that is only deep is always walked to the end.
+On 3.14 the parser's limit follows the thread's C stack: with a larger stack a narrow body nested deeper than this is
+refused as a whole too. A body of 64 KiB or less holds fewer items than this (each takes two bytes at least), so the
+unauthenticated routes always name the string; the walk costs a few milliseconds at most, however large the body."""
 
 
 class RefusedBody(json.JSONDecodeError):
     """A decoded body refused for what its strings hold. `loc` is the path to the string (object keys and list
     indexes; for an object key, the key itself is the last step), empty for the body as a whole, and `text` the string,
-    None when the walk stopped at WALK_ITEMS before it found one."""
+    None when the body holds more than WALK_ITEMS items and the walk stopped before it found one."""
 
     def __init__(self, message: str, loc: tuple[str | int, ...], text: str | None):
         super().__init__(message, "", 0)  # no doc: it is never echoed back
@@ -92,8 +94,8 @@ def unpaired_surrogate(value: Any, limit: int = WALK_ITEMS) -> UnpairedSurrogate
     """The refusal for the first string, in document order, that holds an unpaired surrogate; None when none does.
     The walk keeps one iterator for each open container, not a frame for each item, so it holds memory in proportion
     to the depth, never the width, and a body nested as deep as the parser allows is walked without recursion. The
-    path is built only for the string it finds. It looks at `limit` items at most and raises _OverBudget before it
-    would take one more."""
+    path is built only for the string it finds. It looks at `limit` items at most: it raises _OverBudget when the body
+    holds more, as soon as it takes the item past the limit and before it looks at that item."""
     if isinstance(value, str):
         return UnpairedSurrogate((), value) if _holds_surrogate(value) else None
     if not isinstance(value, (dict, list)):
@@ -102,14 +104,14 @@ def unpaired_surrogate(value: Any, limit: int = WALK_ITEMS) -> UnpairedSurrogate
     stack = [_children(value)]            # one iterator over (step, child) per open container
     left = limit
     while stack:
-        if not left:
-            raise _OverBudget
         item = next(stack[-1], None)      # an item is a (step, child) pair, never None
         if item is None:                  # this container is done
             stack.pop()
             if path:
                 path.pop()
             continue
+        if not left:                      # only an item that is there counts: a body of `limit` items is walked
+            raise _OverBudget
         left -= 1
         step, child = item
         if isinstance(step, str) and _holds_surrogate(step):  # an object key, before its value
@@ -134,7 +136,7 @@ def loads_body(raw: bytes | str) -> Any:
     it fails on an unpaired surrogate and on nothing else a decoded body holds. A body it takes holds none and is not
     walked. The walk runs only when it fails, to name the string, or when the body nests deeper than the encoder
     allows (on Python 3.14 the encoder stops at about half the parser's depth), to decide. It looks at WALK_ITEMS
-    items at most: past them a body known to hold a surrogate is refused without naming the string, and one nested
+    items at most: a body of more is refused as a whole, one known to hold a surrogate is refused without naming the string, and one nested
     too deep to know is refused as UncheckedBody."""
     value = json.loads(raw)
     try:

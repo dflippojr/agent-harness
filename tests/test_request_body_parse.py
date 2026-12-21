@@ -515,7 +515,7 @@ def test_loads_body_walks_the_body_when_the_encoder_check_cannot_run(monkeypatch
 
 
 
-WALK_BUDGET = 2**16   # the most items the walk looks at; past it the body is refused without naming the string
+WALK_BUDGET = 2**16   # the most items the walk looks at; a body of more is refused without naming the string
 
 
 def _count_walk(monkeypatch) -> list[int]:
@@ -540,7 +540,7 @@ def test_loads_body_walks_no_more_than_its_budget_to_name_a_surrogate(monkeypatc
     with pytest.raises(UnpairedSurrogate) as refused:
         loads_body(b"[" + b"0," * (4 * WALK_BUDGET) + b'"\\ud800"]')
     assert (refused.value.loc, refused.value.text) == ((), None)
-    assert seen[0] <= WALK_BUDGET, f"the walk looked at {seen[0]} items"
+    assert seen[0] == WALK_BUDGET + 1, f"the walk took {seen[0]} items"   # the last only to learn it is there
     assert "unpaired surrogate" in str(refused.value)
 
 
@@ -621,8 +621,9 @@ def _deeper_than_the_encoder() -> int:
 
 def test_loads_body_bounds_the_walk_for_a_body_too_deep_for_the_encoder_check(monkeypatch):
     """Where the encoder's stack limit is below the parser's (Python 3.14), a body nested between the two holds no
-    surrogate and still makes the walk run. A narrow one is walked to the end (the budget is above the deepest nesting
-    the parser accepts) and taken; one that is also wide is refused at the budget, never walked to the end."""
+    surrogate and still makes the walk run. A narrow one is walked to the end (with the default 8 MiB C stack the
+    budget is above the deepest nesting the parser accepts) and taken; one that is also wide is refused at the budget,
+    never walked to the end."""
     depth = _deeper_than_the_encoder()
     if not depth:
         pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
@@ -636,7 +637,7 @@ def test_loads_body_bounds_the_walk_for_a_body_too_deep_for_the_encoder_check(mo
         loads_body(b'{"a":' * depth + b"[" + b"0," * (2 * WALK_BUDGET) + b"0]" + b"}" * depth)
     assert not isinstance(refused.value, UnpairedSurrogate), "no string in it holds an unpaired surrogate"
     assert (refused.value.loc, refused.value.text) == ((), None)
-    assert seen[0] <= WALK_BUDGET, f"the walk looked at {seen[0]} items"
+    assert seen[0] == WALK_BUDGET + 1, f"the walk took {seen[0]} items"   # the last only to learn it is there
     seen[0] = 0
     with pytest.raises(UnpairedSurrogate) as named:
         loads_body(b'{"a":' * depth + b'"\\ud800"' + b"}" * depth)
