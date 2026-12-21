@@ -279,7 +279,7 @@ FAILURE_SET = {"ValueError", "RecursionError"}
 SHARED_GUARD = "BODY_PARSE_ERRORS"   # harness.request_body's tuple of the failure set
 HELPER = "json_body"                 # harness.request_body's guarded `await request.json()`
 CHECKED_LOADS = "loads_body"         # harness.request_body's `json.loads` that refuses unpaired surrogates
-DECODES = ("json.loads", CHECKED_LOADS)   # what parses a raw body read, as far as the #930 guard goes
+DECODES = ("json.loads", CHECKED_LOADS)   # what parses a raw body read, as far as the failure-set guard goes
 # Request bodies a function may still decode with a plain `json.loads`: none. (`McpRelay._on_line` decodes the relay's
 # own stdout framing, not a request body; it takes no request, so the audit does not count it.)
 RAW_LOADS_ALLOWED: set[tuple[str, str]] = set()
@@ -448,7 +448,7 @@ def test_the_audit_tells_loads_body_from_a_plain_json_loads():
     assert kinds(guarded.format(call="loads_body")) == [(CHECKED_LOADS, True)]
     assert kinds(guarded.format(call="request_body.loads_body")) == [(CHECKED_LOADS, True)]
     assert kinds("async def f(request: Request):\n    return loads_body(await request.body())\n") == [
-        (CHECKED_LOADS, False)]   # still held to the #930 guard
+        (CHECKED_LOADS, False)]   # still held to the failure-set guard
 
 
 # --- the one decoding step: a string holding an unpaired surrogate is refused, wherever it is ---------------------
