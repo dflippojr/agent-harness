@@ -13,6 +13,7 @@ import gc
 import importlib
 import re
 import time
+from unittest import mock
 
 import httpx
 import pytest
@@ -321,6 +322,49 @@ def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, 
     outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
     assert isinstance(outcome, ToolError), outcome
     with pytest.raises(AssertionError, match=failure):
+        _assert_prepared_in_time(elapsed, gap)
+
+
+SLOW_HOST_TICK_SECONDS = 0.125  # a host whose loop ticks 25 times slower than HEARTBEAT_SECONDS
+
+
+def test_a_well_behaved_call_on_a_slow_host_leaves_the_loop_free(tmp_path, monkeypatch):
+    """A host that is slow, not held: the loop ticks every 0.125 s, and a find that holds nothing must still pass."""
+    monkeypatch.setitem(globals(), "HEARTBEAT_SECONDS", SLOW_HOST_TICK_SECONDS)
+    run = _web_fetch("intro text " * 100)
+    outcome, _, gap = _measured(lambda: run("intro"))
+    assert isinstance(outcome, str), outcome
+    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+
+
+def test_a_slow_step_on_an_uneven_host_still_fails_the_bounds(tmp_path, short_limit, monkeypatch):
+    """One calibration reading on a host that stalls once (ten times too long) must not shrink the step that holds
+    the interpreter lock under the bound: the step is still over it by a margin."""
+    from harness import pattern_search
+    real_check_tree = pattern_search._check_tree
+    real_perf_counter = time.perf_counter
+    readings: list[float] = []
+
+    def stalled_reading():  # the calibration's second reading comes ten times too late
+        now = real_perf_counter()
+        readings.append(now)
+        if len(readings) == 2:
+            return readings[0] + 10 * (now - readings[0])
+        return now
+
+    with mock.patch.object(time, "perf_counter", stalled_reading):
+        step = _holding_the_interpreter_lock(3 * MAX_GAP_SECONDS)
+
+    def check_tree(tree):
+        step()
+        return real_check_tree(tree)
+
+    monkeypatch.setattr(pattern_search, "_check_tree", check_tree)
+    _clear_compiled()
+    run = TOOLS["session_read find"]("small dummy page", tmp_path)
+    outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
+    assert isinstance(outcome, ToolError), outcome
+    with pytest.raises(AssertionError, match="the event loop was held"):
         _assert_prepared_in_time(elapsed, gap)
 
 
