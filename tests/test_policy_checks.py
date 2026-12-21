@@ -175,6 +175,26 @@ async def _gather(*aws):
     return await asyncio.gather(*aws)
 
 
+def test_a_caller_that_sees_its_decision_also_sees_its_token_given_back(monkeypatch):
+    # the worker holds the decision's token for a while after the result is ready; by the time the caller has the
+    # decision, the token must already be back
+    checks = PolicyChecks(workers=1)
+    release = checks._release
+
+    def late_release(sid):
+        time.sleep(0.3)
+        release(sid)
+
+    monkeypatch.setattr(checks, "_release", late_release)
+    try:
+        decision = asyncio.run(checks.decide("session-a", fast))
+        assert decision.action == ALLOW, decision
+        assert checks.outstanding == 0
+    finally:
+        monkeypatch.undo()
+        checks.close()
+
+
 def test_the_caps_hold_under_load_and_every_token_comes_back():
     # the default time limit: the 32 must still hold their places when the next ones come, however slow the machine
     checks = PolicyChecks(workers=1)
