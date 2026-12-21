@@ -14,8 +14,10 @@ import uuid
 from pathlib import Path
 
 import pytest
+import yaml
 
 from harness import backend_state, cli_domains, cli_erase
+from harness import config as config_mod
 from harness.cli_backends import ClaudeSession, CliBackendError, CodexSession, CursorSession, ready_domain
 from harness.cli_erase import erase
 from harness.config import BackendConfig, SandboxConfig
@@ -322,6 +324,48 @@ def test_only_docker_saying_the_volume_is_absent_makes_its_erase_a_no_op(monkeyp
         with pytest.raises(cli_domains.EraseFailed):
             asyncio.run(erase)
     assert not [c for c in calls if c[1] == "run"]  # an unconfirmed volume is never erased into existence
+
+
+NOT_VOLUME_NAMES = ["/var/lib/claude-state", "./state", "../state", "state/sub", "~/state", "C:\\state", "C:/state",
+                    "state:/elsewhere", ".state", "-state", "_state", "s", "", "two words", "state\n"]
+
+
+@pytest.mark.parametrize("app_id", ["", "app-a"])
+@pytest.mark.parametrize("volume", NOT_VOLUME_NAMES)
+def test_an_erase_on_a_volume_setting_that_is_no_volume_name_fails_before_any_docker_call(monkeypatch, volume,
+                                                                                           app_id):
+    cfg = BackendConfig(enabled=True, volume=volume, network="harness-cli-claude")
+    calls = []
+
+    async def run_cmd(command, **_kwargs):  # Docker would bind a path, and says no volume of that name exists
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return 1, "", f"Error: No such volume: {command[-1]}"
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", cfg, app_id, str(uuid.uuid4())))
+    assert failed.value.stopped  # nothing was started: the session is kept for a retry once the setting is fixed
+    assert calls == []
+
+
+def _load_backends(tmp_path, backends: dict):
+    (tmp_path / "harness.yaml").write_text(yaml.safe_dump({
+        "data_dir": str(tmp_path / "data"), "models": {"qwen": {"base_url": "http://127.0.0.1:8090"}},
+        "backends": backends}), encoding="utf-8")
+    return config_mod.load(tmp_path)
+
+
+@pytest.mark.parametrize("volume", NOT_VOLUME_NAMES)
+def test_a_backend_volume_that_is_not_a_docker_volume_name_is_refused_at_load(tmp_path, volume):
+    with pytest.raises(ValueError, match=r"backends\.claude\.volume") as refused:
+        _load_backends(tmp_path, {"claude": {"enabled": True, "volume": volume}})
+    assert "Docker volume name" in str(refused.value)
+
+
+@pytest.mark.parametrize("volume", ["harness-auth-claude", "harness-state-claude", "auth", "my_state.v2", "0state"])
+def test_a_backend_volume_that_is_a_docker_volume_name_loads(tmp_path, volume):
+    assert _load_backends(tmp_path, {"claude": {"volume": volume}}).backends["claude"].volume == volume
 
 
 def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
