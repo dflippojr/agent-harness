@@ -332,9 +332,9 @@ def _timed(work) -> float:
 
 def _holding_the_interpreter_lock(seconds: float):
     """A step that keeps the interpreter lock for about `seconds`: sum over a range runs in C without letting another
-    thread in. The speed comes from the fastest of three runs: a run that the host stalls only makes the step look
-    faster than it is, so one stalled reading cannot shrink it."""
-    fastest = min(_timed(lambda: sum(range(1_000_000))) for _ in range(3))
+    thread in. The speed comes from the fastest of seven runs, measured before the call: a run the host (shared with
+    other test workers) slows only makes the step look faster than it is, so a few slowed readings cannot shrink it."""
+    fastest = min(_timed(lambda: sum(range(1_000_000))) for _ in range(7))
     count = int(1_000_000 * seconds / max(fastest, 1e-6))
     return lambda: sum(range(count))
 
