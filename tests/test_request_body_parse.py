@@ -553,6 +553,47 @@ def test_loads_body_still_names_a_surrogate_within_the_budget(monkeypatch):
     assert seen[0] == WALK_BUDGET
 
 
+@pytest.mark.parametrize("items,named", [
+    (WALK_BUDGET - 1, True), (WALK_BUDGET, True), (WALK_BUDGET + 1, False),
+], ids=["one-under", "exactly", "one-over"])
+def test_loads_body_names_a_surrogate_in_a_body_of_up_to_the_budget_and_no_more(items, named):
+    """The one rule: a body of at most WALK_ITEMS items is walked to the end; only one of more is refused as a whole."""
+    from harness.request_body import UnpairedSurrogate, loads_body
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (items - 1) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == (((items - 1,), "\ud800") if named else ((), None))
+
+
+@pytest.mark.parametrize("items", [WALK_BUDGET - 1, WALK_BUDGET, WALK_BUDGET + 1],
+                         ids=["one-under", "exactly", "one-over"])
+def test_the_walk_decides_a_body_without_a_surrogate_of_up_to_the_budget_and_no_more(items):
+    """With no surrogate the walk must reach the end: a body of exactly WALK_ITEMS items is decided, one more is not."""
+    from harness import request_body
+    value = [0] * items
+    if items > WALK_BUDGET:
+        with pytest.raises(request_body._OverBudget):
+            request_body.unpaired_surrogate(value)
+    else:
+        assert request_body.unpaired_surrogate(value) is None
+
+
+@pytest.mark.parametrize("width,taken", [(-1, True), (0, True), (1, False)], ids=["one-under", "exactly", "one-over"])
+def test_loads_body_takes_a_body_too_deep_for_the_encoder_of_up_to_the_budget_and_no_more(width, taken):
+    """The same rule where the walk alone decides a body without a surrogate (Python 3.14): `depth` nested objects
+    and then a list, `depth` items for the objects and the list together, the rest for the list's entries."""
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    from harness.request_body import UncheckedBody, loads_body
+    entries = WALK_BUDGET - depth + width
+    raw = b'{"a":' * (depth - 1) + b'{"a":[' + b",".join([b"0"] * entries) + b"]}" + b"}" * (depth - 1)
+    if taken:
+        assert loads_body(raw) == json.loads(raw)
+    else:
+        with pytest.raises(UncheckedBody):
+            loads_body(raw)
+
+
 def test_loads_body_never_walks_a_body_without_a_surrogate_that_the_encoder_check_takes(monkeypatch):
     """The check at C speed decides a body that holds no unpaired surrogate: the walk is not run at all."""
     from harness import request_body
