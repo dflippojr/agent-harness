@@ -6,7 +6,8 @@ decision's time limit (pattern_search). That work runs here rather than on the e
 - a fixed set of `workers` threads (min(4, CPU count)), started when the pool opens; submitting never starts one;
 - a decision takes its admission tokens before it is queued: at most `total` (32) outstanding at once and
   `per_session` (4) for one session, past either the call is denied at once, as busy. The worker that takes it off
-  the queue gives them back when it is done with it, whether it ran, raised or was cancelled first;
+  the queue gives them back when it is done with it, whether it ran, raised or was cancelled first, and before the
+  outcome is handed to the waiting decision;
 - one deadline per decision, from the moment it is submitted, covering its wait in the queue and its matching
   (pattern_search.Deadline); past it the call is denied with the time limit error. Cancelling the wait does not
   stop a thread that is already matching, so its tokens stay taken until that thread ends;
@@ -32,6 +33,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 from concurrent.futures import Future
+from functools import partial
 
 from .pattern_search import Budget, Deadline, SearchTimeLimit
 from . import policy as policy_module
@@ -82,20 +84,20 @@ def _work(q: queue.Queue) -> None:
         if item is None:
             return
         future, work, deadline, workers, release = item
+        deliver = None  # the outcome, handed to the waiting decision only after its token is back
         try:
             if workers.closed:
-                future.cancel()
-            if not future.set_running_or_notify_cancel():
-                continue  # cancelled while queued: closed, or its wait ended
-            try:
-                deadline.check()  # it waited in the queue past its deadline
-                result = work(deadline)
-            except BaseException as e:  # noqa: BLE001 - handed to the waiting decision
-                future.set_exception(e)
-            else:
-                future.set_result(result)
+                deliver = future.cancel
+            elif future.set_running_or_notify_cancel():  # else cancelled while queued: its wait ended
+                try:
+                    deadline.check()  # it waited in the queue past its deadline
+                    deliver = partial(future.set_result, work(deadline))
+                except BaseException as e:  # noqa: BLE001 - handed to the waiting decision
+                    deliver = partial(future.set_exception, e)
         finally:
-            release()
+            release()  # before deliver: a caller that wakes on the outcome also sees the count
+        if deliver is not None:
+            deliver()
 
 
 def _close_all(holder: list[_Workers]) -> None:
