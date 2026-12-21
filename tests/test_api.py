@@ -602,6 +602,20 @@ def test_an_unpaired_surrogate_anywhere_in_a_body_gets_a_422(tmp_path, body, loc
         assert m.db.sessions.list_sessions() == []
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("prompt", ['"\\ud800"', '"\ud800"'], ids=["escaped", "code-unit"])
+def test_a_utf16_or_utf32_body_holding_a_lone_surrogate_is_refused(tmp_path, encoding, prompt):
+    """json decodes a UTF-16 or UTF-32 body too (a lone code unit with `surrogatepass`): the check looks at the decoded
+    strings, not at the bytes, so such a body is refused like a UTF-8 one, and the same body without it is taken."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", ('{"prompt": %s}' % prompt).encode(encoding, "surrogatepass"))
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", ["body", "prompt"])]
+        assert m.db.sessions.list_sessions() == []
+        assert _post_raw(client, "/sessions", '{"prompt": "ok \u00e9"}'.encode(encoding)).status_code == 201
+
+
 @pytest.mark.parametrize("prompt", [
     b'"\\ud83d\\ude00"',               # an escaped surrogate pair
     '"\U0001F600"'.encode("utf-8"),    # the same character, sent as UTF-8

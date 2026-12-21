@@ -462,7 +462,24 @@ def test_loads_body_walks_a_body_as_deep_as_the_parser_allows_without_recursing(
     with pytest.raises(UnpairedSurrogate) as refused:
         loads_body(nested)
     assert refused.value.loc == (0,) * deepest
-    assert unpaired_surrogate(json.loads(b'{"a":' * deepest + b'"ok"' + b"}" * deepest)) is None
+    flat = b'{"a":' * deepest + b'"ok"' + b"}" * deepest
+    assert unpaired_surrogate(json.loads(flat)) is None
+    assert loads_body(flat) == json.loads(flat)
+
+
+def test_loads_body_walks_the_body_when_the_encoder_check_cannot_run(monkeypatch):
+    """Should encoding the value back fail for want of depth, the walk decides alone: a surrogate is still refused
+    and named, and a body without one is still taken."""
+    from harness import request_body
+    from harness.request_body import UnpairedSurrogate, loads_body
+
+    def too_deep(*_args, **_kwargs):
+        raise RecursionError
+    monkeypatch.setattr(request_body.json, "dumps", too_deep)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b'{"a": [{"b": "x\\ud800"}]}')
+    assert refused.value.loc == ("a", 0, "b")
+    assert loads_body(b'{"a": ["\\ud83d\\ude00"]}') == {"a": ["\U0001F600"]}
 
 
 WIDE = 2**19   # a list this long, of one-byte items, is a 1 MiB body: the default body limit
