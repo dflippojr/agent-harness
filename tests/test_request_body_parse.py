@@ -279,6 +279,10 @@ FAILURE_SET = {"ValueError", "RecursionError"}
 SHARED_GUARD = "BODY_PARSE_ERRORS"   # harness.request_body's tuple of the failure set
 HELPER = "json_body"                 # harness.request_body's guarded `await request.json()`
 CHECKED_LOADS = "loads_body"         # harness.request_body's `json.loads` that refuses unpaired surrogates
+DECODES = ("json.loads", CHECKED_LOADS)   # what parses a raw body read, as far as the #930 guard goes
+# Request bodies a function may still decode with a plain `json.loads`: none. (`McpRelay._on_line` decodes the relay's
+# own stdout framing, not a request body; it takes no request, so the audit does not count it.)
+RAW_LOADS_ALLOWED: set[tuple[str, str]] = set()
 # Every hand-parsed request body known when #965 landed. The audit must find each one (directly or through the
 # shared helper), so a refactor that hides a parse from it fails here instead of passing by finding nothing.
 KNOWN_SITES = {
@@ -360,10 +364,12 @@ class _BodyParses(ast.NodeVisitor):
                 self.parses.append((name, "request.json()", node.lineno, self._guarded()))
             elif on_request and func.attr == "body":
                 self.reads.append((name, node.lineno))
-            elif ((isinstance(func, ast.Attribute) and func.attr in ("loads", "load")
-                   and isinstance(func.value, ast.Name) and func.value.id == "json")
-                  or (isinstance(func, ast.Name) and func.id == CHECKED_LOADS)):
+            elif (isinstance(func, ast.Attribute) and func.attr in ("loads", "load")
+                  and isinstance(func.value, ast.Name) and func.value.id == "json"):
                 self.parses.append((name, "json.loads", node.lineno, self._guarded()))
+            elif (isinstance(func, ast.Name) and func.id == CHECKED_LOADS) or (
+                    isinstance(func, ast.Attribute) and func.attr == CHECKED_LOADS):
+                self.parses.append((name, CHECKED_LOADS, node.lineno, self._guarded()))
             elif (isinstance(func, ast.Name) and func.id == HELPER) or (
                     isinstance(func, ast.Attribute) and func.attr == HELPER):
                 self.parses.append((name, HELPER, node.lineno, True))
@@ -392,9 +398,20 @@ def test_every_request_body_parse_catches_the_930_failure_set():
     parses, reads = _scan()
     unguarded = [f"{path}:{line} {fn}: {kind}" for path, fn, kind, line, guarded in parses if not guarded]
     assert unguarded == [], "request-body parses that don't catch ValueError and RecursionError"
-    guarded_in = {(path, fn) for path, fn, kind, _line, guarded in parses if kind == "json.loads" and guarded}
+    guarded_in = {(path, fn) for path, fn, kind, _line, guarded in parses if kind in DECODES and guarded}
     unparsed = [f"{path}:{line} {fn}" for path, fn, line in reads if (path, fn) not in guarded_in]
-    assert unparsed == [], "raw request-body reads with no guarded json.loads in the same function"
+    assert unparsed == [], "raw request-body reads with no guarded decode in the same function"
+    found = {(path, fn) for path, fn, *_ in parses}
+    assert KNOWN_SITES <= found, f"the audit no longer sees {sorted(KNOWN_SITES - found)}"
+
+
+def test_every_request_body_is_decoded_with_loads_body():
+    """A request body decoded with a plain `json.loads` lets a string holding an unpaired surrogate through to be stored
+    or forwarded: every hand-read body decodes with `loads_body` (or `json_body`, which uses it). `<request>.json()`
+    counts too, because every route's request decodes with `loads_body` (harness/body_limit.py)."""
+    parses, _reads = _scan()
+    raw = {(path, fn) for path, fn, kind, *_ in parses if kind == "json.loads"}
+    assert raw == RAW_LOADS_ALLOWED, "request bodies decoded with json.loads instead of loads_body"
     found = {(path, fn) for path, fn, *_ in parses}
     assert KNOWN_SITES <= found, f"the audit no longer sees {sorted(KNOWN_SITES - found)}"
 
@@ -417,6 +434,21 @@ def test_the_audit_flags_a_parse_that_catches_only_value_error():
     assert scan("def f(text):\n    return json.loads(text)\n") == []   # not a request body
     assert scan("async def _read(request):\n    return json.loads(await request.body())\n") == [False]
     assert scan("async def handle(sid, request: dict):\n    return json.loads(request['body'])\n") == [False]
+
+
+def test_the_audit_tells_loads_body_from_a_plain_json_loads():
+    def kinds(source: str) -> list[tuple[str, bool]]:
+        visitor = _BodyParses("example.py")
+        visitor.visit(ast.parse(source))
+        return [(kind, guarded) for _fn, kind, _line, guarded in visitor.parses]
+
+    guarded = ("async def f(request: Request):\n    try:\n        return {call}(await request.body())\n"
+               "    except BODY_PARSE_ERRORS:\n        return None\n")
+    assert kinds(guarded.format(call="json.loads")) == [("json.loads", True)]
+    assert kinds(guarded.format(call="loads_body")) == [(CHECKED_LOADS, True)]
+    assert kinds(guarded.format(call="request_body.loads_body")) == [(CHECKED_LOADS, True)]
+    assert kinds("async def f(request: Request):\n    return loads_body(await request.body())\n") == [
+        (CHECKED_LOADS, False)]   # still held to the #930 guard
 
 
 # --- the one decoding step: a string holding an unpaired surrogate is refused, wherever it is ---------------------
