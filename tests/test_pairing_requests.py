@@ -691,6 +691,30 @@ def test_a_non_finite_number_in_rejected_input_gets_a_422_not_a_500(hh, path, te
                                   "1e999": "Infinity"}[value]
 
 
+@pytest.mark.parametrize("path,field", [(f"{BASE}/pr-x/confirm", "match"), ("/api/v1/pair/requests", "name")])
+def test_rejected_input_holding_both_a_surrogate_and_a_non_finite_number_renders_escaped(hh, path, field):
+    """The 422 renderer's fallback when one rejected input holds an unpaired surrogate and a NaN together. A JSON body
+    can no longer bring both (its surrogate is refused while it is decoded), so the app's own handler is given the
+    error FastAPI raised for `{"<field>": ["\\ud800", NaN]}` before that refusal existed."""
+    import asyncio
+    import json as json_mod
+    from fastapi.exceptions import RequestValidationError
+    from starlette.requests import Request
+    client, _ = hh
+    handler = client.app.exception_handlers[RequestValidationError]
+    request = Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""})
+    error = {"type": "string_type", "loc": ("body", field), "msg": "Input should be a valid string",
+             "input": ["\ud800", float("nan")]}
+    r = asyncio.run(handler(request, RequestValidationError([error])))
+    body = bytes(r.body)
+    assert r.status_code == 422 and body.isascii() and r.headers["content-type"] == "application/json"
+
+    def strict(constant):
+        raise AssertionError(f"the 422 holds a bare {constant}")
+    detail = json_mod.loads(body, parse_constant=strict)["detail"]
+    assert [(e["loc"], e["input"]) for e in detail] == [(["body", field], ["\ud800", "NaN"])]
+
+
 @pytest.mark.parametrize("path,body", [
     ("/sessions", {"prompt": 5}),
     ("/sessions", {}),
