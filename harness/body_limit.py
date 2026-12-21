@@ -15,7 +15,9 @@ the error handlers as it was raised.
 A route with a body model decodes its JSON body with `request_body.loads_body`, the body read through that same
 limit: a body holding an unpaired surrogate in any string, a value or an object key at any depth, is refused before
 validation with a 422 in the shape of the model's own errors (type `string_unicode`, the path to the string as `loc`,
-the string as `input`), so the handler never runs and nothing is stored or sent on.
+the string as `input`), so the handler never runs and nothing is stored or sent on. A body too large for the walk that
+names the string (`request_body.WALK_ITEMS`) gets the same 422 for the body as a whole: `loc` `["body"]`, no input. One
+nested too deep to be checked at all gets a `json_invalid` 422 at `["body"]`.
 """
 from __future__ import annotations
 
@@ -30,11 +32,13 @@ from fastapi.utils import create_model_field
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .request_body import JSON_BODY_BYTES, UnpairedSurrogate, loads_body
+from .request_body import JSON_BODY_BYTES, RefusedBody, UnpairedSurrogate, loads_body
 from .response_docs import BodyTooLargeResponse
 
 BODY_LIMIT_ATTR = "body_limit"
 UNICODE_MESSAGE = "Input should be a valid string, unable to parse raw data as a unicode string"  # pydantic's own
+UNNAMED_MESSAGE = "A string in the body holds an unpaired surrogate; the body is too large to name which"
+UNCHECKED_MESSAGE = "The body nests too deep and is too large to check its strings for an unpaired surrogate"
 TOO_LARGE_DOC = "The request body is larger than this route's limit"
 _MAX_LENGTH_DIGITS = 18  # longer Content-Length values are larger than any limit (and than int() converts freely)
 Limit = int | Callable[[Request], int]
@@ -108,8 +112,12 @@ class _CheckedRequest(Request):
         return self._json
 
 
-def _unicode_error(refusal: UnpairedSurrogate) -> RequestValidationError:
-    return RequestValidationError([{"type": "string_unicode", "loc": ("body", *refusal.loc), "msg": UNICODE_MESSAGE,
+def _refusal_error(refusal: RefusedBody) -> RequestValidationError:
+    if not isinstance(refusal, UnpairedSurrogate):   # UncheckedBody: there may be no surrogate at all
+        kind, message = "json_invalid", UNCHECKED_MESSAGE
+    else:
+        kind, message = "string_unicode", UNICODE_MESSAGE if refusal.text is not None else UNNAMED_MESSAGE
+    return RequestValidationError([{"type": kind, "loc": ("body", *refusal.loc), "msg": message,
                                     "input": refusal.text}])
 
 
@@ -132,8 +140,8 @@ class LimitedRoute(APIRoute):
             try:
                 return await handler(_CheckedRequest(request.scope, request.receive))
             except RequestValidationError as e:  # FastAPI reports a JSONDecodeError as a decode error at a position
-                if isinstance(e.__cause__, UnpairedSurrogate):
-                    raise _unicode_error(e.__cause__) from None
+                if isinstance(e.__cause__, RefusedBody):
+                    raise _refusal_error(e.__cause__) from None
                 raise
         return checked
 

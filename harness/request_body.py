@@ -43,45 +43,83 @@ class BodyTooLarge(Exception):
     """The request body is, or says it is, longer than the limit."""
 
 
-class UnpairedSurrogate(json.JSONDecodeError):
-    """A string in the decoded body holds an unpaired surrogate. `loc` is the path to it (object keys and list
-    indexes; for an object key, the key itself is the last step) and `text` the string."""
+WALK_ITEMS = 2**16
+"""The most items (a list entry, or an object entry: its key with its value) the walk looks at to name an unpaired
+surrogate. It counts items, not time, so a body is refused or taken the same way on any host. It is above the deepest
+nesting the parser accepts (about 58,000 on Python 3.14, 10,000 on 3.12), so a body that is only deep is always walked
+to the end. A body of 64 KiB or less holds fewer items than this (each takes two bytes at least), so the unauthenticated
+routes always name the string; the walk costs a few milliseconds at most, however large the body."""
 
-    def __init__(self, loc: tuple[str | int, ...], text: str):
-        super().__init__("a string holds an unpaired surrogate", "", 0)  # no doc: it is never echoed back
+
+class RefusedBody(json.JSONDecodeError):
+    """A decoded body refused for what its strings hold. `loc` is the path to the string (object keys and list
+    indexes; for an object key, the key itself is the last step), empty for the body as a whole, and `text` the string,
+    None when the walk stopped at WALK_ITEMS before it found one."""
+
+    def __init__(self, message: str, loc: tuple[str | int, ...], text: str | None):
+        super().__init__(message, "", 0)  # no doc: it is never echoed back
         self.loc, self.text = loc, text
+
+
+class UnpairedSurrogate(RefusedBody):
+    """A string in the decoded body holds an unpaired surrogate."""
+
+    def __init__(self, loc: tuple[str | int, ...], text: str | None):
+        super().__init__("a string holds an unpaired surrogate" if text is not None else
+                         f"a string holds an unpaired surrogate (the body has over {WALK_ITEMS} items: not named)",
+                         loc, text)
+
+
+class UncheckedBody(RefusedBody):
+    """A body nested too deep for the check at C speed and too large for the walk: its strings could not be checked
+    for unpaired surrogates."""
+
+    def __init__(self) -> None:
+        super().__init__(f"the body nests too deep and has over {WALK_ITEMS} items: its strings could not be checked "
+                         "for an unpaired surrogate", (), None)
+
+
+class _OverBudget(Exception):
+    """The walk reached WALK_ITEMS before it found an unpaired surrogate."""
 
 
 def _holds_surrogate(text: str) -> bool:
     return not text.isascii() and _SURROGATE.search(text) is not None
 
 
-def unpaired_surrogate(value: Any) -> UnpairedSurrogate | None:
+
+def unpaired_surrogate(value: Any, limit: int = WALK_ITEMS) -> UnpairedSurrogate | None:
     """The refusal for the first string, in document order, that holds an unpaired surrogate; None when none does.
     The walk keeps one iterator for each open container, not a frame for each item, so it holds memory in proportion
     to the depth, never the width, and a body nested as deep as the parser allows is walked without recursion. The
-    path is built only for the string it finds."""
+    path is built only for the string it finds. It looks at `limit` items at most and raises _OverBudget before it
+    would take one more."""
     if isinstance(value, str):
         return UnpairedSurrogate((), value) if _holds_surrogate(value) else None
     if not isinstance(value, (dict, list)):
         return None
     path: list[str | int] = []            # the steps to the innermost open container
     stack = [_children(value)]            # one iterator over (step, child) per open container
+    left = limit
     while stack:
-        for step, child in stack[-1]:
-            if isinstance(step, str) and _holds_surrogate(step):  # an object key, before its value
-                return UnpairedSurrogate((*path, step), step)
-            if isinstance(child, str):
-                if _holds_surrogate(child):
-                    return UnpairedSurrogate((*path, step), child)
-            elif isinstance(child, (dict, list)):
-                path.append(step)
-                stack.append(_children(child))
-                break
-        else:   # this container is done
+        if not left:
+            raise _OverBudget
+        item = next(stack[-1], None)      # an item is a (step, child) pair, never None
+        if item is None:                  # this container is done
             stack.pop()
             if path:
                 path.pop()
+            continue
+        left -= 1
+        step, child = item
+        if isinstance(step, str) and _holds_surrogate(step):  # an object key, before its value
+            return UnpairedSurrogate((*path, step), step)
+        if isinstance(child, str):
+            if _holds_surrogate(child):
+                return UnpairedSurrogate((*path, step), child)
+        elif isinstance(child, (dict, list)):
+            path.append(step)
+            stack.append(_children(child))
     return None
 
 
@@ -93,16 +131,25 @@ def loads_body(raw: bytes | str) -> Any:
     """`json.loads` for a request body, refusing one that holds an unpaired surrogate (UnpairedSurrogate).
 
     Encoding the decoded value back to UTF-8 is a check at C speed: it writes every string (keys too) as it is, so
-    it fails on an unpaired surrogate and on nothing else a decoded body holds. A body it accepts holds none and is
-    not walked. Only when it fails (or nests too deep for the encoder) does the walk run, to find and name the
-    string."""
+    it fails on an unpaired surrogate and on nothing else a decoded body holds. A body it takes holds none and is not
+    walked. The walk runs only when it fails, to name the string, or when the body nests deeper than the encoder
+    allows (on Python 3.14 the encoder stops at about half the parser's depth), to decide. It looks at WALK_ITEMS
+    items at most: past them a body known to hold a surrogate is refused without naming the string, and one nested
+    too deep to know is refused as UncheckedBody."""
     value = json.loads(raw)
     try:
         json.dumps(value, ensure_ascii=False).encode("utf-8")
-    except (ValueError, RecursionError):   # UnicodeEncodeError is a ValueError
+        return value
+    except ValueError:   # UnicodeEncodeError: some string holds an unpaired surrogate
+        known = True
+    except RecursionError:
+        known = False
+    try:
         refusal = unpaired_surrogate(value)
-        if refusal is not None:
-            raise refusal from None
+    except _OverBudget:
+        raise (UnpairedSurrogate((), None) if known else UncheckedBody()) from None
+    if refusal is not None:
+        raise refusal from None
     return value
 
 
