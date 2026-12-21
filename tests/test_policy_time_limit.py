@@ -63,8 +63,11 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
         m = Manager(cfg, chat=script)
         await m.start()
         try:
-            sid = m.create("write it", project="guarded")["id"]
-            s, gap = await _beside_heartbeat(lambda: wait_status(m, sid, "done", "failed"))
+            async def run_to_the_end():  # the session starts inside the measured window, not before it
+                sid = m.create("write it", project="guarded")["id"]
+                return await wait_status(m, sid, "done", "failed")
+
+            s, gap = await _beside_heartbeat(run_to_the_end)
             assert isinstance(s, dict), s
             return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}, gap
         finally:
@@ -114,8 +117,11 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
         m = Manager(cfg, chat=script)
         await m.start()
         try:
-            sid = m.create("write it", project="guarded")["id"]
-            s, gap = await _beside_heartbeat(lambda: wait_status(m, sid, "done", "failed"))
+            async def run_to_the_end():  # the session starts inside the measured window, not before it
+                sid = m.create("write it", project="guarded")["id"]
+                return await wait_status(m, sid, "done", "failed")
+
+            s, gap = await _beside_heartbeat(run_to_the_end)
             assert isinstance(s, dict), s
             return s["status"], m.runner.artifact_tool_available(s), gap
         finally:
