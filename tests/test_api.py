@@ -604,8 +604,8 @@ def test_an_unpaired_surrogate_anywhere_in_a_body_gets_a_422(tmp_path, body, loc
 
 
 def test_a_body_too_wide_to_name_its_unpaired_surrogate_gets_a_422_for_the_whole_body(tmp_path):
-    """Naming the string costs a walk of the body; past a fixed number of items the walk stops and the body is refused
-    for the body as a whole, with the same 422 type, so a wide body cannot make the refusal costly."""
+    """Naming the string takes a walk of the body. Past a fixed number of items the walk stops, and the body is refused
+    as a whole with the same 422 type: the refusal costs the same for a body of any width."""
     client, m, _ = make_client(tmp_path, [Completion(content="done")])
     with client:
         r = _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": [' + b"0," * 2**17 + b'"\\ud800"]}')
@@ -615,6 +615,27 @@ def test_a_body_too_wide_to_name_its_unpaired_surrogate_gets_a_422_for_the_whole
         assert "unpaired surrogate" in error["msg"]
         assert m.db.sessions.list_sessions() == []
         assert len(r.content) < 1000   # nothing of the body is echoed back
+
+
+
+def test_a_body_too_deep_and_too_wide_to_check_gets_a_422_for_the_whole_body(tmp_path):
+    """Where the C encoder's nesting limit is below the parser's (Python 3.14), a body nested between the two is
+    checked by the walk; one that is also too wide for it is refused as a whole, as a body that cannot be decoded."""
+    from test_request_body_parse import WALK_BUDGET, _deeper_than_the_encoder
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        extra = b'{"a":' * depth + b"[" + b"0," * (2 * WALK_BUDGET) + b"0]" + b"}" * depth
+        r = _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": ' + extra + b"}")
+        assert r.status_code == 422, r.text[:300]
+        [error] = r.json()["detail"]
+        assert (error["type"], error["loc"], error["input"]) == ("json_invalid", ["body"], None)
+        assert "unpaired surrogate" in error["msg"]
+        assert m.db.sessions.list_sessions() == []
+        narrow = b'{"a":' * depth + b"1" + b"}" * depth
+        assert _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": ' + narrow + b"}").status_code == 201
 
 
 @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])

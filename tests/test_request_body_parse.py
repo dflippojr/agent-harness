@@ -557,7 +557,7 @@ def test_loads_body_never_walks_a_body_without_a_surrogate_that_the_encoder_chec
     """The check at C speed decides a body that holds no unpaired surrogate: the walk is not run at all."""
     from harness import request_body
     walked: list[object] = []
-    monkeypatch.setattr(request_body, "unpaired_surrogate", lambda value: walked.append(value))
+    monkeypatch.setattr(request_body, "unpaired_surrogate", lambda *args, **kwargs: walked.append(args))
     for raw in (WIDE_BODIES["zeros"], WIDE_BODIES["empty lists"], b'{"a": ["\\ud83d\\ude00", {"\xc3\xa9": 1}]}'):
         assert request_body.loads_body(raw) == json.loads(raw)
     assert walked == []
