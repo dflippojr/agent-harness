@@ -24,9 +24,9 @@ import pytest
 from outbound_registry import REGISTRY, Ctx, Outcome
 from outbound_scan import scan
 
-CASE_SECONDS = 15  # a call still running after this is waiting or retrying without end
+HANG_SECONDS = 60  # a call with no return after this is hung, not slow: the stub answers or hangs up within 2 s (#1217)
 
-LATE_SECONDS = 16  # a call that returns just past CASE_SECONDS, as a loaded CI host can make an honest one (#1217)
+LATE_SECONDS = 16  # a call that returns just past the 15 s bound this file used to apply to every call (#1217)
 
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
@@ -40,9 +40,14 @@ def stub():
     server.close()
 
 
-def _run(entry, ctx: Ctx) -> tuple[Outcome, float]:
-    """Call the entry in a thread, so a call that never returns fails this test instead of hanging the suite."""
+def _run(entry, ctx: Ctx, hang_seconds: float = HANG_SECONDS) -> tuple[Outcome, float]:
+    """Call the entry in a thread, so a call that never returns fails this test instead of hanging the suite.
+
+    The verdict is the call's own return, whatever the host's speed: a call that returns after any time is judged by
+    what it returned. Only a call with no return after `hang_seconds` fails as hung (#1217).
+    """
     box: dict = {}
+    returned = threading.Event()
 
     def call():
         try:
@@ -50,12 +55,13 @@ def _run(entry, ctx: Ctx) -> tuple[Outcome, float]:
             box["outcome"] = Outcome(value=asyncio.run(value) if inspect.iscoroutine(value) else value)
         except BaseException as e:  # noqa: BLE001 - SystemExit and CancelledError are outcomes here too
             box["outcome"] = Outcome(error=e)
+        finally:
+            returned.set()
 
     started = time.monotonic()
     worker = threading.Thread(target=call, name=f"outbound-{entry.site}", daemon=True)
     worker.start()
-    worker.join(CASE_SECONDS)
-    assert not worker.is_alive(), f"{entry.site} was still running after {CASE_SECONDS} s ({ctx.mode})"
+    assert returned.wait(hang_seconds), f"{entry.site} never returned ({ctx.mode}): no return after {hang_seconds} s"
     return box["outcome"], time.monotonic() - started
 
 
@@ -75,7 +81,7 @@ def test_outbound_failure_is_reported(entry, mode, stub, tmp_path, monkeypatch, 
     ctx = Ctx(mode=mode, stub=stub, tmp=tmp_path, monkeypatch=monkeypatch, secret=secret, caplog=caplog,
               port=outbound_stub.closed_port() if mode == "refuse" else stub.port)
 
-    outcome, seconds = _run(entry, ctx)
+    outcome, _ = _run(entry, ctx)
     printed = capsys.readouterr()
 
     if isinstance(outcome.error, AssertionError):
@@ -93,7 +99,6 @@ def test_outbound_failure_is_reported(entry, mode, stub, tmp_path, monkeypatch, 
     for value in [secret, *ctx.secrets]:
         for where, text in shown.items():
             assert value not in text, f"{entry.what} leaked a secret into {where} ({mode})"
-    assert seconds < CASE_SECONDS
 
 
 def test_a_call_that_returns_late_is_not_a_failure(tmp_path, monkeypatch):
@@ -106,6 +111,18 @@ def test_a_call_that_returns_late_is_not_a_failure(tmp_path, monkeypatch):
     ctx = Ctx(mode="timeout", stub=None, tmp=tmp_path, monkeypatch=monkeypatch, secret="unused", port=0)
     outcome, _ = _run(entry, ctx)
     assert outcome.value == "reported"
+
+
+def test_a_call_that_never_returns_fails_its_case(tmp_path, monkeypatch):
+    """A call that never returns fails its case at the hang bound instead of hanging the suite (#1217)."""
+    release = threading.Event()
+    entry = SimpleNamespace(site="stand-in/hung", what="a call that never returns", invoke=lambda _ctx: release.wait())
+    ctx = Ctx(mode="timeout", stub=None, tmp=tmp_path, monkeypatch=monkeypatch, secret="unused", port=0)
+    try:
+        with pytest.raises(AssertionError, match="never returned"):
+            _run(entry, ctx, hang_seconds=0.5)
+    finally:
+        release.set()
 
 
 def test_every_outbound_call_site_is_registered():
