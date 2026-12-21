@@ -356,7 +356,7 @@ def _load_backends(tmp_path, backends: dict):
     return config_mod.load(tmp_path)
 
 
-@pytest.mark.parametrize("volume", [v for v in NOT_VOLUME_NAMES if v])  # "" is no volume, as staging sets it
+@pytest.mark.parametrize("volume", [v for v in NOT_VOLUME_NAMES if v])  # "" is below: a disabled backend's
 def test_a_backend_volume_that_is_not_a_docker_volume_name_is_refused_at_load(tmp_path, volume):
     with pytest.raises(ValueError, match=r"backends\.claude\.volume") as refused:
         _load_backends(tmp_path, {"claude": {"enabled": True, "volume": volume}})
@@ -368,12 +368,24 @@ def test_a_backend_volume_that_is_a_docker_volume_name_loads(tmp_path, volume):
     assert _load_backends(tmp_path, {"claude": {"volume": volume}}).backends["claude"].volume == volume
 
 
-def test_a_disabled_backend_without_a_volume_loads_and_its_erase_fails_before_any_docker_call(tmp_path):
+def test_a_disabled_backend_without_a_volume_loads_and_its_erase_fails_before_any_docker_call(tmp_path, monkeypatch):
     cfg = _load_backends(tmp_path, {"claude": {"enabled": False, "volume": ""}}).backends["claude"]
     assert cfg.volume == ""
-    with pytest.raises(cli_domains.EraseFailed) as failed:  # no Docker answer is needed: there is nothing to inspect
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        return 1, "", f"Error: No such volume: {command[-1]}"
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:  # there is nothing to inspect
         asyncio.run(cli_domains.erase_history("claude", cfg, "", str(uuid.uuid4())))
     assert failed.value.stopped
+    assert calls == []
+
+
+def test_an_enabled_backend_without_a_volume_is_refused_at_load(tmp_path):
+    with pytest.raises(ValueError, match=r"backends\.claude\.volume"):
+        _load_backends(tmp_path, {"claude": {"enabled": True, "volume": ""}})
 
 
 def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
