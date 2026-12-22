@@ -17,7 +17,8 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
 from test_daemon import Script, call, make_cfg, wait_status
-from test_find_time_limit import MAX_GAP_TICKS, SLOW_PATTERN, SLOW_TEXT, _beside_heartbeat
+from test_find_time_limit import (SLOW_PATTERN, SLOW_TEXT, _assert_loop_free, _beside_heartbeat, _control_beside,
+                                  excess_over_control)
 
 LIMIT_SECONDS = 0.3
 
@@ -67,16 +68,17 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
                 sid = m.create("write it", project="guarded")["id"]
                 return await wait_status(m, sid, "done", "failed")
 
-            s, gap = await _beside_heartbeat(run_to_the_end)
+            s, ticks = await _beside_heartbeat(run_to_the_end)
             assert isinstance(s, dict), s
-            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}, gap
+            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}, ticks
         finally:
             await m.stop()
 
-    results, gap = asyncio.run(body())
+    with _control_beside() as control:  # the control runs over the whole run, as the heartbeat does over the session
+        results, ticks = asyncio.run(body())
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} ticks while the policy decided"
+    _assert_loop_free(excess_over_control(ticks, control))
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
@@ -121,13 +123,14 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
                 sid = m.create("write it", project="guarded")["id"]
                 return await wait_status(m, sid, "done", "failed")
 
-            s, gap = await _beside_heartbeat(run_to_the_end)
+            s, ticks = await _beside_heartbeat(run_to_the_end)
             assert isinstance(s, dict), s
-            return s["status"], m.runner.artifact_tool_available(s), gap
+            return s["status"], m.runner.artifact_tool_available(s), ticks
         finally:
             await m.stop()
 
-    status, available, gap = asyncio.run(body())
+    with _control_beside() as control:
+        status, available, ticks = asyncio.run(body())
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    assert gap < MAX_GAP_TICKS, f"the event loop stalled for {gap:.1f} ticks while read_artifact's availability was decided"
+    _assert_loop_free(excess_over_control(ticks, control))
