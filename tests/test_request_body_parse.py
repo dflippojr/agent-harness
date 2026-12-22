@@ -47,11 +47,15 @@ def _nested(depth: int) -> bytes:
 
 
 def _hostile(fields: tuple[str, ...], base: bytes) -> dict[str, bytes]:
-    """The #930 table plus, for each field the route reads, a value nested at each depth in DEPTHS."""
+    """The #930 table plus, for each field the route reads, a value nested at each depth in DEPTHS and a string holding
+    an unpaired surrogate (escaped, or as its UTF-8 bytes), and an object key holding one."""
     bodies = dict(HOSTILE_BODIES)
     for field in fields:
         for depth in DEPTHS:
             bodies[f"{field} nested {depth}"] = b"{" + base + b'"' + field.encode() + b'":' + _nested(depth) + b"}"
+        bodies[f"{field} unpaired surrogate"] = b"{" + base + b'"' + field.encode() + b'": "x\\ud800"}'
+        bodies[f"{field} surrogate bytes"] = b"{" + base + b'"' + field.encode() + b'": "\xed\xa0\x80"}'
+    bodies["unpaired surrogate in a key"] = b"{" + base + b'"\\udc00": 1}'
     return bodies
 
 
@@ -274,6 +278,11 @@ def test_a_deeply_nested_relay_line_is_dropped():
 FAILURE_SET = {"ValueError", "RecursionError"}
 SHARED_GUARD = "BODY_PARSE_ERRORS"   # harness.request_body's tuple of the failure set
 HELPER = "json_body"                 # harness.request_body's guarded `await request.json()`
+CHECKED_LOADS = "loads_body"         # harness.request_body's `json.loads` that refuses unpaired surrogates
+DECODES = ("json.loads", CHECKED_LOADS)   # what parses a raw body read, as far as the failure-set guard goes
+# Request bodies a function may still decode with a plain `json.loads`: none. (`McpRelay._on_line` decodes the relay's
+# own stdout framing, not a request body; it takes no request, so the audit does not count it.)
+RAW_LOADS_ALLOWED: set[tuple[str, str]] = set()
 # Every hand-parsed request body known when #965 landed. The audit must find each one (directly or through the
 # shared helper), so a refactor that hides a parse from it fails here instead of passing by finding nothing.
 KNOWN_SITES = {
@@ -358,6 +367,9 @@ class _BodyParses(ast.NodeVisitor):
             elif (isinstance(func, ast.Attribute) and func.attr in ("loads", "load")
                   and isinstance(func.value, ast.Name) and func.value.id == "json"):
                 self.parses.append((name, "json.loads", node.lineno, self._guarded()))
+            elif (isinstance(func, ast.Name) and func.id == CHECKED_LOADS) or (
+                    isinstance(func, ast.Attribute) and func.attr == CHECKED_LOADS):
+                self.parses.append((name, CHECKED_LOADS, node.lineno, self._guarded()))
             elif (isinstance(func, ast.Name) and func.id == HELPER) or (
                     isinstance(func, ast.Attribute) and func.attr == HELPER):
                 self.parses.append((name, HELPER, node.lineno, True))
@@ -386,9 +398,20 @@ def test_every_request_body_parse_catches_the_930_failure_set():
     parses, reads = _scan()
     unguarded = [f"{path}:{line} {fn}: {kind}" for path, fn, kind, line, guarded in parses if not guarded]
     assert unguarded == [], "request-body parses that don't catch ValueError and RecursionError"
-    guarded_in = {(path, fn) for path, fn, kind, _line, guarded in parses if kind == "json.loads" and guarded}
+    guarded_in = {(path, fn) for path, fn, kind, _line, guarded in parses if kind in DECODES and guarded}
     unparsed = [f"{path}:{line} {fn}" for path, fn, line in reads if (path, fn) not in guarded_in]
-    assert unparsed == [], "raw request-body reads with no guarded json.loads in the same function"
+    assert unparsed == [], "raw request-body reads with no guarded decode in the same function"
+    found = {(path, fn) for path, fn, *_ in parses}
+    assert KNOWN_SITES <= found, f"the audit no longer sees {sorted(KNOWN_SITES - found)}"
+
+
+def test_every_request_body_is_decoded_with_loads_body():
+    """A request body decoded with a plain `json.loads` lets a string holding an unpaired surrogate through to be stored
+    or forwarded: every hand-read body decodes with `loads_body` (or `json_body`, which uses it). `<request>.json()`
+    counts too, because every route's request decodes with `loads_body` (harness/body_limit.py)."""
+    parses, _reads = _scan()
+    raw = {(path, fn) for path, fn, kind, *_ in parses if kind == "json.loads"}
+    assert raw == RAW_LOADS_ALLOWED, "request bodies decoded with json.loads instead of loads_body"
     found = {(path, fn) for path, fn, *_ in parses}
     assert KNOWN_SITES <= found, f"the audit no longer sees {sorted(KNOWN_SITES - found)}"
 
@@ -411,3 +434,280 @@ def test_the_audit_flags_a_parse_that_catches_only_value_error():
     assert scan("def f(text):\n    return json.loads(text)\n") == []   # not a request body
     assert scan("async def _read(request):\n    return json.loads(await request.body())\n") == [False]
     assert scan("async def handle(sid, request: dict):\n    return json.loads(request['body'])\n") == [False]
+
+
+def test_the_audit_tells_loads_body_from_a_plain_json_loads():
+    def kinds(source: str) -> list[tuple[str, bool]]:
+        visitor = _BodyParses("example.py")
+        visitor.visit(ast.parse(source))
+        return [(kind, guarded) for _fn, kind, _line, guarded in visitor.parses]
+
+    guarded = ("async def f(request: Request):\n    try:\n        return {call}(await request.body())\n"
+               "    except BODY_PARSE_ERRORS:\n        return None\n")
+    assert kinds(guarded.format(call="json.loads")) == [("json.loads", True)]
+    assert kinds(guarded.format(call="loads_body")) == [(CHECKED_LOADS, True)]
+    assert kinds(guarded.format(call="request_body.loads_body")) == [(CHECKED_LOADS, True)]
+    assert kinds("async def f(request: Request):\n    return loads_body(await request.body())\n") == [
+        (CHECKED_LOADS, False)]   # still held to the failure-set guard
+
+
+# --- the one decoding step: a string holding an unpaired surrogate is refused, wherever it is ---------------------
+
+@pytest.mark.parametrize("raw,loc,text", [
+    (b'"\\ud800"', (), "\ud800"),
+    (b'{"a": [1, "ok", {"b": "x\\udc00"}]}', ("a", 2, "b"), "x\udc00"),
+    (b'{"a": {"\\ud83d": 1}}', ("a", "\ud83d"), "\ud83d"),
+    (b'{"a": "\\ud800", "b": "\\udc00"}', ("a",), "\ud800"),        # the first in document order
+    (b'[["\\udfff"], "\\ud800"]', (0, 0), "\udfff"),
+    (b'{"\\ud800": "\\udc00"}', ("\ud800",), "\ud800"),             # a key before its own value
+    (b'"\xed\xa0\xbd\xed\xb8\x80"', (), "\ud83d\ude00"),           # a pair as two 3-byte sequences is not UTF-8
+], ids=["top-level", "nested-value", "nested-key", "document-order", "list-order", "key-first", "cesu-8"])
+def test_loads_body_refuses_the_first_string_holding_an_unpaired_surrogate(raw, loc, text):
+    from harness.request_body import BODY_PARSE_ERRORS, UnpairedSurrogate, loads_body
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(raw)
+    assert (refused.value.loc, refused.value.text) == (loc, text)
+    assert isinstance(refused.value, BODY_PARSE_ERRORS) and isinstance(refused.value, json.JSONDecodeError)
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"a": "\\ud83d\\ude00", "\\uD83D\\uDE00": ["\xf0\x9f\x98\x80"]}',
+    '{"a": "é ✓ \U0001F600", "b": [1, 2.5, null, true, {"c": "plain"}]}'.encode("utf-8"),
+    b'{"a": "\\\\ud800"}',                      # an escaped backslash: the text \ud800, not a surrogate
+    b'[]', b'{}', b'"text"', b'12', b'NaN',
+])
+def test_loads_body_decodes_every_other_body_as_json_loads_does(raw):
+    from harness.request_body import loads_body
+    assert json.dumps(loads_body(raw)) == json.dumps(json.loads(raw))
+
+
+def test_loads_body_walks_a_body_as_deep_as_the_parser_allows_without_recursing():
+    from harness.request_body import UnpairedSurrogate, loads_body, unpaired_surrogate
+    deepest = 0
+    for depth in (500, 900, 1400, 5000):  # the deepest the parser accepts here, without guessing its limit
+        try:
+            json.loads(b"[" * depth + b"]" * depth)
+        except RecursionError:
+            break
+        deepest = depth
+    nested = b"[" * deepest + b'"\\ud800"' + b"]" * deepest
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(nested)
+    assert refused.value.loc == (0,) * deepest
+    flat = b'{"a":' * deepest + b'"ok"' + b"}" * deepest
+    assert unpaired_surrogate(json.loads(flat)) is None
+    assert loads_body(flat) == json.loads(flat)
+
+
+def test_loads_body_walks_the_body_when_the_encoder_check_cannot_run(monkeypatch):
+    """Should encoding the value back fail for want of depth, the walk decides alone: a surrogate is still refused
+    and named, and a body without one is still taken."""
+    from harness import request_body
+    from harness.request_body import UnpairedSurrogate, loads_body
+
+    def too_deep(*_args, **_kwargs):
+        raise RecursionError
+    monkeypatch.setattr(request_body.json, "dumps", too_deep)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b'{"a": [{"b": "x\\ud800"}]}')
+    assert refused.value.loc == ("a", 0, "b")
+    assert loads_body(b'{"a": ["\\ud83d\\ude00"]}') == {"a": ["\U0001F600"]}
+
+
+
+WALK_BUDGET = 2**16   # the most items the walk looks at; a body of more is refused without naming the string
+
+
+def _count_walk(monkeypatch) -> list[int]:
+    """Counts the items the walk looks at: every (step, child) it takes from an open container."""
+    from harness import request_body
+    seen = [0]
+    children = request_body._children
+
+    def counted(item):
+        for pair in children(item):
+            seen[0] += 1
+            yield pair
+    monkeypatch.setattr(request_body, "_children", counted)
+    return seen
+
+
+def test_loads_body_walks_no_more_than_its_budget_to_name_a_surrogate(monkeypatch):
+    """A body with a surrogate placed last makes the walk run. It looks at a bounded number of items, however wide the
+    body: past the budget the body is still refused, but for the body as a whole (an empty path, no string)."""
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (4 * WALK_BUDGET) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == ((), None)
+    assert seen[0] == WALK_BUDGET + 1, f"the walk took {seen[0]} items"   # the last only to learn it is there
+    assert "unpaired surrogate" in str(refused.value)
+
+
+def test_loads_body_still_names_a_surrogate_within_the_budget(monkeypatch):
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (WALK_BUDGET - 1) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == ((WALK_BUDGET - 1,), "\ud800")
+    assert seen[0] == WALK_BUDGET
+
+
+@pytest.mark.parametrize("items,named", [
+    (WALK_BUDGET - 1, True), (WALK_BUDGET, True), (WALK_BUDGET + 1, False),
+], ids=["one-under", "exactly", "one-over"])
+def test_loads_body_names_a_surrogate_in_a_body_of_up_to_the_budget_and_no_more(items, named):
+    """The one rule: a body of at most WALK_ITEMS items is walked to the end; only one of more is refused as a whole."""
+    from harness.request_body import UnpairedSurrogate, loads_body
+    with pytest.raises(UnpairedSurrogate) as refused:
+        loads_body(b"[" + b"0," * (items - 1) + b'"\\ud800"]')
+    assert (refused.value.loc, refused.value.text) == (((items - 1,), "\ud800") if named else ((), None))
+
+
+@pytest.mark.parametrize("items", [WALK_BUDGET - 1, WALK_BUDGET, WALK_BUDGET + 1],
+                         ids=["one-under", "exactly", "one-over"])
+def test_the_walk_decides_a_body_without_a_surrogate_of_up_to_the_budget_and_no_more(items):
+    """With no surrogate the walk must reach the end: a body of exactly WALK_ITEMS items is decided, one more is not."""
+    from harness import request_body
+    value = [0] * items
+    if items > WALK_BUDGET:
+        with pytest.raises(request_body._OverBudget):
+            request_body.unpaired_surrogate(value)
+    else:
+        assert request_body.unpaired_surrogate(value) is None
+
+
+@pytest.mark.parametrize("width,taken", [(-1, True), (0, True), (1, False)], ids=["one-under", "exactly", "one-over"])
+def test_loads_body_takes_a_body_too_deep_for_the_encoder_of_up_to_the_budget_and_no_more(width, taken):
+    """The same rule where the walk alone decides a body without a surrogate (Python 3.14): `depth` nested objects
+    and then a list, `depth` items for the objects and the list together, the rest for the list's entries."""
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    from harness.request_body import UncheckedBody, loads_body
+    entries = WALK_BUDGET - depth + width
+    raw = b'{"a":' * (depth - 1) + b'{"a":[' + b",".join([b"0"] * entries) + b"]}" + b"}" * (depth - 1)
+    if taken:
+        assert loads_body(raw) == json.loads(raw)
+    else:
+        with pytest.raises(UncheckedBody):
+            loads_body(raw)
+
+
+def test_loads_body_never_walks_a_body_without_a_surrogate_that_the_encoder_check_takes(monkeypatch):
+    """The check at C speed decides a body that holds no unpaired surrogate: the walk is not run at all."""
+    from harness import request_body
+    walked: list[object] = []
+    monkeypatch.setattr(request_body, "unpaired_surrogate", lambda *args, **kwargs: walked.append(args))
+    for raw in (WIDE_BODIES["zeros"], WIDE_BODIES["empty lists"], b'{"a": ["\\ud83d\\ude00", {"\xc3\xa9": 1}]}'):
+        assert request_body.loads_body(raw) == json.loads(raw)
+    assert walked == []
+
+
+def _deeper_than_the_encoder() -> int:
+    """A depth the parser accepts and the C encoder does not; 0 where the two limits are equal (Python 3.12: both
+    stop near 10,000), so no body without a surrogate reaches the walk there."""
+    for depth in (20_000, 35_000, 45_000, 55_000):
+        try:
+            value = json.loads(b'{"a":' * depth + b"1" + b"}" * depth)
+        except RecursionError:
+            return 0
+        try:
+            json.dumps(value, ensure_ascii=False)
+        except RecursionError:
+            return depth
+    return 0
+
+
+def test_loads_body_bounds_the_walk_for_a_body_too_deep_for_the_encoder_check(monkeypatch):
+    """Where the encoder's stack limit is below the parser's (Python 3.14), a body nested between the two holds no
+    surrogate and still makes the walk run. A narrow one is walked to the end (with the default 8 MiB C stack the
+    budget is above the deepest nesting the parser accepts) and taken; one that is also wide is refused at the budget,
+    never walked to the end."""
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    from harness.request_body import UnpairedSurrogate, loads_body
+    seen = _count_walk(monkeypatch)
+    narrow = b'{"a":' * depth + b'"ok"' + b"}" * depth
+    assert loads_body(narrow) == json.loads(narrow)
+    assert seen[0] == depth
+    seen[0] = 0
+    with pytest.raises(json.JSONDecodeError) as refused:
+        loads_body(b'{"a":' * depth + b"[" + b"0," * (2 * WALK_BUDGET) + b"0]" + b"}" * depth)
+    assert not isinstance(refused.value, UnpairedSurrogate), "no string in it holds an unpaired surrogate"
+    assert (refused.value.loc, refused.value.text) == ((), None)
+    assert seen[0] == WALK_BUDGET + 1, f"the walk took {seen[0]} items"   # the last only to learn it is there
+    seen[0] = 0
+    with pytest.raises(UnpairedSurrogate) as named:
+        loads_body(b'{"a":' * depth + b'"\\ud800"' + b"}" * depth)
+    assert named.value.loc == ("a",) * depth
+
+
+WIDE = 2**19   # a list this long, of one-byte items, is a 1 MiB body: the default body limit
+WIDE_BODIES = {
+    "zeros": b"[" + b"0," * (WIDE - 1) + b"0]",
+    "zeros, a surrogate last": b"[" + b"0," * (WIDE - 1) + b'"\\ud800"]',
+    "empty lists": b"[" + b"[]," * (WIDE // 2 - 1) + b"[]]",
+    "small objects, a surrogate last": b"[" + b'{"a":1},' * (WIDE // 4 - 1) + b'{"a":"\\ud800"}]',
+}
+
+
+def _decode(raw: bytes, decoder) -> None:
+    from harness.request_body import UnpairedSurrogate
+    try:
+        decoder(raw)
+    except UnpairedSurrogate:
+        pass
+
+
+@pytest.mark.parametrize("name", WIDE_BODIES)
+def test_loads_body_on_a_wide_body_holds_little_more_memory_than_json_loads(name):
+    """The surrogate check costs a small part of what decoding the body costs, whether or not the body holds one: a
+    wide body is not walked with a frame kept for every item before any is looked at."""
+    import tracemalloc
+    from harness.request_body import loads_body
+    raw = WIDE_BODIES[name]
+
+    def peak(decoder) -> int:
+        tracemalloc.start()
+        try:
+            _decode(raw, decoder)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    alone, checked = peak(json.loads), peak(loads_body)
+    assert checked <= 3 * alone, f"loads_body peaked at {checked >> 10} KiB, json.loads alone at {alone >> 10} KiB"
+
+
+def test_loads_body_on_a_wide_body_without_a_surrogate_takes_little_more_time_than_json_loads():
+    """Timed as a ratio to json.loads on the same body, in the same process, so the host's speed and load cancel out;
+    each side's best of several interleaved runs drops the runs another process slowed. The check on a body with no
+    surrogate runs at C speed (about json.loads's own time, so about 2x in all); 6x leaves room for a busy host and a
+    coverage tracer, and the walk it replaces took about 12x."""
+    import time
+    from harness.request_body import loads_body
+    raw = WIDE_BODIES["zeros"]
+    best = {json.loads: float("inf"), loads_body: float("inf")}
+    for _ in range(7):
+        for decoder in best:
+            start = time.perf_counter()
+            decoder(raw)
+            best[decoder] = min(best[decoder], time.perf_counter() - start)
+    assert best[loads_body] <= 6 * best[json.loads], f"{best[loads_body]:.3f}s against {best[json.loads]:.3f}s"
+
+
+@pytest.mark.parametrize("body", [
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a\\ud800"}}}',
+    '{"jsonrpc":"2.0","id":1,"method":"ping","\\udc00":1}',
+    '[{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}]',
+    '{"jsonrpc":"2.0","id":1,"method":"ping","pad":[' + "0," * 2**17 + '"\\ud800"]}',
+], ids=["argument", "key", "batch-id", "too-wide-to-name"])
+def test_an_mcp_body_holding_an_unpaired_surrogate_is_the_parse_error(body):
+    """The relayed `POST /mcp` body is decoded like every other request body: a string holding an unpaired surrogate
+    is the same 400 parse error as a body that is not JSON, and no call runs."""
+    async def run():
+        tokens, server = _mcp_server([])
+        response = await server.handle("s1", _mcp_request(tokens.mint("s1"), body))
+        assert (response["status"], json.loads(response["body"])["error"]["code"]) == (400, -32700), response
+    asyncio.run(run())

@@ -29,7 +29,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from harness.modules import BodyTooLarge, ModelConfig, GpuExclusive, QueueFull, read_body_limited
+from harness.modules import BodyTooLarge, ModelConfig, GpuExclusive, QueueFull, loads_body, read_body_limited
 
 from .store import EndpointRequestStore
 
@@ -145,7 +145,7 @@ async def _parse_body(request: Request, flavor: str) -> tuple[dict | None, JSONR
     except ValueError:
         return None, error(flavor, 400, "invalid_request_error", "Content-Length is not a valid length")
     try:
-        body = json.loads(raw or b"{}")
+        body = loads_body(raw or b"{}")
         if not isinstance(body, dict):
             raise ValueError
     except (ValueError, RecursionError):  # #930: deep nesting such as [[[...]]] exhausts the parser's recursion limit
