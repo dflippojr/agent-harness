@@ -12,12 +12,15 @@ import re
 
 import pytest
 
+from harness import event_schema  # noqa: F401 - imported before any window opens: the capture hook in conftest.py
+# builds it on a process's first event (a pydantic schema, about 0.1 s), which is set-up, not the policy's decision
 from harness import pattern_search
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
+from loop_watch import assert_loop_free, watching
 from test_daemon import Script, call, make_cfg, wait_status
-from test_find_time_limit import MAX_GAP_SECONDS, SLOW_PATTERN, SLOW_TEXT, _beside_heartbeat
+from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT
 
 LIMIT_SECONDS = 0.3
 
@@ -59,21 +62,25 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
     script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content=SLOW_TEXT)]),
                      Completion(content="ok")])
 
-    async def body():
+    async def body(watch):
         m = Manager(cfg, chat=script)
         await m.start()
         try:
-            sid = m.create("write it", project="guarded")["id"]
-            s, gap = await _beside_heartbeat(lambda: wait_status(m, sid, "done", "failed"))
+            async def run_to_the_end():  # the session starts inside the measured window, not before it
+                sid = m.create("write it", project="guarded")["id"]
+                return await wait_status(m, sid, "done", "failed")
+
+            s = await watch.run(run_to_the_end)
             assert isinstance(s, dict), s
-            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}, gap
+            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}
         finally:
             await m.stop()
 
-    results, gap = asyncio.run(body())
+    with watching() as watch:
+        results = asyncio.run(body(watch))
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while the policy decided"
+    assert_loop_free(watch)
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
@@ -110,18 +117,22 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
     script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="hello")]),
                      Completion(content="ok")])
 
-    async def body():
+    async def body(watch):
         m = Manager(cfg, chat=script)
         await m.start()
         try:
-            sid = m.create("write it", project="guarded")["id"]
-            s, gap = await _beside_heartbeat(lambda: wait_status(m, sid, "done", "failed"))
+            async def run_to_the_end():  # the session starts inside the measured window, not before it
+                sid = m.create("write it", project="guarded")["id"]
+                return await wait_status(m, sid, "done", "failed")
+
+            s = await watch.run(run_to_the_end)
             assert isinstance(s, dict), s
-            return s["status"], m.runner.artifact_tool_available(s), gap
+            return s["status"], m.runner.artifact_tool_available(s)
         finally:
             await m.stop()
 
-    status, available, gap = asyncio.run(body())
+    with watching() as watch:
+        status, available = asyncio.run(body(watch))
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    assert gap < MAX_GAP_SECONDS, f"the event loop stalled for {gap:.3f}s while read_artifact's availability was decided"
+    assert_loop_free(watch)

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -618,27 +619,33 @@ def _slow_kit(tmp_path, mode="slow_once", **extra):
     return service.SessionTools(SESSION | {"workspace": str(tmp_path)}, [server], config.SandboxConfig())
 
 
-async def _time_out_first_call(kit, monkeypatch):
-    # Only the slow call gets the short timeout, so starting the fake server is never timed against it.
-    monkeypatch.setattr(service, "RPC_TIMEOUT", 0.5)
-    try:
-        with pytest.raises(ToolError, match="timed out"):
-            await kit.call(NAME, {"text": "first"})
-    finally:
-        monkeypatch.setattr(service, "RPC_TIMEOUT", 30)
+async def _time_out_first_call(kit, monkeypatch, tmp_path):
+    # #1228: the first call is expired once the fake server has logged it, never by the clock. RPC_TIMEOUT stays
+    # at its long default (a backstop no caller reaches), so a slow host cannot time out a call the server has not seen.
+    monkeypatch.setattr(service, "RPC_TIMEOUT", 30)
+    client = next(iter(kit.clients.values()))[1]
+    first = asyncio.create_task(kit.call(NAME, {"text": "first"}))
+    while not (tmp_path / "calls.log").exists() or _calls(tmp_path) != ["first"]:
+        assert not first.done()
+        await asyncio.sleep(0.01)
+    client._expire()  # what the timer runs: the first call is over and the server is stopped
+    with pytest.raises(ToolError, match="timed out"):
+        await first
 
 
 def _calls(tmp_path):
     return (tmp_path / "calls.log").read_text(encoding="utf-8").split()
 
 
-def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch):
+@pytest.mark.parametrize("mode", ["slow_once", "slow_once_slow_read"])
+def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch, mode):
     # #1173: a call over the timeout used to kill the server for the rest of the run ("stdin is closed").
+    # #1228: the slow-read server does not log the first call for a second, longer than the 0.5 s timeout.
     async def body():
-        kit = _slow_kit(tmp_path)
+        kit = _slow_kit(tmp_path, mode)
         await kit.start()
         try:
-            await _time_out_first_call(kit, monkeypatch)
+            await _time_out_first_call(kit, monkeypatch, tmp_path)
             assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
             assert json.loads(await kit.call(NAME, {"text": "third"}))["content"][0]["text"] == "third"
         finally:
@@ -651,17 +658,42 @@ def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_pa
     asyncio.run(body())
 
 
-def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, fake_transport, monkeypatch):
+class _Contended:
+    """Wraps a client's request lock and sets `waiting` once a call has to wait for it (#1228)."""
+
+    def __init__(self, lock, waiting):
+        self.lock, self.waiting = lock, waiting
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waiting.set()
+            self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, fake_transport):
+    # The first call's timeout is the test's to fire, not the clock's (#1228): it runs once the second call
+    # is waiting for the first call's lock, so the order never depends on how fast this host runs.
     async def body():
         kit = _slow_kit(tmp_path)
         await kit.start()
+        client = fake_transport[0][0]
+        waiting = threading.Event()
+        client.lock = _Contended(client.lock, waiting)
         try:
-            slow = asyncio.create_task(_time_out_first_call(kit, monkeypatch))
-            while not (tmp_path / "calls.log").exists():
+            first = asyncio.create_task(kit.call(NAME, {"text": "first"}))
+            while not (tmp_path / "calls.log").exists() or _calls(tmp_path) != ["first"]:
+                assert not first.done()
                 await asyncio.sleep(0.01)
+            queued = asyncio.create_task(kit.call(NAME, {"text": "queued"}))
+            assert await asyncio.to_thread(waiting.wait, 10), "the queued call never waited for the lock"
+            client._expire()  # what the timer runs: the first call is over, the server is stopped
+            with pytest.raises(ToolError, match="timed out"):
+                await first
             with pytest.raises(ToolError, match="earlier call timed out"):
-                await kit.call(NAME, {"text": "queued"})
-            await slow
+                await queued
             assert _calls(tmp_path) == ["first"]
             assert json.loads(await kit.call(NAME, {"text": "after"}))["content"][0]["text"] == "after"
         finally:
@@ -675,7 +707,7 @@ def test_server_with_a_different_tool_list_after_restart_stays_stopped(tmp_path,
         kit = _slow_kit(tmp_path, "slow_once_retool")
         await kit.start()
         try:
-            await _time_out_first_call(kit, monkeypatch)
+            await _time_out_first_call(kit, monkeypatch, tmp_path)
             for _ in range(2):
                 with pytest.raises(ToolError, match="different tool list.*stays stopped"):
                     await kit.call(NAME, {"text": "again"})
@@ -700,7 +732,7 @@ def test_failed_restart_is_never_used_and_the_next_call_tries_again(tmp_path, fa
         kit = _slow_kit(tmp_path)
         await kit.start()
         try:
-            await _time_out_first_call(kit, monkeypatch)
+            await _time_out_first_call(kit, monkeypatch, tmp_path)
             with pytest.raises(ToolError, match="could not be started again: unsupported MCP protocol"):
                 await kit.call(NAME, {"text": "refused"})
             assert not fake_transport[0][1].alive
@@ -746,7 +778,7 @@ def test_restarted_server_may_list_the_same_tools_in_another_order(tmp_path, fak
         kit = _slow_kit(tmp_path, "slow_once_reorder")
         await kit.start()
         try:
-            await _time_out_first_call(kit, monkeypatch)
+            await _time_out_first_call(kit, monkeypatch, tmp_path)
             assert json.loads(await kit.call(NAME, {"text": "second"}))["content"][0]["text"] == "second"
         finally:
             await kit.close()
@@ -758,7 +790,7 @@ def test_close_during_the_restarts_tool_listing_is_a_tool_error(tmp_path, fake_t
     async def body():
         kit = _slow_kit(tmp_path)
         await kit.start()
-        await _time_out_first_call(kit, monkeypatch)
+        await _time_out_first_call(kit, monkeypatch, tmp_path)
         listing = kit._list_tools
 
         async def close_after_listing(client):
@@ -788,7 +820,7 @@ def test_close_during_the_restarts_container_removal_starts_no_new_server(tmp_pa
 
         monkeypatch.setattr(service, "run_cmd", cmd)
         await kit.start()
-        await _time_out_first_call(kit, monkeypatch)
+        await _time_out_first_call(kit, monkeypatch, tmp_path)
         with pytest.raises(ToolError, match="session is closed"):
             await kit.call(NAME, {"text": "second"})
         assert len(fake_transport[0]) == 1  # no container was started after close() removed the name
