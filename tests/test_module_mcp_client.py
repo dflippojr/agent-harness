@@ -633,10 +633,12 @@ def _calls(tmp_path):
     return (tmp_path / "calls.log").read_text(encoding="utf-8").split()
 
 
-def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch):
+@pytest.mark.parametrize("mode", ["slow_once", "slow_once_slow_read"])
+def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_path, fake_transport, monkeypatch, mode):
     # #1173: a call over the timeout used to kill the server for the rest of the run ("stdin is closed").
+    # #1228: the slow-read server does not log the first call for a second, longer than the 0.5 s timeout.
     async def body():
-        kit = _slow_kit(tmp_path)
+        kit = _slow_kit(tmp_path, mode)
         await kit.start()
         try:
             await _time_out_first_call(kit, monkeypatch)
