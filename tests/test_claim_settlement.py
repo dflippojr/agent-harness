@@ -654,6 +654,8 @@ def test_a_cancelled_erase_holds_its_session_until_the_eraser_container_is_remov
 
         async def docker(command, **_kwargs):
             calls.append(command[1])
+            if command[1] == "volume":  # the session's volume exists
+                return 0, "[{}]", ""
             if command[1] == during and calls.count(during) == 1:
                 reached.set()
                 await asyncio.Event().wait()                    # until it is cancelled
@@ -688,6 +690,8 @@ def test_a_cancelled_erase_holds_its_session_until_the_eraser_container_is_remov
 
     async def docker_again(command, **_kwargs):
         calls.append(command[1])
+        if command[1] == "volume":  # the session's volume exists
+            return 0, "[{}]", ""
         return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
             command[1], (1, "", f"Error: No such container: {command[-1]}"))
     monkeypatch.setattr(cli_domains, "run_cmd", docker_again)
@@ -709,6 +713,8 @@ def test_a_cancelled_erase_whose_eraser_may_still_run_blocks_the_next_one(setup,
         running = asyncio.Event()
 
         async def docker(command, **_kwargs):
+            if command[1] == "volume":  # the session's volume exists
+                return 0, "[{}]", ""
             if command[1] == "run":
                 started.append(command[command.index("--name") + 1])
                 running.set()
