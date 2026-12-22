@@ -18,9 +18,9 @@ from harness import pattern_search
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
+from loop_watch import assert_loop_free, watching
 from test_daemon import Script, call, make_cfg, wait_status
-from test_find_time_limit import (SLOW_PATTERN, SLOW_TEXT, _assert_loop_free, _beside_heartbeat, _control_beside,
-                                  excess_over_control)
+from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT
 
 LIMIT_SECONDS = 0.3
 
@@ -62,7 +62,7 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
     script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content=SLOW_TEXT)]),
                      Completion(content="ok")])
 
-    async def body():
+    async def body(watch):
         m = Manager(cfg, chat=script)
         await m.start()
         try:
@@ -70,17 +70,17 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
                 sid = m.create("write it", project="guarded")["id"]
                 return await wait_status(m, sid, "done", "failed")
 
-            s, ticks = await _beside_heartbeat(run_to_the_end)
+            s = await watch.run(run_to_the_end)
             assert isinstance(s, dict), s
-            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}, ticks
+            return {msg["tool_call_id"]: msg["content"] for msg in s["context"] if msg["role"] == "tool"}
         finally:
             await m.stop()
 
-    with _control_beside() as control:  # the control runs over the whole run, as the heartbeat does over the session
-        results, ticks = asyncio.run(body())
+    with watching() as watch:
+        results = asyncio.run(body(watch))
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    _assert_loop_free(excess_over_control(ticks, control))
+    assert_loop_free(watch)
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
@@ -117,7 +117,7 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
     script = Script([Completion(tool_calls=[call("write_file", 0, path="a.txt", content="hello")]),
                      Completion(content="ok")])
 
-    async def body():
+    async def body(watch):
         m = Manager(cfg, chat=script)
         await m.start()
         try:
@@ -125,14 +125,14 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
                 sid = m.create("write it", project="guarded")["id"]
                 return await wait_status(m, sid, "done", "failed")
 
-            s, ticks = await _beside_heartbeat(run_to_the_end)
+            s = await watch.run(run_to_the_end)
             assert isinstance(s, dict), s
-            return s["status"], m.runner.artifact_tool_available(s), ticks
+            return s["status"], m.runner.artifact_tool_available(s)
         finally:
             await m.stop()
 
-    with _control_beside() as control:
-        status, available, ticks = asyncio.run(body())
+    with watching() as watch:
+        status, available = asyncio.run(body(watch))
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    _assert_loop_free(excess_over_control(ticks, control))
+    assert_loop_free(watch)
