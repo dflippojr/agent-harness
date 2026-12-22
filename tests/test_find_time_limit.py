@@ -522,3 +522,24 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
         budgets[tool] = set(seen)
     assert budgets == {"web_fetch find": {2.0}, "session_read find": {2.0}, "memory_search": {10.0},
                        "file search": {10.0}, "file search on the runner": set()}  # it reads FILE_SEARCH_SECONDS
+
+
+def _trace(stall: float) -> list[float]:
+    """Heartbeat ticks every 5 ms over about half a second, with one stall of `stall` seconds after the first 0.1 s."""
+    ticks = [i * HEARTBEAT_SECONDS for i in range(20)]
+    later = ticks[-1] + stall
+    return ticks + [later + i * HEARTBEAT_SECONDS for i in range(80)]
+
+
+def test_a_stall_the_control_shows_too_is_the_hosts_and_is_not_counted():
+    """Both heartbeats stall for 0.125 s at the same time: the host stalled, not the loop. The stall reads over the
+    bound as a plain gap, and under the control it reads as nothing."""
+    ticks, control = _trace(0.125), _trace(0.125)
+    assert max(b - a for a, b in zip(ticks, ticks[1:])) > MAX_GAP_SECONDS  # the plain gap would fail
+    assert excess_over_control(ticks, control) < 0.01
+
+
+def test_a_stall_only_the_loop_shows_is_counted_in_full():
+    """Only the loop stalls for 0.125 s while the control keeps ticking: a hold, counted beyond the control's own."""
+    excess = excess_over_control(_trace(0.125), _trace(0.0))
+    assert MAX_GAP_SECONDS < excess <= 0.125, excess
