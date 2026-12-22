@@ -550,3 +550,36 @@ def test_a_stall_only_the_loop_shows_is_counted_in_full():
     """Only the loop stalls for 0.125 s while the control keeps ticking: a hold, counted beyond the control's own."""
     excess = excess_over_control(_trace(0.125), _trace(0.0))
     assert MAX_GAP_SECONDS < excess <= 0.125, excess
+
+
+def test_a_host_stall_the_control_shows_in_two_parts_is_not_counted():
+    """The host stalls both processes for 0.25 s, and the control gets to tick once in the middle of it."""
+    half = [i * HEARTBEAT_SECONDS for i in range(20)]
+    control = half + [half[-1] + 0.125] + [half[-1] + 0.25 + i * HEARTBEAT_SECONDS for i in range(80)]
+    assert excess_over_control(_trace(0.25), control) < MAX_GAP_SECONDS
+
+
+def test_a_lock_handed_over_slowly_is_not_a_hold(tmp_path, short_limit):
+    """Preparing a pattern in Python gives the interpreter lock up whenever a waiting thread asks. Where that wait ends
+    only at a 15.6 ms timer (Windows) and other threads of the process wait too, the loop's turn comes late although
+    no step holds the lock."""
+    stop = threading.Event()
+
+    def leftover():  # a thread an earlier test left running
+        while not stop.is_set():
+            time.sleep(0.0156)
+
+    other = threading.Thread(target=leftover)
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(0.0156)
+    other.start()
+    try:
+        run = TOOLS["session_read find"]("small dummy page", tmp_path)
+        for _ in range(12):
+            _clear_compiled()
+            _, _, gap = _measured(lambda: run(NON_BMP_SET))
+            _assert_loop_free(gap)
+    finally:
+        sys.setswitchinterval(switch)
+        stop.set()
+        other.join()
