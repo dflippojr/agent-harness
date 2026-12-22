@@ -144,6 +144,8 @@ def _hosted(m, sid, backend="claude", end_user="alice"):
 def _eraser_in(root):
     """`cli_domains.run_cmd` for the eraser container, run in this process on `root` instead of the volume."""
     async def run(args, *_rest, **_kwargs):
+        if args[1] == "volume":  # the session's volume exists
+            return 0, "[{}]", ""
         if args[1] != "run":  # the container's cleanup: `--rm` already removed it
             return {"version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
                 args[1], (1, "", f"Error: No such container: {args[-1]}"))
@@ -232,6 +234,8 @@ def test_erase_keeps_a_session_whose_cli_backend_is_no_longer_configured(setup, 
 def _stalled_eraser(runs, cleanup_works):
     """`cli_domains.run_cmd` whose eraser outlives its timeout; its cleanup works, or Docker cannot be reached."""
     async def fake(command, **_kwargs):
+        if command[1] == "volume":  # the session's volume exists
+            return 0, "[{}]", ""
         if command[1] == "run":
             runs.append(command)
             return 124, "", "timed out"
@@ -272,6 +276,8 @@ def test_an_unconfirmed_erase_recovers_once_docker_is_back(setup, monkeypatch):
 
     async def fake(command, **_kwargs):
         calls.append(command)
+        if command[1] == "volume":  # the session's volume exists
+            return 0, "[{}]", ""
         if not docker["up"]:
             return (124, "", "timed out") if command[1] == "run" else (1, "", "Cannot connect to the Docker daemon")
         return {"run": (0, "1", ""), "version": (0, "28.0.0", ""), "rm": (0, "", "")}.get(
@@ -279,19 +285,21 @@ def test_an_unconfirmed_erase_recovers_once_docker_is_back(setup, monkeypatch):
     monkeypatch.setattr(cli_domains, "run_cmd", fake)
     response = client.delete(f"/api/v1/sessions/{first}", headers=headers[0])
     assert response.status_code == 503 and response.json()["error"]["code"] == "erase_unconfirmed"
-    eraser = calls[0][calls[0].index("--name") + 1]
+    run = next(c for c in calls if c[1] == "run")
+    eraser = run[run.index("--name") + 1]
     receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
     assert [r["outcome"] for r in receipts] == ["unknown", "started"]
     assert receipts[0]["metadata"]["eraser"] == eraser and "eraser" not in receipts[1]["metadata"]
     blocked = client.delete(f"/api/v1/sessions/{second}", headers=headers[0])  # Docker still down
     assert blocked.status_code == 503 and blocked.json()["error"]["code"] == "erase_unconfirmed"
-    assert [c for c in calls if c[1] == "run"] == [calls[0]]
+    assert [c for c in calls if c[1] == "run"] == [run]
     docker["up"] = True
     calls.clear()
     assert client.delete(f"/api/v1/sessions/{first}", headers=headers[0]).status_code == 204
     assert calls[:3] == [["docker", "version"], ["docker", "rm", "-f", eraser],
                          ["docker", "inspect", "--type", "container", eraser]]
-    assert calls[3][1] == "run"  # only then the erase itself runs again
+    volume = run[run.index("-v") + 1].split(":", 1)[0]
+    assert calls[3] == ["docker", "volume", "inspect", volume] and calls[4][1] == "run"  # then the erase runs
     assert client.delete(f"/api/v1/sessions/{second}", headers=headers[0]).status_code == 204
     assert m.db.sessions.get_session(first) is None and m.db.sessions.get_session(second) is None
     receipts = m.db.main.accounts.audit_page(action="namespace.erase")["items"]
