@@ -11,8 +11,12 @@ import asyncio
 import contextlib
 import gc
 import importlib
+import threading
 import re
+import sys
 import time
+from itertools import pairwise
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -23,6 +27,8 @@ from harness.fileops import FileOps, ToolError
 from harness.web_tools import WebTools
 from harness_modules.memory_library import service as memory_service
 from harness_modules.search.service import find_passages
+import loop_watch
+from loop_watch import HEARTBEAT_SECONDS, MAX_HOLD_SECONDS, Beat, Watch, assert_loop_free, tick_seconds, watching
 from test_daemon import make_cfg
 
 # The standard library engine (which the Mac runner matches with, in its child process) takes minutes over this text,
@@ -30,8 +36,7 @@ from test_daemon import make_cfg
 SLOW_PATTERN = r"(a|aa)+$"
 SLOW_TEXT = "a" * 40 + "b"
 LIMIT_SECONDS = 0.3
-HEARTBEAT_SECONDS = 0.005
-MAX_GAP_SECONDS = 0.1
+HOLD_SECONDS = 3 * MAX_HOLD_SECONDS  # the stand-ins for a held loop hold it, or the interpreter lock, this long
 
 
 async def _public(host, port):
@@ -47,31 +52,6 @@ def short_limit(monkeypatch):
     monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", LIMIT_SECONDS)
     monkeypatch.setattr(pattern_search, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
     monkeypatch.setattr(fileops, "FILE_SEARCH_SECONDS", LIMIT_SECONDS, raising=False)
-
-
-async def _beside_heartbeat(work):
-    """(the work's result or exception, the longest gap between heartbeats while it ran)."""
-    gaps: list[float] = []
-    stop = asyncio.Event()
-
-    async def heartbeat():
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(HEARTBEAT_SECONDS)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
-
-    beat = asyncio.create_task(heartbeat())
-    await asyncio.sleep(HEARTBEAT_SECONDS * 4)
-    gaps.clear()
-    try:
-        outcome = await work()
-    except Exception as e:  # noqa: BLE001 - the test inspects what came back
-        outcome = e
-    stop.set()
-    await beat
-    return outcome, max(gaps, default=0.0)
 
 
 def _web_fetch(text):
@@ -120,24 +100,24 @@ TOOLS = {
 @pytest.mark.parametrize("tool", list(TOOLS))
 def test_a_slow_pattern_ends_in_a_time_limit_error_and_the_loop_keeps_running(tool, tmp_path, short_limit):
     run = TOOLS[tool](SLOW_TEXT, tmp_path)
-    outcome, _, gap = _measured(lambda: run(SLOW_PATTERN))
+    outcome, _, watch = _measured(lambda: run(SLOW_PATTERN))
     assert isinstance(outcome, ToolError), f"expected a time limit error, got {outcome!r}"
     assert "time limit" in str(outcome)
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    assert_loop_free(watch)
 
 
 def test_a_find_over_a_large_page_leaves_the_loop_free(tmp_path):
     """Counting every match of a pattern that matches each character of a large page takes a while too; the loop
     must not run it."""
     run = _web_fetch("x" * 1_000_000)
-    outcome, _, gap = _measured(lambda: run("."))
+    outcome, _, watch = _measured(lambda: run("."))
     assert isinstance(outcome, (str, ToolError)), outcome
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    assert_loop_free(watch)
 
 
 def test_a_find_with_a_fast_pattern_still_finds_its_passages(tmp_path):
     run = _web_fetch("intro\n" + "filler " * 2000 + "\nthe marker sentence\n" + "filler " * 2000)
-    outcome, _, gap = _measured(lambda: run("MARKER sentence"))
+    outcome, _, watch = _measured(lambda: run("MARKER sentence"))
     assert isinstance(outcome, str), outcome
     assert "(1 matches for 'MARKER sentence'" in outcome
     assert "the marker sentence" in outcome
@@ -168,9 +148,9 @@ def test_matching_lines_gives_the_lines_a_per_line_search_gives(pattern):
 
 def test_a_slow_pattern_that_looks_past_line_edges_also_ends_in_a_time_limit_error(tmp_path, short_limit):
     run = _file_search(SLOW_TEXT, tmp_path)
-    outcome, _, gap = _measured(lambda: run(r"(?:(?=a))?(a|aa)+$"))
+    outcome, _, watch = _measured(lambda: run(r"(?:(?=a))?(a|aa)+$"))
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    assert_loop_free(watch)
 
 
 FAST_PATH_CASES = [
@@ -195,9 +175,9 @@ def test_a_first_find_on_cold_caches_leaves_the_loop_free(tmp_path):
         cache.cache_clear()
     pattern_search.clear_compiled()
     run = _web_fetch("intro text " * 1000)
-    outcome, _, gap = _measured(lambda: run(r"\bMarker\w*\b"))
+    outcome, _, watch = _measured(lambda: run(r"\bMarker\w*\b"))
     assert isinstance(outcome, str), outcome
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    assert_loop_free(watch)
 
 
 # Character sets that are slow to prepare: re must say which code points the first holds, and its single scan over
@@ -228,17 +208,18 @@ def _heap_frozen():
 
 
 def _measured(work):
-    """(the work's result or exception, how long it took, the longest gap between heartbeats), with the work beside a
-    heartbeat in a new event loop and the process's heap frozen for the call."""
-    with _heap_frozen():
+    """(the work's result or exception, how long it took, the Watch over it), with the work in a new event loop and the
+    process's heap frozen for it. The watch is ready before the call's clock starts."""
+    with _heap_frozen(), watching() as watch:
         started = time.perf_counter()
-        outcome, gap = asyncio.run(_beside_heartbeat(work))
-        return outcome, time.perf_counter() - started, gap
+        outcome = asyncio.run(watch.run(work))
+        elapsed = time.perf_counter() - started
+    return outcome, elapsed, watch
 
 
-def _assert_prepared_in_time(elapsed: float, gap: float) -> None:
+def _assert_prepared_in_time(elapsed: float, watch: Watch) -> None:
     assert elapsed < LIMIT_SECONDS + PREPARE_MARGIN_SECONDS, f"preparing the pattern took {elapsed:.3f}s"
-    assert gap < MAX_GAP_SECONDS, f"the event loop was held for {gap:.3f}s"
+    assert_loop_free(watch)
 
 
 def _clear_compiled():
@@ -258,9 +239,9 @@ def test_preparing_a_large_character_set_ends_by_the_time_limit_and_leaves_the_l
     in a plain error or an answer, and the event loop keeps running meanwhile."""
     _clear_compiled()
     run = TOOLS[tool]("small dummy page", tmp_path)
-    outcome, elapsed, gap = _measured(lambda: run(pattern))
+    outcome, elapsed, watch = _measured(lambda: run(pattern))
     assert isinstance(outcome, (str, ToolError)), outcome
-    _assert_prepared_in_time(elapsed, gap)
+    _assert_prepared_in_time(elapsed, watch)
 
 
 # Objects for a heap whose full garbage collection pass takes about 0.13-0.2 s on the tower (5 million empty lists,
@@ -284,32 +265,45 @@ def test_a_full_collection_pass_during_a_preparation_does_not_count_against_it(t
     run = TOOLS["session_read find"]("small dummy page", tmp_path)
     heap = [[] for _ in range(FULL_PASS_OBJECTS)]
     try:
-        outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
+        outcome, elapsed, watch = _measured(lambda: run(NON_BMP_SET))
     finally:
         del heap
     assert isinstance(outcome, ToolError) and "time limit" in str(outcome), outcome
-    _assert_prepared_in_time(elapsed, gap)
+    _assert_prepared_in_time(elapsed, watch)
 
 
 def _holding_the_interpreter_lock(seconds: float):
-    """A step that keeps the interpreter lock for about `seconds`: sum over a range runs in C without letting another
-    thread in."""
-    started = time.perf_counter()
-    sum(range(1_000_000))
-    count = int(1_000_000 * seconds / max(time.perf_counter() - started, 1e-6))
-    return lambda: sum(range(count))
+    """A step that holds the interpreter lock for `seconds` of its own CPU time, so neither a host's speed nor its load
+    shortens the hold. The switch interval is long meanwhile, so a thread that starts waiting does not ask for the lock
+    before the step ends; the short sleep after it gives the lock to those waiting."""
+
+    def step():
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(60.0)
+        try:
+            deadline = time.thread_time() + seconds
+            while time.thread_time() < deadline:
+                pass
+        finally:
+            sys.setswitchinterval(switch)
+            time.sleep(0.001)
+
+    return step
 
 
-@pytest.mark.parametrize(("slow", "failure"), [("sleep", "preparing the pattern took"),
-                                               ("lock", "the event loop was held")],
-                         ids=["a step past the time limit", "a step holding the interpreter lock"])
-def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, tmp_path, short_limit, monkeypatch):
+@pytest.mark.parametrize(("slow", "failure", "check"), [
+    ("sleep", "preparing the pattern took", _assert_prepared_in_time),
+    # the lock's stand-in runs past the bound on any host: its elapsed time is not what is tested
+    ("lock", "the event loop was held", lambda elapsed, watch: assert_loop_free(watch)),
+], ids=["a step past the time limit", "a step holding the interpreter lock"])
+def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, check, tmp_path, short_limit,
+                                                                 monkeypatch):
     """The frozen heap hides only the process's collection passes: a step that sleeps past the time limit and its
     margin, or one that holds the interpreter lock, still fails the preparation's bounds."""
     from harness import pattern_search
     real_check_tree = pattern_search._check_tree
     step = (lambda: time.sleep(LIMIT_SECONDS + PREPARE_MARGIN_SECONDS + 0.2)) if slow == "sleep" \
-        else _holding_the_interpreter_lock(3 * MAX_GAP_SECONDS)
+        else _holding_the_interpreter_lock(HOLD_SECONDS)
 
     def check_tree(tree):
         step()
@@ -318,10 +312,17 @@ def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, 
     monkeypatch.setattr(pattern_search, "_check_tree", check_tree)
     _clear_compiled()
     run = TOOLS["session_read find"]("small dummy page", tmp_path)
-    outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
+    outcome, elapsed, watch = _measured(lambda: run(NON_BMP_SET))
     assert isinstance(outcome, ToolError), outcome
     with pytest.raises(AssertionError, match=failure):
-        _assert_prepared_in_time(elapsed, gap)
+        check(elapsed, watch)
+
+
+def test_the_heartbeat_ticks_no_faster_than_the_loop_clock_resolves(monkeypatch):
+    """Windows' clock resolution is about 15.6 ms, and its loop runs a timer due within that as due now: a tick shorter
+    than the resolution is not a tick the loop keeps, so the heartbeat sleeps the resolution where that is coarser."""
+    monkeypatch.setattr(time, "get_clock_info", lambda name: SimpleNamespace(resolution=0.015625))
+    assert tick_seconds() == 0.015625
 
 
 def test_a_pattern_whose_ranges_span_too_many_code_points_is_refused_before_re_compiles_it(monkeypatch, tmp_path):
@@ -415,3 +416,119 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
         budgets[tool] = set(seen)
     assert budgets == {"web_fetch find": {2.0}, "session_read find": {2.0}, "memory_search": {10.0},
                        "file search": {10.0}, "file search on the runner": set()}  # it reads FILE_SEARCH_SECONDS
+
+
+def _trace(*parts: tuple[str, float]) -> Watch:
+    """The Watch over a call made of `parts`, each a kind and a length in seconds, between two stretches in which the
+    loop and the witness both tick. The kinds: "stall" (the host runs none of the process), "hold" (a step holds the
+    interpreter lock), "late" (the host runs all but the loop's thread, which has an event to handle), "sleep" (the
+    loop's own code sleeps). Exact: no host is involved."""
+    watch, at, cpu = Watch(), 0.0, 0.0
+    for kind, seconds in (("free", 0.1), *parts, ("free", 0.1)):
+        if kind in ("stall", "hold"):
+            at, cpu = at + seconds, cpu + (seconds if kind == "hold" else 0.0)
+            continue
+        for _ in range(round(seconds / HEARTBEAT_SECONDS)):
+            at += HEARTBEAT_SECONDS
+            watch.beats.append(Beat(at, cpu, loop=False, busy=kind == "sleep"))
+            if kind == "free":
+                watch.beats.append(Beat(at, cpu, loop=True, busy=True))
+    return watch
+
+
+@pytest.mark.parametrize("parts", [
+    [("stall", 0.25)],
+    [("stall", 0.125), ("free", HEARTBEAT_SECONDS), ("stall", 0.125)],
+    [("late", 0.25)],
+    [("stall", 0.25), ("hold", 0.05), ("stall", 0.25)],
+    [("sleep", 0.03), ("stall", 0.25), ("sleep", 0.03)],
+], ids=["one stall", "a stall in two parts", "only the loop's thread is late", "a short hold in a stall",
+        "a short sleep around a stall"])
+def test_a_stall_of_the_host_is_not_counted(parts):
+    """The loop's heartbeat is 0.25 s late or more in each, whatever a control process would show."""
+    watch = _trace(*parts)
+    ticks = [b.at for b in watch.beats if b.loop]
+    assert max(b - a for a, b in pairwise(ticks)) > MAX_HOLD_SECONDS  # the plain gap would fail
+    assert_loop_free(watch)
+
+
+@pytest.mark.parametrize("parts", [
+    [("hold", 0.12)],
+    [("stall", 0.2), ("hold", 0.12), ("stall", 0.2)],
+    [("sleep", 0.12)],
+    [("sleep", 0.06), ("stall", 0.2), ("sleep", 0.06)],
+], ids=["a hold", "a hold in a stall", "a sleep on the loop", "a sleep on the loop around a stall"])
+def test_a_hold_just_over_the_bound_is_counted(parts):
+    """A control process stalled for the whole time, as a host's stall would stall it, does not hide it."""
+    watch = _trace(*parts)
+    watch.control = [0.0, watch.beats[-1].at]
+    with pytest.raises(AssertionError, match="the event loop was held"):
+        assert_loop_free(watch)
+
+
+def test_the_failure_message_holds_what_is_needed_to_judge_it():
+    watch = _trace(("hold", 0.12), ("stall", 0.2))
+    watch.control = [0.0, 0.25, 0.5]
+    with pytest.raises(AssertionError) as failure:
+        assert_loop_free(watch)
+    assert "held for 0.120s" in str(failure.value)
+    assert "the loop: a gap of 0.325s at 0.095s, 0.120s of CPU, longest control gap in it 0.175s" in str(failure.value)
+
+
+@pytest.mark.parametrize(("code", "reason"), [
+    ("import time; time.sleep(60)", "it did not start: TimeoutError"),
+    ("import sys; print('READY', flush=True); sys.stdin.read(); print('not ticks')", "its output could not be read"),
+], ids=["it starts late", "its output cannot be read"])
+def test_a_control_process_that_fails_does_not_change_the_verdict(code, reason, monkeypatch):
+    """The control is evidence only: without it a good call passes, a held loop fails, and the message says why there
+    is nothing to compare with."""
+    monkeypatch.setattr(loop_watch, "CONTROL_CODE", code)
+    monkeypatch.setattr(loop_watch, "CONTROL_SECONDS", 2)
+    _, _, watch = _measured(lambda: asyncio.sleep(0.05))
+    assert_loop_free(watch)
+
+    async def held():
+        time.sleep(HOLD_SECONDS)
+
+    _, _, watch = _measured(held)
+    with pytest.raises(AssertionError, match="the event loop was held") as failure:
+        assert_loop_free(watch)
+    assert f"no control process to compare with: {reason}" in str(failure.value)
+    assert "longest control gap in it unknown" in str(failure.value)
+
+
+def test_a_sleep_on_the_loop_is_counted():
+    """A real call that sleeps on the loop's own thread: the interpreter lock is free, the loop is not."""
+
+    async def work():
+        time.sleep(HOLD_SECONDS)
+
+    _, _, watch = _measured(work)
+    with pytest.raises(AssertionError, match="the event loop was held"):
+        assert_loop_free(watch)
+
+
+def test_a_lock_handed_over_slowly_is_not_a_hold(tmp_path, short_limit):
+    """Preparing a pattern in Python gives the interpreter lock up whenever a waiting thread asks. Where that wait ends
+    only at a 15.6 ms timer (Windows) and other threads of the process wait too, the loop's turn comes late although
+    no step holds the lock."""
+    stop = threading.Event()
+
+    def leftover():  # a thread an earlier test left running
+        while not stop.is_set():
+            time.sleep(0.0156)
+
+    other = threading.Thread(target=leftover)
+    switch = sys.getswitchinterval()
+    sys.setswitchinterval(0.0156)
+    other.start()
+    try:
+        run = TOOLS["session_read find"]("small dummy page", tmp_path)
+        for _ in range(12):
+            _clear_compiled()
+            _, _, watch = _measured(lambda: run(NON_BMP_SET))
+            assert_loop_free(watch)
+    finally:
+        sys.setswitchinterval(switch)
+        stop.set()
+        other.join()
