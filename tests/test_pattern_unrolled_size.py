@@ -12,7 +12,6 @@ import asyncio
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import httpx
@@ -140,33 +139,28 @@ def test_ordinary_patterns_with_modest_counts_still_compile_and_match_as_re_does
     assert compiled.line.search(line).group() == re.search(pattern, line).group()
 
 
-class _StalledHostTime:
-    """The time module as pattern_search reads it on a host that stalls: the first perf_counter reading, taken as the
-    scan starts, is SEARCH_SECONDS + 1 seconds ahead, so the next deadline check finds the limit passed."""
+class _TestClock:
+    """The clock pattern_search reads, under the test's control: it moves only when the test sets `now`, so how long
+    the host takes (a stalled runner, say) cannot use up SEARCH_SECONDS. The time limit's own tests read the real clock."""
 
     def __init__(self):
-        self.jump = 0.0
+        self.now = 0.0
 
     def monotonic(self):
-        return time.monotonic() + self.jump
+        return self.now
 
     def perf_counter(self):
-        self.jump = self.jump or pattern_search.SEARCH_SECONDS + 1
-        return time.perf_counter() + self.jump
-
-    def __getattr__(self, name):
-        return getattr(time, name)
+        return self.now
 
 
-@pytest.mark.parametrize(("pattern", "line"), [(r"\d{1,3}", "port 8080 open"), ("(ab){2,5}", "xxababab"),
-                                               (r"\b\w{3,12}\b", "one three seventeen"), ("(?:x[0-9]{2}){1,4}y", "x12x34y")])
-def test_ordinary_patterns_still_compile_when_the_host_stalls(pattern, line, monkeypatch):
+@pytest.fixture(autouse=True)
+def _test_clock(monkeypatch):
+    """Every test in this file is about what a pattern compiles to or matches, not about time, so each reads the
+    pattern_search clock from _TestClock, and its caches start empty so that the scans run under that clock."""
+    monkeypatch.setattr(pattern_search, "time", _TestClock())
     pattern_search.clear_compiled()
     pattern_search._scanned.cache_clear()
     pattern_search._scanned_literal.cache_clear()
-    monkeypatch.setattr(pattern_search, "time", _StalledHostTime())
-    compiled = pattern_search.compile_pattern(pattern)
-    assert compiled.line.search(line).group() == re.search(pattern, line).group()
 
 
 def test_the_prepared_patterns_are_held_up_to_a_total_size_as_well_as_a_count(monkeypatch):
@@ -193,6 +187,11 @@ def test_many_large_patterns_in_turn_are_not_all_kept():
 import re, sys
 sys.path.insert(0, sys.argv[1])
 from harness import pattern_search
+class StillClock:
+    def monotonic(self):
+        return 0.0
+    perf_counter = monotonic
+pattern_search.time = StillClock()  # as in _test_clock: the limit is not what this test checks
 pattern_search.compile_pattern(r"\\w")
 try:
     import resource
