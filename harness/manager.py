@@ -238,7 +238,12 @@ class Manager:
         self.tasks: dict[str, asyncio.Task] = {}
         self._key_activity_last_touch: dict[str, float] = {}
         self._key_activity_tasks: dict[str, asyncio.Task] = {}
-        # Active context managers/waiters retain their lock; idle erased namespaces retain no cache entry.
+        # One lock per namespace (an App id, or a household member's user id), held by its erases and by every removal
+        # of a CLI volume that its sessions' erases write to (end-user unlink, member key removal or purge), so that
+        # no removal runs between an erase's check that the volume exists and its eraser's run there. Taken through
+        # `_erase_lock`, outermost (before an audit operation or a session claim), one key at a time, and never again
+        # by what runs under it: an asyncio lock is not re-entrant. Active context managers/waiters retain their lock;
+        # idle erased namespaces retain no cache entry.
         self.erase_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # Operations that need an idle session throughout (rewind, fork, review), by session: claimed in one write
         # with the idle check, released when they end. In memory, so a daemon restart clears a stale claim.
@@ -685,7 +690,8 @@ class Manager:
         from .end_users import LoginError
         try:
             self.end_user_logins.check(backend, end_user)
-            async with namespace_audit.login_operation(self.db, app_id, end_user, context, "login.unlink", backend=backend):
+            async with self._erase_lock(app_id), namespace_audit.login_operation(
+                    self.db, app_id, end_user, context, "login.unlink", backend=backend):
                 for sid in self.db.app_session_ids(app_id):
                     s = self.db.sessions.get_session(sid)
                     if s and s.get("end_user") == end_user and s["backend"] == backend and s["status"] in ACTIVE:
@@ -738,16 +744,19 @@ class Manager:
         return self.member_keys_status(user_id)
 
     async def _stop_member_sessions(self, user_id: str, backends) -> bool:
-        """Stop the member's sessions on `backends` and delete their CLI state there; False when the state stays."""
+        """Stop the member's sessions on `backends` and delete their CLI state there; False when the state stays. Under
+        the member's erase lock (their sessions' erase namespace is their user id), so it waits for an erase of one
+        of their sessions in progress and runs whole before the next one."""
         end_user = member_keys.end_user_id(user_id)
-        for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
-            if s.get("end_user") == end_user and s["backend"] in backends:
-                await self._stop_run(s["id"])
-        try:
-            await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
-        except RuntimeError:
-            log.warning("could not remove a member's CLI state volumes")
-            return False
+        async with self._erase_lock(user_id):
+            for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
+                if s.get("end_user") == end_user and s["backend"] in backends:
+                    await self._stop_run(s["id"])
+            try:
+                await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
+            except RuntimeError:
+                log.warning("could not remove a member's CLI state volumes")
+                return False
         return True
 
     async def purge_member_keys(self, user_id: str) -> None:
@@ -2225,7 +2234,7 @@ class Manager:
         if not scope:  # the owner's own session: no namespace, so no receipt, but held like any other
             async with self._erase_claim(sid):
                 return await self._erase_session(sid)
-        async with self.erase_locks.setdefault(scope, asyncio.Lock()):
+        async with self._erase_lock(scope):
             if self.db.sessions.get_session(sid) is None:
                 return False
             await self._recover_erasers(scope)
@@ -2238,6 +2247,10 @@ class Manager:
                         return await self._erase_session(sid)
                     finally:
                         _ERASE_RECEIPT.reset(token)
+
+    def _erase_lock(self, scope: str) -> asyncio.Lock:
+        """The erase lock of namespace `scope` (see `erase_locks`)."""
+        return self.erase_locks.setdefault(scope, asyncio.Lock())
 
     @contextlib.asynccontextmanager
     async def _erase_claim(self, sid):
@@ -2359,7 +2372,7 @@ class Manager:
             log.warning("could not delete an erased App session's branch from its local source")
 
     async def erase_app(self, app_id: str, *, context=None, reason="revoked_app") -> None:
-        async with self.erase_locks.setdefault(app_id, asyncio.Lock()):
+        async with self._erase_lock(app_id):
             await self._recover_erasers(app_id)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, app_id)
             async with namespace_audit.erase_operation(self.db, app_id, context, "app", reason,
