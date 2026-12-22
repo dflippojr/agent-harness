@@ -49,6 +49,7 @@ class LoopClock:
     def __init__(self, monkeypatch, interval_seconds: float) -> None:
         self.parked, self.startups, self._real = asyncio.Event(), 0, asyncio.sleep
         self._interval = interval_seconds
+        assert interval_seconds != STARTUP_SECONDS  # the two waits are told apart by their length
         monkeypatch.setattr(asyncio, "sleep", self.sleep)
 
     async def sleep(self, delay, result=None):
@@ -168,8 +169,8 @@ def test_a_loop_cancelled_during_a_failing_step_ends_cancelled(manager, monkeypa
     assert step.calls == 1 and later_passes == []  # neither the next item nor the next pass starts
 
 
-@pytest.mark.parametrize(("due", "logged"), STEPS)
-def test_stop_returns_once_the_failing_step_is_over(manager, monkeypatch, due, logged):
+@pytest.mark.parametrize("due", [pytest.param(p.values[0], id=p.id) for p in STEPS])
+def test_stop_returns_once_the_failing_step_is_over(manager, monkeypatch, due):
     step = FailingStep()
     due(manager, monkeypatch, step)
 
@@ -189,8 +190,8 @@ def test_stop_returns_once_the_failing_step_is_over(manager, monkeypatch, due, l
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("due", "logged"), STEPS)
-def test_after_reschedule_only_the_new_loop_runs(manager, monkeypatch, due, logged):
+@pytest.mark.parametrize("due", [pytest.param(p.values[0], id=p.id) for p in STEPS])
+def test_after_reschedule_only_the_new_loop_runs(manager, monkeypatch, due):
     step = FailingStep()
     due(manager, monkeypatch, step)
 
