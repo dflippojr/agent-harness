@@ -361,6 +361,15 @@ def _extract_text(ctype: str, body: bytes, final: str):
                     "Word (.docx) documents")
 
 
+def _page_text(ctype: str, body: bytes, url: str, final: str) -> tuple[str, str]:
+    """(title, text) of the body downloaded for `url` from `final`: decoded, converted and cleaned. All of it takes
+    time in proportion to the page, so _page runs it in a worker thread (#1235)."""
+    convert, args = _extract_text(ctype, body, final)
+    title, text = convert(*args)
+    text = strip_base64_images(re.sub(r"\n{3,}", "\n\n", text)).strip()
+    return title, f"(final URL: {final})\n\n{text}" if final != url else text
+
+
 class WebTools:
     tool_names = TOOLS
 
@@ -490,9 +499,7 @@ class WebTools:
                 self._remember(self._pages, url, entry)
                 return url, entry[1], entry[2]
             final, ctype, body = await self._download(url, sent)
-            convert, args = _extract_text(ctype, body, final)
-            title, text = await asyncio.to_thread(convert, *args)
-            text = strip_base64_images(re.sub(r"\n{3,}", "\n\n", text)).strip()
+            title, text = await asyncio.to_thread(_page_text, ctype, body, url, final)
         except FixedToolError:
             raise
         except Exception as e:  # noqa: BLE001 - after a request every kind of error may quote the server
@@ -503,7 +510,7 @@ class WebTools:
             if isinstance(e, ToolError):
                 raise _untrusted(str(e)) from (e.__cause__ or e)
             raise _untrusted(f"fetch failed: {type(e).__name__}: {e}") from e
-        entry = (time.time(), title, f"(final URL: {final})\n\n{text}" if final != url else text)
+        entry = (time.time(), title, text)
         self._remember(self._pages, url, entry)
         return url, entry[1], entry[2]
 
@@ -525,7 +532,7 @@ class WebTools:
                     return None
         if not sent:
             sent.append(True)
-        return github_text(info, bodies)
+        return await asyncio.to_thread(github_text, info, bodies)
 
     async def web_fetch(self, url: str, start: int = 0, find: str = "") -> str:
         url = url.strip()
