@@ -20,7 +20,6 @@ The secret is never logged, audited or returned by any route; audit rows carry i
 from __future__ import annotations
 
 import hmac
-import json
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -31,7 +30,7 @@ from .local_owner import HUB_HEADER as HEADER
 from .manager import HarnessError
 from . import response_docs as docs
 from .response_docs import documented
-from .request_body import BODY_PARSE_ERRORS
+from .request_body import BODY_PARSE_ERRORS, HAND_READ_BODY_BYTES, BodyTooLarge, loads_body, read_limited
 
 ROLE = "hub"
 RELEASE_COMMAND = "harness hub release --confirm"
@@ -76,10 +75,10 @@ _BODY = {"requestBody": {"content": {"application/json": {"schema": {"type": "ob
 async def _parse(request: Request, model: type[BaseModel], m, ctx, action: str):
     """The body, validated only after `host_proof`, so a caller without the secret gets 403 and a `denied` row
     whatever it sent. A malformed body from a proven caller is a 400, audited too."""
-    raw = await request.body()
     try:
-        return model.model_validate(json.loads(raw) if raw.strip() else {})
-    except (*BODY_PARSE_ERRORS, ValidationError):
+        raw = await read_limited(request, HAND_READ_BODY_BYTES)
+        return model.model_validate(loads_body(raw) if raw.strip() else {})
+    except (*BODY_PARSE_ERRORS, BodyTooLarge, ValidationError):
         await m.db.main.awrite(credential_audit.record, m.db, ctx, action, "", "denied", "hub_claim",
                                {"reason": "invalid_request"})
         raise HarnessError(400, f"the request body is not a valid {model.__name__}") from None

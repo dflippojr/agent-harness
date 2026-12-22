@@ -26,14 +26,18 @@ volumes all run in throwaway containers. Findings per CLI version are in docs/ph
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import re
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .sandbox import run_cmd
+from .config import is_volume_name
+from .sandbox import CLIENT_DRAIN, run_cmd
 
 log = logging.getLogger("harness.cli_domains")
 
@@ -249,36 +253,133 @@ async def prepare(backend: str, cfg, app_id: str = "", end_user: str = "") -> No
     _prepared.add(key)
 
 
-def erase_command(backend: str, cfg, app_id: str, conversation_id: str) -> list[str]:
+def erase_command(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "",
+                  name: str = "") -> list[str]:
+    """A throwaway container that deletes one conversation from the volume its session ran on: the end user's own
+    volume when the session had one (as `docker_args` mounts it), else the domain's state volume. `name` names the
+    container, so that a failed run can be stopped and its removal confirmed."""
     from . import cli_erase
     if not cli_erase.SAFE_ID.fullmatch(conversation_id):
         raise ValueError(f"unsafe {backend} conversation id {conversation_id!r}")
+    state = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
+    named = ["--name", name] if name else []
     if getattr(cfg, "is_cli", False):  # a kind: cli backend deletes its own session (#168), offline
         from .backends.print_mode import PRINT_MODE_PARSERS
         layout = CLI_LAYOUT
         parser = PRINT_MODE_PARSERS[cfg.parser]
         return ["docker", "run", "--rm", "--network", "none", "--user", AGENT_UID,
                 *[a for item in (*layout.env, *getattr(parser, "env", ())) for a in ("-e", item)],
-                "-v", f"{state_volume(backend, cfg, app_id)}:{layout.state_dir}", cfg.image,
+                "-v", f"{state}:{layout.state_dir}", *named, cfg.image,
                 *parser.erase_args(conversation_id)]
     return ["docker", "run", "--rm", "-i", "--network", "none", "--user", AGENT_UID,
-            "-v", f"{state_volume(backend, cfg, app_id)}:{cli_erase.STATE_DIR}", cfg.image,
+            "-v", f"{state}:{cli_erase.STATE_DIR}", *named, cfg.image,
             "python3", "-", conversation_id]
 
 
-async def erase_history(backend: str, cfg, app_id: str, conversation_id: str) -> None:
-    """Delete one conversation's CLI history from its domain's state volume (session erase)."""
+class EraseFailed(RuntimeError):
+    """The eraser did not confirm the erase. `stopped`: its container `name` is known to be gone, so nothing of this
+    attempt can still change the volume; otherwise it may still be running (a timeout, or Docker could not be
+    reached)."""
+
+    def __init__(self, message: str, stopped: bool, name: str = ""):
+        super().__init__(message)
+        self.stopped, self.name = stopped, name
+
+
+class EraseInterrupted(asyncio.CancelledError):
+    """`erase_history` was cancelled. Its container `name` has been asked to go, but was not confirmed to have erased
+    anything: the caller records the name, so that a retry confirms that it is gone first."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.name = name
+
+
+ERASER_NAME = re.compile(r"harness-erase-[0-9a-f]{16}")
+
+
+async def container_gone(name: str) -> bool:
+    """Force-remove eraser container `name`; True only when Docker answers (`docker version` succeeds) and then
+    itself reports that no container of exactly that name exists. A transport, daemon or unexpected answer is not
+    confirmation."""
+    if not ERASER_NAME.fullmatch(name):
+        return False
+    code, _out, _err = await run_cmd(["docker", "version"], timeout=60)
+    if code != 0:
+        return False
+    await run_cmd(["docker", "rm", "-f", name], timeout=60)
+    code, out, err = await run_cmd(["docker", "inspect", "--type", "container", name], timeout=60)
+    if code in (0, 124) or out.strip() not in ("", "[]"):
+        return False
+    gone = re.compile(r"Error(?: response from daemon)?: No such (?:object|container): " + re.escape(name))
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    return bool(lines) and all(gone.fullmatch(line) for line in lines)
+
+
+async def _end_eraser(name: str) -> None:
+    """`container_gone`, carried through to its end however often the waiting task is cancelled."""
+    check = asyncio.ensure_future(container_gone(name))
+    while not check.done():
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.shield(check)
+    if check.cancelled() or check.exception() is not None or not check.result():
+        log.warning("the eraser container %s of a cancelled erase may still be running", name)
+
+
+def _no_such_volume(volume: str, err: str) -> bool:
+    """Whether Docker's error output says, for every line, that no volume named `volume` exists."""
+    name = re.escape(volume)
+    gone = re.compile(rf"(?:Error(?: response from daemon)?: )?(?:No such volume: {name}|get {name}: no such volume)",
+                      re.IGNORECASE)
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    return bool(lines) and all(gone.fullmatch(line) for line in lines)
+
+
+async def _volume_present(volume: str) -> bool:
+    """Whether Docker confirms that `volume` exists. False only when Docker itself says no volume of that name does.
+    Any other answer (Docker unreachable, a timeout) raises `EraseFailed` with nothing started: a `docker run` on the
+    volume would create it. A name that is not a Docker volume name raises before Docker is asked: Docker would bind
+    it as a host path, so its answer about a volume of that name says nothing about where the history is."""
+    if not is_volume_name(volume):
+        raise EraseFailed("the CLI volume setting of this session is not a Docker volume name", stopped=True)
+    code, _out, err = await run_cmd(["docker", "volume", "inspect", volume], timeout=60)
+    if code == 0:
+        return True
+    if _no_such_volume(volume, err):
+        return False
+    raise EraseFailed(f"could not confirm that the CLI volume {volume} exists: {err.strip()[:300]}", stopped=True)
+
+
+async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
+    """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
+    volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not. A cancel ends only
+    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too. A volume
+    that is already gone is not mounted (which would create it): there is nothing to erase, and that is a success.
+    The harness's own removals of the volume wait for the erase (`Manager.erase_locks`); only a removal outside the
+    harness between the check and the run can still be undone, empty, by the run's mount."""
     from . import cli_erase
+    volume = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
+    if not await _volume_present(volume):
+        log.info("the %s volume of this session is already gone; nothing to erase", backend)
+        return
     source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
-    code, out, err = await run_cmd(erase_command(backend, cfg, app_id, conversation_id), timeout=120,
-                                   input_=source)
-    if code != 0 and getattr(cfg, "is_cli", False):
+    name = f"harness-erase-{uuid.uuid4().hex[:16]}"
+    command = erase_command(backend, cfg, app_id, conversation_id, end_user, name)
+    try:
+        code, out, err = await run_cmd(command, timeout=120, input_=source, drain=CLIENT_DRAIN)
+        if code == 0:
+            log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+            return
+        stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
+    except asyncio.CancelledError:
+        await _end_eraser(name)
+        raise EraseInterrupted(name) from None
+    if stopped and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):
             return  # nothing left of it
-    if code != 0:
-        raise RuntimeError(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}")
-    log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+    raise EraseFailed(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}",
+                      stopped=stopped, name=name)
 
 
 def app_volumes(backends: dict, app_id: str) -> list[str]:

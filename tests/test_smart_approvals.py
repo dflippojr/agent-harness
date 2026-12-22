@@ -887,14 +887,14 @@ def _approve(_payload):
 
 
 def test_local_allow_and_untagged_ask_never_call_reviewer(tmp_path):
-    cfg = _enable_smart(make_cfg(tmp_path, rules=[{"tool": "write_file", "action": "ask", "reason": "test"}]),
+    cfg = _enable_smart(make_cfg(tmp_path, rules=[{"tool": "read_file", "action": "ask", "reason": "test"}]),
                         tmp_path, "auto")
     script = Script([
         Completion(tool_calls=[call("write_file", 0, path="ok.txt", content="x")]),
         Completion(content="allowed"),
     ])
     asked = Script([
-        Completion(tool_calls=[call("write_file", 0, path="secret/a.txt", content="x")]),
+        Completion(tool_calls=[call("read_file", 0, path="secret/a.txt")]),
         Completion(content="asked"),
     ])
 
@@ -911,7 +911,7 @@ def test_local_allow_and_untagged_ask_never_call_reviewer(tmp_path):
         m2 = Manager(cfg, chat=asked)
         m2.runner.smart.complete = _approve
         await m2.start()
-        s = m2.create("ask write", project="guarded")
+        s = m2.create("ask read", project="guarded")
         await wait_status(m2, s["id"], "waiting_approval")
         assert m2.runner.smart.calls == []
         m2.decide(s["id"], None, approve=False)

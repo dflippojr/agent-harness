@@ -1,5 +1,5 @@
 {
-  "include": ["harness", "harness_modules", "sdk", "macrunner", "tools"],
+  "include": ["harness", "harness_modules", "sdk", "macrunner", "tools", "ops/review"],
   "typeCheckingMode": "basic",
   "pythonVersion": "3.12",
   "pythonPlatform": "Linux"

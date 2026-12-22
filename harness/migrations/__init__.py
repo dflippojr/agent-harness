@@ -14,6 +14,7 @@ import pkgutil
 import re
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
@@ -23,12 +24,25 @@ from .baseline import BASELINE_VERSION
 Up = Callable[[sqlite3.Connection], None]
 Step = tuple[int, Up]
 
+
+@dataclass(frozen=True)
+class StorageRewrite:
+    """A step with an in-memory snapshot transform and resumable post-commit storage cleanup."""
+
+    migrate: Up
+    sanitize_backup: Up
+    finish: Up
+
+    def __call__(self, conn: sqlite3.Connection) -> None:
+        self.migrate(conn)
+
+
 _MODULE_NAME = re.compile(r"^(\d+)_\w+$")
 _VALID_NAME = re.compile(r"^\d{4}_[a-z0-9_]+$")
 
 
 class MigrationError(RuntimeError):
-    """A migration step failed; that step was rolled back and earlier steps stay applied."""
+    """A migration or storage cleanup failed; committed steps stay applied."""
 
 
 class SchemaTooNewError(RuntimeError):
@@ -106,6 +120,13 @@ def apply_pending(conn: sqlite3.Connection, db_path: Path, steps: Sequence[Step]
     """
     current = user_version(conn)
     check_not_too_new(current, steps)
+    # A committed step may still need its storage cleanup after an interrupted start.
+    for number, up in steps:
+        if number <= current and isinstance(up, StorageRewrite):
+            try:
+                up.finish(conn)
+            except Exception as e:
+                raise MigrationError(f"schema migration {number:04d} storage cleanup failed: {e}") from e
     pending = [(number, up) for number, up in steps if number > current]
     if not pending:
         return None
@@ -113,13 +134,22 @@ def apply_pending(conn: sqlite3.Connection, db_path: Path, steps: Sequence[Step]
     if backup and current >= BASELINE_VERSION:
         snapshot = backup_path(db_path, current)
         snapshot.parent.mkdir(parents=True, exist_ok=True)
-        backup_sqlite(db_path, snapshot)
+        rewrites = [up for _, up in pending if isinstance(up, StorageRewrite)]
+        if rewrites:
+            def transform(staging: sqlite3.Connection) -> None:
+                for rewrite in rewrites:
+                    rewrite.sanitize_backup(staging)
+            backup_sqlite(db_path, snapshot, transform=transform)
+        else:
+            backup_sqlite(db_path, snapshot)
     for number, up in pending:
         conn.execute("BEGIN IMMEDIATE")
         try:
             up(conn)
             conn.execute(f"PRAGMA user_version = {int(number)}")
             conn.execute("COMMIT")
+            if isinstance(up, StorageRewrite):
+                up.finish(conn)
         except BaseException as e:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")

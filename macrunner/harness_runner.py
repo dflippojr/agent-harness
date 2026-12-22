@@ -41,9 +41,11 @@ APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
 
 from harness import projects  # noqa: E402
-from harness.changes import MAX_DIFF_CHARS, MAX_SCAN_COMMITS, published, repo_diffs, workspace_changes  # noqa: E402
+from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
+                             workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION  # noqa: E402
-from harness.fileops import FILE_TOOLS, FileOps, ToolError, cap_command_output, dir_size, remove_tree, resolve_path  # noqa: E402
+from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
+                             dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, schedule_launchd_handoff  # noqa: E402
 
 VERSION = MAC_CLIENT_VERSION
@@ -249,12 +251,26 @@ class Executor:
                         read_lines=int(p.get("read_lines") or 400),
                         read_lines_max=int(p.get("read_lines_max") or 2000),
                         search_matches=int(p.get("search_matches") or 100),
-                        search_matches_max=int(p.get("search_matches_max") or 500))
+                        search_matches_max=int(p.get("search_matches_max") or 500),
+                        line_search=ProcessLineSearch)  # the Mac's Python has no time-limited regex engine
         return getattr(files, p["name"])(**p["args"])
+
+    def op_file_bound(self, p: dict):
+        """An approved write_file or edit_file: written only while the file is in its approved state, checked and
+        written as one step."""
+        ws = self.workspace(p["session"], create=True)
+        files = FileOps(ws, int(p.get("context_tokens") or 65536), prefixes=(str(ws), WORKSPACE))
+        return files.write_bound(p["name"], p["args"], p["binding"])
 
     def op_preview(self, p: dict):
         ws = self.workspace(p["session"], create=True)
         return FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).preview_diff(p["name"], p["args"])
+
+    def op_card(self, p: dict):
+        """An approval card's diff and the binding it approves, from one read of the file."""
+        ws = self.workspace(p["session"], create=True)
+        diff, binding = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE)).approval_card(p["name"], p["args"])
+        return [diff, binding]
 
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])
@@ -494,8 +510,8 @@ class Executor:
             projects.snapshot(ws, f"Work in progress from session {sid}")
         head = projects.head(ws)
         diffs = [{k: v for k, v in d.items() if k != "repo"}
-                 for d in repo_diffs(ws, p.get("base_commit") or None, strict=True)]
-        data = {"head": head, "diffs": diffs}
+                 for d in repo_diffs(ws, p.get("base_commit") or None, strict=True, net=bool(p.get("net")))]
+        data = {"head": head, "diffs": diffs, "covers": list(SCAN_COVERS)}
         if (sum(len(d["commits"]) for d in diffs) > MAX_SCAN_COMMITS
                 or len(json.dumps(data).encode("utf-8")) > MAX_DIFF_CHARS):
             return {"unavailable": True, "message": "the scan input exceeds the runner limit"}
@@ -530,7 +546,8 @@ class Executor:
                 projects.snapshot(ws, f"Uncommitted work before cleanup (session {sid})")
                 projects.publish_local(project, ws, p["branch"])
             elif p.get("review") in ("pushed", "discarded"):
-                unpushed = projects.git(ws, "log", "--oneline", f"origin/{p['branch']}..HEAD", check=False)
+                unpushed = projects.git(ws, "log", "--oneline", f"origin/{p['branch']}..HEAD", check=False,
+                                        read_only=True)
                 if unpushed.code != 0 or unpushed.out.strip():
                     return {"removed": False, "reason": "branch has commits that weren't pushed"}
             elif projects.commits_ahead(ws, p["base_commit"]):

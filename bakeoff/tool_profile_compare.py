@@ -45,7 +45,7 @@ def _repo_files(repo: Path, workspace: Path, base_commit: str | None, since: flo
     from harness.projects import git
 
     def run(*args: str) -> list[str]:
-        return git(repo, *args, timeout=60, check=False).out.splitlines()
+        return git(repo, *args, timeout=60, check=False, read_only=True).out.splitlines()
     first = run("log", "--reverse", "--format=%ct", "HEAD")[:1]
     created = not base_commit and bool(first) and float(first[0]) >= since
     base = EMPTY_TREE if created else _base_commit(repo, workspace, base_commit)

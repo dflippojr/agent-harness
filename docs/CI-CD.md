@@ -62,7 +62,8 @@ after that workflow succeeds for the exact commit pushed to `main`:
    Ubuntu tower (`agent-harness-tower-linux`, #812) runs `ops/harness/deploy-ci.ps1` under `pwsh`. It pulls the
    immutable images, verifies that the live checkout is clean `main` and can fast-forward, builds a fresh side-by-side
    virtual environment, stops the daemon (`systemctl --user stop agent-harness-main-daemon.service`, as the runner's
-   user), swaps environments, fast-forwards, retags the images, starts the daemon, and waits for `/health`.
+   user), swaps environments, fast-forwards, retags the images, brings the egress proxies up to date (below), starts
+   the daemon, and waits for `/health`.
 
 The SHA tags are immutable deployment inputs; the stable tags match the local names already expected by the daemon.
 The CLI Dockerfile accepts `SANDBOX_IMAGE` so its hosted build is based on the exact sandbox image from the same commit.
@@ -77,6 +78,19 @@ no user session, so when `XDG_RUNTIME_DIR` is unset the script sets it to `/run/
 the user unit is installed and runs that supervisor for the live checkout, and stops, naming the problem, otherwise;
 while the daemon is stopped it replaces the supervisor with the release's `install/run-daemon.sh`, and a rollback
 restores the previous one. The Hub, llama-server and metrics proxy units are not touched.
+The egress proxies (`ops/egress/compose.yaml`) are built on the tower, not published. While the daemon is stopped,
+after the fast-forward, the deployment runs `docker compose -f ops/egress/compose.yaml build` for the session
+sandbox's proxy and every provider proxy that has a container, then compares each container with the checkout: running,
+on the image its tag now names, with the definition compose hashes (`com.docker.compose.config-hash`), and reading the
+same bytes at each bind-mounted policy file (`sha256sum` inside the container). A rewritten policy file is a new file,
+so a running proxy keeps reading the old one until it is recreated. Each proxy that differs is recreated with
+`up -d --no-build --no-deps --force-recreate` and checked again; the others are left alone. A missing sandbox proxy is
+created, but a provider proxy the install never created stays absent. A failed build, recreation or check fails the
+deployment, which rolls back. A rollback after a successful recreation leaves those proxies on the new release; the
+next deployment compares them with its own checkout.
+A rerun of the already-deployed commit verifies the same egress services before reporting success, without building
+or recreating anything. Image, definition or mounted-policy drift, or an inability to verify them, fails with an
+egress-specific message and leaves the active daemon and its environment in place for operator recovery.
 Deploys (production and staging) install `requirements.txt` plus, when present, `requirements-telemetry.txt`, so tracing
 works in production; `requirements-repomap.txt` stays opt-in.
 
@@ -451,7 +465,8 @@ separate, reviewed change. Known
 citations are masked in the raw text before decoding and again in each decoded form, in their raw, normalized and
 rendered spellings; a name counts as known only if every one of those spellings is relative. This is intentionally
 conservative: benign prose and examples matching a credential or path rule are also rejected, so the review prompt
-tells the backend to cite only repository-relative paths and describe credentials in words. A run of 40 or more token characters is not
+tells the backend to cite only repository-relative paths, describe credentials in words, write a commit SHA with at
+most 12 characters and shorten an identifier of 40 or more characters. A run of 40 or more token characters is not
 treated as a token when it reads as an identifier (only letters, slashes, underscores and hyphens, with at least one
 underscore or hyphen, and digits only as up to four ending a lowercase word, as in `c1` or `sha256`), so long test and
 function names stay publishable. Nor is a run of 40 to 64 letters and nothing else, so a long camelCase test name
@@ -729,8 +744,8 @@ deployment leaves them alone. The Windows runner
 registered only to `dflippojr/agent-harness` with the custom label `agent-harness-tower-linux` (#812). The runner
 runs as `daniel`, the user that owns the daemon's unit: `systemctl --user` reaches only its own user's manager. That
 user must own the live checkout and its parent directory (deployments stage environments and Stables copies next to
-it), write `~/.local/share/agent-harness/bin/run-daemon.sh`, use Docker, and have `pwsh` 7 on its `PATH`. No sudo or
-sudoers rule is involved.
+it), write `~/.local/share/agent-harness/bin/run-daemon.sh`, use Docker, and have `pwsh` 7.2 or later on its `PATH`.
+No sudo or sudoers rule is involved.
 
 Register it with a fresh short-lived token and the official runner's `config.sh`, under the name the health check
 below looks for. The token is never saved, and goes in the environment rather than on a command line:

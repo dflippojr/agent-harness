@@ -363,6 +363,19 @@ class Store:
     def release(self, sid: str) -> None:
         self._git(None, None, "update-ref", "-d", f"{UNDO_PREFIX}/{sid}", check=False)
 
+    def holds(self, sid: str) -> bool:
+        """Whether `hold` still keeps a tree: the rewind it was for never reached its `release`. Read from the
+        repository's files, so a look through every store runs no git process (but for a repository that keeps its
+        refs in a reftable)."""
+        ref = f"{UNDO_PREFIX}/{sid}"
+        if (self.repo / ref).is_file():
+            return True
+        if (self.repo / "reftable").is_dir():
+            return self._git(None, None, "rev-parse", "--verify", "-q", ref, check=False).code == 0
+        packed = self.repo / "packed-refs"          # `reclaim` packs loose refs
+        return packed.is_file() and any(line.endswith(b" " + ref.encode("utf-8"))
+                                        for line in packed.read_bytes().splitlines())
+
     @staticmethod
     def _names(raw: str) -> list[str]:
         return [n for n in raw.split("\0") if n]
@@ -415,7 +428,7 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     detached then: detach it at that commit again and leave every branch where it is."""
     if not head or not (workspace / ".git").exists():
         return
-    if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False).code != 0:
+    if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True).code != 0:
         raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
         projects.git(workspace, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
@@ -431,7 +444,7 @@ def git_state(workspace: Path, branch: str) -> dict | None:
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
     index = index_dir / "index"
     tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}",
-                       check=False).out.strip() if branch else ""
+                       check=False, read_only=True).out.strip() if branch else ""
     return {"head": (metadata / "HEAD").read_bytes(), "index": index.read_bytes() if index.is_file() else None,
             "branch": branch, "tip": tip}
 
@@ -459,7 +472,7 @@ def head_and_branch(workspace: Path) -> tuple[str, str]:
     quick = _read_head(workspace)
     if quick is not None:
         return quick
-    result = projects.git(workspace, "rev-parse", "HEAD", "--abbrev-ref", "HEAD", check=False)
+    result = projects.git(workspace, "rev-parse", "HEAD", "--abbrev-ref", "HEAD", check=False, read_only=True)
     lines = result.out.split()
     if result.code != 0 or len(lines) != 2:
         return "", ""

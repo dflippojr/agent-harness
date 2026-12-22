@@ -583,6 +583,7 @@ def test_rewind_refuses_up_front_when_a_file_is_locked(tmp_path, monkeypatch):
             await m.rewind(sid, 1)
         assert e.value.status == 409 and "extra.txt" in str(e.value)
         assert touched == [] and state() == before                       # refused before touching anything
+        assert not m.unsettled                                           # so there is nothing to settle
 
     asyncio.run(body())
 
@@ -720,7 +721,7 @@ def test_a_write_that_trips_the_quota_stop_is_still_checkpointed(tmp_path, monke
 def test_a_mutating_call_the_policy_blocked_is_not_checkpointed(tmp_path, monkeypatch):
     from harness.policy import DENY, Decision
     from harness.runner import Runner
-    monkeypatch.setattr(Runner, "_decide", lambda self, s, name, args: Decision(DENY, "test"))
+    monkeypatch.setattr(Runner, "_decide_rules", lambda self, s, name, args, *rest: Decision(DENY, "test"))
     script = Script([Completion(tool_calls=[call("write_file", 0, path="app.py", content="VALUE = 2\n")]),
                      Completion(content="All done.")])
 

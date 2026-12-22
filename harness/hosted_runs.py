@@ -29,7 +29,7 @@ from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest,
 from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
-from .mcp_server import MCP_BACKENDS
+from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool
 from .tools import truncate_middle
 
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from .db import Database
     from .mcp_server import McpServer, McpTokens
     from .policy import AppToolsPolicy, ChatPolicy, Policy
+    from .policy_checks import PolicyChecks
     from .scheduler import GpuScheduler, InferenceGate
 
 Transport = ClaudeSession | CodexSession | CursorSession | PrintModeSession
@@ -131,6 +132,7 @@ class HostedRuns:
         _mcp_grants: dict[str, list[dict]]
         _locks: credential_sources.KeyedLocks
         _app_waits: dict[str, int]
+        policy_checks: PolicyChecks
 
         async def aset_status(self, sid: str, status: str, **fields) -> None: ...
         def _status_writer(self, sid: str, status: str, fields: dict) -> Callable[[], None]: ...
@@ -142,14 +144,15 @@ class HostedRuns:
         @staticmethod
         async def _model_reachable(model: ModelConfig) -> bool: ...
         def split_mode(self, s: dict) -> bool: ...
+        def split_workspace(self, s: dict) -> Any: ...
         def mcp_tool_schemas(self, sid: str) -> list[dict]: ...
         def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "") -> None: ...
         def policy(self, s: dict) -> Policy | ChatPolicy | AppToolsPolicy: ...
         def _taint_layer(self, s: dict, name: str, args: dict, decision) -> Any: ...
         def _add_taint(self, sid: str, kind: str, origin: str) -> None: ...
         def _context_banner(self, s: dict, name: str, tainted: bool = False) -> str: ...
-        async def _ask_details(self, s: dict, name: str, args: dict, ws: Any,
-                               reason: str) -> tuple[str, str, str | None]: ...
+        async def _ask_card(self, s: dict, name: str, args: dict, ws: Any,
+                            reason: str) -> tuple[str, str, str | None, dict]: ...
         async def _review_ask(self, s: dict, name: str, args: dict, decision) -> dict: ...
         def _persist_ask(self, sid: str, existing: dict, extra: dict) -> dict: ...
         async def _await_approval_status(self, sid: str) -> None: ...
@@ -588,7 +591,9 @@ class HostedRuns:
                               recovered: bool = False) -> None:
         name = str(request.get("tool_name") or "")
         args = obj(request, "input")
-        call_id = str(request.get("tool_use_id") or request_id)
+        # A request that names no tool call gets an id of its own: a CLI's request ids can start again with each
+        # process, and an approval found by one would decide another run's call.
+        call_id = str(request.get("tool_use_id") or "") or f"unnamed-{uuid.uuid4().hex}"
         s = self._live(sid)
         existing = self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
         if existing is None and recovered and s["status"] == "waiting_approval":
@@ -621,10 +626,13 @@ class HostedRuns:
         the interrupted tool request with a new tool_use_id after --resume; it binds to the one durable approval with
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
-        request comes back) and binds once. The same command asked and decided before the restart is history (#925)."""
+        request comes back) and binds once, within the run that asked it. The same command asked and decided before
+        the restart is history (#925)."""
         unanswered = self._recovery_unanswered.get(sid, set())
+        run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
         matches = [approval for approval in self.db.sessions.approvals(sid)
                    if approval["id"] in unanswered and approval["id"] not in self.approval_events
+                   and (approval.get("run_id") or "") == run_id
                    and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)]
         if len(matches) != 1:
             return None
@@ -643,7 +651,10 @@ class HostedRuns:
         """Apply the policy to a new CLI tool request: answer it now (None) or persist an approval to wait on."""
         sid = s["id"]
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
-        decision = self._taint_layer(s, bare or name, args, self.policy(s).decide(name, args))
+        policy = self.policy(s)
+        # Rule patterns match model-chosen text: on the policy pool, and a rule that cannot be decided denies.
+        rules = await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
+        decision = rules if rules.undecided else self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
@@ -656,15 +667,17 @@ class HostedRuns:
             await cli.respond_permission(request_id, "deny", args,
                                          f"Blocked by harness policy: {reason}. Don't retry this.")
             return None
-        detail, reason = str(request.get("description") or ""), decision.reason
+        detail, reason, binding = str(request.get("description") or ""), decision.reason, {}
         if bare is not None:
             # The memory library only applies a change whose approved detail carries its exact diff.
-            detail, reason, error = await self._ask_details(s, bare, args, None, decision.reason)
+            # A split-mode file tool's card is its diff against the session's split workspace.
+            ws = self.split_workspace(s) if bare in SPLIT_TOOLS and self.split_mode(s) else None
+            detail, reason, error, binding = await self._ask_card(s, bare, args, ws, decision.reason)
             if error is not None:
                 await cli.respond_permission(request_id, "deny", args, error)
                 return None
         existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call_id,
-                    "tool": name, "args": args, "reason": reason, "detail": detail}
+                    "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
         extra = await self._review_ask(s, name, args, decision)
         return self._persist_ask(sid, existing, extra)
 

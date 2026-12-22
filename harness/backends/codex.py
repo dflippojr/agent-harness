@@ -24,8 +24,8 @@ import json
 import os
 
 from .. import cli_domains
-from ..cli_backends import (HARDENING, WORKSPACE, CliBackendError, JsonlProcess, container_limits, provider_run,
-                            split_note, workspace_args)
+from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBackendError, JsonlProcess,
+                            container_limits, provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
@@ -204,8 +204,12 @@ class CodexTranslator:
         return []
 
     def _approval(self, record: dict, method: str, params: dict) -> PermissionRequest:
-        item_id = str(params.get("itemId") or record.get("id") or "")
-        item = self.items.get(item_id, {})
+        """An approval request names its thread item by `itemId`. Without one there is no call id: the request's own
+        JSON-RPC id starts again with each app-server process, so it is never used as one (the runner gives such a
+        request an id of its own), and a file change that then names no file is declined rather than asked as an
+        empty change."""
+        item_id = str(params.get("itemId") or "")
+        item = self.items.get(item_id, {}) if item_id else {}
         if method == COMMAND_APPROVAL:
             name = "exec_command"
             command = params.get("command") if params.get("command") is not None else item.get("command")
@@ -216,6 +220,8 @@ class CodexTranslator:
             name, args = "apply_patch", file_args(item)
             if params.get("grantRoot") and not args["file_paths"]:
                 args["file_paths"] = [str(params["grantRoot"])]
+            if not args["file_paths"]:
+                return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
         return PermissionRequest(record.get("id"), name, args, item_id,
                                  str(params.get("reason") or params.get("command") or ""))
 
@@ -300,11 +306,10 @@ class CodexSession(JsonlProcess):
             *cli_domains.docker_args("codex", self.backend, self.app_id, end_user=self.end_user),
             *workspace_args(self.workspace, self.split),
             *container_limits(self.sandbox),
-            # Docker's default seccomp profile blocks the unprivileged user
-            # namespace that Linux Codex uses for bubblewrap. The outer
-            # container still has no-new-privileges, dropped capabilities,
-            # a workspace-only bind mount, and a provider-only network.
-            "--security-opt", "seccomp=unconfined",
+            # Linux Codex runs commands in bubblewrap, which starts in new user,
+            # mount, PID, IPC and network namespaces. The pinned profile is
+            # Docker's default plus only those (harness/seccomp/cli.json).
+            *INNER_SANDBOX_SECCOMP,
             *HARDENING,
             self.backend.image, "codex", "app-server", "--stdio",
         ]

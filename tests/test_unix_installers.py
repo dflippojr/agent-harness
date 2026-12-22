@@ -686,3 +686,59 @@ def test_linux_daemon_unit_verifies_with_a_unit_ordered_after_it(tmp_path):
         verified = subprocess.run(["systemd-analyze", "verify", "--user", str(daemon), str(dependent)],
                                   capture_output=True, text=True, timeout=30, check=False)
         assert verified.returncode == 0, verified.stderr
+
+
+# A docker that answers login.sh: the image exists, the proxy runs, `version` prints $FAKE_VERSION and the network
+# inspection prints $FAKE_NETWORK (its format's fields) or, when that is empty, Docker's "not found". Every call is
+# appended to $FAKE_CALLS.
+LOGIN_FAKE_DOCKER = r"""#!/usr/bin/env bash
+echo "$*" >>"$FAKE_CALLS"
+case "$1 $2" in
+    "image inspect") exit 0 ;;
+    "inspect -f") echo true ;;
+    "version --format") echo "$FAKE_VERSION" ;;
+    "network inspect")
+        [[ -n $FAKE_NETWORK ]] || { echo "Error response from daemon: network ${!#} not found" >&2; exit 1; }
+        echo "$FAKE_NETWORK" ;;
+esac
+exit 0
+"""
+ISOLATED_LINE = 'bridge|true|isolated|isolated|[{"Subnet":"172.31.0.0/16"}]'
+LOGIN_REFUSALS = {
+    "isolated": ("29.7.1", ISOLATED_LINE, ""),
+    "without the options": ("29.7.1", 'bridge|true|||[{"Subnet":"172.31.0.0/16","Gateway":"172.31.0.1"}]',
+                            "network harness-cli-claude is not isolated (lacks com.docker.network.bridge.gateway_mode_ipv4"
+                            "=isolated; lacks com.docker.network.bridge.gateway_mode_ipv6=isolated; has a gateway address)"),
+    "not internal": ("29.7.1", 'bridge|false|isolated|isolated|[{"Subnet":"172.31.0.0/16"}]', "(not internal)"),
+    "a gateway address": ("29.7.1", 'bridge|true|isolated|isolated|[{"Subnet":"172.31.0.0/16","Gateway":"172.31.0.1"}]',
+                          "(has a gateway address)"),
+    "missing": ("29.7.1", "", "network harness-cli-claude does not exist"),
+    "an engine older than 28": ("27.5.1", ISOLATED_LINE, "Docker Engine 27.5.1 is too old"),
+    "an unreadable engine version": ("28.0.0-rc.1", ISOLATED_LINE, "could not read the Docker Engine version"),
+}
+
+
+@pytest.mark.parametrize("case", list(LOGIN_REFUSALS))
+def test_unix_login_runs_no_container_on_a_network_that_is_not_isolated(tmp_path, case):
+    """login.sh checks the backend's network as the daemon does, before any `docker run` on it or volume change."""
+    if not BASH or os.name == "nt":
+        pytest.skip("needs bash on a POSIX host")
+    version, network, refusal = LOGIN_REFUSALS[case]
+    stubs, calls = tmp_path / "stubs", tmp_path / "calls"
+    stubs.mkdir()
+    (stubs / "docker").write_text(LOGIN_FAKE_DOCKER)
+    (stubs / "docker").chmod(0o755)
+    env = {"PATH": f"{stubs}:/usr/bin:/bin", "HOME": str(tmp_path), "FAKE_CALLS": str(calls),
+           "FAKE_VERSION": version, "FAKE_NETWORK": network}
+    result = subprocess.run([BASH, str(ROOT / "ops/backends/login.sh"), "claude", "--status",
+                             "--token-file", str(tmp_path / "token")],
+                            env=env, capture_output=True, text=True, timeout=60, check=False)
+    ran = [line for line in calls.read_text().splitlines() if line.startswith(("run ", "volume "))]
+    if not refusal:
+        assert result.returncode == 0, result.stderr
+        assert any("--network harness-cli-claude" in line for line in ran), ran
+        return
+    assert result.returncode == 1 and ran == [], (result.stderr, ran)
+    assert "the login can't start: " in result.stderr and refusal in result.stderr, result.stderr
+    if "not isolated" in result.stderr:
+        assert "Stop the daemon and run: harness sandbox migrate-network --cli-networks" in result.stderr

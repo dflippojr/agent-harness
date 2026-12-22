@@ -8,13 +8,16 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import uuid
 from pathlib import Path
 
 import pytest
+import yaml
 
-from harness import backend_state, cli_domains
+from harness import backend_state, cli_domains, cli_erase
+from harness import config as config_mod
 from harness.cli_backends import ClaudeSession, CliBackendError, CodexSession, CursorSession, ready_domain
 from harness.cli_erase import erase
 from harness.config import BackendConfig, SandboxConfig
@@ -164,6 +167,688 @@ def test_erase_removes_one_conversation_and_nothing_else(tmp_path):
         cli_domains.erase_command("claude", _standard("claude"), "k-1", "short")
 
 
+def _state_mount(command: list[str]) -> str:
+    """The volume a command mounts with `-v` at the CLI's state directory (the first `-v`)."""
+    return command[command.index("-v") + 1].split(":", 1)[0]
+
+
+@pytest.mark.parametrize("backend", cli_domains.END_USER_BACKENDS)
+@pytest.mark.parametrize("end_user", ["alice", "member:u-42"])
+def test_erase_reaches_the_volume_the_end_users_session_ran_on(backend, end_user):
+    cfg = _standard(backend)
+    conversation = str(uuid.uuid4())
+    ran_on = _state_mount(cli_domains.docker_args(backend, cfg, "app-a", end_user=end_user))
+    assert ran_on == cli_domains.end_user_volume(backend, "app-a", end_user)
+    erased = _state_mount(cli_domains.erase_command(backend, cfg, "app-a", conversation, end_user=end_user))
+    assert erased == ran_on
+    assert erased != cli_domains.state_volume(backend, cfg, "app-a")
+
+
+@pytest.mark.parametrize("app_id", ["", "app-a"])
+def test_erase_without_an_end_user_reaches_the_domain_state_volume(app_id):
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    for command in (cli_domains.erase_command("claude", cfg, app_id, conversation),
+                    cli_domains.erase_command("claude", cfg, app_id, conversation, end_user="")):
+        assert _state_mount(command) == cli_domains.state_volume("claude", cfg, app_id)
+        assert _state_mount(command) == _state_mount(cli_domains.docker_args("claude", cfg, app_id))
+
+
+GONE = "Error: No such container: {name}"
+
+
+def _docker_fake(calls, run, rm=(0, "", ""), inspect=(1, "", GONE), version=(0, "28.0.0", ""),
+                 volume=(0, "[{}]", "")):
+    """`cli_domains.run_cmd` for the eraser: `run` answers `docker run`; `version`, `rm` and `inspect` its cleanup,
+    `volume` the check that the session's volume exists, where `{name}` in an answer stands for the container's
+    name."""
+    async def fake(command, **_kwargs):
+        calls.append(command)
+        key = "volume" if command[1] == "volume" else command[1]
+        code, out, err = {"run": run, "version": version, "rm": rm, "inspect": inspect, "volume": volume}[key]
+        return code, out.replace("{name}", command[-1]), err.replace("{name}", command[-1])
+    return fake
+
+
+@pytest.mark.parametrize("run", [(124, "", "timed out"), (125, "", "docker: connection reset"), (1, "", "")])
+@pytest.mark.parametrize("inspect", [(1, "", GONE), (1, "", "Error: No such object: {name}"),
+                                     (1, "", "Error response from daemon: No such container: {name}")])
+def test_a_failed_eraser_is_stopped_only_once_its_named_container_is_confirmed_gone(monkeypatch, run, inspect):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, run, inspect=inspect))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert failed.value.stopped
+    eraser = next(c for c in calls if c[1] == "run")
+    name = eraser[eraser.index("--name") + 1]
+    assert name.startswith("harness-erase-") and failed.value.name == name
+    assert calls[-3:] == [["docker", "version"], ["docker", "rm", "-f", name],
+                          ["docker", "inspect", "--type", "container", name]]
+
+
+@pytest.mark.parametrize("version, rm, inspect", [
+    ((0, "", ""), (0, "", ""), (0, "[{}]", "")),                                          # still there
+    ((1, "", "Cannot connect to the Docker daemon"), (1, "", ""), (1, "", "Cannot connect to the Docker daemon")),
+    ((0, "", ""), (1, "", ""), (1, "", "dial unix /var/run/docker.sock: connect: no such file or directory")),
+    ((1, "", "permission denied"), (1, "", ""), (1, "", GONE)),                           # Docker not reachable first
+    ((0, "", ""), (0, "", ""), (1, "", "Error: No such container: harness-erase-0000000000000000")),  # not ours
+    ((0, "", ""), (0, "", ""), (1, "", "Fehler: Kein solcher Container: {name}")),
+    ((0, "", ""), (0, "", ""), (124, "", GONE + " [timed out]")),
+])
+def test_an_eraser_that_may_still_run_is_not_counted_as_stopped(monkeypatch, version, rm, inspect):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_fake(calls, (124, "", "timed out"), rm, inspect, version))
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", _standard("claude"), "app-a", str(uuid.uuid4())))
+    assert not failed.value.stopped
+
+
+
+def test_erase_history_runs_the_eraser_on_the_end_users_volume(monkeypatch):
+    commands = []
+
+    async def run_cmd(command, **_kwargs):
+        commands.append(command)
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    cfg = _standard("claude")
+    conversation = str(uuid.uuid4())
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation, end_user="member:u-42"))
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", conversation))
+    runs = [c for c in commands if c[1] == "run"]
+    assert [_state_mount(c) for c in runs] == [cli_domains.end_user_volume("claude", "app-a", "member:u-42"),
+                                               cli_domains.state_volume("claude", cfg, "app-a")]
+
+
+def _session_volume(end_user: str, cfg) -> str:
+    return (cli_domains.end_user_volume("claude", "app-a", end_user) if end_user
+            else cli_domains.state_volume("claude", cfg, "app-a"))
+
+
+@pytest.mark.parametrize("end_user", ["", "member:u-42"])
+def test_erase_of_a_volume_that_is_already_gone_creates_nothing_and_succeeds(monkeypatch, end_user):
+    cfg = _standard("claude")
+    volume = _session_volume(end_user, cfg)
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return 1, "", f"Error: No such volume: {volume}"
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4()), end_user=end_user))
+    assert not [c for c in calls if c[1] == "run"]  # no eraser mounts it, which would create it
+    assert not [c for c in calls if c[1:3] == ["volume", "create"]]
+    assert ["docker", "volume", "inspect", volume] in calls
+
+
+@pytest.mark.parametrize("answer", [(1, "", "Cannot connect to the Docker daemon"), (124, "", "timed out"),
+                                    (1, "", "Error: No such container: harness-erase-0000000000000000")])
+def test_an_erase_whose_volume_cannot_be_confirmed_runs_no_eraser(monkeypatch, answer):
+    cfg = _standard("claude")
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        return answer if command[1:3] == ["volume", "inspect"] else (0, "1", "")
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4())))
+    assert failed.value.stopped  # no eraser was started, so nothing can still change the volume
+    assert not [c for c in calls if c[1] == "run"]
+
+
+@pytest.mark.parametrize("answer, gone", [
+    ((1, "", "Error: No such volume: {volume}"), True),
+    ((1, "", "Error response from daemon: get {volume}: no such volume"), True),
+    ((1, "", "Error: No such volume: harness-eu-claude-0000000000000000"), False),  # another volume
+    ((1, "", "Error response from daemon: get {volume}: permission denied"), False),
+])
+def test_only_docker_saying_the_volume_is_absent_makes_its_erase_a_no_op(monkeypatch, answer, gone):
+    cfg = _standard("claude")
+    volume = _session_volume("", cfg)
+    code, out, err = answer
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return code, out, err.replace("{volume}", volume)
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    erase = cli_domains.erase_history("claude", cfg, "app-a", str(uuid.uuid4()))
+    if gone:
+        asyncio.run(erase)
+    else:
+        with pytest.raises(cli_domains.EraseFailed):
+            asyncio.run(erase)
+    assert not [c for c in calls if c[1] == "run"]  # an unconfirmed volume is never erased into existence
+
+
+NOT_VOLUME_NAMES = ["/var/lib/claude-state", "./state", "../state", "state/sub", "~/state", "C:\\state", "C:/state",
+                    "state:/elsewhere", ".state", "-state", "_state", "s", "", "two words", "state\n"]
+
+
+@pytest.mark.parametrize("volume, app_id", [(v, "") for v in NOT_VOLUME_NAMES]
+                         + [(v, "app-a") for v in NOT_VOLUME_NAMES if v != "s"])  # an App's "s-app-…" is a name
+def test_an_erase_on_a_volume_setting_that_is_no_volume_name_fails_before_any_docker_call(monkeypatch, volume,
+                                                                                           app_id):
+    cfg = BackendConfig(enabled=True, volume=volume, network="harness-cli-claude")
+    calls = []
+
+    async def run_cmd(command, **_kwargs):  # Docker would bind a path, and says no volume of that name exists
+        calls.append(command)
+        if command[1:3] == ["volume", "inspect"]:
+            return 1, "", f"Error: No such volume: {command[-1]}"
+        return 0, "1", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:
+        asyncio.run(cli_domains.erase_history("claude", cfg, app_id, str(uuid.uuid4())))
+    assert failed.value.stopped  # nothing was started: the session is kept for a retry once the setting is fixed
+    assert calls == []
+
+
+def _load_backends(tmp_path, backends: dict):
+    (tmp_path / "harness.yaml").write_text(yaml.safe_dump({
+        "data_dir": str(tmp_path / "data"), "models": {"qwen": {"base_url": "http://127.0.0.1:8090"}},
+        "backends": backends}), encoding="utf-8")
+    return config_mod.load(tmp_path)
+
+
+@pytest.mark.parametrize("volume", [v for v in NOT_VOLUME_NAMES if v])  # "" is below: a disabled backend's
+def test_a_backend_volume_that_is_not_a_docker_volume_name_is_refused_at_load(tmp_path, volume):
+    with pytest.raises(ValueError, match=r"backends\.claude\.volume") as refused:
+        _load_backends(tmp_path, {"claude": {"enabled": True, "volume": volume}})
+    assert "Docker volume name" in str(refused.value)
+
+
+@pytest.mark.parametrize("volume", ["harness-auth-claude", "harness-state-claude", "auth", "my_state.v2", "0state"])
+def test_a_backend_volume_that_is_a_docker_volume_name_loads(tmp_path, volume):
+    assert _load_backends(tmp_path, {"claude": {"volume": volume}}).backends["claude"].volume == volume
+
+
+def test_a_disabled_backend_without_a_volume_loads_and_its_erase_fails_before_any_docker_call(tmp_path, monkeypatch):
+    cfg = _load_backends(tmp_path, {"claude": {"enabled": False, "volume": ""}}).backends["claude"]
+    assert cfg.volume == ""
+    calls = []
+
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        return 1, "", f"Error: No such volume: {command[-1]}"
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with pytest.raises(cli_domains.EraseFailed) as failed:  # there is nothing to inspect
+        asyncio.run(cli_domains.erase_history("claude", cfg, "", str(uuid.uuid4())))
+    assert failed.value.stopped
+    assert calls == []
+
+
+def test_an_enabled_backend_without_a_volume_is_refused_at_load(tmp_path):
+    with pytest.raises(ValueError, match=r"backends\.claude\.volume"):
+        _load_backends(tmp_path, {"claude": {"enabled": True, "volume": ""}})
+
+
+def test_erase_removes_only_the_conversations_own_paths_in_the_cli_layouts(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    own = [f"projects/-workspace/{gone}.jsonl", f"projects/-workspace/{gone}/subagents/agent-1.jsonl",
+           f"file-history/{gone}/v1", f"session-env/{gone}/env", f"todos/{gone}-agent-{keep}.json",
+           f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-{gone}.jsonl",
+           f"archived_sessions/rollout-2026-10-03T00-00-00-{gone}.jsonl", f"config/chats/abc/{gone}/store.db",
+           f"data/projects/workspace/agent-transcripts/{gone}/{gone}.jsonl",
+           f"data/projects/workspace/agent-transcripts/{gone}.txt"]
+    others = [f"exports/comparison-with-{gone}/notes.md", f"notes-about-{gone}.txt",
+              f"projects/-workspace/{keep}-follow-up-{gone}.jsonl", f"projects/-workspace/copy-{gone}/a.jsonl",
+              f"file-history/{gone}-backup/v1", f"todos/{keep}-agent-{gone}.json",
+              f"sessions/2026/10/04/rollout-2026-10-04T00-00-00-x{gone}.jsonl", f"sessions/2026/10/04/{gone}.txt",
+              f"config/chats/abc/{gone}-shared/store.db", f"config/{gone}/settings.json",
+              f"data/projects/workspace/agent-transcripts/{gone}-copy.txt",
+              f"data/projects/workspace/agent-transcripts/{keep}/{gone}.jsonl",
+              f"data/projects/workspace/{gone}.txt",
+              f"data/{gone}/{gone}.jsonl"]
+    for relative in own + others:
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x")
+    assert erase(str(tmp_path), gone) > 0
+    assert [r for r in own if (tmp_path / r).exists()] == []
+    assert [r for r in others if not (tmp_path / r).exists()] == []
+    assert not (tmp_path / "projects" / "-workspace" / gone).exists()
+
+
+KNOWN_LAYOUTS = {  # each CLI's own paths for a conversation, spread over several projects and chats where it can be
+    "claude": ["projects/-workspace/ID.jsonl", "projects/-workspace/ID/subagents/agent-1.jsonl",
+               "projects/-workspace-app/ID.jsonl", "projects/-workspace-app/ID/subagents/agent-2.jsonl",
+               "file-history/ID/v1", "file-history/ID/v2", "session-env/ID/env",
+               "todos/ID-agent-ID.json", "todos/ID-agent-1234.json"],
+    "codex": ["sessions/2026/10/04/rollout-2026-10-04T00-00-00-ID.jsonl",
+              "sessions/2026/11/30/rollout-2026-11-30T23-59-59-ID.jsonl",
+              "archived_sessions/rollout-2026-10-03T00-00-00-ID.jsonl",
+              "archived_sessions/2026/09/01/rollout-2026-09-01T12-00-00-ID.jsonl"],
+    # Cursor: its chat store, and its transcripts under CURSOR_DATA_DIR/projects/<workspace>/agent-transcripts: <id>/<id>.<ext>
+    # with the transcripts of the subagents it started in <id>/subagents/, and the older flat <id>.<ext>
+    "cursor": ["config/chats/abc/ID/store.db", "config/chats/abc/ID/meta.json", "config/chats/def/ID/store.db",
+               "data/projects/workspace/agent-transcripts/ID/ID.jsonl",
+               "data/projects/workspace/agent-transcripts/ID/ID.txt",
+               "data/projects/workspace/agent-transcripts/ID/subagents/sub-1.jsonl",
+               "data/projects/workspace-app/agent-transcripts/ID/ID.json",
+               "data/projects/workspace-app/agent-transcripts/ID.txt",
+               "data/projects/workspace-app/agent-transcripts/ID.jsonl"],
+}
+KNOWN_INDEXES = {"claude": {"history.jsonl": "sessionId"},
+                 "codex": {"history.jsonl": "session_id", "session_index.jsonl": "id"}, "cursor": {}}
+
+
+@pytest.mark.parametrize("backend", sorted(KNOWN_LAYOUTS))
+def test_erase_removes_the_conversations_own_files_in_each_known_layout(tmp_path, backend, capsys):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    for conv in (keep, gone):
+        for relative in KNOWN_LAYOUTS[backend]:
+            path = tmp_path / relative.replace("ID", conv)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"{}\n")
+    for index, field in KNOWN_INDEXES[backend].items():
+        (tmp_path / index).write_bytes(
+            b"".join(json.dumps({field: conv, "text": "hi"}).encode() + b"\n" for conv in (keep, gone, keep)))
+    if backend == "codex":
+        db = sqlite3.connect(tmp_path / "state_5.sqlite")
+        db.execute("CREATE TABLE threads (id TEXT)")
+        db.execute("CREATE TABLE logs (thread_id TEXT, line TEXT)")
+        db.executemany("INSERT INTO threads VALUES (?)", [(keep,), (gone,)])
+        db.executemany("INSERT INTO logs VALUES (?, 'x')", [(keep,), (gone,), (gone,)])
+        db.commit()
+        db.close()
+    assert cli_erase.main([gone], root=str(tmp_path)) == 0
+    assert int(capsys.readouterr().out) > 0
+    remaining = [str(p.relative_to(tmp_path).as_posix()) for p in tmp_path.rglob("*")]
+    assert [r for r in remaining if gone in r] == []
+    for relative in KNOWN_LAYOUTS[backend]:
+        assert (tmp_path / relative.replace("ID", keep)).read_bytes() == b"{}\n", relative
+    for index, field in KNOWN_INDEXES[backend].items():
+        lines = [json.loads(line) for line in (tmp_path / index).read_bytes().splitlines()]
+        assert lines == [{field: keep, "text": "hi"}] * 2, index
+    if backend == "codex":
+        db = sqlite3.connect(tmp_path / "state_5.sqlite")
+        assert db.execute("SELECT id FROM threads").fetchall() == [(keep,)]
+        assert db.execute("SELECT thread_id FROM logs").fetchall() == [(keep,)]
+        db.close()
+    assert cli_erase.main([gone], root=str(tmp_path)) == 0  # erasing it again finds nothing left and succeeds
+
+
+posix_links = pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard and symbolic links")
+
+
+@posix_links
+@pytest.mark.parametrize("own", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_erase_is_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_path, own):
+    gone = str(uuid.uuid4())
+    path = tmp_path / own.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.write_text("transcript")
+    (tmp_path / "cache").mkdir()
+    os.link(path, tmp_path / "cache" / "saved.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+
+
+@posix_links
+@pytest.mark.parametrize("own", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl"])
+def test_a_retry_stays_incomplete_while_a_hard_link_keeps_the_conversations_file(tmp_path, own):
+    gone = str(uuid.uuid4())
+    path = tmp_path / own.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.write_text("transcript")
+    (tmp_path / "cache").mkdir()
+    alias = tmp_path / "cache" / "saved.jsonl"
+    os.link(path, alias)
+    for _attempt in range(2):
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), gone)
+    assert path.read_text() == "transcript"  # kept, so that each later erase still sees the other name
+    alias.unlink()
+    assert erase(str(tmp_path), gone) == 1
+    assert not any(gone in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_links
+def test_erase_keeps_only_the_conversation_path_whose_file_has_another_name(tmp_path):
+    gone = str(uuid.uuid4())
+    project = tmp_path / "projects" / "-workspace"
+    (project / gone).mkdir(parents=True)
+    (project / gone / "agent-1.jsonl").write_text("subagent")
+    (project / f"{gone}.jsonl").write_text("transcript")
+    os.link(project / f"{gone}.jsonl", tmp_path / "saved.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (project / f"{gone}.jsonl").exists() and not (project / gone).exists()
+
+
+@posix_links
+def test_erase_succeeds_when_a_hard_link_joins_two_of_the_conversations_paths(tmp_path):
+    gone = str(uuid.uuid4())
+    project = tmp_path / "projects" / "-workspace"
+    (project / gone).mkdir(parents=True)
+    (project / f"{gone}.jsonl").write_text("transcript")
+    os.link(project / f"{gone}.jsonl", project / gone / "copy.jsonl")
+    assert erase(str(tmp_path), gone) == 2
+    assert not any(gone in p.name for p in tmp_path.rglob("*"))
+
+
+def _thread_store(root: Path, keep: str, gone: str, *triggers: str) -> Path:
+    path = root / "state_5.sqlite"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE threads (id TEXT, title TEXT)")
+    db.execute("CREATE TABLE thread_goals (thread_id TEXT, goal TEXT)")
+    db.executemany("INSERT INTO threads VALUES (?, 't')", [(keep,), (gone,)])
+    db.executemany("INSERT INTO thread_goals VALUES (?, 'g')", [(keep,), (gone,)])
+    for trigger in triggers:
+        db.execute(trigger)
+    db.commit()
+    db.close()
+    return path
+
+
+def _thread_rows(path: Path, conv: str) -> int:
+    db = sqlite3.connect(path)
+    try:
+        return sum(db.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (conv,)).fetchone()[0]
+                   for table, column in (("threads", "id"), ("thread_goals", "thread_id")))
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("trigger", [
+    "CREATE TRIGGER keep_threads BEFORE DELETE ON threads BEGIN SELECT RAISE(IGNORE); END",
+    # a later table's delete puts a row back into a table cleared before it
+    "CREATE TRIGGER refill AFTER DELETE ON threads BEGIN INSERT INTO thread_goals VALUES (old.id, 'r'); END",
+], ids=["kept-by-the-store", "put-back-by-the-store"])
+def test_erase_is_incomplete_while_a_row_of_the_conversation_remains_after_the_delete(tmp_path, trigger):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    path = _thread_store(tmp_path, keep, gone, trigger)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert _thread_rows(path, gone) > 0 and _thread_rows(path, keep) == 2
+
+
+def test_eraser_reports_a_store_that_refuses_the_delete_by_counts_only(tmp_path, capsys):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    _thread_store(tmp_path, keep, gone,
+                  "CREATE TRIGGER refuse BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT, 'refused-by-store'); END")
+    assert cli_erase.main([gone], root=str(tmp_path)) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith("erase incomplete: ")
+    assert "refused-by-store" not in out.out + out.err and "Traceback" not in out.err
+    assert gone not in out.out + out.err and str(tmp_path) not in out.out + out.err
+
+
+@posix_links
+def test_erase_succeeds_when_every_hard_link_is_the_conversations_own(tmp_path):
+    gone = str(uuid.uuid4())
+    own = tmp_path / "projects" / "-workspace" / gone
+    own.mkdir(parents=True)
+    (own / "a.jsonl").write_text("transcript")
+    os.link(own / "a.jsonl", own / "b.jsonl")
+    assert erase(str(tmp_path), gone) == 1
+    assert not own.exists()
+
+
+@posix_links
+@pytest.mark.parametrize("target", ["/nonexistent-cli-home/.claude/prompt-cache.jsonl", "prompt-cache.jsonl"])
+def test_erase_is_incomplete_while_an_index_is_a_link(tmp_path, target):
+    gone = str(uuid.uuid4())
+    (tmp_path / "prompt-cache.jsonl").write_text(json.dumps({"sessionId": gone}) + "\n")
+    (tmp_path / "history.jsonl").symlink_to(target)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").is_symlink()
+
+
+@posix_links
+@pytest.mark.parametrize("link", ["projects/-workspace/GONE.jsonl", "projects/-workspace/GONE/subagents/agent-1.jsonl",
+                                  "data/projects/workspace/agent-transcripts/GONE.txt",
+                                  "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"])
+def test_erase_is_incomplete_while_a_conversation_path_is_a_link(tmp_path, link):
+    gone = str(uuid.uuid4())
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "real.jsonl").write_text("transcript")
+    path = tmp_path / link.replace("GONE", gone)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / "cache" / "real.jsonl")
+    for _ in range(2):  # a retry does not pass either: the link is still there to show the alias
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), gone)
+    assert path.is_symlink() and (tmp_path / "cache" / "real.jsonl").exists()
+
+
+@posix_links
+@pytest.mark.parametrize("link, own", [
+    ("projects", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE.jsonl"),
+    ("projects/-workspace", "projects/-workspace/GONE/subagents/a.jsonl"),
+    ("file-history", "file-history/GONE/v1"),
+    ("session-env", "session-env/GONE/env"),
+    ("todos", "todos/GONE-agent-1.json"),
+    ("sessions", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("sessions/2026/10/04", "sessions/2026/10/04/rollout-2026-10-04T00-00-00-GONE.jsonl"),
+    ("archived_sessions", "archived_sessions/rollout-2026-10-03T00-00-00-GONE.jsonl"),
+    ("config", "config/chats/abc/GONE/store.db"),
+    ("config/chats", "config/chats/abc/GONE/store.db"),
+    ("config/chats/abc", "config/chats/abc/GONE/store.db"),
+    ("data", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace/agent-transcripts", "data/projects/workspace/agent-transcripts/GONE/GONE.jsonl"),
+    ("data/projects/workspace/agent-transcripts", "data/projects/workspace/agent-transcripts/GONE.txt"),
+])
+@pytest.mark.parametrize("where", ["inside", "outside", "dangling"])
+def test_erase_is_incomplete_while_a_layout_directory_is_a_link(tmp_path, link, own, where):
+    gone = str(uuid.uuid4())
+    root = tmp_path / "state"
+    real = (root / "saved") if where == "inside" else (tmp_path / "outside")
+    linked = root / link
+    linked.parent.mkdir(parents=True, exist_ok=True)
+    if where != "dangling":
+        kept = real / own.replace("GONE", gone).removeprefix(link)[1:]
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text("transcript")
+    linked.symlink_to(real)
+    for _ in range(2):  # never followed, never skipped: a retry fails the same way
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(root), gone)
+    assert linked.is_symlink()
+    if where != "dangling":
+        assert kept.read_text() == "transcript"
+
+
+def _two_conversation_index(root: Path) -> tuple[str, str, bytes]:
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    body = (json.dumps({"sessionId": gone, "display": "erased"}) + "\n"
+            + "".join(json.dumps({"sessionId": keep, "display": "x" * 4096}) + "\n" for _ in range(8))).encode()
+    (root / "history.jsonl").write_bytes(body)
+    return keep, gone, body
+
+
+def test_erase_replaces_an_index_with_a_synced_copy_never_in_place(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.chmod(tmp_path / "history.jsonl", 0o640)
+    before = os.stat(tmp_path / "history.jsonl")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(cli_erase.os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd))[1])
+    assert erase(str(tmp_path), gone) == 1
+    after = os.stat(tmp_path / "history.jsonl")
+    assert after.st_ino != before.st_ino  # a new file renamed over the old one
+    if os.name != "nt":  # Windows keeps only a read-only bit, and cannot sync a directory
+        assert stat.S_IMODE(after.st_mode) == 0o640 and after.st_uid == before.st_uid
+    assert (tmp_path / "history.jsonl").read_bytes() == body.split(b"\n", 1)[1]
+    assert len(synced) >= (2 if os.name != "nt" else 1)  # the copy, then its directory
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+def test_an_interrupted_index_rewrite_leaves_the_index_whole(tmp_path, monkeypatch):
+    keep, gone, body = _two_conversation_index(tmp_path)
+
+    def interrupted(*_args):
+        raise OSError("interrupted before the rename")
+    monkeypatch.setattr(cli_erase.os, "replace", interrupted)
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["history.jsonl"]
+
+
+@posix_links
+def test_erase_is_incomplete_while_an_index_has_another_name(tmp_path):
+    keep, gone, body = _two_conversation_index(tmp_path)
+    os.link(tmp_path / "history.jsonl", tmp_path / "history-copy.jsonl")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes() == body
+
+
+def test_a_later_erase_removes_an_index_copy_left_by_an_interrupted_one(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    (tmp_path / "history.jsonl").write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    leftover = tmp_path / ".history.jsonl.k3x9_q2a.erase"  # an eraser killed between writing its copy and the rename
+    leftover.write_text(json.dumps({"sessionId": keep, "display": "kept"}) + "\n")
+    (tmp_path / ".session_index.jsonl.a1b2c3d4.erase").write_text(json.dumps({"id": keep}) + "\n")
+    (tmp_path / "projects" / "-workspace").mkdir(parents=True)
+    (tmp_path / "projects" / "-workspace" / f"{gone}.jsonl").write_text("{}\n")
+    other = tmp_path / ".history.jsonl.backup"  # not the eraser's name
+    other.write_text("x")
+    assert erase(str(tmp_path), gone) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".history.jsonl.backup", "history.jsonl", "projects"]
+
+
+def test_erase_is_incomplete_while_an_index_copy_cannot_be_removed(tmp_path):
+    gone = str(uuid.uuid4())
+    stuck = tmp_path / ".history.jsonl.k3x9_q2a.erase"
+    stuck.mkdir()  # not a file: unlink fails
+    (stuck / "x").write_text("x")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert stuck.exists()
+
+
+posix_permissions = pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                                       reason="needs POSIX directory permissions as a non-root user")
+
+
+@posix_permissions
+def test_erase_fails_while_part_of_a_conversation_cannot_be_removed_and_a_retry_succeeds(tmp_path):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    (stuck / "subagents").mkdir(parents=True)
+    (stuck / "subagents" / "agent-1.jsonl").write_text("{}\n")
+    (tmp_path / "projects" / "-workspace" / f"{conv}.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        stuck.chmod(0o700)
+    assert any(conv in p.name for p in tmp_path.rglob("*"))
+    assert erase(str(tmp_path), conv) > 0
+    assert not any(conv in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_permissions
+def test_erase_fails_when_it_cannot_look_inside_a_directory(tmp_path):
+    conv = str(uuid.uuid4())
+    hidden = tmp_path / "projects" / "-other"
+    hidden.mkdir(parents=True)
+    (hidden / f"{conv}.jsonl").write_text("{}\n")
+    hidden.chmod(0o000)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        hidden.chmod(0o700)
+
+
+@posix_permissions
+def test_eraser_exits_non_zero_without_naming_the_conversation_or_its_files(tmp_path, capsys):
+    conv = str(uuid.uuid4())
+    stuck = tmp_path / "projects" / "-workspace" / conv
+    stuck.mkdir(parents=True)
+    (stuck / "part.jsonl").write_text("{}\n")
+    stuck.chmod(0o500)
+    try:
+        assert cli_erase.main([conv], root=str(tmp_path)) == 1
+    finally:
+        stuck.chmod(0o700)
+    out = capsys.readouterr()
+    assert conv not in out.out + out.err and str(tmp_path) not in out.out + out.err
+    assert cli_erase.main([conv], root=str(tmp_path)) == 0
+    assert capsys.readouterr().out.strip().isdigit()
+
+
+def test_erase_removes_index_lines_by_their_conversation_field_only(tmp_path):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
+    history = [json.dumps({"sessionId": keep, "display": f"compare with {gone}"}),
+               json.dumps({"sessionId": gone, "display": "erased"}),
+               json.dumps({"session_id": gone}),
+               '{"sessionId": "' + escaped + '"}',
+               json.dumps({"sessionId": keep, "id": gone, "display": "id is not this index's field"}),
+               ""]
+    (tmp_path / "history.jsonl").write_text("\n".join(history) + "\n")
+    (tmp_path / "session_index.jsonl").write_text(
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"}) + "\n" + json.dumps({"id": gone}) + "\n")
+    assert erase(str(tmp_path), gone) == 4
+    assert (tmp_path / "history.jsonl").read_text().splitlines() == [history[0], *history[4:]]
+    assert (tmp_path / "session_index.jsonl").read_text().splitlines() == [
+        json.dumps({"id": keep, "thread_name": f"follow-up to {gone}"})]
+
+
+@pytest.mark.parametrize("who", ["GONE", "KEEP"])
+@pytest.mark.parametrize("raw", [
+    b'{"sessionId": "WHO", "display": "\xed\xb3\xbf"}',          # an encoded surrogate: not strict UTF-8
+    b'{"sessionId": "WHO", "display": NaN}',
+    b'{"sessionId": "WHO", "display": Infinity}',
+    b'{"sessionId": "WHO", "display": -Infinity}',
+])
+def test_erase_is_incomplete_while_an_index_line_is_not_strict_json(tmp_path, who, raw):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId": keep, "display": "kept"}).encode()
+    line = raw.replace(b"WHO", (gone if who == "GONE" else keep).encode())
+    (tmp_path / "history.jsonl").write_bytes(other + b"\n" + line + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / "history.jsonl").read_bytes().splitlines() == [other, line]
+
+
+@pytest.mark.parametrize("index, line", [
+    ("history.jsonl", '{"sessionId": "GONE", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "GONE", "display": "x", "sessionId": "KEEP"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "sessionId": "GONE"}'),
+    ("history.jsonl", '{"sessionId": "KEEP", "session_id": "GONE"}'),
+    ("history.jsonl", '{"meta": {"sessionId": "GONE"}, "display": "x"}'),
+    ("history.jsonl", '{"sessionId": {"id": "GONE"}}'),
+    ("history.jsonl", '["GONE"]'),
+    ("session_index.jsonl", '{"id": "GONE", "id": "KEEP"}'),
+    ("session_index.jsonl", '{"thread_name": "GONE"}'),
+    ("session_index.jsonl", "GONE \xff"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "damaged, and not the erased one"'),
+    ("history.jsonl", "not json at all"),
+    ("history.jsonl", '{"sessionId": "KEEP", "display": "x", "display": "y"}'),
+    ("history.jsonl", "[1, 2]"),
+    ("history.jsonl", '"just a string"'),
+    ("session_index.jsonl", "KEEP \xff"),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "cut off mid-write"'),
+    ("history.jsonl", '{"sessionId": "ESCAPED", "display": "x", "sessionId": "KEEP"}'),
+])
+def test_erase_is_incomplete_while_an_index_line_is_damaged_or_ambiguous(tmp_path, index, line):
+    keep, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    other = json.dumps({"sessionId" if index == "history.jsonl" else "id": keep})
+    escaped = "".join(f"\\u{ord(c):04x}" for c in gone)
+    raw = line.replace("ESCAPED", escaped).replace("GONE", gone).replace("KEEP", keep)
+    raw = raw.encode("utf-8").replace(b"\xc3\xbf", b"\xff")
+    (tmp_path / index).write_bytes(other.encode() + b"\n" + raw + b"\n")
+    with pytest.raises(cli_erase.EraseIncomplete):
+        erase(str(tmp_path), gone)
+    assert (tmp_path / index).read_bytes().splitlines()[0] == other.encode()
+
+
 def test_app_volumes_never_include_web_state_or_the_shared_login():
     backends = {name: _standard(name) for name in ("claude", "codex", "cursor")}
     assert sorted(cli_domains.app_volumes(backends, "k-1")) == [
@@ -230,8 +915,8 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     from test_daemon import make_cfg
     erased, dropped = [], []
 
-    async def erase_history(backend, _cfg, app_id, conversation):
-        erased.append((backend, app_id, conversation))
+    async def erase_history(backend, _cfg, app_id, conversation, end_user=""):
+        erased.append((backend, app_id, conversation, end_user))
 
     async def drop_app_volumes(backends, app_id):
         dropped.append((sorted(backends), app_id))
@@ -244,11 +929,17 @@ def test_erase_session_and_erase_app_remove_cli_history_and_volumes(tmp_path, mo
     async def body():
         await m._erase_cli_history({"backend": "claude", "app_id": "k-1",
                                     "run": {"backend_session_id": "conv-1234567890abcdef"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "k-1", "end_user": "alice",
+                                    "run": {"backend_session_id": "conv-alice-1234567890ab"}})
+        await m._erase_cli_history({"backend": "claude", "app_id": "", "end_user": "member:u-42",
+                                    "run": {"backend_session_id": "conv-member-1234567890a"}})
         await m._erase_cli_history({"backend": "local", "app_id": "k-1", "run": {}})
         await m._erase_cli_history({"backend": "claude", "app_id": "", "run": {}})
         await m.erase_app("k-1")
     asyncio.run(body())
-    assert erased == [("claude", "k-1", "conv-1234567890abcdef")]
+    assert erased == [("claude", "k-1", "conv-1234567890abcdef", ""),
+                      ("claude", "k-1", "conv-alice-1234567890ab", "alice"),
+                      ("claude", "", "conv-member-1234567890a", "member:u-42")]
     assert dropped == [(["claude"], "k-1")]
 
 
@@ -542,3 +1233,43 @@ def test_a_session_cannot_change_or_delete_the_codex_managed_requirements(tmp_pa
         "(echo '' > $f) 2>/dev/null && echo WROTE; rm -f $f 2>/dev/null; mv $f $f.x 2>/dev/null; "
         "cmp $f /tmp/before && echo UNCHANGED"))
     assert "WROTE" not in out and "UNCHANGED" in out
+
+
+@posix_permissions
+@pytest.mark.parametrize("own", ["data/projects/workspace/agent-transcripts/CONV/CONV.jsonl",
+                                 "data/projects/workspace/agent-transcripts/CONV/subagents/sub-1.jsonl"])
+def test_erase_fails_while_a_cursor_transcript_cannot_be_removed_and_a_retry_succeeds(tmp_path, own):
+    conv = str(uuid.uuid4())
+    (tmp_path / "config" / "chats" / "abc" / conv).mkdir(parents=True)
+    (tmp_path / "config" / "chats" / "abc" / conv / "store.db").write_text("chat")
+    transcript = tmp_path / own.replace("CONV", conv)
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("{}\n")
+    stuck = transcript.parent
+    stuck.chmod(0o500)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        stuck.chmod(0o700)
+    assert transcript.exists()
+    assert erase(str(tmp_path), conv) > 0
+    assert not any(conv in p.name for p in tmp_path.rglob("*"))
+
+
+@posix_permissions
+@pytest.mark.parametrize("hidden", ["data/projects/workspace/agent-transcripts",
+                                    "data/projects/workspace/agent-transcripts/CONV"])
+def test_erase_fails_while_a_cursor_transcript_cannot_be_read(tmp_path, hidden):
+    conv = str(uuid.uuid4())
+    transcripts = tmp_path / "data" / "projects" / "workspace" / "agent-transcripts"
+    (transcripts / conv).mkdir(parents=True)
+    (transcripts / conv / f"{conv}.jsonl").write_text("{}\n")
+    locked = tmp_path / hidden.replace("CONV", conv)
+    locked.chmod(0o000)
+    try:
+        with pytest.raises(cli_erase.EraseIncomplete):
+            erase(str(tmp_path), conv)
+    finally:
+        locked.chmod(0o700)
+    assert (transcripts / conv / f"{conv}.jsonl").exists()

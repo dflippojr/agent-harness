@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -415,3 +416,350 @@ def test_stables_registry_name_reaches_old_databases(tmp_path):
     fresh.credentials.ensure_web_app("app-web")
     assert fresh.conn.execute("SELECT name FROM api_keys WHERE id = 'app-web'").fetchone()[0] == "Stables"
     fresh.close()
+
+
+def test_approval_links_in_old_databases_are_kept_as_digests_and_still_resolve(tmp_path):
+    from harness.digests import sha256_hex
+    shipped = _REAL_DISCOVER()
+    old = tmp_path / "old" / "harness.db"
+    old.parent.mkdir()
+    db = Database(old, migrations=[step for step in shipped if step[0] < 67])
+    db.sessions.insert_session({"id": "s1", "project": "scratch", "target": "tower", "model": "fake", "title": "s1",
+                                "status": "done", "workspace": "", "created_at": 0.0, "updated_at": 0.0,
+                                "context": []})
+    insert = ("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, created_at, token) "
+              "VALUES (?, 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)")
+    legacy = "Lk3v9QxYp2Rz8TwN5mB7cD1fG4hJ6kLs"  # synthetic, the length token_urlsafe(24) gives
+    db.conn.execute(insert, ("ap1", legacy))
+    db.conn.execute(insert, ("ap2", ""))
+    db.conn.commit()
+    db.close()
+    db = Database(old, migrations=shipped)
+    tokens = dict(db.conn.execute("SELECT id, token FROM approvals").fetchall())
+    assert tokens == {"ap1": sha256_hex(legacy), "ap2": ""}
+    assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert db.sessions.approval_by_token(sha256_hex(legacy)) is None and db.sessions.approval_by_token("") is None
+    db.close()
+
+
+@pytest.mark.parametrize("version", [45, 66])
+def test_approval_link_upgrade_finishes_snapshot_and_live_storage(tmp_path, version):
+    from harness.digests import sha256_hex
+
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    legacy = "SyntheticApprovalLink0123456789ab"
+    hex_legacy = "a" * 64
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= version])) as db:
+        db.sessions.insert_session({"id": "s1", "project": "scratch", "target": "tower", "model": "fake",
+                                    "title": "s1", "status": "waiting_approval", "workspace": "",
+                                    "created_at": 0.0, "updated_at": 0.0, "context": []})
+        for aid, token in [("ap1", legacy), ("ap2", hex_legacy), ("ap3", "")]:
+            db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                            "created_at, token) VALUES (?, 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                            (aid, token))
+        # Leave an older copy on a freed page as well as in the current approval rows.
+        db.conn.execute("PRAGMA secure_delete = OFF")
+        db.conn.execute("CREATE TABLE retired_content (value TEXT)")
+        db.conn.execute("INSERT INTO retired_content VALUES (?)", (legacy + "x" * 10000,))
+        db.conn.execute("DROP TABLE retired_content")
+    assert legacy.encode() in path.read_bytes()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+        assert db.sessions.approval_by_token(hex_legacy)["id"] == "ap2"
+        assert db.sessions.approval_by_token(legacy + "x") is None
+        assert db.sessions.approval_by_token(sha256_hex(legacy)) is None
+        assert dict(db.conn.execute("SELECT id, token FROM approvals")) == {
+            "ap1": sha256_hex(legacy), "ap2": sha256_hex(hex_legacy), "ap3": ""}
+        snapshots = list((tmp_path / "pre-migration").glob("*.sqlite3"))
+        assert len(snapshots) == 1
+        assert _version(snapshots[0]) == version
+        with closing(sqlite3.connect(str(snapshots[0]))) as snapshot:
+            assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {
+                "ap1": "", "ap2": "", "ap3": ""}
+            assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        # Inspect every primary file and sidecar while the upgraded database is still open.
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                data = stored_file.read_bytes()
+                assert legacy.encode() not in data, stored_file
+                assert hex_legacy.encode() not in data, stored_file
+
+    restored_path = tmp_path / "restored" / "harness.sqlite3"
+    restored_path.parent.mkdir()
+    restored_path.write_bytes(snapshots[0].read_bytes())
+    with closing(Database(restored_path, migrations=shipped)) as restored:
+        assert restored.sessions.approval_by_token(legacy) is None
+        assert restored.sessions.get_approval("ap1")["status"] == "pending"
+        new_link = restored.sessions.issue_approval_link("ap1")
+        assert new_link and restored.sessions.approval_by_token(new_link)["id"] == "ap1"
+
+
+def _store_with_link(path: Path, steps, link: str, *, delete: bool = False) -> None:
+    with closing(Database(path, migrations=steps)) as db:
+        db.conn.execute("PRAGMA secure_delete = OFF")
+        db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                        "created_at, token) VALUES ('ap1', 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                        (link,))
+        if delete:
+            db.conn.execute("DELETE FROM approvals")
+
+
+def test_approval_link_upgrade_blanks_links_in_earlier_snapshots_and_copies(tmp_path):
+    """Snapshots an earlier upgrade or store move left beside the store lose their link text too; each stays a
+    restorable copy at its own version, whose approval is still pending and can get a new link."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkInOldCopies1"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    older = list(folder.glob("harness-v65-*.sqlite3"))
+    assert len(older) == 1 and link.encode() in older[0].read_bytes()
+    for name in ("harness-web-store-20250101T000000.sqlite3", "harness-app-stores-20250101T000000.sqlite3"):
+        (folder / name).write_bytes(older[0].read_bytes())
+    (folder / "notes.txt").write_text(link)  # not a snapshot: left alone
+    junk = folder / "garbage.sqlite3"
+    junk.write_bytes(b"not a database " + link.encode())  # skipped with a warning; it does not block startup
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        copies = sorted(p for p in folder.glob("*.sqlite3") if p != junk)
+        assert len(copies) == 4  # three earlier copies and the one this upgrade wrote
+        for copy in copies:
+            assert link.encode() not in copy.read_bytes(), copy
+            with closing(sqlite3.connect(str(copy))) as snapshot:
+                assert snapshot.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+        assert sorted(_version(copy) for copy in copies) == [65, 65, 65, 66]
+        assert sorted(p.name for p in folder.iterdir()) == sorted([c.name for c in copies] + ["notes.txt", junk.name])
+        assert junk.read_bytes() == b"not a database " + link.encode()
+
+    restored = tmp_path / "restored" / "harness.sqlite3"
+    restored.parent.mkdir()
+    restored.write_bytes(older[0].read_bytes())
+    with closing(Database(restored, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link) is None
+        assert db.sessions.get_approval("ap1")["status"] == "pending"
+        new_link = db.sessions.issue_approval_link("ap1")
+        assert new_link and db.sessions.approval_by_token(new_link)["id"] == "ap1"
+
+
+def test_approval_link_upgrade_compacts_a_store_whose_linked_rows_were_deleted(tmp_path):
+    """A store holding no link any more is still compacted, so no link text stays in its freed pages."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkOnFreedPage1"
+    _store_with_link(path, [step for step in shipped if step[0] < 67], link, delete=True)
+    assert link.encode() in path.read_bytes()
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link) is None
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                assert link.encode() not in stored_file.read_bytes(), stored_file
+
+
+def _cleanup_marker(path: Path):
+    with closing(sqlite3.connect(str(path))) as conn:
+        return conn.execute("SELECT value FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+
+
+def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_path):
+    """While another connection reads an earlier snapshot, its compacted copy cannot replace the main file, so
+    startup stops and keeps the cleanup pending; the next start, after the reader closes, finishes it."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkInHeldCopy01"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+    assert link.encode() in older.read_bytes()
+
+    # A read-only reader cannot checkpoint when it closes, so only the next start can finish the snapshot.
+    reader = sqlite3.connect(f"{older.as_uri()}?mode=ro", uri=True)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM approvals").fetchall()
+        with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+            Database(path, migrations=shipped)
+        assert _cleanup_marker(path) == ("1",)
+    finally:
+        reader.close()
+    assert link.encode() in older.read_bytes()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+        for copy in folder.glob("*.sqlite3"):
+            assert link.encode() not in copy.read_bytes(), copy
+            wal = copy.with_name(copy.name + "-wal")
+            assert not wal.exists() or wal.stat().st_size == 0, wal
+            with closing(sqlite3.connect(str(copy))) as snapshot:
+                assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+    assert _cleanup_marker(path) is None
+
+
+def _wal_size(path: Path) -> int:
+    wal = path.with_name(path.name + "-wal")
+    return wal.stat().st_size if wal.exists() else 0
+
+
+def _hold_open(path: Path) -> sqlite3.Connection:
+    """A read-only reader inside a read transaction: it cannot checkpoint the snapshot when it closes."""
+    reader = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM approvals").fetchall()
+    return reader
+
+
+def _assert_snapshots_clean(folder: Path, link: str) -> None:
+    for copy in folder.glob("*.sqlite3"):
+        assert link.encode() not in copy.read_bytes(), copy
+        assert _wal_size(copy) == 0, copy
+        with closing(sqlite3.connect(str(copy))) as snapshot:
+            assert dict(snapshot.execute("SELECT id, token FROM approvals")) == {"ap1": ""}
+
+
+def test_approval_link_upgrade_writes_nothing_more_to_a_held_snapshot_on_later_starts(tmp_path):
+    """Each start that finds a snapshot still held open stops before writing to it, so repeated restarts do not
+    add to its WAL; once the reader closes, the next start finishes the cleanup."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkHeldTwice001"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+
+    reader = _hold_open(older)
+    try:
+        sizes = []
+        for _ in range(2):
+            with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+                Database(path, migrations=shipped)
+            assert _cleanup_marker(path) == ("1",)
+            sizes.append(_wal_size(older))
+        assert sizes[1] == sizes[0], sizes
+    finally:
+        reader.close()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+    assert _cleanup_marker(path) is None
+    _assert_snapshots_clean(folder, link)
+
+
+def test_approval_link_upgrade_keeps_cleanup_pending_until_every_snapshot_is_clean(tmp_path):
+    """With one snapshot held open and another still holding link text, startup stops and the cleanup stays
+    pending; after the reader closes, the next start cleans both."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkTwoCopies001"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+    held = folder / "harness-app-stores-20250101T000000.sqlite3"  # sorts before the other snapshot
+    held.write_bytes(older.read_bytes())
+    assert link.encode() in held.read_bytes() and link.encode() in older.read_bytes()
+
+    reader = _hold_open(held)
+    try:
+        with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+            Database(path, migrations=shipped)
+        assert _cleanup_marker(path) == ("1",)
+    finally:
+        reader.close()
+    assert link.encode() in older.read_bytes()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+    assert _cleanup_marker(path) is None
+    assert len(list(folder.glob("*.sqlite3"))) == 3
+    _assert_snapshots_clean(folder, link)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_approval_link_upgrade_leaves_linked_files_outside_its_folder_alone(tmp_path, kind, caplog):
+    """A symbolic link in the snapshot folder is skipped with a warning: the file it points to is not changed."""
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "store" / "harness.sqlite3"
+    path.parent.mkdir()
+    link = "SyntheticApprovalLinkOutsideCopy1"
+    _store_with_link(path, [step for step in shipped if step[0] < 67], link)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    target = outside / "kept.sqlite3"
+    _store_with_link(target, [step for step in shipped if step[0] < 67], link)
+    before = target.read_bytes()
+    assert link.encode() in before
+    folder = path.parent / "pre-migration"
+    folder.mkdir()
+    entry = folder / "linked.sqlite3"
+    try:
+        entry.symlink_to(target if kind == "file" else outside, target_is_directory=kind == "directory")
+    except OSError as e:  # pragma: no cover - hosts without symbolic link support
+        pytest.skip(f"symbolic links unavailable: {e}")
+
+    with caplog.at_level("WARNING", logger="harness.migrations"), closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+    assert entry.is_symlink()
+    assert target.read_bytes() == before
+    assert sorted(p.name for p in outside.iterdir()) == ["kept.sqlite3"]
+    assert any("linked.sqlite3" in r.getMessage() and "symbolic link" in r.getMessage() for r in caplog.records)
+    for copy in folder.glob("harness-v*.sqlite3"):
+        assert link.encode() not in copy.read_bytes(), copy
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_approval_link_upgrade_resumes_storage_cleanup(tmp_path, blocked):
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    legacy = "SyntheticApprovalLinkForRestart01"
+    with closing(Database(path, migrations=[step for step in shipped if step[0] < 67])) as db:
+        db.conn.execute("INSERT INTO approvals (id, session_id, tool_call_id, tool, args, reason, status, "
+                        "created_at, token) VALUES ('ap1', 's1', 'c', 'write_file', '{}', '', 'pending', 0, ?)",
+                        (legacy,))
+    rewrite = next(up for number, up in shipped if number == 67)
+    assert isinstance(rewrite, migrations.StorageRewrite)
+
+    def interrupted(conn):
+        raise RuntimeError("interrupted storage cleanup")
+
+    reader = sqlite3.connect(str(path))
+    try:
+        if blocked:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM approvals").fetchall()
+            failing_steps = shipped
+            message = "waiting for other database readers"
+        else:
+            failing_steps = [(number, replace(rewrite, finish=interrupted) if number == 67 else up)
+                             for number, up in shipped]
+            message = "interrupted storage cleanup"
+        with pytest.raises(migrations.MigrationError, match=message):
+            Database(path, migrations=failing_steps)
+        assert _version(path) == 67
+        assert reader.execute("SELECT value FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone() == (
+            None if blocked else ("1",))
+    finally:
+        reader.close()
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+        assert not db.conn.execute("SELECT 1 FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
+        for stored_file in tmp_path.rglob("*"):
+            if stored_file.is_file():
+                assert legacy.encode() not in stored_file.read_bytes(), stored_file
+
+    # Subsequent opens need no further backup or compaction.
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(legacy)["id"] == "ap1"
+    assert len(list((tmp_path / "pre-migration").glob("*.sqlite3"))) == 1

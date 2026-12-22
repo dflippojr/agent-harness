@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from .digests import sha256_hex
-from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, truncate_middle
+from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, require_bound_writes
 
 PROPOSE = "delegate_edit"
 APPLY = "apply_delegated_edit"
@@ -239,7 +239,8 @@ def _current(files: FileOps, proposal: dict) -> dict[str, tuple[Path, str]]:
 
 
 def preview(files: FileOps, proposal: dict) -> str:
-    """Unified diff of the whole proposal against the files as they are now, for approval requests."""
+    """Unified diff of the whole proposal against the files as they are now, for approval requests: the whole of it
+    (the runner makes the card, card_diff); "" when the proposal no longer applies."""
     try:
         current = _current(files, proposal)
         texts = {p: t.replace("\r\n", "\n") for p, (_, t) in current.items()}
@@ -249,11 +250,15 @@ def preview(files: FileOps, proposal: dict) -> str:
     out = []
     for path, new in new_texts.items():
         out.extend(file_diff(texts[path], new, f"a/{path}", f"b/{path}"))
-    return truncate_middle("\n".join(out), 12000)
+    return "\n".join(out)
 
 
-def apply(files: FileOps, proposal: dict) -> str:
-    """Write the whole proposal or nothing: hashes and every edit are checked before the first write."""
+def apply(files: FileOps, proposal: dict, binding: dict | None = None) -> str:
+    """Write the whole proposal or nothing: hashes and every edit are checked before the first write. With the
+    `binding` of its approval (each file's state when its card was made), the check and the writes are one step
+    (FileOps.replace_bound), and the edits are worked out again from the bytes that check read."""
+    if binding is not None:
+        return _apply_bound(files, proposal, binding)
     current = _current(files, proposal)
     originals = {p: t for p, (_, t) in current.items()}
     texts = {p: t.replace("\r\n", "\n") for p, t in originals.items()}
@@ -273,3 +278,60 @@ def apply(files: FileOps, proposal: dict) -> str:
         note = f" Could not restore: {', '.join(failed)}." if failed else " Earlier writes were rolled back."
         raise ToolError(f"write failed: {e}.{note}") from None
     return "applied " + ", ".join(new_texts)
+
+
+def _apply_bound(files: FileOps, proposal: dict, binding: dict) -> str:
+    """apply for an approved proposal: under its files' locks, each file must be in its approved state, and the
+    edits are worked out from the bytes read there."""
+    targets = {}
+    rels = {}
+    for path in proposal["hashes"]:
+        p = files.target(path)
+        rels[path] = files.rel(p)
+        targets[rels[path]] = (p, path)
+
+    def make(datas: dict[str, bytes | None]) -> dict[str, bytes]:
+        originals = {}
+        for path, digest in proposal["hashes"].items():
+            data = datas[rels[path]]
+            if data is None:
+                raise ToolError(f"stale proposal: no such file: {path}. Nothing was written; delegate again.")
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ToolError(f"stale proposal: {path} is not UTF-8 text. Nothing was written; delegate again.") \
+                    from None
+            if "\x00" in text or text_digest(text.replace("\r\n", "\n")) != digest:
+                raise ToolError(f"stale proposal: {path} changed since the edit was proposed. Nothing was written; "
+                                "delegate again.")
+            originals[path] = text
+        texts = {p: t.replace("\r\n", "\n") for p, t in originals.items()}
+        new_texts = apply_to_texts(texts, proposal["edits"], originals=originals)
+        return {rels[path]: new.encode("utf-8") for path, new in new_texts.items()}
+    files.replace_bound(targets, binding, make)
+    return "applied " + ", ".join(p for p in proposal["hashes"] if any(e["path"] == p for e in proposal["edits"]))
+
+
+def preview_bound(files: FileOps, proposal: dict) -> tuple[str, dict]:
+    """(diff, binding) for asking about a proposal: the diff of the whole proposal and the state of each of its
+    files (file_state), both from one read of each file, so the card shows exactly the bytes its binding approves
+    writing over. ("", {}) when the proposal no longer applies; ToolError where approved changes can't be made
+    safely."""
+    require_bound_writes()
+    texts: dict[str, str] = {}
+    binding: dict[str, dict] = {}
+    try:
+        for path, digest in proposal["hashes"].items():
+            data, state = files.read_state(files.target(path), path)
+            text = "" if data is None else data.decode("utf-8")
+            if data is None or "\x00" in text or text_digest(text.replace("\r\n", "\n")) != digest:
+                return "", {}
+            texts[path] = text.replace("\r\n", "\n")
+            binding[state["path"]] = state
+        new_texts = apply_to_texts(texts, proposal["edits"])
+    except ToolError:
+        return "", {}
+    out = []
+    for path, new in new_texts.items():
+        out.extend(file_diff(texts[path], new, f"a/{path}", f"b/{path}"))
+    return "\n".join(out), binding

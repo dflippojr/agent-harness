@@ -91,8 +91,10 @@ def write_instance(root: Path, port: int) -> tuple[Path, Path]:
         "budgets": {"approval_timeout_seconds": 86400},
     }
     projects = {"projects": {
-        PROJECT: {"description": "UI testing: an empty workspace; writes under protected/ ask first.",
-                  "policy": {"rules": [{"tool": ["write_file", "edit_file"], "path": "protected/**",
+        # Reads ask too: a read can be asked about on every platform, while an approved write is refused where
+        # approved file changes can't be made safely (Windows), so the seeded approval asks to read.
+        PROJECT: {"description": "UI testing: an empty workspace; reads and writes under protected/ ask first.",
+                  "policy": {"rules": [{"tool": ["read_file", "write_file", "edit_file"], "path": "protected/**",
                                         "action": "ask", "reason": "protected file (fake-model UI testing)"}]}},
         "scratch": {"description": "Empty workspace for each session."},
     }}

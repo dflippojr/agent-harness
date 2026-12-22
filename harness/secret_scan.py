@@ -46,6 +46,7 @@ TIMEOUT = 120
 CACHE_SIZE = 128
 MASK = "…"
 SHORT_SHA = 12
+UNREADABLE = "could not read the checked-out submodule"
 CANCELLED = "the gitleaks install was cancelled (daemon stopping)"
 
 
@@ -172,24 +173,33 @@ class Scanner:
         """Scan the added lines of each repo's diff and of each of its commits: repos = [{path, head, diff,
         commits: [{sha, diff}]}].
 
-        Returns {status: ok|unavailable|error, message, scanner, findings, cached, elapsed_ms}. Each finding
-        carries a private `_spans` list [(diff line index, byte start, byte end)] for `redact`."""
+        Optional repo and commit keys from `harness.changes.repo_diffs`: `raw` (scanned, never shown: the
+        as-written lines of files the diff shows decoded, and a lenient decode of `undecoded` files), `undecoded`
+        (files that claim UTF-16 or UTF-32 but don't decode, scanned as written and listed in the result: Push and
+        Merge wait for them), and per repo `submodules_unavailable` (submodules that could
+        not be read: the scan is `unavailable`, naming them).
+
+        Returns {status: ok|unavailable|error, message, scanner, findings, undecoded, cached, elapsed_ms}. Each
+        finding carries a private `_spans` list [(diff line index, byte start, byte end)] for `redact`."""
         started = time.perf_counter()
-        key = (salt, VERSION, PIN["rules"]["sha256"],
-               tuple((r["path"], r.get("head", ""), hashlib.sha256(r["diff"].encode()).hexdigest(),
-                      tuple(c["sha"] for c in r.get("commits", ()))) for r in repos))
+        key = (salt, VERSION, PIN["rules"]["sha256"], tuple(_input_key(r) for r in repos))
         with self._lock:
             hit = self._cache.get(key)
             if hit is not None:
                 self._cache.move_to_end(key)
         if hit is not None:
             return {**hit, "cached": True, "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
-        result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": []}
-        if problem := self.problem():
+        result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": [], "undecoded": _undecoded(repos)}
+        if problem := self.problem() or _unreadable(repos):
             return {**result, "status": "unavailable", "message": problem, "cached": False, "elapsed_ms": 0}
-        # Commits come after the repos, so a commit finding's spans never match a repo index in `redact`.
-        entries = [*repos, *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]}
-                             for r in repos for c in r.get("commits", ()))]
+        # Commits and scan-only text come after the repos, so their spans never match a repo index in `redact`.
+        commits = [(r, c) for r in repos for c in r.get("commits", ())]
+        entries = [*repos,
+                   *({"path": r["path"], "diff": c["diff"], "commit": c["sha"][:SHORT_SHA]} for r, c in commits),
+                   *({"path": r["path"], "diff": r["raw"], "scan_only": True, "shown": i}
+                     for i, r in enumerate(repos) if r.get("raw")),
+                   *({"path": r["path"], "diff": c["raw"], "commit": c["sha"][:SHORT_SHA], "scan_only": True}
+                     for r, c in commits if c.get("raw"))]
         text, where = scan_input(entries)
         if len(where) > 1:
             try:
@@ -226,6 +236,35 @@ class Scanner:
         if not isinstance(report, list):
             raise ScannerUnavailable("gitleaks wrote an unexpected report")
         return report
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _input_key(r: dict) -> tuple:
+    """Everything a repo entry feeds the scan: a commit's diff can change without its SHA (a submodule checked out
+    since), so diffs are hashed, not named."""
+    return (r["path"], r.get("head", ""), _digest(r["diff"]), _digest(r.get("raw", "")),
+            tuple(r.get("undecoded", ())), tuple(r.get("submodules_unavailable", ())),
+            tuple((c["sha"], _digest(c["diff"]), _digest(c.get("raw", "")), tuple(c.get("undecoded", ())))
+                  for c in r.get("commits", ())))
+
+
+def _undecoded(repos: list[dict]) -> list[dict]:
+    out = [{"repo": r["path"], "file": f} for r in repos for f in r.get("undecoded", ())]
+    out += [{"repo": r["path"], "file": f, "commit": c["sha"][:SHORT_SHA]}
+            for r in repos for c in r.get("commits", ()) for f in c.get("undecoded", ())]
+    return out
+
+
+def _unreadable(repos: list[dict]) -> str:
+    names = [name if r["path"] == "." else f"{r['path']}/{name}"
+             for r in repos for name in r.get("submodules_unavailable", ())]
+    if not names:
+        return ""
+    return (f"{UNREADABLE}{'' if len(names) == 1 else 's'} {', '.join(names)}: a commit "
+            "it records is missing or it could not be opened, so its content was not scanned")
 
 
 def scan_input(repos: list[dict]) -> tuple[str, list]:
@@ -284,8 +323,43 @@ def _secret_in(matched: str, redacted_match: str) -> tuple[str, int, int]:
     return matched, 0, 0
 
 
+def _file_lines(diff: str) -> dict[str, list[tuple[int, str]]]:
+    """{file: [(diff line index, line)]} for the hunk lines (added, removed and context) of each file in a diff."""
+    out: dict[str, list[tuple[int, str]]] = {}
+    name, in_hunk = "", False
+    for di, raw in enumerate(diff.split("\n")):
+        if raw.startswith("diff --git "):
+            name, in_hunk = "", False
+        elif not in_hunk and raw.startswith("+++ "):
+            name = _path("+++ ", raw) or ""
+        elif raw.startswith("@@"):
+            in_hunk = bool(HUNK.match(raw))
+        elif in_hunk and raw[:1] in ("+", "-", " "):
+            out.setdefault(name, []).append((di, raw))
+    return out
+
+
+def _shown_spans(lines: list[tuple[int, str]], ri: int, value: str) -> list[tuple]:
+    """Whole-line spans in the shown diff for a value found only in the scan-only text: every line of the file that
+    holds the value, context lines included, or every added line of the file when none does.
+
+    A value over several lines (a private key) masks every shown line holding any of its lines, or every shown line
+    of the file, context included, when no added or context line does: a removed line holding one is masked, but
+    is not where the value is."""
+    if "\n" in value:
+        parts = [p.strip() for p in value.split("\n") if p.strip()]
+        holding = [(di, raw) for di, raw in lines if any(p in raw[1:] for p in parts)]
+        if not any(not raw.startswith("-") for _, raw in holding):
+            holding = lines
+    else:
+        holding = ([(di, raw) for di, raw in lines if value and value in raw[1:]]
+                   or [(di, raw) for di, raw in lines if raw.startswith("+")])
+    return [(ri, di, 0, len(raw[1:].encode("utf-8"))) for di, raw in holding]
+
+
 def _findings(report: list[dict], text: str, where: list, repos: list[dict], salt: str) -> list[dict]:
     text_lines = [ln.encode("utf-8") for ln in text.split("\n")]
+    shown_files: dict[int, dict] = {}
     out = []
     for item in report:
         try:
@@ -315,7 +389,18 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
         finding = {"repo": repo, "file": file, "line": line, "rule": rule, "fingerprint": fingerprint[:20],
                    "preview": mask(value), "_spans": spans,
                    "_value": hashlib.sha256("\0".join((salt, repo, file, rule, value)).encode()).hexdigest()}
+        if repos[ri].get("scan_only"):
+            finding["_scan_only"] = True
+            if "shown" in repos[ri]:  # the value has no position in the shown diff: mask its lines there
+                si = repos[ri]["shown"]
+                files = shown_files.setdefault(si, _file_lines(repos[si]["diff"]))
+                finding["_spans"] = spans + _shown_spans(files.get(file, []), si, value)
         out.append({**finding, "commit": commit} if commit else finding)
+    # Scan-only text repeats a shown line when one side of a file was plain text: report that value once.
+    shown = {(f["repo"], f.get("commit", ""), f["file"], f["line"], f["fingerprint"]) for f in out
+             if "_scan_only" not in f}
+    out = [f for f in out if "_scan_only" not in f
+           or (f["repo"], f.get("commit", ""), f["file"], f["line"], f["fingerprint"]) not in shown]
     # A value still in the same file of the working diff is that finding; one only in commits is reported once,
     # at its first commit. Dismissals are per file, so a value in another file never stands in for this one.
     seen = {f["_value"] for f in out if "commit" not in f}
@@ -323,7 +408,7 @@ def _findings(report: list[dict], text: str, where: list, repos: list[dict], sal
     for f in out:  # repos, then commits oldest first
         if "commit" not in f or f["_value"] not in seen:
             seen.add(f["_value"])
-            kept.append({k: v for k, v in f.items() if k != "_value"})
+            kept.append({k: v for k, v in f.items() if k not in ("_value", "_scan_only")})
     kept.sort(key=lambda f: (f["repo"], "commit" in f, f["file"], f["line"], f["rule"]))
     return kept
 
@@ -360,7 +445,7 @@ def redact(diff: str, repo_index: int, findings: list[dict]) -> str:
                 merged.append([b0, b1, preview])
         for b0, b1, preview in reversed(merged):
             body = body[:b0] + f"[secret {preview}]".encode() + body[b1:]
-        lines[di] = "+" + body.decode("utf-8", "replace")
+        lines[di] = lines[di][:1] + body.decode("utf-8", "replace")
     return "\n".join(lines)
 
 

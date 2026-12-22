@@ -84,10 +84,15 @@ _PUBLIC = {
     'RemoteWorkspaceContract': ('harness.runner_contract', 'RemoteWorkspace'),
     "MemoryLibraryConfig": ("harness.config", "MemoryLibraryConfig"),
     "truncate_middle": ("harness.fileops", "truncate_middle"),
+    "card_diff": ("harness.fileops", "card_diff"),
+    "MAX_CARD_DIFF_CHARS": ("harness.fileops", "MAX_CARD_DIFF_CHARS"),
+    "file_state": ("harness.fileops", "file_state"),
     "split_file_lines": ("harness.fileops", "split_file_lines"),
     "file_diff": ("harness.fileops", "file_diff"),
     "replace_file_spans": ("harness.fileops", "replace_file_spans"),
     "write_text_within": ("harness.fileops", "write_text_within"),
+    "write_bound_within": ("harness.fileops", "write_bound_within"),
+    "require_bound_writes": ("harness.fileops", "require_bound_writes"),
     "HomelabConfig": ("harness.config", "HomelabConfig"),
     "app_allows": ("harness.settings", "app_allows"),
     "SkillsConfig": ('harness.config', 'SkillsConfig'),
@@ -119,6 +124,16 @@ _PUBLIC = {
     "frozen_app_defaults": ("harness.settings", "frozen_app_defaults"),
     "use_live_app_settings": ("harness.settings", "use_live_app_settings"),
     "ToolError": ("harness.fileops", "ToolError"),
+    "read_body_limited": ("harness.request_body", "read_limited"),  # a request body up to a size, never past it
+    "BodyTooLarge": ("harness.request_body", "BodyTooLarge"),
+    "loads_body": ("harness.request_body", "loads_body"),  # a request body's JSON; a lone surrogate is a ValueError
+    "body_limit": ("harness.body_limit", "body_limit"),  # a route's request body limit, in place of the 1 MiB default
+    "JSON_BODY_BYTES": ("harness.request_body", "JSON_BODY_BYTES"),  # a route's body limit unless it sets its own
+    "UNAUTHENTICATED_BODY_BYTES": ("harness.request_body", "UNAUTHENTICATED_BODY_BYTES"),  # a no-token route's body
+    "compile_pattern": ("harness.pattern_search", "compile_pattern"),  # a model-written pattern, time-limited
+    "SearchBudget": ("harness.pattern_search", "Budget"),
+    "find_passages": ("harness.pattern_search", "find_passages"),
+    "matching_lines": ("harness.pattern_search", "matching_lines"),
     "run_cmd": ("harness.sandbox", "run_cmd"),
     "HarnessError": ("harness.manager", "HarnessError"),
     "normalize_origin": ("harness.origins", "normalize_origin"),  # canonical browser origin, as keys and pairing use it

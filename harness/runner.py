@@ -8,8 +8,10 @@ approval, or a tool call that was interrupted mid-run).
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
 import contextlib
+import copy
 import dataclasses
 import functools
 import json
@@ -17,6 +19,7 @@ import logging
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,15 +38,17 @@ from .hosted_runs import (CliLimitError, HostedRuns, ToolsOnlyUnsupported, _Held
 from .db import Database, finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpTokens
 from .principal import OWNER_USER_ID, session_user_id
+from .pattern_search import Budget, SearchTimeLimit
+from .policy_checks import PolicyChecks
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
-                     ChatPolicy, Policy, canonical_args, mcp_harness_tool)
+                     ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
 from .disk_watch import AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
-from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
+from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
 from .tools import ToolError, Workspace, artifact_footer, bound_shell_text, truncate_middle, utf8_text, validate_args
 from .verify import ToolOutput, bound_rendered, render_verify
 from .local_inference import EXPECTED_WAKE_SECONDS, SLEEPING, UNLOADED, WAKING, NoWarmer
@@ -78,6 +83,14 @@ ACTIVE = ("queued", "running", *WAITING)
 # run ends, parked or queued again meanwhile (and across a daemon restart). new_run() does not carry it (#524).
 HOLDS_PLACE = "holds_place"
 RUN_SECONDS = "run_seconds"  # on `run`: its time spent running so far, kept for a restart (#524)
+# `run` counters a model turn adds to: it writes back what it added, not the total its copy holds (#1189).
+RUN_COUNTERS = frozenset({"turns", "prompt_tokens", "completion_tokens", "invalid_tool_calls"})
+# How to make a file change too long for one approval card (card_diff) in smaller steps, by the tool that asks.
+FILE_SPLIT_HINTS = {
+    "write_file": "write part of the file first, then add the rest with edit_file, one section at a time",
+    "edit_file": "replace a smaller old_text in each edit_file call",
+    delegate_edit.APPLY: "delegate fewer edits at a time and apply each proposal on its own",
+}
 # Set on `run` in the write that commits a live run's final status, RUN_FINISHED once its run_finished commits, and
 # cleared after its branch save and transcript: a daemon stopped in between leaves it set, and the next start finishes
 # that run's end from where it stopped (Manager.start).
@@ -91,6 +104,9 @@ CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give you
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
+ARTIFACT_PROBE = {"artifact_id": "0" * 64}  # the read_artifact call whose policy decision offers the tool
+ARTIFACT_ANSWERS = 64
+ARTIFACT_SESSION_ANSWERS = 256  # policy fingerprints whose read_artifact answer is kept
 READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
     "name": "read_artifact",
     "description": "Recover up to 20,000 characters from a previously masked tool result.",
@@ -104,9 +120,11 @@ PROGRESS_MIN_TOKENS = 4000   # show prompt-reading progress only when this much 
 
 
 def new_run(carry: dict | None = None) -> dict:
-    """Counters for one run. Notes and the token calibration belong to the session, so they carry over."""
+    """Counters for one run, and its id. Notes and the token calibration belong to the session, so they carry
+    over."""
     run = {"turns": 0, "tool_calls": 0, "invalid_tool_calls": 0, "tool_errors": 0, "prompt_tokens": 0,
-           "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time()}
+           "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time(),
+           "run_id": uuid.uuid4().hex}  # the run its approvals belong to (approval_for_exact_call)
     for key in ("notes", "summary", "summary_notes", "chars_per_token", "backend_session_id", "rate_limits",
                 "state", "trace", "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
         if carry and key in carry:
@@ -273,6 +291,10 @@ class Runner(HostedRuns):
         self._cli_turns: dict = {}                   # a local-model CLI turn's agent lease on the inference gate
         self._quota_checked: dict[str, float] = {}
         self.checkpointer = Checkpointer(cfg, db, bus)
+        self.policy_checks = PolicyChecks()  # rule matching off the event loop, bounded (harness/policy_checks.py)
+        self._artifact_answers: OrderedDict[str, bool] = OrderedDict()  # policy fingerprint -> read_artifact offered
+        # session id -> (policy fingerprint, offered) from its last refresh, for answers that read its workspace
+        self._artifact_session_answers: OrderedDict[str, tuple[str, bool]] = OrderedDict()
         self._checkpoints: dict[str, tuple[asyncio.Task, dict]] = {}   # a session's background checkpoint and its stats, until joined
         self.guard = None                       # gpu_guard.GpuGuard, set by the manager when enabled
         self.ram = None                         # gpu_guard.MemoryWatch (the guard's RAM check), set with the guard
@@ -418,10 +440,62 @@ class Runner(HostedRuns):
 
     def artifact_tool_available(self, s: dict) -> bool:
         """Whether this session can call read_artifact. The one source of truth for offering the tool, running it,
-        storing artifacts and masking results: a receipt may only point at a tool the model can actually use."""
+        storing artifacts and masking results: a receipt may only point at a tool the model can actually use.
+
+        Synchronous helpers (schemas, result formatting) ask it, so it never matches a rule pattern or reads the
+        workspace here. refresh_artifact_availability decides off the event loop before each turn: an answer that
+        depends only on the rules is kept by policy fingerprint; one that reads the workspace is this session's, from
+        its last refresh. Until then a policy that needs neither is decided here, and any other offers nothing."""
         if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
             return False
-        return self.policy(s).decide("read_artifact", {"artifact_id": "0" * 64}).action != DENY
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            held = self._artifact_session_answers.get(s["id"])
+            return held is not None and held == (key, True)
+        known = self._artifact_answers.get(key)
+        if known is not None:
+            return known
+        try:
+            answer = policy.decide("read_artifact", ARTIFACT_PROBE, Budget(0)).action != DENY
+        except (SearchTimeLimit, re.error):  # a rule pattern decides it; refresh_artifact_availability will
+            return False
+        self._remember_artifact_answer(key, answer)
+        return answer
+
+    async def refresh_artifact_availability(self, s: dict) -> None:
+        """Decide read_artifact's availability for the session's effective policy off the event loop. An answer that
+        depends only on the rules is decided once per policy fingerprint (a changed policy has a new one); one that
+        reads the workspace is decided at every refresh and kept for this session only. An undecided answer is not
+        kept: it offers nothing now and is decided again next time."""
+        if s.get("kind", "agent") != "agent" or s.get("backend", "local") != "local":
+            return
+        policy = self.policy(s)
+        key = policy.fingerprint()
+        if policy.depends_on_workspace("read_artifact"):
+            decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+            answers = self._artifact_session_answers
+            answers.pop(s["id"], None)
+            if not decision.undecided:
+                answers[s["id"]] = (key, decision.action != DENY)
+                while len(answers) > ARTIFACT_SESSION_ANSWERS:
+                    answers.popitem(last=False)
+            return
+        if key in self._artifact_answers:
+            return
+        decision = await self._policy_decide(s["id"], policy, "read_artifact", ARTIFACT_PROBE)
+        if not decision.undecided:
+            self._remember_artifact_answer(key, decision.action != DENY)
+
+    def _remember_artifact_answer(self, key: str, answer: bool) -> None:
+        self._artifact_answers[key] = answer
+        self._artifact_answers.move_to_end(key)
+        while len(self._artifact_answers) > ARTIFACT_ANSWERS:
+            self._artifact_answers.popitem(last=False)
+
+    async def _policy_decide(self, sid: str, policy, name: str, args: dict) -> Decision:
+        """policy.decide on the policy pool; a rule that cannot be decided is an undecided DENY."""
+        return await self.policy_checks.decide(sid, lambda budget: policy.decide(name, args, budget), policy)
 
     @staticmethod
     def delegate_edit_available(s: dict) -> bool:
@@ -538,15 +612,17 @@ class Runner(HostedRuns):
             asked = 120
         return {**args, "timeout": max(1, min(asked, math.ceil(left)))}
 
-    async def _split_call(self, s: dict, name: str, args: dict) -> str:
+    async def _split_call(self, s: dict, name: str, args: dict, call_id: str = "") -> str:
         """A split-mode shell or file call: the same Workspace tools and Sandbox.exec the native loop runs, with the
-        same argument checks and output bound."""
+        same argument checks and output bound. `call_id`: the call its approval was recorded under."""
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
         ws = self.split_workspace(s)
         schema = next(t for t in ws.schemas() if t["function"]["name"] == name)
+        binding = self._approved_binding(s["id"], call_id, name, args)
         try:
-            output = await ws.call(name, validate_args(schema, args))
+            checked = validate_args(schema, args)
+            output = await (ws.call(name, checked) if binding is None else ws.write_bound(name, checked, binding))
         except TypeError as e:
             raise ToolError(f"bad arguments for {name}: {e}") from None
         if name == "run_shell":
@@ -583,7 +659,7 @@ class Runner(HostedRuns):
 
     async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict):
         if name in SPLIT_TOOLS and self.split_mode(s):
-            return await self._split_call(s, name, args)
+            return await self._split_call(s, name, args, call_id)
         if self.app_tools is not None and name in self.app_tools.names(s):
             sid = s["id"]
             parked = {"waiting": False}
@@ -1143,9 +1219,7 @@ class Runner(HostedRuns):
                                              "Stopped: the task reached its time budget while this ran.")
             else:
                 await self._close_unresolved(sid, "Not run: nobody decided its approval in time.")
-            for approval in self.db.sessions.pending_approvals(sid):  # nothing is left to decide, as on a cancel
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
-            await self.aset_status(sid, "done", stop_reason=reason)
+            await self.aset_status(sid, "done", stop_reason=reason)  # and cancels its pending approvals
         if sid in self._unended:
             await self._end_run(sid)
 
@@ -1176,16 +1250,14 @@ class Runner(HostedRuns):
 
     async def _fail_run(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         """End a run that failed, as a cancel ends one (#924): each tool call it leaves gets a result, so the next run's
-        context answers every call, and its pending approvals are cancelled. One unit, so a daemon stop meanwhile can't
-        leave the run active."""
+        context answers every call, and its pending approvals are cancelled (by its final status). One unit, so a
+        daemon stop meanwhile can't leave the run active."""
         await finish_then_cancel(self._fail_run_inner(sid, code, message, retryable, stop_reason))
 
     async def _fail_run_inner(self, sid: str, code: str, message: str, retryable: bool, stop_reason: str) -> None:
         try:
             await self._close_unresolved(sid, "Not run: the run failed.",
                                          "Stopped: the run failed while this ran; its effects are unknown.")
-            for approval in self.db.sessions.pending_approvals(sid):
-                self.db.sessions.decide_approval(approval["id"], "cancelled")
         except Exception:  # noqa: BLE001 - whatever broke the run may break this too: it must still end failed
             log.exception("session %s: could not answer the failed run's open tool calls", sid)
         self._record_failure(sid, code, message, retryable, stop_reason)
@@ -1223,8 +1295,7 @@ class Runner(HostedRuns):
                     continue
 
                 if s["inbox"]:
-                    context = s["context"] + [{"role": "user", "content": m} for m in s["inbox"]]
-                    self.db.sessions.update_session(sid, context=context, inbox=[])
+                    await self.db.for_session(sid).awrite(self._drain_inbox, sid)
                     continue
 
                 reason = self._budget_reason(s["run"], s)
@@ -1248,6 +1319,16 @@ class Runner(HostedRuns):
             raise
         finally:
             turn.end()
+
+    def _drain_inbox(self, sid: str) -> None:
+        """Move session `sid`'s inbox into its context as user messages. Run it in a writer job: the inbox and the
+        context are read in the transaction that clears the inbox, so a message `Manager.deliver` appends meanwhile
+        lands in the context instead of being cleared unread (#1189)."""
+        current = self.db.sessions.get_session(sid)
+        if current is None or not current["inbox"]:
+            return
+        context = current["context"] + [{"role": "user", "content": m} for m in current["inbox"]]
+        self.db.sessions.update_session(sid, context=context, inbox=[])
 
     @staticmethod
     def _close_span(span) -> telemetry.NoopSpan:
@@ -1303,6 +1384,8 @@ class Runner(HostedRuns):
             await reading(processed, total, cache)
 
         run = s["run"]
+        before = copy.deepcopy(run)  # what the row held: the turn writes back only what it changed (#1189)
+        await self.refresh_artifact_availability(s)  # the turn's schemas and result formatting read its answer
         tools = self.tool_schemas(s, ws)
         try:
             sent = self._outgoing(s)
@@ -1313,6 +1396,7 @@ class Runner(HostedRuns):
             # The size estimate was short: compact now and try once more; a second failure ends the run as before.
             s = await self._compact_on_overflow(s)
             run = s["run"]
+            before = copy.deepcopy(run)
             tools = self.tool_schemas(s, ws)
             sent = self._outgoing(s)
             completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
@@ -1329,7 +1413,7 @@ class Runner(HostedRuns):
                 chars = sum(compaction.message_chars(m) for m in sent) + len(json.dumps(tools))
                 run["chars_per_token"] = min(6.0, max(1.5, chars / completion.prompt_tokens))
                 run["context_tokens"] = completion.prompt_tokens + completion.completion_tokens
-            ended = await self._commit_completion(s, run, completion, model, tools)
+            ended = await self._commit_completion(s, run, completion, model, tools, before=before)
             if ended or not completion.tool_calls:
                 self._emit_turn_metrics(sid)
             return ended
@@ -1394,8 +1478,12 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "turn_metrics", payload)
         self.db.for_session(sid).write(emit_turn_metrics)
 
-    async def _commit_completion(self, s: dict, run: dict, completion, model, tools: list) -> bool:
-        """Record one model reply: the context, totals and events, and whether the run is over."""
+    async def _commit_completion(self, s: dict, run: dict, completion, model, tools: list, *,
+                                 before: dict) -> bool:
+        """Record one model reply: the context, totals and events, and whether the run is over. `run` is this turn's
+        copy of the session's `run`, and `before` the copy it started from: what the turn changed in it is merged into
+        the row as it stands when the reply is committed, so a field another write set during the model call stays
+        (#1189)."""
         sid = s["id"]
         run["pending_turn_metrics"] = self._turn_metrics_payload(s, run, completion, tools)
         msg: dict = {"role": "assistant", "content": completion.content}
@@ -1422,7 +1510,8 @@ class Runner(HostedRuns):
         def commit_completion() -> bool:
             if final:
                 run["idle"] = 0
-                self.db.sessions.update_session(sid, context=context, run=run, totals=totals, status="done",
+                self._write_run_changes(sid, before, run)
+                self.db.sessions.update_session(sid, context=context, totals=totals, status="done",
                                        stop_reason="final_message", answer=completion.content)
                 self._flag_end_pending(sid, "done")
                 self.bus.emit(sid, "assistant", event)
@@ -1430,7 +1519,8 @@ class Runner(HostedRuns):
                                               "answer": completion.content})
                 return True
             self._nudge(sid, context, run, completion, quotes)
-            self.db.sessions.update_session(sid, context=context, run=run, totals=totals)
+            self._write_run_changes(sid, before, run)
+            self.db.sessions.update_session(sid, context=context, totals=totals)
             self.bus.emit(sid, "assistant", event)
             return False
         if await self.db.for_session(s["id"]).awrite(commit_completion):
@@ -1439,6 +1529,19 @@ class Runner(HostedRuns):
             await self.aset_status(sid, "done", stop_reason="empty_replies")
             return True
         return False
+
+    def _write_run_changes(self, sid: str, before: dict, run: dict) -> None:
+        """Write what a turn changed in its copy `run` of the session's `run`, which started as `before`, onto the
+        row as it stands now: a counter in `RUN_COUNTERS` as what the turn added to it, any other key it set as its
+        value. Keys the turn left alone keep what other writes put there meanwhile (#1189). Call it inside a writer
+        job, so the merge and the write are one transaction."""
+        added = {k: v - (before.get(k) or 0) for k, v in run.items()
+                 if k in RUN_COUNTERS and isinstance(v, (int, float)) and v != before.get(k)}
+        changed = {k: v for k, v in run.items() if k not in added and (k not in before or before[k] != v)}
+        if added:
+            self.db.sessions.bump_run(sid, **added)
+        if changed:
+            self.db.sessions.patch_run(sid, **changed)
 
     def _nudge(self, sid: str, context: list, run: dict, completion, quotes: list[str]) -> None:
         """Steer a reply that isn't a final answer: fix ungrounded quotes, or keep going with the tools."""
@@ -1465,6 +1568,7 @@ class Runner(HostedRuns):
     async def _resolve_calls(self, s: dict, pending: list[dict]) -> bool:
         """Run the unresolved tool calls of the last assistant message. Returns True if `finish` was called."""
         sid = s["id"]
+        await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
         executing = s["run"].get("executing") or {}
         model = self.cfg.models[s["model"]]
         # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
@@ -1646,8 +1750,7 @@ class Runner(HostedRuns):
             mb = round(await self.workspace(s).size_bytes() / 2**20)
         except (ToolError, RunnerError):
             return False
-        run["workspace_mb"] = mb
-        self.db.sessions.update_session(sid, run=run)
+        self.db.sessions.patch_run(sid, workspace_mb=mb)  # the row as it is after the await, not the copy read before it
         user_id = session_user_id(s)
         if user_id != OWNER_USER_ID:
             from .storage import account_usage_bytes, quota_message
@@ -1772,7 +1875,7 @@ class Runner(HostedRuns):
         sid = s["id"]
         existing = self.db.sessions.approval_for_exact_call(sid, call["id"], name, args)
         if existing is None:
-            decision = self._decide(s, name, args)
+            decision = await self._decide_off_loop(s, name, args)
             telemetry.annotate({"harness.policy_decision": decision.action})
             await self.bus.aemit(sid, "tool_call", {"id": call["id"], "name": name, "args": args,
                                              "decision": decision.action, "reason": decision.reason})
@@ -1782,12 +1885,12 @@ class Runner(HostedRuns):
                 output = f"Error: blocked by policy ({decision.reason or 'not allowed'}). Don't retry this."
                 await self._record_result(sid, call, name, output, ok=False)
                 return output
-            detail, reason, error = await self._ask_details(s, name, args, ws, decision.reason)
+            detail, reason, error, binding = await self._ask_card(s, name, args, ws, decision.reason)
             if error is not None:
                 await self._record_result(sid, call, name, error, ok=False)
                 return error
             existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call["id"],
-                        "tool": name, "args": args, "reason": reason, "detail": detail}
+                        "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
             extra = await self._review_ask(s, name, args, decision)
             existing = self._persist_ask(sid, existing, extra)
 
@@ -1809,8 +1912,17 @@ class Runner(HostedRuns):
     def _decide(self, s: dict, name: str, args: dict):
         """The policy decision for a call. Applying a delegated proposal is decided as an edit_file of each of its
         edits, with the same args a direct edit_file would carry, taking the strictest, so project rules about edits
-        (including content-based ones) cover it too."""
+        (including content-based ones) cover it too. SearchTimeLimit when a rule's pattern runs past its time."""
         return self._taint_layer(s, name, args, self._decide_rules(s, name, args))
+
+    async def _decide_off_loop(self, s: dict, name: str, args: dict):
+        """`_decide`, with the rule matching (model-chosen text against rule patterns) on the policy pool
+        (harness/policy_checks.py) so the event loop keeps running. A rule that runs past the decision's deadline, or
+        whose pattern the matcher refuses, or a full pool, denies the call: it was not decided."""
+        policy = self.policy(s)
+        rules = await self.policy_checks.decide(
+            s["id"], lambda budget: self._decide_rules(s, name, args, policy, budget), policy)
+        return rules if rules.undecided else self._taint_layer(s, name, args, rules)
 
     def _taint_layer(self, s: dict, name: str, args: dict, decision):
         sources = self._taint_of(s)
@@ -1839,17 +1951,18 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "taint_added", {"kind": kind, "origin": origin, "sources": len(updated)})
         self.db.for_session(sid).write(add_taint)
 
-    def _decide_rules(self, s: dict, name: str, args: dict):
-        policy = self.policy(s)
+    def _decide_rules(self, s: dict, name: str, args: dict, policy=None, budget: Budget | None = None):
+        policy = policy or self.policy(s)
+        budget = budget or Budget()  # one decision, one time limit, however many edits it covers
         if name != delegate_edit.APPLY:
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
         if proposal is None:  # nothing to write; execution reports the unknown patch_id
-            return policy.decide(name, args)
+            return policy.decide(name, args, budget)
         rank = {ALLOW: 0, ASK: 1, DENY: 2}
         decisions = [policy.decide("edit_file", {"path": e["path"], "old_text": e["old_text"],
-                                                 "new_text": e["new_text"]}) for e in proposal["edits"]]
-        decisions += [policy.decide("edit_file", {"path": path}) for path in proposal["hashes"]
+                                                 "new_text": e["new_text"]}, budget) for e in proposal["edits"]]
+        decisions += [policy.decide("edit_file", {"path": path}, budget) for path in proposal["hashes"]
                       if not any(e["path"] == path for e in proposal["edits"])]
         return max(decisions, key=lambda d: rank.get(d.action, 1))
 
@@ -1901,21 +2014,50 @@ class Runner(HostedRuns):
                            reason: str) -> tuple[str, str, str | None]:
         """What the user sees when asked to approve a call: (detail, reason, error). An error means the call can't
         be applied as proposed, so the agent is told instead of bothering the user."""
+        detail, reason, error, _ = await self._ask_card(s, name, args, ws, reason)
+        return detail, reason, error
+
+    async def _ask_card(self, s: dict, name: str, args: dict, ws: Workspace,
+                        reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_details and the approval's binding: the state of each file its card was made from (file_state), from
+        the same read as the card. A file change is applied only while that state still holds."""
         if name in ("write_file", "edit_file"):
-            return await ws.preview(name, args), reason, None
-        if name == delegate_edit.APPLY:
+            empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
+                     "the file can't be read, or nothing changes), so it was not asked and nothing was written.")
+        elif name == delegate_edit.APPLY:
             proposal = (s["run"].get("delegate_proposals") or {}).get(str(args.get("patch_id")))
             if proposal is None:
-                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first."
-            return await asyncio.to_thread(delegate_edit.preview, ws.files, proposal), reason, None
+                return "", reason, f"Error: unknown patch_id {args.get('patch_id')!r}; call delegate_edit first.", {}
+            empty = ("Error: this proposal no longer applies to the files as they are now (or changes nothing), so "
+                     "it was not asked and nothing was written. Call delegate_edit again.")
+        else:
+            return await self._kit_details(s, name, args, reason)
+        try:
+            # The diff and the binding from one read of each file, on the host that writes it.
+            diff, binding = (await ws.approval_card(name, args) if name != delegate_edit.APPLY
+                             else await asyncio.to_thread(delegate_edit.preview_bound, ws.files, proposal))
+            if not diff:  # a card that shows nothing would not show what the write does
+                return "", reason, empty, {}
+            card = card_diff(diff, FILE_SPLIT_HINTS[name])
+        except ToolError as e:
+            return "", reason, f"Error: {e}", {}
+        return card, reason, None, binding
+
+    async def _kit_details(self, s: dict, name: str, args: dict,
+                           reason: str) -> tuple[str, str, str | None, dict]:
+        """_ask_card for a module tool whose toolkit makes its own card (the memory library): its preview_bound
+        returns (detail, warning, binding), or its preview (detail, warning) with no binding."""
         kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names and hasattr(k, "preview")), None)
         if kit is None:
-            return "", reason, None
+            return "", reason, None, {}
         try:
-            detail, warning = await kit.preview(name, args)
+            if hasattr(kit, "preview_bound"):
+                detail, warning, binding = await kit.preview_bound(name, args)
+            else:
+                (detail, warning), binding = await kit.preview(name, args), {}
         except ToolError as e:
-            return "", reason, f"Error: {e}"
-        return detail, f"{reason} {warning}".strip(), None
+            return "", reason, f"Error: {e}", {}
+        return detail, f"{reason} {warning}".strip(), None, binding
 
     async def _wait_approval(self, aid: str) -> dict:
         """Wait for the decision. Past `approval_timeout_seconds` the approval is denied and ApprovalExpired raised."""
@@ -1967,9 +2109,7 @@ class Runner(HostedRuns):
         assert s is not None  # the loop only resolves calls of a session it holds
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
-        run = s["run"]
-        run["executing"] = {"id": call["id"], "name": name}
-        self.db.sessions.update_session(sid, run=run)
+        s["run"] = self.db.sessions.patch_run(sid, executing={"id": call["id"], "name": name}) or s["run"]
         started = time.monotonic()
         ok = True
         try:
@@ -2097,7 +2237,7 @@ class Runner(HostedRuns):
             if not self.delegate_edit_available(s) or not isinstance(ws, Workspace):
                 raise ToolError(f"unknown tool '{name}'")
             output = await (self._delegate_propose(sid, args, ws) if name == delegate_edit.PROPOSE
-                            else self._delegate_apply(sid, args, ws))
+                            else self._delegate_apply(sid, args, ws, call["id"]))
         elif self.app_tools is not None and name in self.app_tools.names(s):
             def waiting() -> None:  # the app works on it: give the GPU to other sessions meanwhile
                 self.scheduler.release(sid)
@@ -2112,10 +2252,27 @@ class Runner(HostedRuns):
             output = await kit.call(name, args)  # daemon-side for every target
         elif isinstance(ws, RemoteWorkspace):
             await self._wait_for_target(sid)
-            output = await self._remote_call(sid, ws, name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (self._remote_call(sid, ws, name, args) if binding is None
+                            else self._remote_await(sid, ws, name, ws.write_bound(name, args, binding)))
         else:
-            output = await ws.call(name, args)
+            binding = self._approved_binding(sid, call["id"], name, args)
+            output = await (ws.call(name, args) if binding is None else ws.write_bound(name, args, binding))
         return output
+
+    def _approved_binding(self, sid: str, call_id: str, name: str, args: dict) -> dict | None:
+        """For an approved write_file or edit_file, the state its card was made from (its binding: each file's bytes,
+        existence and mode), which the write checks as it writes (write_bound); None for a call the policy allowed,
+        which showed no card."""
+        if name not in ("write_file", "edit_file"):
+            return None
+        approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
+        if approval is None or approval["status"] != "approved":
+            return None
+        if not approval.get("binding"):  # asked before approvals recorded it: it can't be checked, so ask again
+            raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
+                            "longer matches. Nothing was written: read the file again and propose the change again.")
+        return approval["binding"]
 
     # delegated edits (#157)
     @staticmethod
@@ -2167,14 +2324,28 @@ class Runner(HostedRuns):
         self.db.sessions.update_session(sid, run=run)
         return self._delegate_result(patch_id, summary)
 
-    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace) -> str:
-        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry."""
+    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
+        """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry. An
+        approved apply writes only while the change worked out again is the one its card showed."""
         patch_id = str(args.get("patch_id", ""))
         proposal = (self.db.sessions.get_session(sid)["run"].get("delegate_proposals") or {}).get(patch_id)
         try:
             if proposal is None:
                 raise ToolError(f"unknown patch_id {patch_id!r}; call delegate_edit first")
-            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal)
+            approval = self.db.sessions.approval_for_exact_call(sid, call_id, delegate_edit.APPLY, args)
+            binding = None
+            if approval is not None and approval["status"] == "approved":
+                diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
+                try:
+                    card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
+                except ToolError:
+                    card = None
+                binding = approval.get("binding")
+                if card is None or card != approval["detail"] or not binding:
+                    raise ToolError("the files changed after this proposal was approved, so the approved diff no "
+                                    "longer matches. Nothing was written: call delegate_edit again.")
+            # Approved: checked against its binding and written as one step.
+            written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal, binding)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
         run = self.db.sessions.get_session(sid)["run"]
@@ -2227,10 +2398,7 @@ class Runner(HostedRuns):
         return await kit.call(name, {**args, "_session": sid}, workspace_root=root, put_bytes=put_bytes)
 
     def _bump(self, sid: str, counter: str) -> None:
-        s = self.db.sessions.get_session(sid)
-        run = s["run"]
-        run[counter] = run.get(counter, 0) + 1
-        self.db.sessions.update_session(sid, run=run)
+        self.db.sessions.bump_run(sid, **{counter: 1})
 
     async def _record_result(self, sid: str, call: dict, name: str, output: str, ok: bool, seconds: float = 0.0,
                        artifact_content: str | None = None, extra: dict | None = None,
@@ -2643,9 +2811,7 @@ class Runner(HostedRuns):
     async def _record_cancel(self, sid: str) -> None:
         await self._close_unresolved(sid, "Not run: the user cancelled the task.",
                                      "Cancelled by the user while running.")
-        for approval in self.db.sessions.pending_approvals(sid):
-            self.db.sessions.decide_approval(approval["id"], "cancelled")
-        await self.aset_status(sid, "cancelled", stop_reason="cancelled")
+        await self.aset_status(sid, "cancelled", stop_reason="cancelled")  # and cancels its pending approvals
 
     async def _end_run(self, sid: str) -> None:
         """Runs to the end even if the run is cancelled meanwhile (the cancel is raised after), so a run that

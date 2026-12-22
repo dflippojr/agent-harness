@@ -97,6 +97,9 @@ def test_a_canary_key_never_reaches_responses_logs_events_or_the_database_in_cle
 
 
 def test_the_key_endpoints_are_for_the_signed_in_member_alone(tmp_path, monkeypatch):
+    async def no_volumes(*_args, **_kwargs):  # removing a member's CLI state never reaches Docker here
+        return None
+    monkeypatch.setattr(cli_domains, "drop_end_user_volumes", no_volumes)
     with setup(tmp_path, monkeypatch) as (client, m, ids):
         # The owner is refused these member routes: tests/test_authz_matrix.py
         assert client.put(f"{KEYS}/cursor", json={"key": CANARY}, headers=H(ALICE)).status_code == 400

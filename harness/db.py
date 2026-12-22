@@ -444,7 +444,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 """
 
 JSON_COLUMNS = {"context", "run", "totals", "inbox", "args", "app_tools", "app_metadata", "app_defaults", "data",
-                "origins", "models", "smart", "risk_flags", "skills", "provenance", "taint"}
+                "origins", "models", "smart", "risk_flags", "skills", "provenance", "taint", "binding"}
 
 
 def _row(row: sqlite3.Row | None) -> dict | None:
@@ -501,7 +501,8 @@ def _reads(fn):
 
 async def finish_then_cancel(awaitable):
     """Await `awaitable` to the end even if the awaiting task is cancelled meanwhile, then raise that cancel (its
-    own error, if it failed, wins)."""
+    own error, if it failed, wins). A caller that catches that error and goes on calls `raise_pending_cancel` first:
+    a cancel is delivered once, so it is lost otherwise."""
     future = asyncio.ensure_future(awaitable)
     cancelled = False
     while not future.done():
@@ -515,6 +516,14 @@ async def finish_then_cancel(awaitable):
     if cancelled:
         raise asyncio.CancelledError
     return result
+
+
+def raise_pending_cancel(error: BaseException | None = None) -> None:
+    """Raise the current task's cancel, chained to `error`, if one was requested and something took its place (the
+    error of a step that `finish_then_cancel` carried to its end, say). Does nothing without one."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError from error
 
 
 def _run_callbacks(callbacks: list) -> None:

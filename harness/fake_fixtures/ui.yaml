@@ -1,14 +1,17 @@
 # Default fake-model fixtures for UI testing (#588, docs/ui-testing.md). They cover the mobile redesign surfaces
 # (#506-#515). Scripts are tried in order; `match` is a case-insensitive regex searched in the user's message.
 # Every turn but the last needs tool_calls: the harness ends a run on a reply without them. Only the file tools
-# work: fake mode never touches Docker, so run_shell, git_clone and verify return a tool error. Writes under
-# protected/ ask first in the disposable instance's `ui` project.
+# work: fake mode never touches Docker, so run_shell, git_clone and verify return a tool error. Reads and writes under
+# protected/ ask first in the disposable instance's `ui` project. The approval scripts ask to read, which every platform
+# can ask about. A write that asks is refused before anyone is asked where approved file changes can't be made safely
+# (no dir_fd support, as on Windows), so only protected-write asks to write.
 #
 # Prompts that pick each script (the disposable instance seeds most of them):
 #   "Hello ..." / "tab bar"        -> tab-bar-tour          a streamed answer with reasoning (Recent, header, tab bar)
 #   "tool rows"                    -> tool-rows             write / read / search / list, one long output (#508)
-#   "protected"                    -> approval-sheet        one write that asks: the pinned approval sheet (#507)
-#   "two approvals"                -> approval-batch        two writes that ask in one turn
+#   "protected write"              -> protected-write       one write that asks with its diff, or is refused on Windows
+#   "protected"                    -> approval-sheet        one read that asks: the pinned approval sheet (#507)
+#   "two approvals"                -> approval-batch        two reads that ask in one turn
 #   "slow" / "running"             -> slow-running          a minute of tool calls (Running group, connection state)
 #   "retry"                        -> model-retry           a retryable model error, then success (llm_retry row)
 #   "failure" / "fail"             -> model-failure         a fatal model error (Needs you, failed header)
@@ -114,23 +117,32 @@ scripts:
   - name: approval-batch
     match: "two approvals"
     turns:
-      - text: "Both of these files are protected, so each write asks first."
+      - text: "Both of these files are protected, so each read asks first."
         tool_calls:
-          - {name: write_file, args: {path: protected/a.json, content: "{\"a\": 1}\n"}}
-          - {name: write_file, args: {path: protected/b.json, content: "{\"b\": 2}\n"}}
-      - text: "Finished. The tool rows show which writes you approved."
+          - {name: read_file, args: {path: protected/a.json}}
+          - {name: read_file, args: {path: protected/b.json}}
+      - text: "Finished. The tool rows show which reads you approved."
 
-  - name: approval-sheet
-    match: "protected"
+  - name: protected-write
+    match: "protected write"
     turns:
       - reasoning: "Writes under protected/ need the owner's approval."
-        text: "I need to update protected/settings.json. This will ask for your approval."
+        text: "I need to update protected/settings.json. This asks for your approval where approved writes can be made."
         tool_calls:
           - name: write_file
             args:
               path: protected/settings.json
               content: "{\n  \"theme\": \"system\",\n  \"notifications\": true\n}\n"
-      - text: "Finished. The tool row shows whether the write was approved or denied."
+      - text: "Finished. The tool row shows whether the write was approved, denied or refused."
+
+  - name: approval-sheet
+    match: "protected"
+    turns:
+      - reasoning: "Files under protected/ need the owner's approval, even to read."
+        text: "I need to read protected/settings.json first. This will ask for your approval."
+        tool_calls:
+          - {name: read_file, args: {path: protected/settings.json}}
+      - text: "Finished. The tool row shows whether the read was approved or denied."
 
   - name: slow-running
     match: "slow|running"

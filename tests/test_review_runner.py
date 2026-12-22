@@ -10,15 +10,24 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 import uuid
 
 import pytest
 
+from stray_drive_guard import HOST_XDG_ENV, XDG_ENV
+
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "ops" / "review" / "run-review.ps1"
+# The Python port (#993) lives beside the script as the review_runner package.
+sys.path.insert(0, str(SCRIPT.parent))
+from review_runner import budgets as review_budgets
+from review_runner import config as review_config
+from review_runner import markers as review_markers
+from review_runner import verdict as review_verdict
 WORKFLOW = ROOT / ".github" / "workflows" / "review.yml"
 CI_DOCS = ROOT / "docs" / "CI-CD.md"
 # The workflow runs every step in PowerShell 7 (pwsh) on Linux and Windows runners, so the tests use it too.
@@ -43,12 +52,29 @@ def require_powershell() -> None:
     pytest.skip("PowerShell 7 (pwsh) is not installed")
 
 
-def run_powershell(tmp_path: Path, body: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+def powershell_env() -> dict[str, str]:
+    """The environment of a PowerShell child: the user's own XDG_DATA_HOME, not this run's temp dir (#1057). On Linux
+    pwsh builds its user module path (where Pester is installed) from XDG_DATA_HOME, and the guard in conftest points
+    the run's copy at a temp dir. The suite keeps its own value; the child gets the one the user's session had."""
+    env = dict(os.environ)
+    host_value = env.get(HOST_XDG_ENV, "")
+    if host_value:
+        env[XDG_ENV] = host_value
+    else:
+        env.pop(XDG_ENV, None)
+    return env
+
+
+def run_powershell(
+    tmp_path: Path, body: str, timeout: int = 30, invariant_culture: bool = False
+) -> subprocess.CompletedProcess[str]:
     require_powershell()
     wrapper = tmp_path / "review-test.ps1"
     script_path = str(SCRIPT).replace("'", "''")
+    # The invariant culture, as on review.yml's Linux runners, set before the script so every regex it builds sees it.
+    culture = "[cultureinfo]::CurrentCulture = [cultureinfo]::InvariantCulture\n" if invariant_culture else ""
     wrapper.write_text(
-        f"{PLAIN_ERRORS}\n. '{script_path}'\n{RENDER_STUB}\n{body}\n",
+        f"{PLAIN_ERRORS}\n{culture}. '{script_path}'\n{RENDER_STUB}\n{body}\n",
         encoding="utf-8",
     )
     return subprocess.run(
@@ -58,6 +84,7 @@ def run_powershell(tmp_path: Path, body: str, timeout: int = 30) -> subprocess.C
         text=True,
         timeout=timeout,
         check=False,
+        env=powershell_env(),
     )
 
 
@@ -1747,6 +1774,18 @@ def test_workflow_is_reusable_with_pinned_tooling_and_fork_refusal():
     assert "gh pr diff" not in prompt
 
 
+def test_workflow_prompt_shortens_commit_shas_and_long_identifiers():
+    # The publication scan refuses a run of 40 or more token characters, so the prompt says how to write the two
+    # harmless ones a review needs: a commit SHA and a long test name.
+    prompt = _workflow_step("Run automated review")["env"]["REVIEW_PROMPT"]
+    sha_rule = "Write a commit SHA with at most 12 characters, even when quoting."
+    name_rule = ("Shorten a test name or other identifier of 40 or more characters, even when quoting (for example, "
+                 "the file path plus the first 30 characters of the name), but never shorten a file path.")
+    # Right after the rule they refine, so its "any of these" still means only the forbidden text.
+    paragraph = next(line for line in prompt.splitlines() if "a long opaque token" in line)
+    assert paragraph.endswith(f"if its text contains any of these. {sha_rule} {name_rule}")
+
+
 def test_workflow_runs_every_step_in_pwsh_on_linux_or_windows_runners():
     # review-v4 (#806): the tower's review runners are Linux, with Windows as a fallback boot. PowerShell 7 runs the
     # same steps on both; Windows PowerShell 5.1 (shell: powershell) does not exist on Linux.
@@ -3003,6 +3042,75 @@ exit 0
 JSHELL_PID_NAMES = ("backend", "sandbox", "jshell")
 
 
+def _file_text(path: Path) -> str:
+    """What path holds now, for a failure message: '(no file)' when it is missing or unreadable."""
+    try:
+        return path.read_bytes().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return "(no file)"
+
+
+def _json_when_complete(path: Path, process: subprocess.Popen, seconds: float = 30):
+    """The JSON in path once it parses. PowerShell's Set-Content creates the file before it writes the text, so a file
+    that exists can still be empty or half written: keep reading until it parses. At the deadline, fail with what the
+    file holds, so a missing or invalid result shows its content."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pass
+        assert process.poll() is None, (
+            f"pwsh exited before {path.name} held a complete result: {_file_text(path)!r}"
+        )
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"{path.name} held no complete JSON within {seconds:g} s; it held {_file_text(path)!r}"
+            )
+        time.sleep(0.05)
+
+
+def _sleeping_process() -> subprocess.Popen:
+    """A stand-in for pwsh: a process that stays alive until _stop ends it."""
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def test_json_reader_waits_for_a_writer_that_fills_the_file_after_creating_it(tmp_path):
+    """The Set-Content race: the file exists, still empty, before the writer fills it. The reader keeps reading."""
+    path = tmp_path / "result.json"
+    path.write_text("", encoding="utf-8")
+    process = _sleeping_process()
+
+    def fill_later() -> None:
+        time.sleep(0.5)
+        path.write_text('{"ExitCode": 0}', encoding="utf-8")
+
+    writer = threading.Thread(target=fill_later)
+    try:
+        writer.start()
+        assert _json_when_complete(path, process) == {"ExitCode": 0}
+    finally:
+        writer.join(timeout=30)
+        _stop(process)
+
+
+@pytest.mark.parametrize("content, shown", [("not json yet", "not json yet"), (None, "(no file)")])
+def test_json_reader_fails_at_the_deadline_and_shows_what_the_file_holds(tmp_path, content, shown):
+    path = tmp_path / "result.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    process = _sleeping_process()
+    try:
+        with pytest.raises(AssertionError, match="held no complete JSON") as error:
+            _json_when_complete(path, process, seconds=0.3)
+        assert shown in str(error.value)
+    finally:
+        _stop(process)
+
+
 def _recorded(pids: Path, names: tuple[str, ...]) -> dict[str, int]:
     recorded = {}
     for name in names:
@@ -3091,7 +3199,13 @@ def test_orphaned_sandbox_child_that_ignores_stdin_eof_dies_with_the_review(tmp_
     backend = tmp_path / "jshell-backend.sh"
     backend.write_text(FAKE_JSHELL_BACKEND, encoding="utf-8")
     mode = "exit" if ending == "backend-exits" else "hang"
-    tail = "$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{}'".format(_ps(tmp_path / "result.json"))
+    result_path = _ps(tmp_path / "result.json")
+    # As Set-Content does, create the file first and fill it later: a reader that sees the file at once reads it empty.
+    tail = (
+        f"Set-Content -LiteralPath '{result_path}' -Value ''\n"
+        "Start-Sleep -Milliseconds 1000\n"
+        f"$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{result_path}'"
+    )
     body = _review_command_body(tmp_path, backend, [str(pids), mode], containment, tail + "\nStart-Sleep -Seconds 30")
     process = _start_powershell(tmp_path, body)
     recorded: dict[str, int] = {}
@@ -3099,11 +3213,7 @@ def test_orphaned_sandbox_child_that_ignores_stdin_eof_dies_with_the_review(tmp_
         recorded = _wait_for_recorded(pids, JSHELL_PID_NAMES, process, seconds=30)
         assert set(recorded) == set(JSHELL_PID_NAMES), recorded
         if ending == "backend-exits":
-            deadline = time.monotonic() + 30
-            while not (tmp_path / "result.json").exists() and time.monotonic() < deadline:
-                assert process.poll() is None, "pwsh exited before the review command returned"
-                time.sleep(0.05)
-            attempt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8-sig"))
+            attempt = _json_when_complete(tmp_path / "result.json", process)
             assert attempt["ExitCode"] == 0
             assert attempt["Stdout"] == "review text\n"
         else:
@@ -3231,3 +3341,777 @@ def test_namespace_path_starts_the_command_through_unshare_with_the_namespace_fl
     flags = "--user --pid --fork --kill-child --map-current-user --"
     calls = (stub / "calls").read_text(encoding="utf-8").splitlines()
     assert calls == [f"{flags} /bin/sh -c test $$ -eq 1", f"{flags} /bin/sh {backend}"], calls
+
+
+# --------------------------------------------------------------------- Python port parity (#993, stage 1)
+#
+# ops/review/review_runner ports run-review.ps1's pure functions. Each table below sends the same rows through the
+# dot-sourced PowerShell function and through its Python port, in one pwsh launch for every table, and the answers
+# must be equal: values, None for $null, and the message of each refusal. PowerShell runs in the invariant culture
+# (LANG=C.UTF-8), which the port follows; in en-US, -match also takes U+0130 for i, which the port refuses.
+#
+# Rows PowerShell answers through ICU collation (a control character, soft hyphen or zero-width space inside a
+# backend, effort, spec or mode, which -eq and -contains ignore) are not here: tests/test_review_runner_python.py pins Python's fail-closed answer.
+
+PARITY_ENVIRONMENT = (
+    "REVIEW_MODEL_CURSOR", "REVIEW_MODEL_CODEX", "REVIEW_MODEL_CLAUDE", "REVIEW_EFFORT_CODEX", "REVIEW_EFFORT_CLAUDE",
+    "REVIEW_MAX_DIFF_BYTES", "REVIEW_MAX_SPEC_BYTES",
+)
+SHA_A = "0123456789abcdef0123456789abcdef01234567"
+SHA_B = "89abcdef0123456789abcdef0123456789abcdef"
+KELVIN = "\u212a"
+DOTTED_I = "\u0130"
+DOTLESS_I = "\u0131"
+LONG_S = "\u017f"
+ASTRAL = "\U0001f600"
+
+
+def _marker(sha: str, mode: str = "full", base: str | None = None) -> str:
+    return f"<!-- agent-review: sha={sha} mode={mode}" + (f" base={base}" if base is not None else "") + " -->"
+
+
+def _criteria_review(rows: str, met: int, total: int, verdict_line: str) -> str:
+    return f"Summary.\n\n## Acceptance criteria\n{rows}\n## Findings\nNone.\nREVIEW_CRITERIA: {met}/{total}\n{verdict_line}"
+
+
+def _mode_row(**overrides) -> dict:
+    row = {
+        "requested": "auto", "last": SHA_A, "compare": True, "merge_base": SHA_A, "head": SHA_B, "merge": False,
+        "status": "ahead", "last_base": "main", "current_base": "main",
+    }
+    row.update(overrides)
+    return row
+
+
+def _verdict_dict(value):
+    return None if value is None else {
+        "verdict": value.verdict, "finding_count": value.finding_count, "criteria_met": value.criteria_met,
+        "criteria_total": value.criteria_total, "review": value.review,
+    }
+
+
+PARITY_TABLES = {
+    "backends": (
+        ",@(Resolve-ReviewBackends -RequestedBackend $row.requested -ConfiguredBackends $row.configured)",
+        lambda row: review_config.resolve_backends(row["requested"], row["configured"]),
+        [{"requested": requested, "configured": configured} for requested, configured in [
+            (None, None), ("", ""), ("  ", "\t"), ("auto", ""), ("AUTO", " cursor, codex,CLAUDE,codex "),
+            ("claude", "cursor,codex"), (" Codex ", ""), ("CURSOR", "claude"), ("gemini", ""), ("Gemini ", "codex"),
+            ("auto", "codex,unknown"), ("auto", " , ,"), ("auto", ",,codex,,"), ("auto", "Codex,codex,CODEX"),
+            ("auto", f"co{KELVIN}dex"), ("codex\xa0", ""), ("auto", "\u3000claude\u2028"),
+            (f"c{DOTTED_I}aude", ""), ("auto", f"curs{LONG_S}r"), ("\x85", "claude"),
+        ]],
+    ),
+    "model": (
+        "Resolve-ReviewModel -Backend $row.backend -RequestedModel $row.model",
+        lambda row: review_config.resolve_model(row["backend"], row["model"]),
+        [{"backend": "codex", "model": model} for model in [
+            None, "", "   ", "gpt-5.5", " claude-opus-5-5 ", "org/model:tag+1", "a", "9x", "-bad", ".bad", "has space",
+            "semi;colon", "UPPER_lower.1", f"{KELVIN}elvin", f"x{KELVIN}", f"{DOTTED_I}x", f"{DOTLESS_I}x",
+            f"{LONG_S}x", "model\n", "model\nnext", "\xa0model\u3000", "\x1cmodel", ASTRAL, "m" * 300, "a/b\\c",
+        ]],
+    ),
+    "model_env": (
+        "Get-ReviewModelFromEnvironment -Backend $row.backend",
+        lambda row: review_config.model_from_environment(row["backend"], row["env"]),
+        [
+            {"backend": "codex", "env": {}},
+            {"backend": "codex", "env": {"REVIEW_MODEL_CODEX": " gpt-5.5 "}},
+            {"backend": " CLAUDE ", "env": {"REVIEW_MODEL_CLAUDE": "claude-opus-5-5"}},
+            {"backend": "cursor", "env": {"REVIEW_MODEL_CURSOR": "auto"}},
+            {"backend": "cursor", "env": {"REVIEW_MODEL_CODEX": "gpt"}},
+            {"backend": "gemini", "env": {"REVIEW_MODEL_CODEX": "bad model"}},
+            {"backend": "codex", "env": {"REVIEW_MODEL_CODEX": "bad model"}},
+            {"backend": "claude", "env": {"REVIEW_MODEL_CLAUDE": "  "}},
+        ],
+    ),
+    "effort_env": (
+        "Get-ReviewEffortFromEnvironment -Backend $row.backend",
+        lambda row: review_config.effort_from_environment(row["backend"], row["env"]),
+        [{"backend": backend, "env": env} for backend, env in [
+            ("codex", {}), ("codex", {"REVIEW_EFFORT_CODEX": "high"}), ("Codex", {"REVIEW_EFFORT_CODEX": " XHIGH "}),
+            ("claude", {"REVIEW_EFFORT_CLAUDE": "max"}), ("claude", {"REVIEW_EFFORT_CLAUDE": "Medium"}),
+            ("claude", {"REVIEW_EFFORT_CLAUDE": "extreme"}), ("cursor", {"REVIEW_EFFORT_CODEX": "high"}),
+            ("codex", {"REVIEW_EFFORT_CLAUDE": "extreme"}), ("codex", {"REVIEW_EFFORT_CODEX": "\u3000low\xa0"}),
+            ("codex", {"REVIEW_EFFORT_CODEX": f"h{DOTTED_I}gh"}),
+            ("codex", {"REVIEW_EFFORT_CODEX": "  "}), ("claude", {"REVIEW_EFFORT_CLAUDE": "lo w"}),
+        ]],
+    ),
+    "assert_config": (
+        "Assert-ReviewModelConfiguration; 'ok'",
+        lambda row: review_config.assert_model_configuration(row["env"]) or "ok",
+        [{"env": env} for env in [
+            {}, {"REVIEW_MODEL_CODEX": "gpt-5.5", "REVIEW_EFFORT_CLAUDE": "high", "REVIEW_MAX_DIFF_BYTES": "30000"},
+            {"REVIEW_MODEL_CURSOR": "bad model", "REVIEW_EFFORT_CODEX": "extreme"},
+            {"REVIEW_EFFORT_CODEX": "extreme", "REVIEW_MODEL_CLAUDE": "bad model"},
+            {"REVIEW_MAX_DIFF_BYTES": "1", "REVIEW_MAX_SPEC_BYTES": "1"}, {"REVIEW_MAX_SPEC_BYTES": "999999999"},
+        ]],
+    ),
+    "spec_mode": (
+        "Resolve-ReviewSpecMode -Spec $row.spec",
+        lambda row: review_config.resolve_spec_mode(row["spec"]),
+        [{"spec": spec} for spec in [None, "", " ", "on", "OFF", " On ", "yes", "true", "on\u3000", "o n"]],
+    ),
+    "max_diff": (
+        "Get-ReviewMaxDiffBytesFromEnvironment",
+        lambda row: review_budgets.max_diff_bytes_from_environment(row["env"]),
+        [{"env": {} if value is None else {"REVIEW_MAX_DIFF_BYTES": value}} for value in [
+            None, "  ", "20480", "20479", "2097152", "2097153", " 65536 ", "00020480", "000020480", "1e5", "-20480",
+            "+20480", "20480.0", "0x5000", "99999999", "123456789", "\u0663\u0660\u0660\u0660\u0660",
+            "\xa030000\u3000", "\x1c30000", "30000\n",
+        ]],
+    ),
+    "max_spec": (
+        "Get-ReviewMaxSpecBytesFromEnvironment",
+        lambda row: review_budgets.max_spec_bytes_from_environment(row["env"]),
+        [{"env": {} if value is None else {"REVIEW_MAX_SPEC_BYTES": value}} for value in [
+            None, "4096", "4095", "262144", "262145", "abc", " 8192 ", "8192x",
+        ]],
+    ),
+    "risk_tier": (
+        "Get-ReviewFileRiskTier -Path $row.path",
+        lambda row: review_budgets.file_risk_tier(row["path"]),
+        [{"path": path} for path in [
+            "harness/app.py", "package-lock.json", "web/Package-Lock.json", "Cargo.lock", "a/Gemfile.lock",
+            "x.lock", "dist/app.js", "app.min.js", "style.MIN.CSS", "img.svg", "x.snap", "src/vendor/lib.py",
+            "a/__snapshots__/b.py", "README.md", "docs/guide.html", "notes.TXT", "tests/test_x.py",
+            "pkg/test/thing.go", "test_y.py", "pkg/test_y.py", "a.test.ts", "a_tests.rb", "a.tests.js", "atest.py",
+            "README.md\n", "testing/x.py", "my-docs/x.py", "Docs/x.py", "src/Build/x.py", f"Loc{KELVIN}.lock",
+            f"{DOTTED_I}ndex.md", "tests\\windows.py", f"a/{ASTRAL}.md", "a.mdx", "map", "x.map.py",
+        ]],
+    ),
+    "quoted_bytes": (
+        "Get-ReviewQuotedByteCount -Text $row.text",
+        lambda row: review_budgets.quoted_byte_count(row["text"]),
+        [{"text": text} for text in ["", "a", "a\nb", "a\r\nb\n", "\n\n\n", "\xe9", ASTRAL, "\u20ac\n" * 3]],
+    ),
+    "utf8_prefix": (
+        "Get-ReviewUtf8Prefix -Text $row.text -MaxBytes $row.max -Quoted:([bool]$row.quoted)",
+        lambda row: review_budgets.utf8_prefix(row["text"], row["max"], quoted=row["quoted"]),
+        [{"text": text, "max": limit, "quoted": quoted} for text, limit, quoted in [
+            ("", 0, False), ("", 0, True), ("", 2, True), ("abc", 3, False), ("abc", 2, False), ("abc", 0, False),
+            ("abc", -1, False), ("abc", 5, True), ("abc", 4, True), (f"a{ASTRAL}b", 1, False),
+            (f"a{ASTRAL}b", 2, False), (f"a{ASTRAL}b", 4, False), (f"a{ASTRAL}b", 5, False),
+            (f"a{ASTRAL}b", 6, False), (f"{ASTRAL}{ASTRAL}", 7, False), (f"{ASTRAL}{ASTRAL}", 8, False),
+            ("\xe9\xe9\xe9", 3, False), ("\xe9\xe9\xe9", 4, False), ("\u20ac\u20ac", 5, False),
+            ("a\nb\nc\nd", 6, True), ("a\nb\nc\nd", 9, True), ("a\nb\nc\nd", 13, True), ("\n" * 20, 10, True),
+            (f"x\n{ASTRAL}\ny", 9, True), (f"x\n{ASTRAL}\ny", 10, True), ("long line " * 50, 100, False),
+            ("long line " * 50, 100, True),
+        ]],
+    ),
+    "object_id": (
+        "Test-GitObjectId -Sha $row.value",
+        lambda row: review_markers.is_git_object_id(row["value"]),
+        [{"value": value} for value in [
+            None, "", " ", SHA_A, SHA_A.upper(), SHA_A[:39], SHA_A + "0", SHA_A + "\n", SHA_A + "\n\n",
+            " " + SHA_A, SHA_A[:39] + "g", SHA_A[:39] + KELVIN, "\u0660" * 40, SHA_A + "\r\n",
+        ]],
+    ),
+    "base_ref": (
+        "Test-ReviewBaseRef -BaseRef $row.value",
+        lambda row: review_markers.is_review_base_ref(row["value"]),
+        [{"value": value} for value in [
+            None, "", "  ", "main", "release/1.2_x-y", "Main", "feat branch", "main\n", "main\n\n", "a;b",
+            f"ma{KELVIN}n", f"ma{DOTTED_I}n", f"ma{DOTLESS_I}n", f"ma{LONG_S}n", "\xe9", "-x", "..", "main\r",
+        ]],
+    ),
+    "marker_sha": (
+        "Get-ReviewMarkerShaFromBody -Body $row.body",
+        lambda row: review_markers.marker_sha_from_body(row["body"]),
+        [{"body": body} for body in [
+            None, "", "  ", "no marker", _marker(SHA_A), "text\n" + _marker(SHA_A.upper(), "incremental", "main"),
+            _marker(SHA_A) + "\n" + _marker(SHA_B, "incremental"), _marker(SHA_B) + _marker(SHA_A[:39] + "g"),
+            _marker(SHA_A).upper(), _marker(SHA_A).replace("review", f"rev{DOTTED_I}ew"),
+            _marker(SHA_A).replace("review", f"rev{DOTLESS_I}ew"), _marker(SHA_A, "partial"),
+            _marker(SHA_A).replace(" -->", "-->"), _marker(SHA_A, "full", "bad ref"),
+            "<!--  agent-review: sha=" + SHA_A + " mode=full -->", _marker(SHA_A).replace("-->", " -->"),
+            _marker(SHA_A).replace("agent", f"agent{KELVIN}"), _marker(SHA_A).replace("mode", "MODE"),
+        ]],
+    ),
+    "marker_base": (
+        "Get-ReviewMarkerBaseRefFromBody -Body $row.body",
+        lambda row: review_markers.marker_base_ref_from_body(row["body"]),
+        [{"body": body} for body in [
+            None, "", "x", _marker(SHA_A), _marker(SHA_A, "incremental", "main"),
+            _marker(SHA_A, base="release/2.0") + _marker(SHA_B, base="main"),
+            _marker(SHA_A, base="main") + _marker(SHA_B), _marker(SHA_A, base=f"ma{KELVIN}n"),
+            _marker(SHA_A, base=f"ma{DOTTED_I}n"), _marker(SHA_A, base="a" * 300), _marker(SHA_A, base="m;n"),
+            _marker(SHA_A, base="Main").upper(),
+        ]],
+    ),
+    "mode": (
+        "$d = Resolve-ReviewMode -RequestedMode $row.requested -LastSha $row.last -CompareSucceeded $row.compare "
+        "-MergeBaseSha $row.merge_base -HeadSha $row.head -HasMergeCommit $row.merge -CompareStatus $row.status "
+        "-LastBaseRef $row.last_base -CurrentBaseRef $row.current_base; [ordered]@{ mode = $d.Mode; reason = $d.Reason }",
+        lambda row: review_markers.resolve_mode(
+            row["requested"], row["last"], row["compare"], row["merge_base"], row["head"], row["merge"],
+            row["status"], row["last_base"], row["current_base"],
+        )._asdict(),
+        [
+            _mode_row(), _mode_row(requested=None), _mode_row(requested=" AUTO "), _mode_row(requested="Full"),
+            _mode_row(requested="incremental"), _mode_row(last=None),
+            _mode_row(last=""), _mode_row(last=SHA_A[:39]), _mode_row(last=SHA_A + "\n"), _mode_row(compare=False),
+            _mode_row(merge_base=SHA_B), _mode_row(merge_base=SHA_A.upper()), _mode_row(merge_base=None),
+            _mode_row(merge=True), _mode_row(status="identical"), _mode_row(status="IDENTICAL"),
+            _mode_row(head=SHA_A), _mode_row(head=SHA_A.upper()), _mode_row(last_base=None),
+            _mode_row(current_base="bad ref"), _mode_row(current_base="release"), _mode_row(current_base="MAIN"),
+            _mode_row(last=SHA_A.upper(), merge_base=SHA_A), _mode_row(last_base=f"ma{KELVIN}n", current_base="maKn"),
+            _mode_row(status="behind", last_base="main\n", current_base="main"),
+        ],
+    ),
+    "completed": (
+        "Get-CompletedReviewText -Text $row.text",
+        lambda row: review_verdict.completed_review_text(row["text"]),
+        [{"text": text} for text in [
+            None, "", "  ", "REVIEW_STATUS: COMPLETE", "review\nREVIEW_STATUS: COMPLETE",
+            "review\r\nREVIEW_STATUS: COMPLETE\r\n", "  review  \n\nREVIEW_STATUS: COMPLETE  \n ",
+            "review\nREVIEW_STATUS: COMPLETE\nmore", "review REVIEW_STATUS: COMPLETE", "review\nreview_status: complete",
+            "\nREVIEW_STATUS: COMPLETE", "a\nREVIEW_STATUS: COMPLETE\nb\nREVIEW_STATUS: COMPLETE",
+            "review\nREVIEW_STATUS: COMPLETE\x1c", "review\nREVIEW_STATUS: COMPLETE\u3000\xa0",
+            "\x1c\nREVIEW_STATUS: COMPLETE", f"{ASTRAL} review\nREVIEW_STATUS: COMPLETE",
+            "review\n\nREVIEW_STATUS:  COMPLETE",
+        ]],
+    ),
+    "split_last": (
+        "$p = Split-ReviewLastLine -Text $row.text; [ordered]@{ rest = $p.Rest; last = $p.Last }",
+        lambda row: review_verdict.split_last_line(row["text"])._asdict(),
+        [{"text": text} for text in [
+            "", "one", " one \n", "a\nb", "a\r\nb\r\nc", "a\n\n  b  ", "a \n b \n", "\x1ca\nb\x1c", "a\u2028b",
+            "a\rb", f"{ASTRAL}\n{ASTRAL}",
+        ]],
+    ),
+    "criteria_rows": (
+        "$c = Get-ReviewCriteriaRowCount -Text $row.text; [ordered]@{ met = $c.Met; not_met = $c.NotMet }",
+        lambda row: review_verdict.criteria_row_count(row["text"])._asdict(),
+        [{"text": text} for text in [
+            "",
+            "## Acceptance criteria\n**Met** a\n**Not met** b\n- **Met:** c\n1. **Not met:** d\n**Not applicable** e",
+            "**Met** before\n## Acceptance criteria\n**Met** in\n## Next\n**Met** after",
+            "## ACCEPTANCE CRITERIA\n**Met** a",
+            f"## Acceptance cr{DOTTED_I}teria\n**Met** a",
+            f"## Acceptance cr{DOTLESS_I}teria\n**Met** a",
+            "##  Acceptance criteria  \r\n**Met** a\r\n* **Met** b\r\n+ **Not met** c\r\n12) **Met** d",
+            "## Acceptance criteria\n```\n**Met** fenced\n## heading in fence\n```\n**Met** real",
+            "## Acceptance criteria\n````\n```\n**Met** still fenced\n````\n**Met** out",
+            "## Acceptance criteria\n~~~\n**Met** fenced\n```\n**Met** still\n~~~\n**Met** out",
+            "```\n## Acceptance criteria\n```\n## Acceptance criteria\n**Met** a",
+            "## Acceptance criteria\n**met** lower\n**MET** upper\n** Met** spaced\n1234. **Met** long number",
+            "## Acceptance criteria\n  - **Met**\n\t**Not met**:\n**Metric** no\n**Not met**",
+            "### Acceptance criteria\n**Met** a", "## Acceptance criteria extra\n**Met** a",
+            "##Acceptance criteria\n**Met** a", "## Acceptance criteria\n## Acceptance criteria\n**Met** a",
+            "## Acceptance criteria\x1c\n**Met** a", "## Acceptance criteria\u3000\n\u3000**Met** a",
+            "## Acceptance criteria\n\x1c**Met** a", "## Acceptance criteria\n**Met** a\n#### deeper\n**Met** b",
+            "## Acceptance criteria\n**Met** a\n ## Next\n**Met** b",
+        ]],
+    ),
+    "verdict": (
+        "$v = Get-ReviewVerdict -Text $row.text -RequireCriteria:([bool]$row.criteria); "
+        "if ($null -eq $v) { $null } else { [ordered]@{ verdict = $v.Verdict; finding_count = $v.FindingCount; "
+        "criteria_met = $v.CriteriaMet; criteria_total = $v.CriteriaTotal; review = $v.Review } }",
+        lambda row: _verdict_dict(review_verdict.review_verdict(row["text"], require_criteria=row["criteria"])),
+        [{"text": text, "criteria": criteria} for text, criteria in [
+            (None, False), ("", False), ("REVIEW_VERDICT: CLEAN", False), ("Fine.\nREVIEW_VERDICT: CLEAN", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 3", False), ("Bad.\n`REVIEW_VERDICT: FINDINGS 12`", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 0", False), ("Bad.\nREVIEW_VERDICT: FINDINGS 10000", False),
+            ("Bad.\nREVIEW_VERDICT: FINDINGS 9999", False), ("Bad.\nreview_verdict: clean", False),
+            ("Bad.\nREVIEW_VERDICT:CLEAN", False), ("Bad.\nREVIEW_VERDICT: FINDINGS3", False),
+            ("Bad.\nREVIEW_VERDICT: CLEAN\nmore", False), ("REVIEW_VERDICT: CLEAN\nBad.", False),
+            ("Fine.\r\nREVIEW_VERDICT: CLEAN\r\n", False), ("Fine.\nREVIEW_VERDICT:\u3000CLEAN\xa0", False),
+            ("Fine.\nREVIEW_VERDICT:\x1cCLEAN", False), ("Fine.\n``REVIEW_VERDICT: CLEAN``", False),
+            ("Fine.\n REVIEW_VERDICT: CLEAN ", False), ("Fine.\nREVIEW_VERDICT: FINDINGS \u0663", False),
+            ("Fine.\nREVIEW_VERDICT: CLEAN", True),
+            (_criteria_review("**Met** a\n**Met** b", 2, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 1, 2, "REVIEW_VERDICT: FINDINGS 1"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 1, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a\n**Not met** b", 2, 2, "REVIEW_VERDICT: CLEAN"), True),
+            (_criteria_review("**Met** a", 2, 1, "REVIEW_VERDICT: FINDINGS 1"), True),
+            (_criteria_review("**Met** a\n**Met** b", 1, 2, "REVIEW_VERDICT: FINDINGS 2"), True),
+            (_criteria_review("**Met** a", 1, 1, "REVIEW_VERDICT: FINDINGS 4"), True),
+            (_criteria_review("**Met** a", 1, 1, "REVIEW_VERDICT: FINDINGS 4"), False),
+            (_criteria_review("", 0, 0, "REVIEW_VERDICT: CLEAN"), True),
+            ("REVIEW_CRITERIA: 0/0\nREVIEW_VERDICT: CLEAN", True),
+            ("x\n`REVIEW_CRITERIA: 1 / 1`\nREVIEW_VERDICT: CLEAN", True),
+            ("## Acceptance criteria\n**Met** a\nREVIEW_CRITERIA: 1/1\nREVIEW_VERDICT: CLEAN", True),
+            ("## Acceptance criteria\n**Met** a\nREVIEW_CRITERIA: 1/1\r\nREVIEW_VERDICT: CLEAN", True),
+            ("x\nREVIEW_CRITERIA: 1000/1000\nREVIEW_VERDICT: CLEAN", True),
+            (f"{ASTRAL}\nREVIEW_VERDICT: CLEAN", False),
+        ]],
+    ),
+    "rate_limit": (
+        "Test-ReviewRateLimit -Text $row.text",
+        lambda row: review_verdict.is_rate_limit(row["text"]),
+        [{"text": text} for text in [
+            None, "", "  ", "fine", "Rate limit reached", "RATE_LIMITED", "ratelimit", "rate-limited", "rate  limit",
+            "RESOURCE_EXHAUSTED", "resource exhausted", "Quota exceeded", "quota has been exceeded", "quota",
+            "Too   many\nrequests", "usage limit", "Credit balance is too low", "credit\tbalance", "too many request",
+            f"rate l{DOTTED_I}mit", f"rate l{DOTLESS_I}mit", f"too many reque{LONG_S}ts", f"credit balance{KELVIN}",
+            "too\x1cmany requests", "too\u3000many\xa0requests", "usage\u2028limit", "RaTe LiMiT",
+        ]],
+    ),
+    "attempt_rate_limit": (
+        "Test-ReviewAttemptRateLimit -Stdout $row.stdout -Stderr $row.stderr",
+        lambda row: review_verdict.is_attempt_rate_limit(row["stdout"], row["stderr"]),
+        [{"stdout": stdout, "stderr": stderr} for stdout, stderr in [
+            ("", ""), ("", "rate limit"), ("rate limit", ""), ("x" * 589 + "rate limit", ""),
+            ("x" * 590 + "rate limit", ""), ("x" * 1000 + "rate limit", "rate limit"),
+            (ASTRAL * 294 + "rate limit", ""), (ASTRAL * 295 + "rate limit", ""), ("review text", "warning"),
+        ]],
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def powershell_parity(tmp_path_factory):
+    """Every parity table's rows through the dot-sourced functions, in one pwsh launch."""
+    tables = {name: rows for name, (_, _, rows) in PARITY_TABLES.items()}
+    rows_path = write_rows(tmp_path_factory, {"tables": tables})
+    cases = "\n".join(
+        f"                '{name}' {{ {expression} }}" for name, (expression, _, _) in PARITY_TABLES.items()
+    )
+    names = ", ".join(f"'{name}'" for name in PARITY_ENVIRONMENT)
+    body = f"""
+$data = ConvertFrom-ReviewJson -Json (Get-Content -Raw -Encoding utf8 -LiteralPath '{_ps(rows_path)}')
+$results = [ordered]@{{}}
+foreach ($table in $data.tables.PSObject.Properties) {{
+    $results[$table.Name] = @(foreach ($row in @($table.Value)) {{
+        foreach ($name in @({names})) {{ Remove-Item -LiteralPath "env:$name" -ErrorAction SilentlyContinue }}
+        if ($row.PSObject.Properties.Name -contains 'env') {{
+            foreach ($variable in $row.env.PSObject.Properties) {{
+                Set-Item -LiteralPath "env:$($variable.Name)" -Value $variable.Value
+            }}
+        }}
+        try {{
+            $value = switch -Exact -CaseSensitive ($table.Name) {{
+{cases}
+            }}
+            [ordered]@{{ value = $value }}
+        }} catch {{
+            [ordered]@{{ error = $_.Exception.Message }}
+        }}
+    }})
+}}
+ConvertTo-Json -InputObject $results -Compress -Depth 10 -EscapeHandling EscapeNonAscii
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-parity"), body, timeout=120, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def _python_answer(function, row) -> dict:
+    try:
+        return {"value": function(row)}
+    except review_config.ReviewConfigError as error:
+        return {"error": str(error)}
+
+
+@pytest.mark.parametrize("table", list(PARITY_TABLES))
+def test_python_port_matches_powershell(table, powershell_parity):
+    _, function, rows = PARITY_TABLES[table]
+    expected = powershell_parity[table]
+    assert len(expected) == len(rows)
+    mismatches = [
+        {"row": row, "powershell": want, "python": got}
+        for row, want in zip(rows, expected, strict=True)
+        if (got := _python_answer(function, row)) != want
+    ]
+    assert mismatches == []
+
+
+# --------------------------------------------------------------------- Python port parity (#993, stage 2)
+#
+# ops/review/review_runner/scan.py and withhold.py port the publication safety scan and line withholding. Each text
+# below goes through the dot-sourced PowerShell functions and through the port, layer by layer (scan forms, Markdown
+# line records, HTML tokens, code spans, literal code, the fail-closed finds, every rule hit, the hit lines, marker
+# removal, the content count, entity escaping and withholding), and through Write-ReviewResult's whole decision: the
+# body it writes, its counts and its log. The texts are tests/fixtures/review_markdown/rendered.json, every input the
+# publication cases of tests/review-output.Tests.ps1 and this file sent to the scan (publication_inputs.json, recorded
+# by logging those inputs while both suites ran), and the edge rows below. One pwsh launch runs each table.
+
+sys.path.insert(0, str(SCRIPT.parent))
+from review_runner import _dotnet as review_dotnet  # noqa: E402 - beside the stage 1 imports, for the stage 2 tables
+from review_runner import scan as review_scan  # noqa: E402
+from review_runner import withhold as review_withhold  # noqa: E402
+
+REVIEW_MARKDOWN = ROOT / "tests" / "fixtures" / "review_markdown"
+STAGE2_MARKER = f"\r\n\r\n<!-- agent-review: sha={SHA_A} mode=full -->"
+# Texts that probe where .NET and Python differ: astral characters (two UTF-16 units), the Kelvin sign, ignorable and
+# combining characters beside markup, line endings, percent escapes (valid, invalid and overlong UTF-8), entity
+# references with and without semicolons, nested parentheses in link destinations and nested links.
+STAGE2_EDGE_TEXTS = [
+    "", " ", "\n", "a\r\nb", "a\rb", "a\u2028b", "\U0001f600 /home/x", "x\U0001f600" + "A1" * 30,
+    "see C:\\Users\\x and \\\\srv\\share\\", "\u212a:\\x", "token: abc12345", "to\u212aen: abc12345", "api_\u212aey=abcdef1",
+    "Bearer abcdef123", "sk-synthetic12345678", "gh\u017fp_synthetic12345678",
+    "<rub\u00ady>x</ruby>", "<ruby>x</ruby>", "<b dir=rtl>x</b>", "<b d\u200bir=rtl>x</b>", "a <\u0338div> b",
+    "\u00ad<div>\nx", "<div\nclass=x>", "<!-- a --!> b -->", "<? a > b ?>", "<![CDATA[ a > b ]]>", "<\u212abd>",
+    "[a](b(c)d) and [e](f(g(h)i)j)", "[a](" + "(" * 12 + "x" + ")" * 12 + ")", "[" * 10 + "x" + "](y)" * 10,
+    "![i](j) [k][l]\n\n[l]: /home/m", "[a](`b`)", "[`a](b)", "`[a](b)`", "``a ` b`` `c`", "\\`` x `",
+    "%41%C3%A9%E2%82%AC%F0%9F%98%80%C3%28%ED%A0%80%C0%AF%25", "gh&#112_x &shyp_ &NoBreak; &amp;nbsp; &#153; &#0; &#x110000;",
+    "&fjlig; `&fjlig;` &dollar;x&dollar; $a$ $$b$$", "```math\nx\n```", "~~~ Mermaid\n~~~", "``` a b\n```", "```\n<x\n",
+    "- [ ] task\n- [x] done\n> # head\n---\n***\n| a |\n|---|", "Title\n===\nText\n---", "[^1]: note\n    more\n\nx",
+    "[a]:\n/home/x\n'title'\nreal text", "<script>\nx\n</SCRIPT>\ny", "&#xFFA0;&#x3164;\u115f", "x\u0301", "\U0001d400 bold",
+    "password = \n\"abc12345\"", "a`b`c `d|e` f", "<a href='x'>`y`</a>", "path a/b/c.py and ./a/b/c.py.",
+    "<!-- agent-review: sha=x -->text", "<!-- agent\u2011review --> x", "<!-- agent review\nx -->", "x <!-- agent-review",
+]
+STAGE2_EDGE_PATHS = ["a/b/c.py", "home/x.md", "docs/[x].md"]
+# Seeded random texts from pieces of markup, references, paths and credentials, so each run compares the same rows.
+STAGE2_PIECES = [
+    "<", ">", "<!--", "-->", "--!>", "<b>", "</b>", "<ruby>", "<div", " dir=x", "'", '"', "`", "``", "```", "~~~", "\n",
+    "\n\n", "\r\n", "\r", "[", "]", "(", ")", "](", "]:", "![", "\\", "&", "&amp;", "&#36;", "&dollar;", "&shy",
+    "&NoBreak;", "&#x2F;", "%2F", "%C3%A9", "%E2%80", "$", "$$", "/home/", "C:\\", "\\\\srv\\", "//x/", "file:/",
+    "token=", "password: ", "abc12345", "Bearer ", "sk-", "ghp_", "A1b2" * 6, "x" * 41, "a_b-c", "a/b/c.py", " ", "\t",
+    "- ", "> ", "1. ", "# ", "---", "===", "*", "_", "~", "|", "\u00ad", "\u200b", "\u212a", "\u0338", "\u0301",
+    "\U0001F600", "\u202e", "\u2028", "\uff0f", "\ufb01", "math", "mermaid", "<script>", "</script>", "<?", "?>",
+    "<![CDATA[", "]]>", "<!X", "word", "agent-review", "<!-- agent-review: sha=1 -->",
+]
+
+
+def _stage2_random_texts(count: int = 150) -> list[str]:
+    import random
+
+    chooser = random.Random(993)
+    return ["".join(chooser.choice(STAGE2_PIECES) for _ in range(chooser.randint(1, 25))) for _ in range(count)]
+
+
+def _stage2_inputs() -> dict:
+    recorded = json.loads((REVIEW_MARKDOWN / "publication_inputs.json").read_text(encoding="utf-8"))
+    rendered = json.loads((REVIEW_MARKDOWN / "rendered.json").read_text(encoding="utf-8"))
+    texts: dict[str, list[str]] = {}
+    for text, known in (
+        [(row["text"], []) for row in rendered]
+        + [(row["text"], row["known"]) for row in recorded["write"] + recorded["assert"]]
+        + [(text, STAGE2_EDGE_PATHS) for text in STAGE2_EDGE_TEXTS + _stage2_random_texts()]
+    ):
+        texts.setdefault(json.dumps([text, known]), [text, known])
+    github = [[row["html"], []] for row in rendered] + [[row["html"], row["known"]] for row in recorded["github"]]
+    writes = [
+        [row["text"], row["coverage"], row["label"], row["withhold"], row["known"]] for row in recorded["write"]
+    ] + [[text, "Reviewed the full diff", "codex", True, STAGE2_EDGE_PATHS] for text in STAGE2_EDGE_TEXTS]
+    tails = [[row["text"], row["maxLines"], row["maxCharacters"]] for row in recorded["tail"]] + [
+        [text, 20, 2048] for text in STAGE2_EDGE_TEXTS if text
+    ]
+    return {"layers": list(texts.values()), "github": github, "write": writes, "tail": tails}
+
+
+STAGE2_LAYERS_PS = r"""
+function Format-Pairs($ranges) { if ($null -eq $ranges) { 'null' } else { (@($ranges | ForEach-Object { "$($_[0]),$($_[1])" }) -join ';') } }
+function Format-Find($found) { if ($found) { "$($found.Rule),$($found.Offset),$($found.Length)" } else { 'null' } }
+function Invoke-Layer([scriptblock]$Block) { try { & $Block } catch { 'THROW' } }
+function Get-Stage2Layers([string]$t, [string[]]$known) {
+    $o = [ordered]@{}
+    $o.forms = Invoke-Layer { @(Get-ReviewNamedScanForms -Text $t | ForEach-Object { "$($_.Name)=$($_.Text)" }) }
+    $o.plain = Invoke-Layer { @(Get-ReviewNamedScanForms -Text $t -PlainText | ForEach-Object { "$($_.Name)=$($_.Text)" }) }
+    $o.lines = Invoke-Layer { @(Get-ReviewMarkdownLines -Text $t | ForEach-Object { "$($_.Start)|$($_.Fenced)|$($_.Fence)|$($_.Html)|$($_.Last)|$($_.Text)" }) }
+    $o.tokens = Invoke-Layer { @(for ($i = 0; $i -lt $t.Length; $i++) { if ($t[$i] -ceq [char]'<') {
+        $k = Get-ReviewHtmlToken -Text $t -Start $i
+        if ($k) { "$i|$($k.Length)|$($k.Complete)|$($k.Name)|$(@($k.Attributes) -join ' ')" } else { "$i|null" } } }) }
+    $o.spans = Invoke-Layer { Format-Pairs (Get-ReviewCodeSpans -Lines @(Get-ReviewMarkdownLines -Text $t)) }
+    $o.literal = Invoke-Layer { Format-Pairs (Get-ReviewLiteralCodeRanges -Text $t) }
+    $o.unmodeled = Invoke-Layer { Format-Find (Find-ReviewUnmodeledMarkup -Text $t) }
+    $o.renderer = Invoke-Layer { Format-Find (Find-ReviewRendererMarkup -Text $t) }
+    $o.entities = Invoke-Layer { ConvertFrom-ReviewEntities -Text $t }
+    $o.map = Invoke-Layer { $m = Get-ReviewEntityDecodedMap -Text $t; if ($null -eq $m) { 'null' } else { "$($m.Starts -join ',')|$($m.Ends -join ',')|$($m.Text)" } }
+    $o.links = Invoke-Layer { $l = Remove-ReviewLinkTargets -Text $t; "$(if ($l.Remaining) { $l.Remaining.Index } else { -1 })|$($l.Map -join ',')|$($l.Text)" }
+    $o.markup = Invoke-Layer { Remove-ReviewMarkup -Text $t }
+    $o.markupHtml = Invoke-Layer { Remove-ReviewMarkup -Text $t -Html }
+    $o.local = Invoke-Layer { @(Get-ReviewLocalScanHits -Text $t -KnownPaths $known) }
+    $o.credentials = Invoke-Layer { @(Get-ReviewLocalScanHits -Text $t -KnownPaths $known -CredentialsOnly) }
+    $o.hitLines = Invoke-Layer { $h = Get-ReviewRuleHitLines -Text $t -KnownPaths $known; if ($null -eq $h) { 'null' } else { (@($h) | Sort-Object) -join ',' } }
+    $o.markers = Invoke-Layer { Remove-ReviewSuppliedMarkers -Text $t 3>$null }
+    $o.substantive = Invoke-Layer { Measure-ReviewSubstantiveLines -Text $t }
+    $o.stay = Invoke-Layer { Test-ReviewRuleMatchesStayOnLines -Text $t }
+    $o.canWithhold = Invoke-Layer { Test-ReviewLinesCanBeWithheld -Text $t -KnownPaths $known }
+    $o.withheld = Invoke-Layer { $w = Get-ReviewWithheldOutput -Text $t -KnownPaths $known; if ($null -eq $w) { 'null' } else { "$($w.Lines -join ',')|$($w.KeptLines)|$($w.Text)" } }
+    $o.escaped = Invoke-Layer { $e = Get-ReviewEscapedEntityOutput -Text $t -KnownPaths $known; if ($null -eq $e) { 'null' } else { "$($e.Count)|$($e.Lines -join ',')|$($e.Text)" } }
+    $o.citations = Invoke-Layer { Remove-ReviewRepositoryCitations -Text $t -Paths $known }
+    $o.known = Invoke-Layer { @(Get-ReviewRepositoryPaths -DiffPaths $known) }
+    $o
+}
+"""
+
+
+def _stage2_layers(text: str, known: list[str]) -> dict:
+    """The Python answers for STAGE2_LAYERS_PS, in the same string forms."""
+    units = review_dotnet.to_units
+    plain = review_dotnet.from_units
+    t = units(text)
+    paths = [units(path) for path in known]
+
+    def layer(function):
+        try:
+            return function()
+        except Exception:  # noqa: BLE001 - PowerShell's side reports any throw as THROW
+            return "THROW"
+
+    def pairs(ranges):
+        return "null" if ranges is None else ";".join(f"{start},{end}" for start, end in ranges)
+
+    def find(found):
+        return f"{found.rule},{found.offset},{found.length}" if found else "null"
+
+    def token(index):
+        found = review_scan.html_token(t, index)
+        if not found:
+            return f"{index}|null"
+        return f"{index}|{found.length}|{found.complete}|{plain(found.name)}|{plain(' '.join(found.attributes))}"
+
+    def literal_spans():
+        spans = review_scan.code_spans(review_scan.markdown_lines(t))
+        return pairs(None if spans is None else [(start, length) for start, length in spans])
+
+    def links():
+        found = review_scan.remove_link_targets(t)
+        remaining = found.remaining.start() if found.remaining else -1
+        return f"{remaining}|{','.join(map(str, found.map or []))}|{plain(found.text)}"
+
+    def decoded_map():
+        found = review_scan.entity_decoded_map(t)
+        if found is None:
+            return "null"
+        return f"{','.join(map(str, found.starts))}|{','.join(map(str, found.ends))}|{plain(found.text)}"
+
+    def hit_lines():
+        found = review_withhold.rule_hit_lines(t, paths)
+        return "null" if found is None else ",".join(str(line) for line in sorted(found))
+
+    def markers():
+        try:
+            return plain(review_withhold.remove_supplied_markers(t))
+        except review_withhold.MarkerCommentError:
+            return "THROW"
+
+    def withheld():
+        found = review_withhold.withheld_output(t, paths, powershell_parity=True)
+        if found is None:
+            return "null"
+        return f"{','.join(map(str, found.lines))}|{found.kept_lines}|{plain(found.text)}"
+
+    def escaped():
+        found = review_withhold.escaped_entity_output(t, paths)
+        return "null" if found is None else f"{found.count}|{','.join(map(str, found.lines))}|{plain(found.text)}"
+
+    return {
+        "forms": layer(lambda: [f"{name}={plain(form)}" for name, form in review_scan.named_scan_forms(t)]),
+        "plain": layer(lambda: [f"{name}={plain(form)}" for name, form in review_scan.named_scan_forms(t, True)]),
+        "lines": layer(lambda: [
+            f"{line.start}|{line.fenced}|{line.fence}|{line.html}|{line.last}|{plain(line.text)}"
+            for line in review_scan.markdown_lines(t)
+        ]),
+        "tokens": layer(lambda: [token(index) for index, char in enumerate(t) if char == "<"]),
+        "spans": layer(literal_spans),
+        "literal": layer(lambda: pairs(review_scan.literal_code_ranges(t))),
+        "unmodeled": layer(lambda: find(review_scan.find_unmodeled_markup(t))),
+        "renderer": layer(lambda: find(review_scan.find_renderer_markup(t))),
+        "entities": layer(lambda: plain(review_scan.decode_entities(t))),
+        "map": layer(decoded_map),
+        "links": layer(links),
+        "markup": layer(lambda: plain(review_scan.remove_markup(t))),
+        "markupHtml": layer(lambda: plain(review_scan.remove_markup(t, html=True))),
+        "local": layer(lambda: review_scan.local_scan_hits_units(t, paths)),
+        "credentials": layer(lambda: review_scan.local_scan_hits_units(t, paths, credentials_only=True)),
+        "hitLines": layer(hit_lines),
+        "markers": layer(markers),
+        "substantive": layer(lambda: review_withhold.substantive_lines(t, powershell_parity=True)),
+        "stay": layer(lambda: review_withhold.rule_matches_stay_on_lines(t)),
+        "canWithhold": layer(lambda: review_withhold.lines_can_be_withheld(t, paths)),
+        "withheld": layer(withheld),
+        "escaped": layer(escaped),
+        "citations": layer(lambda: plain(review_scan.remove_repository_citations(t, paths))),
+        "known": layer(lambda: [plain(path) for path in review_scan.repository_paths([], paths)]),
+    }
+
+
+def html_encode(text: str) -> str:
+    """WebUtility.HtmlEncode, as the RENDER_STUB uses it."""
+    out = []
+    for char in text:
+        code = ord(char)
+        if char in "<>\"'&":
+            out.append({"<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "&": "&amp;"}[char])
+        elif 160 <= code <= 255 or code > 0xFFFF:
+            out.append(f"&#{code};")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _render_stub(text: str) -> str:
+    return "<p>" + html_encode(text) + "</p>"
+
+
+@pytest.fixture(scope="module")
+def stage2_parity(tmp_path_factory):
+    inputs = _stage2_inputs()
+    rows = write_rows(tmp_path_factory, inputs)
+    out_dir = tmp_path_factory.mktemp("ps-stage2-out")
+    body = STAGE2_LAYERS_PS + rf"""
+$inputs = Get-Content -LiteralPath '{_ps(rows)}' -Raw -Encoding utf8 | ConvertFrom-Json
+$layers = @($inputs.layers | ForEach-Object {{ Get-Stage2Layers -t $_[0] -known @($_[1]) }})
+$github = @($inputs.github | ForEach-Object {{ ,@(Get-ReviewGitHubFormHits -Html $_[0] -KnownPaths @($_[1])) }})
+$tails = @($inputs.tail | ForEach-Object {{ Get-ReviewDiagnosticTail -Stderr $_[0] -MaxLines $_[1] -MaxCharacters $_[2] }})
+$path = Join-Path '{_ps(out_dir)}' 'review-output.md'
+$writes = @($inputs.write | ForEach-Object {{
+    $result = [pscustomobject]@{{ Backend = $_[2]; Model = ''; Output = $_[0] }}
+    $records = New-Object System.Collections.Generic.List[string]
+    $failure = ''
+    try {{
+        Write-ReviewResult -Result $result -OutputPath $path -CoverageLine $_[1] -HeadSha '{SHA_A}' -Mode full -DiffPaths @($_[4]) -WithholdUnsafeLines:$_[3] 3>&1 6>&1 | ForEach-Object {{
+            if ($_ -is [System.Management.Automation.WarningRecord]) {{ $records.Add("warning:$($_.Message)") }} else {{ $records.Add("host:$($_.MessageData)") }}
+        }}
+    }} catch {{ $failure = $_.Exception.Message }}
+    $written = if (Test-Path -LiteralPath $path) {{ [IO.File]::ReadAllText($path) }} else {{ $null }}
+    $withheldLines = if ($result.PSObject.Properties['WithheldLines']) {{ $result.WithheldLines }} else {{ 0 }}
+    $escapedEntities = if ($result.PSObject.Properties['EscapedEntities']) {{ $result.EscapedEntities }} else {{ 0 }}
+    [ordered]@{{ body = $written; withheld = $withheldLines; escaped = $escapedEntities; log = @($records); failure = $failure }}
+}})
+$json = ConvertTo-Json -InputObject ([ordered]@{{ layers = $layers; github = $github; tail = $tails; write = $writes }}) -Compress -Depth 6 -EscapeHandling EscapeNonAscii
+[IO.File]::WriteAllText((Join-Path '{_ps(out_dir)}' 'answers.json'), $json)
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-stage2"), body, timeout=1200, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return inputs, json.loads((out_dir / "answers.json").read_text(encoding="utf-8"))
+
+
+def _write_answer(text, coverage, label, withhold, known, *, powershell_parity=True):
+    paths = review_scan.repository_paths([], known) if known else []
+    try:
+        published = review_withhold.publish_review(
+            text, coverage, label, STAGE2_MARKER, paths, renderer=_render_stub, withhold_unsafe_lines=withhold,
+            powershell_parity=powershell_parity,
+        )
+    except review_withhold.PublicationRefused as refused:
+        log = [f"{stream}:{line}" for stream, line in refused.log]
+        return {"body": None, "withheld": 0, "escaped": 0, "log": log, "failure": str(refused)}
+    log = [f"{stream}:{line}" for stream, line in published.log]
+    # Out-File ends the file with [Environment]::NewLine (CRLF on the Windows test jobs).
+    return {"body": published.body + os.linesep, "withheld": published.withheld_lines, "escaped": published.escaped_entities,
+            "log": log, "failure": ""}
+
+
+def test_stage2_scan_layers_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    assert len(answers["layers"]) == len(inputs["layers"])
+    mismatches = []
+    for (text, known), want in zip(inputs["layers"], answers["layers"], strict=True):
+        got = _stage2_layers(text, known)
+        for layer, value in want.items():
+            if isinstance(value, str) and not isinstance(got[layer], str):
+                value = [value]  # PowerShell's JSON writes a one-item array as the item
+            if value is None:
+                value = []
+            if got[layer] != value:
+                mismatches.append({"text": text, "layer": layer, "powershell": value, "python": got[layer]})
+    assert mismatches == []
+
+
+def test_stage2_github_form_hits_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    got = [review_scan.github_form_hits(review_dotnet.to_units(html), [review_dotnet.to_units(p) for p in known])
+           for html, known in inputs["github"]]
+    want = [[] if value is None else [value] if isinstance(value, str) else value for value in answers["github"]]
+    assert [(html, a, b) for (html, _), a, b in zip(inputs["github"], want, got, strict=True) if a != b] == []
+
+
+def test_stage2_diagnostic_tails_match_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    got = [review_dotnet.from_units(review_scan.diagnostic_tail(review_dotnet.to_units(text), lines, characters))
+           for text, lines, characters in inputs["tail"]]
+    assert [(row, a, b) for row, a, b in zip(inputs["tail"], answers["tail"], got, strict=True) if a != b] == []
+
+
+def test_stage2_write_result_decision_matches_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    mismatches = []
+    for row, want in zip(inputs["write"], answers["write"], strict=True):
+        got = _write_answer(*row)
+        want = {**want, "log": [] if want["log"] is None else [want["log"]] if isinstance(want["log"], str) else want["log"]}
+        if got != want:
+            mismatches.append({"row": row, "powershell": want, "python": got})
+    assert mismatches == []
+
+
+# ------------------------------------------------------- visible content: an allowlist, never laxer (#986)
+#
+# The port counts a kept line only when PowerShell's check counts it and the visible-content allowlist passes
+# (review_withhold.has_visible_content), so it may refuse more reviews than PowerShell, never fewer.
+
+
+def test_stage2_visible_content_never_counts_more_than_powershell(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    for (text, _known), want in zip(inputs["layers"], answers["layers"], strict=True):
+        got = review_withhold.substantive_lines(review_dotnet.to_units(text))
+        if got > int(want["substantive"]):
+            looser.append({"text": text, "powershell": want["substantive"], "python": got})
+    assert looser == []
+
+
+def test_stage2_every_review_powershell_withholds_or_refuses_is_still_withheld_or_refused(stage2_parity):
+    inputs, answers = stage2_parity
+    looser = []
+    withheld_rows = refused_rows = 0
+    for row, want in zip(inputs["write"], answers["write"], strict=True):
+        got = _write_answer(*row, powershell_parity=False)
+        if want["body"] is None:
+            refused_rows += 1
+            ok = got["body"] is None
+        elif int(want["withheld"]) > 0:
+            withheld_rows += 1
+            ok = got["body"] is None or (got["withheld"] == int(want["withheld"]) and got["body"] == want["body"])
+        else:
+            ok = got["body"] is None or got["body"] == want["body"]
+        if not ok:
+            looser.append({"row": row, "powershell": want, "python": got})
+    assert looser == []
+    # The fixtures exercise both outcomes, so the check above is not vacuous.
+    assert withheld_rows > 0 and refused_rows > 0
+
+
+
+# ------------------------------------------------------- known hashes in literal code: by design, not parity (#986)
+#
+# #986 (Decisions, "Fenced hashes") lets the port publish a 40- or 64-character lowercase hex hash in literal code
+# when the job already has it from the diff or the PR's commit SHAs. run-review.ps1 has no such rule. With no known
+# hashes (every parity test above) the port answers as PowerShell; with them, the rows below are refused by
+# PowerShell and published by the port. tests/test_review_known_hashes.py holds the full grid.
+
+KNOWN_HASH_40 = "3f9a0c2e7b14d85a6c0e9f3b2d71a4c8e5f60b19"
+KNOWN_HASH_64 = KNOWN_HASH_40 + "7c2d4e6f8a0b1c3d5e7f9a1b"
+KNOWN_HASH_ROWS = [
+    f"The lock file now pins this build.\n\n```text\n{KNOWN_HASH_40}\n```",
+    f"The digest is `sha256:{KNOWN_HASH_64}`.",
+    f"Head is at `{SHA_A}`.",
+]
+
+
+@pytest.fixture(scope="module")
+def known_hash_powershell(tmp_path_factory):
+    rows = write_rows(tmp_path_factory, KNOWN_HASH_ROWS)
+    out_dir = tmp_path_factory.mktemp("ps-known-hash-out")
+    body = rf"""
+$texts = Get-Content -LiteralPath '{_ps(rows)}' -Raw -Encoding utf8 | ConvertFrom-Json
+$path = Join-Path '{_ps(out_dir)}' 'review-output.md'
+$answers = @($texts | ForEach-Object {{
+    $result = [pscustomobject]@{{ Backend = 'codex'; Model = ''; Output = $_ }}
+    $failure = ''
+    try {{ Write-ReviewResult -Result $result -OutputPath $path -CoverageLine 'Reviewed the full diff' -HeadSha '{SHA_A}' -Mode full 3>$null 6>$null }}
+    catch {{ $failure = $_.Exception.Message }}
+    [ordered]@{{ failure = $failure }}
+}})
+[IO.File]::WriteAllText((Join-Path '{_ps(out_dir)}' 'answers.json'), (ConvertTo-Json -InputObject $answers -Compress))
+"""
+    result = run_powershell(tmp_path_factory.mktemp("ps-known-hash"), body, timeout=300, invariant_culture=True)
+    assert result.returncode == 0, output(result)
+    return json.loads((out_dir / "answers.json").read_text(encoding="utf-8"))
+
+
+def test_known_hashes_in_literal_code_publish_what_powershell_refuses_by_design(known_hash_powershell):
+    diff_text = f"+{KNOWN_HASH_40}\n+digest sha256:{KNOWN_HASH_64}\n"
+    known = review_scan.known_hashes(diff_text, [SHA_A])
+    for text, powershell in zip(KNOWN_HASH_ROWS, known_hash_powershell, strict=True):
+        assert powershell["failure"], text
+        python_today = _write_answer(text, "Reviewed the full diff", "codex", False, [], powershell_parity=False)
+        assert python_today["body"] is None and python_today["failure"] == powershell["failure"], text
+        published = review_withhold.publish_review(
+            text, "Reviewed the full diff", "codex", STAGE2_MARKER, renderer=_render_stub, known_hashes=known,
+        )
+        assert published.withheld_lines == 0 and text in published.body

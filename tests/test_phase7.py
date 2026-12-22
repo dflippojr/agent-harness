@@ -14,7 +14,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.search.service import compact_transcript, fts_query, search
 
-from test_daemon import Script, call, events, make_cfg, wait_status
+from test_daemon import Script, call, events, make_cfg, wait_status, needs_pinned_dirs
 
 
 def wait_until(fn, timeout=30.0):
@@ -206,6 +206,7 @@ def test_sensitive_hits_flags_health_and_pay_lines_only():
     assert sensitive_hits("+- Bought a disc golf bag\n") == []
 
 
+@needs_pinned_dirs
 def test_memory_edit_needs_approval_then_commits_and_pushes(tmp_path):
     bare, lib_cfg = library_remote(tmp_path)
     cfg = make_cfg(tmp_path)
@@ -251,36 +252,61 @@ def test_memory_edit_needs_approval_then_commits_and_pushes(tmp_path):
     asyncio.run(body())
 
 
-def test_memory_write_denied_or_stale_is_not_saved(tmp_path):
+class CallApprovals:
+    """The store's approvals as a memory write reads them: only the approval of that very call (its id, tool and
+    arguments)."""
+
+    def __init__(self):
+        self.rows = {}
+        self.sessions = self  # the store's `sessions`, where approvals are read
+
+    def approval_for_exact_call(self, sid, call_id, tools, args):
+        row = self.rows.get(call_id)
+        return row if row is not None and row["tool"] in tools and row["args"] == args else None
+
+
+GEAR = {"path": "categories/sport/gear.md", "content": "# Gear\n- Innova bag\n", "summary": "Add gear list"}
+
+
+def test_memory_write_denied_or_not_its_own_is_not_saved(tmp_path):
+    """A memory write with no approval, with a denied one, or with the approval of another call under the same id is
+    refused before anything is written. No approval card is needed for that, so it holds on every platform."""
     bare, lib_cfg = library_remote(tmp_path)
     lib = MemoryLibrary(lib_cfg, db=None)
+    lib.db = CallApprovals()
+    detail = "Add gear list\n\n+- Innova bag"  # never compared: each refusal comes before the card is
 
-    class Approvals:
-        def __init__(self):
-            self.rows = {}
-            self.sessions = self  # the store's `sessions`, where approvals are read
+    async def body():
+        await lib.refresh(force=True)
+        with pytest.raises(Exception, match="wasn't approved"):
+            await lib.call("memory_write", GEAR, session={"id": "s1"}, call_id="c1")
+        lib.db.rows["c1"] = {"status": "denied", "detail": detail, "tool": "memory_write", "args": GEAR}
+        with pytest.raises(Exception, match="wasn't approved"):
+            await lib.call("memory_write", GEAR, session={"id": "s1"}, call_id="c1")
+        # approved, but for another call under the same id: it is not this call's approval
+        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write",
+                             "args": {**GEAR, "summary": "something else"}}
+        with pytest.raises(Exception, match="wasn't approved"):
+            await lib.call("memory_write", GEAR, session={"id": "s1"}, call_id="c1")
+    asyncio.run(body())
+    assert not (lib.root / GEAR["path"]).exists()
+    assert git(lib.root, "status", "--porcelain") == ""
+    assert GEAR["path"] not in git(bare, "ls-tree", "-r", "--name-only", "HEAD")
 
-        def approval_for_exact_call(self, sid, call_id, tools, args):
-            row = self.rows.get(call_id)
-            return row if row is not None and row["tool"] in tools and row["args"] == args else None
 
-    lib.db = Approvals()
-    args = {"path": "categories/sport/gear.md", "content": "# Gear\n- Innova bag\n", "summary": "Add gear list"}
+@needs_pinned_dirs
+def test_memory_write_stale_is_not_saved(tmp_path):
+    """An approved memory write whose file changed after its card was made is refused, and nothing is left in the
+    clone. Making the card needs approved file changes, so this runs only where they can be made."""
+    bare, lib_cfg = library_remote(tmp_path)
+    lib = MemoryLibrary(lib_cfg, db=None)
+    lib.db = CallApprovals()
+    args = GEAR
 
     async def body():
         detail, warning = await lib.preview("memory_write", args)
         assert warning == ""
         assert "+- Innova bag" in detail
-        with pytest.raises(Exception, match="wasn't approved"):
-            await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
-        lib.db.rows["c1"] = {"status": "denied", "detail": detail, "tool": "memory_write", "args": args}
-        with pytest.raises(Exception, match="wasn't approved"):
-            await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
-        # approved, but for another call under the same id: it is not this call's approval (#1063)
-        lib.db.rows["c1"] = {"status": "approved", "detail": detail, "tool": "memory_write",
-                             "args": {**args, "summary": "something else"}}
-        with pytest.raises(Exception, match="wasn't approved"):
-            await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
         # someone else pushes a different gear file after the proposal: the approved diff no longer matches
         other = tmp_path / "other"
         subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True)
@@ -302,6 +328,38 @@ def test_memory_write_denied_or_stale_is_not_saved(tmp_path):
 
 # 7c: frozen agent profile
 def test_profile_frozen_per_session_and_not_given_to_apps(tmp_path):
+    """A session keeps the profile it started with, the next session gets the changed one, and an App's session gets
+    none. The profile changes through the owner's save, which every platform can make."""
+    bare, lib_cfg = library_remote(tmp_path)
+    cfg = make_cfg(tmp_path)
+    cfg.memory_library = lib_cfg
+
+    async def body():
+        m = Manager(cfg, chat=Script([Completion(content="Noted.")]))
+        await m.start(maintenance=False)
+        await m.memory_library.refresh(force=True)
+        first = m.create("remember my GitHub account")
+        system = m.db.sessions.get_session(first["id"])["context"][0]["content"]
+        assert "User profile (agent-profile.md" in system
+        assert "Prefers short answers." in system
+        assert "personal GitHub" not in system
+        await m.memory_library.owner_write(
+            "agent-profile.md", "# Agent profile\n- Prefers short answers.\n- Uses the personal GitHub account.\n",
+            "Add GitHub account")
+        # the first session's prompt didn't change; the next session sees the change
+        assert m.db.sessions.get_session(first["id"])["context"][0]["content"] == system
+        second = m.create("what account?")
+        assert "Uses the personal GitHub account." in m.db.sessions.get_session(second["id"])["context"][0]["content"]
+        app = m.create("from an app", app={"id": "k-1", "name": "shop"})
+        assert "User profile" not in m.db.sessions.get_session(app["id"])["context"][0]["content"]
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_pinned_dirs
+def test_an_approved_profile_edit_reaches_only_later_sessions(tmp_path):
+    """An approved memory_edit of the profile is saved: the session that made it keeps the prompt it started with, and
+    the next session sees the edit."""
     bare, lib_cfg = library_remote(tmp_path)
     cfg = make_cfg(tmp_path)
     cfg.memory_library = lib_cfg
@@ -316,8 +374,6 @@ def test_profile_frozen_per_session_and_not_given_to_apps(tmp_path):
         await m.memory_library.refresh(force=True)
         first = m.create("remember my GitHub account")
         system = m.db.sessions.get_session(first["id"])["context"][0]["content"]
-        assert "User profile (agent-profile.md" in system
-        assert "Prefers short answers." in system
         assert "personal GitHub" not in system
         await wait_status(m, first["id"], "waiting_approval")
         m.decide(first["id"], None, approve=True)
@@ -326,8 +382,6 @@ def test_profile_frozen_per_session_and_not_given_to_apps(tmp_path):
         assert m.db.sessions.get_session(first["id"])["context"][0]["content"] == system
         second = m.create("what account?")
         assert "Uses the personal GitHub account." in m.db.sessions.get_session(second["id"])["context"][0]["content"]
-        app = m.create("from an app", app={"id": "k-1", "name": "shop"})
-        assert "User profile" not in m.db.sessions.get_session(app["id"])["context"][0]["content"]
         await m.stop()
     asyncio.run(body())
 

@@ -131,7 +131,7 @@ def _git_lines(root: Path, *args: str) -> list[str] | None:
         if not (root / ".git").exists():
             return None
         from .projects import git
-        result = git(root, *args, check=False, timeout=30)
+        result = git(root, *args, check=False, timeout=30, read_only=True)
     except (OSError, TypeError, ValueError):
         return None
     if result.code != 0:
@@ -181,7 +181,8 @@ def _committed_name_status(root: Path, head: str | None) -> list[str] | None:
         return []
     try:
         from .projects import git
-        empty = git(root, "hash-object", "-t", "tree", "--stdin", check=False, timeout=30, input_="")
+        empty = git(root, "hash-object", "-t", "tree", "--stdin", check=False, timeout=30, input_="",
+                    read_only=True)
     except (OSError, TypeError, ValueError):
         return None
     if empty.code != 0 or not empty.out.strip():

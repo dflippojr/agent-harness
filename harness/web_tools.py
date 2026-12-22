@@ -40,6 +40,7 @@ import httpx
 from .config import WebConfig
 from . import taint
 from .fileops import ToolError, UntrustedToolError
+from .pattern_search import find_passages
 
 log = logging.getLogger("harness.web_tools")
 
@@ -119,9 +120,14 @@ async def _resolve(host: str, port: int) -> list[str]:
 
 
 def strip_base64_images(text: str) -> str:
-    text = re.sub(r"!\[([^\]]*)\]\(\s*data:image/[^;]+;base64,[A-Za-z0-9+/=\s]+\)",
+    """Replace inline base64 images with [IMAGE] markers, in time linear in the text.
+
+    The media type is at most 40 characters and alt text stops at the next `![`. The alt-text repeat is possessive,
+    so a long alt text keeps no backtracking state per character.
+    """
+    text = re.sub(r"!\[((?:[^\]!]|!(?!\[))*+)\]\(\s*data:image/[^;]{1,40};base64,[A-Za-z0-9+/=\s]+\)",
                   lambda m: f"[IMAGE: {m.group(1).strip()}]" if m.group(1).strip() else "[IMAGE]", text)
-    return re.sub(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
+    return re.sub(r"data:image/[^;]{1,40};base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
 
 
 def html_to_text(html: str, url: str) -> tuple[str, str]:
@@ -525,7 +531,7 @@ class WebTools:
         url = url.strip()
         _, title, text = await self._page(url)
         if find:
-            return self._find(url, title, text, find)
+            return await asyncio.to_thread(self._find, url, title, text, find)
         start = max(0, int(start))
         if start >= len(text) and text:
             return f"start={start} is past the end of the page ({len(text)} characters)."
@@ -542,20 +548,12 @@ class WebTools:
                 if end < len(text) else "")
         return f"{head}\n{body}{foot}"
 
-    def _find(self, url: str, title: str, text: str, pattern: str, context: int = 400, limit: int = 12) -> str:
+    def _find(self, url: str, title: str, text: str, pattern: str) -> str:
+        """Passages around the matches, run in a worker thread with a time limit (pattern_search)."""
         try:
-            rx = re.compile(pattern, re.IGNORECASE)
-        except re.error as e:
+            total, spans = find_passages(text, pattern)
+        except (re.error, OverflowError, RecursionError) as e:  # a repeat count too large, or nesting too deep
             raise ToolError(f"bad find pattern: {e}") from e
-        spans: list[list[int]] = []
-        total = 0
-        for m in rx.finditer(text):
-            total += 1
-            lo, hi = max(0, m.start() - context), min(len(text), m.end() + context)
-            if spans and lo <= spans[-1][1]:
-                spans[-1][1] = hi
-            elif len(spans) < limit:
-                spans.append([lo, hi])
         head = f"{UNTRUSTED}\n# {title or url}\n{url}\n"
         if not spans:
             return head + f"\nNo matches for {pattern!r} in {len(text)} characters."

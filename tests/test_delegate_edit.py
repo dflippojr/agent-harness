@@ -13,7 +13,7 @@ from harness.fileops import FileOps, ToolError
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
 from harness.policy import Policy
-from test_daemon import Script, call, make_cfg, wait_status
+from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
 
 SOURCE = "def greet():\n    return 'hello'\n\n\ndef part():\n    return 1\n"
 OTHER = "VALUE = 1\n"
@@ -350,6 +350,7 @@ def test_tools_offered_only_to_local_tower_agent_sessions_with_a_workspace(tmp_p
     asyncio.run(body())
 
 
+@needs_pinned_dirs
 def test_apply_is_decided_and_previewed_as_an_edit_of_each_file(tmp_path):
     delegate = Delegate(_reply([{"path": "other.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}]))
 

@@ -24,6 +24,7 @@ dependencies = [
     "pillow>=13.0.0",
     "python-multipart>=0.0.33",
     "PyJWT[crypto]>=2.15.1",
+    "regex>=2026.12.2",
     "cryptography>=50.0.2",
 ]
 
@@ -52,6 +53,7 @@ package-data = [
     "harness/gitleaks/*.json",
     "harness/gitleaks/*.toml",
     "harness/mcp_relay.js",
+    "harness/seccomp/*.json",
 ]
 # Besides pyproject.toml and the packages: what building the wheel again from the source distribution needs.
 sdist = ["README.md", "scripts/packaging/agent_harness_build.py", "sdk/harness_client.py"]
