@@ -35,7 +35,7 @@ from pathlib import Path
 
 from . import projects, audit_context, operation_audit, storage
 from .config import Config
-from .db import Database
+from .db import Database, raise_pending_cancel
 from .fileops import remove_tree
 from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
@@ -132,6 +132,7 @@ class Maintenance:
                 await self.cleanup()
             except Exception:  # noqa: BLE001 - keep the loop alive
                 log.exception("cleanup failed")
+            raise_pending_cancel()  # whatever the cleanup made of it, a cancelled loop never sleeps on (#1226)
             await asyncio.sleep(self.cfg.cleanup.interval_minutes * 60)
 
     # cleanup
@@ -148,8 +149,9 @@ class Maintenance:
                 if self.app_sweep is not None:  # first, so the sweep below removes the containers of what it erased
                     try:
                         report.update(await self.app_sweep(now))
-                    except Exception:  # noqa: BLE001 - the rest of the cleanup still runs
+                    except Exception as e:  # noqa: BLE001 - the rest of the cleanup still runs
                         log.exception("App data sweep failed")
+                        raise_pending_cancel(e)
                 # One failing pass (a missing docker executable included) is reported and never stops the others,
                 # the report or the audit update (#1066).
                 await self._pass("containers", self._containers(now, report), report)
@@ -169,12 +171,13 @@ class Maintenance:
     @staticmethod
     async def _pass(name: str, work, report: dict) -> None:
         """Await one cleanup pass; a failure is logged and recorded in `report["errors"]` as "<pass>: <Type>: <message>"
-        instead of ending the cleanup."""
+        instead of ending the cleanup, unless the cleanup was cancelled meanwhile: then the cancel is raised."""
         try:
             await work
         except Exception as e:  # noqa: BLE001 - any pass's failure must leave the other passes running
             log.exception("cleanup pass %s failed", name)
             report["errors"].append(f"{name}: {type(e).__name__}: {e}"[:500])
+            raise_pending_cancel(e)
 
     async def _containers(self, now: float, report: dict) -> None:
         if self.cfg.fake_model is not None:
