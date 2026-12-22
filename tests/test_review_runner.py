@@ -1773,6 +1773,18 @@ def test_workflow_is_reusable_with_pinned_tooling_and_fork_refusal():
     assert "gh pr diff" not in prompt
 
 
+def test_workflow_prompt_shortens_commit_shas_and_long_identifiers():
+    # The publication scan refuses a run of 40 or more token characters, so the prompt says how to write the two
+    # harmless ones a review needs: a commit SHA and a long test name.
+    prompt = _workflow_step("Run automated review")["env"]["REVIEW_PROMPT"]
+    sha_rule = "Write a commit SHA with at most 12 characters, even when quoting."
+    name_rule = ("Shorten a test name or other identifier of 40 or more characters, even when quoting (for example, "
+                 "the file path plus the first 30 characters of the name), but never shorten a file path.")
+    # Right after the rule they refine, so its "any of these" still means only the forbidden text.
+    paragraph = next(line for line in prompt.splitlines() if "a long opaque token" in line)
+    assert paragraph.endswith(f"if its text contains any of these. {sha_rule} {name_rule}")
+
+
 def test_workflow_runs_every_step_in_pwsh_on_linux_or_windows_runners():
     # review-v4 (#806): the tower's review runners are Linux, with Windows as a fallback boot. PowerShell 7 runs the
     # same steps on both; Windows PowerShell 5.1 (shell: powershell) does not exist on Linux.
