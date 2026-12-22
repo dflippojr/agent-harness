@@ -11,6 +11,13 @@ The limit is the route's `body_limit` (set with the `body_limit` decorator), rea
 follow a setting: a number of bytes, or a function of the request giving one. Without it a route takes
 JSON_BODY_BYTES. The wrapper sits inside the routing, below the HTTP middleware, so its 413 reaches the handler and
 the error handlers as it was raised.
+
+A route with a body model decodes its JSON body with `request_body.loads_body`, the body read through that same
+limit: a body holding an unpaired surrogate in any string, a value or an object key at any depth, is refused before
+validation with a 422 in the shape of the model's own errors (type `string_unicode`, the path to the string as `loc`,
+the string as `input`), so the handler never runs and nothing is stored or sent on. A body too large for the walk that
+names the string (`request_body.WALK_ITEMS`) gets the same 422 for the body as a whole: `loc` `["body"]`, no input. One
+nested too deep to be checked at all gets a `json_invalid` 422 at `["body"]`.
 """
 from __future__ import annotations
 
@@ -18,16 +25,20 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.utils import create_model_field
 from starlette.exceptions import HTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .request_body import JSON_BODY_BYTES
+from .request_body import JSON_BODY_BYTES, RefusedBody, UnpairedSurrogate, loads_body
 from .response_docs import BodyTooLargeResponse
 
 BODY_LIMIT_ATTR = "body_limit"
+UNICODE_MESSAGE = "Input should be a valid string, unable to parse raw data as a unicode string"  # pydantic's own
+UNNAMED_MESSAGE = "A string in the body holds an unpaired surrogate; the body is too large to name which"
+UNCHECKED_MESSAGE = "The body nests too deep and is too large to check its strings for an unpaired surrogate"
 TOO_LARGE_DOC = "The request body is larger than this route's limit"
 _MAX_LENGTH_DIGITS = 18  # longer Content-Length values are larger than any limit (and than int() converts freely)
 Limit = int | Callable[[Request], int]
@@ -92,6 +103,24 @@ class _LimitedBody:
         await self.app(scope, limited_receive, send)
 
 
+class _CheckedRequest(Request):
+    """A request whose JSON body is decoded by `loads_body`: the decoding FastAPI runs for a body model."""
+
+    async def json(self) -> Any:
+        if not hasattr(self, "_json"):
+            self._json = loads_body(await self.body())
+        return self._json
+
+
+def _refusal_error(refusal: RefusedBody) -> RequestValidationError:
+    if not isinstance(refusal, UnpairedSurrogate):   # UncheckedBody: there may be no surrogate at all
+        kind, message = "json_invalid", UNCHECKED_MESSAGE
+    else:
+        kind, message = "string_unicode", UNICODE_MESSAGE if refusal.text is not None else UNNAMED_MESSAGE
+    return RequestValidationError([{"type": kind, "loc": ("body", *refusal.loc), "msg": message,
+                                    "input": refusal.text}])
+
+
 class LimitedRoute(APIRoute):
     """An APIRoute whose request body is limited while it streams in (see the module docstring). A route with a body
     model or form documents the 413; one that reads its body by hand answers in its own way and does not."""
@@ -103,6 +132,18 @@ class LimitedRoute(APIRoute):
             self.responses = {**self.responses, 413: {"model": BodyTooLargeResponse, "description": TOO_LARGE_DOC}}
             self.response_fields = {**self.response_fields, 413: create_model_field(
                 name=f"Response_413_{self.unique_id}", type_=BodyTooLargeResponse, mode="serialization")}
+
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        handler = super().get_route_handler()
+
+        async def checked(request: Request) -> Response:
+            try:
+                return await handler(_CheckedRequest(request.scope, request.receive))
+            except RequestValidationError as e:  # FastAPI reports a JSONDecodeError as a decode error at a position
+                if isinstance(e.__cause__, RefusedBody):
+                    raise _refusal_error(e.__cause__) from None
+                raise
+        return checked
 
 
 def too_large_response(_request: Request, exc: Exception) -> JSONResponse:

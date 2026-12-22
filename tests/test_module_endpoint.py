@@ -205,3 +205,29 @@ def test_logging_a_request_never_marks_a_revoked_key_used(tmp_path):
     assert statuses == [200, 499]
     assert m.db.main.credentials.get_api_key(kid)["last_used_at"] == used
     m.db.close()
+
+
+@pytest.mark.parametrize("content", [
+    b'{"model": "fake", "messages": [{"role": "user", "content": "\\ud800"}]}',
+    b'{"model": "fake", "messages": [], "\xed\xa0\x80": 1}',
+    b'{"model": "fake", "messages": [], "pad": [' + b"0," * 2**17 + b'"\\ud800"]}',
+], ids=["escaped-value", "raw-bytes-key", "too-wide-to-name"])
+def test_a_body_holding_an_unpaired_surrogate_is_the_flavor_400_and_is_not_forwarded(tmp_path, content):
+    m = endpoint_manager(tmp_path)
+    forwarded: list[httpx.Request] = []
+
+    def upstream(request):
+        forwarded.append(request)
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 2}})
+    m.endpoint_transport = httpx.MockTransport(upstream)
+    with TestClient(create_app(m)) as client:
+        auth = {"Authorization": "Bearer " + client.post("/keys", json={"name": "fake"}).json()["key"]}
+        refused = client.post("/v1/chat/completions", headers={**auth, "Content-Type": "application/json"},
+                              content=content)
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["type"] == "invalid_request_error"
+        assert forwarded == []
+        ok = client.post("/v1/chat/completions", headers=auth,
+                         json={"model": "fake", "messages": [{"role": "user", "content": "\U0001F600"}]})
+        assert ok.status_code == 200, ok.text
+        assert len(forwarded) == 1

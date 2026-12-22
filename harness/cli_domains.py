@@ -36,6 +36,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .config import is_volume_name
 from .sandbox import CLIENT_DRAIN, run_cmd
 
 log = logging.getLogger("harness.cli_domains")
@@ -325,11 +326,42 @@ async def _end_eraser(name: str) -> None:
         log.warning("the eraser container %s of a cancelled erase may still be running", name)
 
 
+def _no_such_volume(volume: str, err: str) -> bool:
+    """Whether Docker's error output says, for every line, that no volume named `volume` exists."""
+    name = re.escape(volume)
+    gone = re.compile(rf"(?:Error(?: response from daemon)?: )?(?:No such volume: {name}|get {name}: no such volume)",
+                      re.IGNORECASE)
+    lines = [line.strip() for line in err.splitlines() if line.strip()]
+    return bool(lines) and all(gone.fullmatch(line) for line in lines)
+
+
+async def _volume_present(volume: str) -> bool:
+    """Whether Docker confirms that `volume` exists. False only when Docker itself says no volume of that name does.
+    Any other answer (Docker unreachable, a timeout) raises `EraseFailed` with nothing started: a `docker run` on the
+    volume would create it. A name that is not a Docker volume name raises before Docker is asked: Docker would bind
+    it as a host path, so its answer about a volume of that name says nothing about where the history is."""
+    if not is_volume_name(volume):
+        raise EraseFailed("the CLI volume setting of this session is not a Docker volume name", stopped=True)
+    code, _out, err = await run_cmd(["docker", "volume", "inspect", volume], timeout=60)
+    if code == 0:
+        return True
+    if _no_such_volume(volume, err):
+        return False
+    raise EraseFailed(f"could not confirm that the CLI volume {volume} exists: {err.strip()[:300]}", stopped=True)
+
+
 async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
     """Delete one conversation's CLI history from the volume its session ran on (session erase): the end user's own
     volume when `end_user` is set, else the domain's state volume. `EraseFailed` when it did not. A cancel ends only
-    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too."""
+    the `docker run` client, not its container, so it is raised (`EraseInterrupted`) after removing that too. A volume
+    that is already gone is not mounted (which would create it): there is nothing to erase, and that is a success.
+    The harness's own removals of the volume wait for the erase (`Manager.erase_locks`); only a removal outside the
+    harness between the check and the run can still be undone, empty, by the run's mount."""
     from . import cli_erase
+    volume = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
+    if not await _volume_present(volume):
+        log.info("the %s volume of this session is already gone; nothing to erase", backend)
+        return
     source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
     name = f"harness-erase-{uuid.uuid4().hex[:16]}"
     command = erase_command(backend, cfg, app_id, conversation_id, end_user, name)

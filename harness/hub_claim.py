@@ -20,7 +20,6 @@ The secret is never logged, audited or returned by any route; audit rows carry i
 from __future__ import annotations
 
 import hmac
-import json
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -31,7 +30,7 @@ from .local_owner import HUB_HEADER as HEADER
 from .manager import HarnessError
 from . import response_docs as docs
 from .response_docs import documented
-from .request_body import BODY_PARSE_ERRORS, HAND_READ_BODY_BYTES, BodyTooLarge, read_limited
+from .request_body import BODY_PARSE_ERRORS, HAND_READ_BODY_BYTES, BodyTooLarge, loads_body, read_limited
 
 ROLE = "hub"
 RELEASE_COMMAND = "harness hub release --confirm"
@@ -78,7 +77,7 @@ async def _parse(request: Request, model: type[BaseModel], m, ctx, action: str):
     whatever it sent. A malformed body from a proven caller is a 400, audited too."""
     try:
         raw = await read_limited(request, HAND_READ_BODY_BYTES)
-        return model.model_validate(json.loads(raw) if raw.strip() else {})
+        return model.model_validate(loads_body(raw) if raw.strip() else {})
     except (*BODY_PARSE_ERRORS, BodyTooLarge, ValidationError):
         await m.db.main.awrite(credential_audit.record, m.db, ctx, action, "", "denied", "hub_claim",
                                {"reason": "invalid_request"})
