@@ -24,7 +24,7 @@ from .maintenance import Maintenance, remove_tree
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
-from .db import Database, finish_then_cancel
+from .db import Database, finish_then_cancel, raise_pending_cancel
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
@@ -2410,15 +2410,17 @@ class Manager:
     async def sweep_app_data(self, now: float | None = None) -> dict:
         """Part of the maintenance sweep, whether or not the Apps are online: erase the revoked Apps whose grace is
         over, then the App sessions past their retention (their own `retention_days`, else their App's default),
-        counted from their last activity."""
+        counted from their last activity. A failing one is logged and the sweep goes on, unless it was cancelled
+        meanwhile: then it ends there."""
         now = time.time() if now is None else now
         report: dict[str, list] = {"apps_erased": [], "sessions_expired": []}
         for row in self.db.apps.pending_erasures(due_by=now):
             try:
                 await self.erase_app(row["id"])
                 report["apps_erased"].append(row["id"])
-            except Exception:  # noqa: BLE001 - unresolved intent prevents repeating external effects
+            except Exception as e:  # noqa: BLE001 - unresolved intent prevents repeating external effects
                 log.warning("App erasure incomplete; inspect aggregate receipt")
+                raise_pending_cancel(e)
         defaults = {k["id"]: k.get("retention_days") for k in self.db.main.credentials.list_api_keys()}
         for app_id in defaults:
             if not self.db.store_path(app_id).is_file() or app_id == "app-web":
@@ -2433,8 +2435,9 @@ class Manager:
                 try:
                     await self.erase_session(r["id"], reason="retention")
                     report["sessions_expired"].append(r["id"])
-                except Exception:  # noqa: BLE001 - unresolved intent prevents repeating external effects
+                except Exception as e:  # noqa: BLE001 - unresolved intent prevents repeating external effects
                     log.warning("expired session erasure incomplete; inspect aggregate receipt")
+                    raise_pending_cancel(e)
         return report
 
     @staticmethod

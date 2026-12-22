@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from harness import maintenance as maintenance_mod
-from harness.db import finish_then_cancel
+from harness.db import finish_then_cancel, raise_pending_cancel
 from harness.llm import Completion
 from harness.manager import Manager
 
@@ -89,10 +89,10 @@ def manager(tmp_path: Path, monkeypatch):
 
 def _due_apps(m: Manager, monkeypatch, step) -> None:
     """Two revoked Apps whose grace is over; dropping an App's store is the failing step."""
+    main = m.db.main
     for name in ("app-a", "app-b"):
         key, _ = m.db.credentials.create_api_key(name, "sessions", "app")
         assert m.db.credentials.revoke_api_key(key["id"])
-        main = m.db.main
         main.write(lambda kid=key["id"]: main.conn.execute(
             "UPDATE api_keys SET erase_after = ? WHERE id = ?", (time.time() - DAY, kid)))
     monkeypatch.setattr(m.db, "drop_app", step)
@@ -115,9 +115,17 @@ def _failing_pass(m: Manager, monkeypatch, step) -> None:
     monkeypatch.setattr(m.maintenance, "_containers", containers)
 
 
+def _failing_app_sweep(m: Manager, monkeypatch, step) -> None:
+    """The App sweep itself fails outside its per-item handlers, so `cleanup` is what catches its error."""
+    async def sweep(now):
+        await finish_then_cancel(asyncio.to_thread(step))
+    monkeypatch.setattr(m.maintenance, "app_sweep", sweep)
+
+
 SWEEP_STEPS = [pytest.param(_due_apps, "App erasure incomplete", id="revoked-app"),
                pytest.param(_due_sessions, "expired session erasure incomplete", id="expired-session")]
-STEPS = [*SWEEP_STEPS, pytest.param(_failing_pass, "cleanup pass containers failed", id="cleanup-pass")]
+STEPS = [*SWEEP_STEPS, pytest.param(_failing_app_sweep, "App data sweep failed", id="app-sweep"),
+         pytest.param(_failing_pass, "cleanup pass containers failed", id="cleanup-pass")]
 
 
 async def _at_the_step(m: Manager, monkeypatch, step: FailingStep) -> LoopClock:
@@ -245,4 +253,22 @@ def test_the_loop_ends_even_when_a_sweep_swallows_the_cancel(manager, monkeypatc
             assert await clock.ended_or_parked(task) and task.cancelled()
         finally:
             await _end(task)
+    asyncio.run(scenario())
+
+
+def test_raise_pending_cancel_chains_the_error_and_does_nothing_without_a_cancel():
+    async def scenario() -> None:
+        error = RuntimeError("synthetic step failure")
+        raise_pending_cancel(error)  # no cancel was requested: nothing is raised
+
+        async def cancelled() -> None:
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                pass
+            with pytest.raises(asyncio.CancelledError) as caught:
+                raise_pending_cancel(error)
+            assert caught.value.__cause__ is error
+        await asyncio.create_task(cancelled())
     asyncio.run(scenario())
