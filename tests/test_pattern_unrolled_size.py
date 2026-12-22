@@ -12,6 +12,7 @@ import asyncio
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -136,6 +137,35 @@ def test_the_unrolled_size_follows_how_the_engine_unrolls(pattern, size):
 def test_ordinary_patterns_with_modest_counts_still_compile_and_match_as_re_does(pattern, line):
     compiled = pattern_search.compile_pattern(pattern)
     assert bool(compiled.line.search(line)) == bool(re.search(pattern, line))
+    assert compiled.line.search(line).group() == re.search(pattern, line).group()
+
+
+class _StalledHostTime:
+    """The time module as pattern_search reads it on a host that stalls: the first perf_counter reading, taken as the
+    scan starts, is SEARCH_SECONDS + 1 seconds ahead, so the next deadline check finds the limit passed."""
+
+    def __init__(self):
+        self.jump = 0.0
+
+    def monotonic(self):
+        return time.monotonic() + self.jump
+
+    def perf_counter(self):
+        self.jump = self.jump or pattern_search.SEARCH_SECONDS + 1
+        return time.perf_counter() + self.jump
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.mark.parametrize(("pattern", "line"), [(r"\d{1,3}", "port 8080 open"), ("(ab){2,5}", "xxababab"),
+                                               (r"\b\w{3,12}\b", "one three seventeen"), ("(?:x[0-9]{2}){1,4}y", "x12x34y")])
+def test_ordinary_patterns_still_compile_when_the_host_stalls(pattern, line, monkeypatch):
+    pattern_search.clear_compiled()
+    pattern_search._scanned.cache_clear()
+    pattern_search._scanned_literal.cache_clear()
+    monkeypatch.setattr(pattern_search, "time", _StalledHostTime())
+    compiled = pattern_search.compile_pattern(pattern)
     assert compiled.line.search(line).group() == re.search(pattern, line).group()
 
 
