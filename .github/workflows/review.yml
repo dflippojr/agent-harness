@@ -14,7 +14,7 @@ name: Automated Code Review
 # REVIEW_BACKENDS repository variable, then codex,claude by default. Codex (GPT)
 # leads on purpose: a reviewer from a different model family than the usual
 # Claude author thinks differently about the code. Defaults when the repository
-# variables are unset: Codex gpt-6.1-sol at xhigh, Claude claude-opus-5-5 at high.
+# variables are unset: Codex gpt-6.1-sol at xhigh, Claude claude-opus-5-6 at high.
 # The reviewer reads the PR description and each linked issue (Closes #N) with
 # its comments as fenced, size-capped untrusted data. The review has three
 # parts: the issue's acceptance criteria, blocking findings (correctness, unmet
@@ -235,7 +235,7 @@ jobs:
           REQUESTED_BACKEND: ${{ inputs.backend }}
           REVIEW_MODE: ${{ inputs.mode }}
           REVIEW_BACKENDS: ${{ vars.REVIEW_BACKENDS }}
-          REVIEW_MODEL_CLAUDE: ${{ vars.REVIEW_MODEL_CLAUDE || 'claude-opus-5-5' }}
+          REVIEW_MODEL_CLAUDE: ${{ vars.REVIEW_MODEL_CLAUDE || 'claude-opus-5-6' }}
           REVIEW_MODEL_CURSOR: ${{ vars.REVIEW_MODEL_CURSOR }}
           REVIEW_MODEL_CODEX: ${{ vars.REVIEW_MODEL_CODEX || 'gpt-6.1-sol' }}
           REVIEW_EFFORT_CLAUDE: ${{ vars.REVIEW_EFFORT_CLAUDE || 'high' }}

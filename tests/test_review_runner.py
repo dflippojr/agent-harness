@@ -2068,7 +2068,7 @@ def test_review_script_falls_back_to_claude_and_publishes_a_full_review(tmp_path
             "REVIEW_BACKENDS": "codex,claude",
             "REVIEW_MODEL_CODEX": "gpt-test",
             "REVIEW_EFFORT_CODEX": "xhigh",
-            "REVIEW_MODEL_CLAUDE": "claude-opus-5-5",
+            "REVIEW_MODEL_CLAUDE": "claude-opus-5-6",
             "REVIEW_EFFORT_CLAUDE": "high",
         },
     )
@@ -2081,7 +2081,7 @@ def test_review_script_falls_back_to_claude_and_publishes_a_full_review(tmp_path
     codex, claude = run.backends
     assert _flag_value(codex["argv"], "--model") == "gpt-test"
     assert _flag_value(codex["argv"], "--sandbox") == "read-only"
-    assert _flag_value(claude["argv"], "--model") == "claude-opus-5-5"
+    assert _flag_value(claude["argv"], "--model") == "claude-opus-5-6"
     assert _flag_value(claude["argv"], "--effort") == "high"
     assert _flag_value(claude["argv"], "--tools") == "Read,Grep,Glob"
     _assert_backend_environment_is_scrubbed(run)
@@ -2099,12 +2099,12 @@ def test_review_script_falls_back_to_claude_and_publishes_a_full_review(tmp_path
     lines = run.body.splitlines()
     assert lines[0] == "Reviewed the full diff"
     assert lines[2] == UNICODE_FINDING
-    assert "Automated review backend: **claude (claude-opus-5-5, high)**." in run.body
+    assert "Automated review backend: **claude (claude-opus-5-6, high)**." in run.body
     assert run.body.rstrip().endswith(f"<!-- agent-review: sha={HEAD_SHA} mode=full base=main -->")
     assert "REVIEW_STATUS" not in run.body and "REVIEW_VERDICT" not in run.body
     assert run.outputs == {
         "backend": "claude", "verdict": "findings", "findings": "1", "omitted_files": "0",
-        "model": "claude-opus-5-5", "effort": "high",
+        "model": "claude-opus-5-6", "effort": "high",
     }
     # GitHub rendered the body that was published, minus the marker, as gfm in this repository's context (#767).
     request = json.loads(run.gh[-1]["stdin"])
