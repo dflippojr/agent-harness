@@ -17,6 +17,9 @@ import pytest
 
 FOLDER = "D:"
 XDG_ENV = "XDG_DATA_HOME"
+# The XDG_DATA_HOME the user's session had before this run ("" when unset). pwsh on Linux builds its user module path
+# from it, so a PowerShell child that needs user-scope modules (Pester) gets this value back (test_review_runner).
+HOST_XDG_ENV = "HARNESS_TEST_HOST_XDG_DATA_HOME"
 xdg_root: Path | None = None  # this run's XDG_DATA_HOME, set on the controller at import
 
 
@@ -24,10 +27,12 @@ def _point_xdg_at_a_temp_dir() -> None:
     """Runs at import, before any harness module is imported: a module-level default such as
     harness.config.DEFAULT_IMAGES_MODELS_DIR is fixed when its module loads, so setting the variable later leaves it
     disagreeing with the call-time default (test_unix_installers). An xdist worker sets PYTEST_XDIST_WORKER and keeps the
-    controller's XDG_DATA_HOME instead of minting its own."""
+    controller's XDG_DATA_HOME instead of minting its own. The host value is recorded before the change; setdefault keeps
+    the outermost run's value when a run is nested in another (test_backup_dir_guard)."""
     global xdg_root
     if "PYTEST_XDIST_WORKER" in os.environ:
         return
+    os.environ.setdefault(HOST_XDG_ENV, os.environ.get(XDG_ENV, ""))
     xdg_root = Path(tempfile.mkdtemp(prefix="harness-tests-xdg-"))
     os.environ[XDG_ENV] = str(xdg_root)
 
