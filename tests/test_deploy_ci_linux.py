@@ -514,7 +514,10 @@ def test_linux_default_paths_follow_the_user_home_not_the_owner(tmp_path):
     install = layout["install"]
     assert f"[dry run] {install}/venv/bin/python -m venv" in plan
     assert f"{layout['deploy']}/.venv-path -> " in plan
-    assert "/home/daniel" not in plan
+    # pytest's temp folder can itself be under the owner's home, and then so are this test's own paths (its release
+    # checkout and its service home). Those are masked first: only a default the script invented may hold the literal.
+    invented = plan.replace(str(tmp_path), "<test temp>")
+    assert "/home/daniel" not in invented
 
     script = (ROOT / "ops/harness/deploy-ci.ps1").read_text(encoding="utf-8")
     assert "/home/daniel" not in script
