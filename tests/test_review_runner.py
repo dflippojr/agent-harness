@@ -3129,7 +3129,13 @@ def test_orphaned_sandbox_child_that_ignores_stdin_eof_dies_with_the_review(tmp_
     backend = tmp_path / "jshell-backend.sh"
     backend.write_text(FAKE_JSHELL_BACKEND, encoding="utf-8")
     mode = "exit" if ending == "backend-exits" else "hang"
-    tail = "$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{}'".format(_ps(tmp_path / "result.json"))
+    result_path = _ps(tmp_path / "result.json")
+    # As Set-Content does, create the file first and fill it later: a reader that sees the file at once reads it empty.
+    tail = (
+        f"Set-Content -LiteralPath '{result_path}' -Value ''\n"
+        "Start-Sleep -Milliseconds 1000\n"
+        f"$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{result_path}'"
+    )
     body = _review_command_body(tmp_path, backend, [str(pids), mode], containment, tail + "\nStart-Sleep -Seconds 30")
     process = _start_powershell(tmp_path, body)
     recorded: dict[str, int] = {}
