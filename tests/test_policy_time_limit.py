@@ -12,6 +12,8 @@ import re
 
 import pytest
 
+from harness import event_schema  # noqa: F401 - imported before any window opens: the capture hook in conftest.py
+# builds it on a process's first event (a pydantic schema, about 0.1 s), which is set-up, not the policy's decision
 from harness import pattern_search
 from harness.llm import Completion
 from harness.manager import Manager

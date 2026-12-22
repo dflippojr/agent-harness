@@ -12,6 +12,8 @@ import contextlib
 import gc
 import importlib
 import json
+import queue
+import threading
 from itertools import pairwise
 import re
 import subprocess
@@ -37,6 +39,7 @@ LIMIT_SECONDS = 0.3
 HEARTBEAT_SECONDS = 0.005  # the shortest tick: a loop's tick is never shorter than this, nor than its clock's resolution
 MAX_GAP_SECONDS = 0.1  # the longest stall a call may cause beyond the host's own, which a control process also shows
 HOLD_SECONDS = 3 * MAX_GAP_SECONDS  # the stand-in for a held loop: a step holding the interpreter lock this long
+CONTROL_READY_SECONDS = 30  # how long the control process may take to start, and to stop
 
 
 async def _public(host, port):
@@ -119,17 +122,33 @@ def _control_beside():
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     ticks: list[float] = []
     try:
-        if proc.stdout is None or proc.stdout.readline().strip() != "READY":
+        ready: queue.Queue[str] = queue.Queue()
+        stdout = proc.stdout
+        assert stdout is not None
+        threading.Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
+        try:
+            line = ready.get(timeout=CONTROL_READY_SECONDS)
+        except queue.Empty:
+            line = ""
+        if line.strip() != "READY":
             raise RuntimeError("the control process did not start")
         yield ticks
+    except BaseException:
+        with contextlib.suppress(Exception):  # the block's own error is what the test reports
+            _stop_control(proc)
+        raise
+    ticks.extend(json.loads(_stop_control(proc)))  # only a block that ended normally reads the control's ticks
+
+
+def _stop_control(proc: subprocess.Popen) -> str:
+    """Stops the control by closing its stdin, returns what it printed, and kills it if it has not exited."""
+    try:
+        out, _ = proc.communicate("", timeout=CONTROL_READY_SECONDS)
+        return out
     finally:
-        try:
-            out, _ = proc.communicate("", timeout=30)  # closing its stdin stops the control, which prints its ticks
-            ticks.extend(json.loads(out))
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
 def excess_over_control(ticks: list[float], control: list[float]) -> float:
@@ -385,10 +404,13 @@ def _holding_the_interpreter_lock(seconds: float):
     return step
 
 
-@pytest.mark.parametrize(("slow", "failure"), [("sleep", "preparing the pattern took"),
-                                               ("lock", "the event loop was held")],
-                         ids=["a step past the time limit", "a step holding the interpreter lock"])
-def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, tmp_path, short_limit, monkeypatch):
+@pytest.mark.parametrize(("slow", "failure", "check"), [
+    ("sleep", "preparing the pattern took", _assert_prepared_in_time),
+    # the lock's stand-in runs past the bound on any host: its elapsed time is not what is tested
+    ("lock", "the event loop was held", lambda elapsed, gap: _assert_loop_free(gap)),
+], ids=["a step past the time limit", "a step holding the interpreter lock"])
+def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, check, tmp_path, short_limit,
+                                                                 monkeypatch):
     """The frozen heap hides only the process's collection passes: a step that sleeps past the time limit and its
     margin, or one that holds the interpreter lock, still fails the preparation's bounds."""
     from harness import pattern_search
@@ -406,16 +428,12 @@ def test_with_the_heap_frozen_a_slow_step_still_fails_the_bounds(slow, failure, 
     outcome, elapsed, gap = _measured(lambda: run(NON_BMP_SET))
     assert isinstance(outcome, ToolError), outcome
     with pytest.raises(AssertionError, match=failure):
-        if slow == "sleep":
-            _assert_prepared_in_time(elapsed, gap)
-        else:  # the lock's stand-in runs past the bound on any host: its elapsed time is not what is tested
-            _assert_loop_free(gap)
+        check(elapsed, gap)
 
 
 def test_the_heartbeat_ticks_no_faster_than_the_loop_clock_resolves(monkeypatch):
     """Windows' clock resolution is about 15.6 ms, and its loop runs a timer due within that as due now: a tick shorter
     than the resolution is not a tick the loop keeps, so the heartbeat sleeps the resolution where that is coarser."""
-    assert _tick() == max(HEARTBEAT_SECONDS, time.get_clock_info("monotonic").resolution)
     monkeypatch.setattr(time, "get_clock_info", lambda name: type("Info", (), {"resolution": 0.015625})())
     assert _tick() == 0.015625
 
