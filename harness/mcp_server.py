@@ -29,7 +29,7 @@ from typing import Awaitable, Callable
 
 from .digests import sha256_hex
 from .policy import MCP_SERVER
-from .request_body import BODY_PARSE_ERRORS
+from .request_body import BODY_PARSE_ERRORS, loads_body
 from .sandbox import run_cmd
 
 log = logging.getLogger(__name__)
@@ -143,7 +143,7 @@ class McpServer:
         if request.get("method") != "POST":
             return _reply(405, {"error": "only POST is supported"})
         try:
-            message = json.loads(request.get("body") or "")
+            message = loads_body(request.get("body") or "")
         except BODY_PARSE_ERRORS:   # #965: deep nesting raises RecursionError, not ValueError
             return _reply(400, _error(None, -32700, "parse error"))
         if isinstance(message, list):

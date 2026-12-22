@@ -559,3 +559,107 @@ def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothi
 def test_refusal_logs_leave_the_one_tap_link_out(path, logged):
     from harness.api import _logged_path
     assert _logged_path(path) == logged
+
+
+SESSION_JSON = {"Content-Type": "application/json"}
+
+
+def _post_raw(client, path: str, body: bytes):
+    loose = TestClient(client.app, raise_server_exceptions=False)  # a 500 shows as a status, not a raised error
+    return loose.post(path, content=body, headers=SESSION_JSON)
+
+
+@pytest.mark.parametrize("prompt", [
+    b'"\\ud800"',                  # an escaped high surrogate
+    b'"\\udc00"',                  # an escaped low surrogate
+    b'"ok \\ude00\\ud83d"',        # a pair in the wrong order is two lone surrogates
+    b'"\\ud83d."',                 # a high surrogate followed by something other than a low one
+    b'"\xed\xa0\x80"',             # the UTF-8 bytes of a surrogate, which json decodes as one
+], ids=["high", "low", "reversed-pair", "unpaired-high", "raw-bytes"])
+def test_a_prompt_with_an_unpaired_surrogate_gets_a_422_and_creates_no_session(tmp_path, prompt):
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": ' + prompt + b'}')
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", ["body", "prompt"])]
+        assert r.content.isascii()  # the rejected input is echoed with ASCII escapes
+        assert m.db.sessions.list_sessions() == []
+
+
+@pytest.mark.parametrize("body,loc", [
+    (b'{"prompt": "hi", "extra": {"list": [1, {"deep": "\\ud800"}]}}', ["body", "extra", "list", 1, "deep"]),
+    (b'{"prompt": "hi", "extra": {"\\udfff": 1}}', ["body", "extra", "\udfff"]),
+    (b'{"\\ud800": "hi", "prompt": "hi"}', ["body", "\ud800"]),
+], ids=["nested-value", "nested-key", "top-level-key"])
+def test_an_unpaired_surrogate_anywhere_in_a_body_gets_a_422(tmp_path, body, loc):
+    """Even in a key or a field the model ignores: the body is refused while it is decoded, before validation."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", body)
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", loc)]
+        assert r.content.isascii()
+        assert m.db.sessions.list_sessions() == []
+
+
+
+def test_a_body_too_wide_to_name_its_unpaired_surrogate_gets_a_422_for_the_whole_body(tmp_path):
+    """Naming the string takes a walk of the body. Past a fixed number of items the walk stops, and the body is refused
+    as a whole with the same 422 type: the refusal costs the same for a body of any width."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": [' + b"0," * 2**17 + b'"\\ud800"]}')
+        assert r.status_code == 422, r.text[:300]
+        [error] = r.json()["detail"]
+        assert (error["type"], error["loc"], error["input"]) == ("string_unicode", ["body"], None)
+        assert "unpaired surrogate" in error["msg"]
+        assert m.db.sessions.list_sessions() == []
+        assert len(r.content) < 1000   # nothing of the body is echoed back
+
+
+
+def test_a_body_too_deep_and_too_wide_to_check_gets_a_422_for_the_whole_body(tmp_path):
+    """Where the C encoder's nesting limit is below the parser's (Python 3.14), a body nested between the two is
+    checked by the walk; one that is also too wide for it is refused as a whole, as a body that cannot be decoded."""
+    from test_request_body_parse import WALK_BUDGET, _deeper_than_the_encoder
+    depth = _deeper_than_the_encoder()
+    if not depth:
+        pytest.skip("the C encoder and decoder share one nesting limit on this interpreter (Python 3.12)")
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        extra = b'{"a":' * depth + b"[" + b"0," * (2 * WALK_BUDGET) + b"0]" + b"}" * depth
+        r = _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": ' + extra + b"}")
+        assert r.status_code == 422, r.text[:300]
+        [error] = r.json()["detail"]
+        assert (error["type"], error["loc"], error["input"]) == ("json_invalid", ["body"], None)
+        assert "unpaired surrogate" in error["msg"]
+        assert m.db.sessions.list_sessions() == []
+        narrow = b'{"a":' * depth + b"1" + b"}" * depth
+        assert _post_raw(client, "/sessions", b'{"prompt": "hi", "extra": ' + narrow + b"}").status_code == 201
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-16", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("prompt", ['"\\ud800"', '"\ud800"'], ids=["escaped", "code-unit"])
+def test_a_utf16_or_utf32_body_holding_a_lone_surrogate_is_refused(tmp_path, encoding, prompt):
+    """json decodes a UTF-16 or UTF-32 body too (a lone code unit with `surrogatepass`): the check looks at the decoded
+    strings, not at the bytes, so such a body is refused like a UTF-8 one, and the same body without it is taken."""
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", ('{"prompt": %s}' % prompt).encode(encoding, "surrogatepass"))
+        assert r.status_code == 422, r.text
+        assert [(e["type"], e["loc"]) for e in r.json()["detail"]] == [("string_unicode", ["body", "prompt"])]
+        assert m.db.sessions.list_sessions() == []
+        assert _post_raw(client, "/sessions", '{"prompt": "ok \u00e9"}'.encode(encoding)).status_code == 201
+
+
+@pytest.mark.parametrize("prompt", [
+    b'"\\ud83d\\ude00"',               # an escaped surrogate pair
+    '"\U0001F600"'.encode("utf-8"),    # the same character, sent as UTF-8
+    b'"\\uD83D\\uDE00"',               # an escaped pair in capitals
+], ids=["escaped-pair", "literal", "escaped-pair-upper"])
+def test_a_prompt_with_a_valid_surrogate_pair_still_creates_the_session(tmp_path, prompt):
+    client, m, _ = make_client(tmp_path, [Completion(content="done")])
+    with client:
+        r = _post_raw(client, "/sessions", b'{"prompt": ' + prompt + b', "title": ' + prompt + b'}')
+        assert r.status_code == 201, r.text
+        assert m.db.sessions.get_session(r.json()["id"])["title"] == "\U0001F600"
