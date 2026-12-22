@@ -56,6 +56,8 @@ for line in sys.stdin:
         # #1173: record every call it receives; the first one in this workspace never gets an answer.
         log = Path(sys.argv[2]) / "calls.log"
         first = not log.exists()
+        if first and mode == "slow_once_slow_read":
+            time.sleep(1)  # slow to read: the first call is not logged, so not answered, for a second
         with log.open("a", encoding="utf-8") as calls:
             calls.write(request["params"]["arguments"]["text"] + "\n")
         if first:
