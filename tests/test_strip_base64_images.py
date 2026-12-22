@@ -6,6 +6,8 @@ The timing cases run in a child process with a timeout, so a slow call can't han
 from __future__ import annotations
 
 import json
+import random
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +51,25 @@ def test_media_type_and_alt_text_are_bounded():
     assert strip_base64_images(f"data:image/{'x' * 41};base64,AAAA") == f"data:image/{'x' * 41};base64,AAAA"
     # Alt text ends at the next `![`: the inner image is the one replaced.
     assert strip_base64_images("![a ![b](data:image/png;base64,AA)") == "![a [IMAGE: b]"
+
+
+# The alt-text repeat is possessive; neither alternative matches `]`, so the backtracking form matches the same text.
+_BACKTRACKING_ALT = re.compile(
+    r"!\[((?:[^\]!]|!(?!\[))*)\]\(\s*data:image/[^;]{1,40};base64,[A-Za-z0-9+/=\s]+\)")
+_PIECES = ["!", "[", "]", "(", ")", "\n", " ", "a", "data:image/png;base64,QQ==", "![", "](", "](data:image/png;base64,QQ==)"]
+
+
+def _with_backtracking_alt(text: str) -> str:
+    text = _BACKTRACKING_ALT.sub(
+        lambda m: f"[IMAGE: {m.group(1).strip()}]" if m.group(1).strip() else "[IMAGE]", text)
+    return re.sub(r"data:image/[^;]{1,40};base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
+
+
+def test_possessive_alt_text_matches_the_same_text():
+    rng = random.Random(0)
+    for _ in range(20_000):
+        text = "".join(rng.choice(_PIECES) for _ in range(rng.randint(1, 14)))
+        assert strip_base64_images(text) == _with_backtracking_alt(text), text
 
 
 _TIMED = (
