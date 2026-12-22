@@ -322,7 +322,7 @@ The unset effects in the table describe this branch's workflow once it reaches `
 | Variable | Earlier override and effect | Verified state on 2026-10-09 |
 | --- | --- | --- |
 | `REVIEW_BACKENDS` | `claude`: runs only Claude, with no Codex attempt or fallback | Unset: `auto` uses `codex,claude` |
-| `REVIEW_MODEL_CLAUDE` | `claude-sonnet-5`: pins Sonnet when Claude runs | Unset: workflow supplies `claude-opus-5-6` |
+| `REVIEW_MODEL_CLAUDE` | `claude-sonnet-5`: pins Sonnet when Claude runs | Unset: workflow supplies `claude-opus-5-5` |
 | `REVIEW_MODEL_CODEX` | `gpt-6-luna`: pins Luna if Codex is selected | Unset: workflow supplies `gpt-6.1-sol` |
 
 Both effort variables were also absent at that check: the workflow supplies Codex `xhigh` and Claude `high`.
