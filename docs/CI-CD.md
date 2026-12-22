@@ -465,7 +465,8 @@ separate, reviewed change. Known
 citations are masked in the raw text before decoding and again in each decoded form, in their raw, normalized and
 rendered spellings; a name counts as known only if every one of those spellings is relative. This is intentionally
 conservative: benign prose and examples matching a credential or path rule are also rejected, so the review prompt
-tells the backend to cite only repository-relative paths and describe credentials in words. A run of 40 or more token characters is not
+tells the backend to cite only repository-relative paths, describe credentials in words, write a commit SHA with at
+most 12 characters and shorten an identifier of 40 or more characters. A run of 40 or more token characters is not
 treated as a token when it reads as an identifier (only letters, slashes, underscores and hyphens, with at least one
 underscore or hyphen, and digits only as up to four ending a lowercase word, as in `c1` or `sha256`), so long test and
 function names stay publishable. Nor is a run of 40 to 64 letters and nothing else, so a long camelCase test name
