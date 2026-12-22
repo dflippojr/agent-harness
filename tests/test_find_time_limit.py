@@ -27,6 +27,7 @@ from harness.fileops import FileOps, ToolError
 from harness.web_tools import WebTools
 from harness_modules.memory_library import service as memory_service
 from harness_modules.search.service import find_passages
+import loop_watch
 from loop_watch import HEARTBEAT_SECONDS, MAX_HOLD_SECONDS, Beat, Watch, assert_loop_free, tick_seconds, watching
 from test_daemon import make_cfg
 
@@ -472,6 +473,28 @@ def test_the_failure_message_holds_what_is_needed_to_judge_it():
         assert_loop_free(watch)
     assert "held for 0.120s" in str(failure.value)
     assert "the loop: a gap of 0.325s at 0.095s, 0.120s of CPU, longest control gap in it 0.175s" in str(failure.value)
+
+
+@pytest.mark.parametrize(("code", "reason"), [
+    ("import time; time.sleep(60)", "it did not start: TimeoutError"),
+    ("import sys; print('READY', flush=True); sys.stdin.read(); print('not ticks')", "its output could not be read"),
+], ids=["it starts late", "its output cannot be read"])
+def test_a_control_process_that_fails_does_not_change_the_verdict(code, reason, monkeypatch):
+    """The control is evidence only: without it a good call passes, a held loop fails, and the message says why there
+    is nothing to compare with."""
+    monkeypatch.setattr(loop_watch, "CONTROL_CODE", code)
+    monkeypatch.setattr(loop_watch, "CONTROL_SECONDS", 2)
+    _, _, watch = _measured(lambda: asyncio.sleep(0.05))
+    assert_loop_free(watch)
+
+    async def held():
+        time.sleep(HOLD_SECONDS)
+
+    _, _, watch = _measured(held)
+    with pytest.raises(AssertionError, match="the event loop was held") as failure:
+        assert_loop_free(watch)
+    assert f"no control process to compare with: {reason}" in str(failure.value)
+    assert "longest control gap in it unknown" in str(failure.value)
 
 
 def test_a_sleep_on_the_loop_is_counted():

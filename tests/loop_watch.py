@@ -60,6 +60,7 @@ class Watch:
     def __init__(self) -> None:
         self.beats: list[Beat] = []
         self.control: list[float] = []  # the control process's ticks: evidence for the message, not in the verdict
+        self.control_error = ""  # why there are none, if the control process did not start or could not be read
 
     def _sorted(self) -> list[Beat]:
         return sorted(self.beats)
@@ -90,8 +91,11 @@ class Watch:
         for name, ticks in (("all threads", beats), ("the loop", [b for b in beats if b.loop])):
             for a, b in sorted(pairwise(ticks), key=lambda gap: gap[0].at - gap[1].at)[:3]:
                 overlaps = [min(b.at, d) - max(a.at, c) for c, d in pairwise(self.control)]
+                control = f"{max([0.0, *overlaps]):.3f}s" if self.control else "unknown"
                 lines.append(f"{name}: a gap of {b.at - a.at:.3f}s at {a.at - beats[0].at:.3f}s, "
-                             f"{b.cpu - a.cpu:.3f}s of CPU, longest control gap in it {max([0.0, *overlaps]):.3f}s")
+                             f"{b.cpu - a.cpu:.3f}s of CPU, longest control gap in it {control}")
+        if self.control_error:
+            lines.append(f"no control process to compare with: {self.control_error}")
         return "\n".join(lines)
 
     async def run(self, work: Callable[[], Awaitable[Any]]) -> Any:
@@ -185,29 +189,42 @@ print(json.dumps(ticks), flush=True)
 
 
 @contextlib.contextmanager
-def _control_beside(ticks: list[float]) -> Iterator[None]:
-    """A second process running a heartbeat over the block: it is ready before the block starts and stopped when the
-    block ends, and its tick times are then added to `ticks`. Both processes read time.perf_counter, which is one clock
-    for the whole system, so their times line up."""
-    proc = subprocess.Popen([sys.executable, "-I", "-c", CONTROL_CODE, repr(tick_seconds())],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+def _control_beside(watch: Watch) -> Iterator[None]:
+    """A second process running a heartbeat over the block, whose tick times go to `watch.control`. Both processes read
+    time.perf_counter, which is one clock for the whole system, so their times line up. It is evidence for the failure
+    message only: if it does not start in time or its output cannot be read, `watch.control_error` says so and the
+    block runs all the same."""
+    proc = None
     try:
-        ready: queue.Queue[str] = queue.Queue()
-        stdout = proc.stdout
-        assert stdout is not None
-        threading.Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
-        try:
-            line = ready.get(timeout=CONTROL_SECONDS)
-        except queue.Empty:
-            line = ""
-        if line.strip() != "READY":
-            raise RuntimeError("the control process did not start")
+        proc = subprocess.Popen([sys.executable, "-I", "-c", CONTROL_CODE, repr(tick_seconds())],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        _wait_until_ready(proc)
+    except Exception as e:  # noqa: BLE001 - whatever stops the control, the work is still judged
+        watch.control_error = f"it did not start: {e!r}"
+    try:
         yield
-    except BaseException:
-        with contextlib.suppress(Exception):  # the block's own error is what the test reports
-            _stop_control(proc)
-        raise
-    ticks.extend(json.loads(_stop_control(proc)))  # only a block that ended normally reads the control's ticks
+    finally:
+        if proc is not None:
+            try:
+                out = _stop_control(proc)
+                if not watch.control_error:
+                    watch.control = [float(at) for at in json.loads(out)]
+            except Exception as e:  # noqa: BLE001 - as above
+                watch.control_error = watch.control_error or f"its output could not be read: {e!r}"
+
+
+def _wait_until_ready(proc: subprocess.Popen) -> None:
+    ready: queue.Queue[str] = queue.Queue()
+    stdout = proc.stdout
+    assert stdout is not None
+    threading.Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
+    try:
+        line = ready.get(timeout=CONTROL_SECONDS)
+    except queue.Empty:
+        proc.kill()  # which also ends the thread's read, so nothing else reads the output when it is stopped
+        raise TimeoutError(f"not ready after {CONTROL_SECONDS} s") from None
+    if line.strip() != "READY":
+        raise RuntimeError(f"it said {line!r}, not READY")
 
 
 def _stop_control(proc: subprocess.Popen) -> str:
@@ -226,5 +243,5 @@ def watching() -> Iterator[Watch]:
     """A Watch for one piece of work: pass it to `watch.run` in a loop started inside the block, and judge it after the
     block with `assert_loop_free`."""
     watch = Watch()
-    with _control_beside(watch.control), _quick_handover():
+    with _control_beside(watch), _quick_handover():
         yield watch
