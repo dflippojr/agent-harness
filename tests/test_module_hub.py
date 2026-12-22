@@ -25,6 +25,8 @@ from test_daemon import make_cfg
 
 PATH = "/api/admin/v1/hub"
 CATALOG = "ahpub.dflippojr.agent-harness-web"
+# Letters only: a number in the response (a timing float, say) can never contain it by chance.
+MATCH_CODE = "synthetic-match-code"
 
 
 def make(tmp_path, packages=None):
@@ -164,7 +166,7 @@ def test_entries_match_ids_pending_and_do_not_open_app_stores(tmp_path, monkeypa
         for index in range(105):
             m.db.main.credentials.insert_pairing_request({"id": f"pr-{index}", "kind": "app", "name": "request",
                 "scopes": "sessions", "catalog_app_id": CATALOG if index == 0 else "ahpub.example.other",
-                "origin": "https://web.example.invalid", "source": "", "challenge_hash": "synthetic-challenge", "match_code": "1234",
+                "origin": "https://web.example.invalid", "source": "", "challenge_hash": "synthetic-challenge", "match_code": MATCH_CODE,
                 "state": "claimed", "armed": 1, "created_at": now + index, "expires_at": now + 500,
                 "approved_at": None, "finished_at": None, "key_id": ""})
     m.db.main.write(add_requests)
@@ -180,7 +182,7 @@ def test_entries_match_ids_pending_and_do_not_open_app_stores(tmp_path, monkeypa
         assert entry["state"] == "paired" and entry["pending_pairing"] is True
         assert other["state"] == "not_paired" and other["pending_pairing"] is False
         assert entry["verified"] is False and other["verified"] is False
-        assert token not in result.text and "synthetic-challenge" not in result.text and "1234" not in result.text
+        assert token not in result.text and "synthetic-challenge" not in result.text and MATCH_CODE not in result.text
         m.db.main.write(lambda: m.db.main.conn.execute("UPDATE pairing_requests SET expires_at = 0"))
         assert client.get(PATH).json()["entries"][0]["pending_pairing"] is False
 
