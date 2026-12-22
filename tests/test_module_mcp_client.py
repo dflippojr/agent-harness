@@ -659,6 +659,7 @@ def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, 
             slow = asyncio.create_task(_time_out_first_call(kit, monkeypatch))
             while not (tmp_path / "calls.log").exists():
                 await asyncio.sleep(0.01)
+            await asyncio.sleep(0.6)  # reproduces #1228: the test sees the first call after its 0.5 s timeout ran out
             with pytest.raises(ToolError, match="earlier call timed out"):
                 await kit.call(NAME, {"text": "queued"})
             await slow
