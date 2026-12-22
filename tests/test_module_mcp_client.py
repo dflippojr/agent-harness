@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -651,18 +652,42 @@ def test_timed_out_call_fails_alone_and_the_next_call_restarts_the_server(tmp_pa
     asyncio.run(body())
 
 
-def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, fake_transport, monkeypatch):
+class _Contended:
+    """Wraps a client's request lock and sets `waiting` once a call has to wait for it (#1228)."""
+
+    def __init__(self, lock, waiting):
+        self.lock, self.waiting = lock, waiting
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waiting.set()
+            self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def test_call_queued_behind_a_timed_out_call_fails_without_being_sent(tmp_path, fake_transport):
+    # The first call's timeout is the test's to fire, not the clock's (#1228): it runs once the second call
+    # is waiting for the first call's lock, so the order never depends on how fast this host runs.
     async def body():
         kit = _slow_kit(tmp_path)
         await kit.start()
+        client = fake_transport[0][0]
+        waiting = threading.Event()
+        client.lock = _Contended(client.lock, waiting)
         try:
-            slow = asyncio.create_task(_time_out_first_call(kit, monkeypatch))
-            while not (tmp_path / "calls.log").exists():
+            first = asyncio.create_task(kit.call(NAME, {"text": "first"}))
+            while not (tmp_path / "calls.log").exists() or _calls(tmp_path) != ["first"]:
+                assert not first.done()
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.6)  # reproduces #1228: the test sees the first call after its 0.5 s timeout ran out
+            queued = asyncio.create_task(kit.call(NAME, {"text": "queued"}))
+            assert await asyncio.to_thread(waiting.wait, 10), "the queued call never waited for the lock"
+            client._expire()  # what the timer runs: the first call is over, the server is stopped
+            with pytest.raises(ToolError, match="timed out"):
+                await first
             with pytest.raises(ToolError, match="earlier call timed out"):
-                await kit.call(NAME, {"text": "queued"})
-            await slow
+                await queued
             assert _calls(tmp_path) == ["first"]
             assert json.loads(await kit.call(NAME, {"text": "after"}))["content"][0]["text"] == "after"
         finally:
