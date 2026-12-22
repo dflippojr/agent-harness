@@ -55,10 +55,10 @@ def test_a_page_at_the_size_limit_is_decoded_and_cleaned_off_the_loop(monkeypatc
     ran: list[tuple[str, int]] = []
     _record_thread(monkeypatch, "_extract_text", ran)  # decodes the whole body
 
-    def sub(pattern, repl, string, *args, **kwargs):
+    def sub(pattern, repl, string):
         if len(string) > size // 2:  # a substitution over the whole page
             ran.append(("re.sub", threading.get_ident()))
-        return re.sub(pattern, repl, string, *args, **kwargs)
+        return re.sub(pattern, repl, string)
 
     monkeypatch.setattr(web_tools, "re", SimpleNamespace(**{**vars(re), "sub": sub}))
     url = "https://example.com/big.txt"

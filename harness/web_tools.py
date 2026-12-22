@@ -33,6 +33,7 @@ import re
 import socket
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -346,7 +347,7 @@ def _reject_blocked_ips(host: str, ips: list[str]) -> None:
             raise ToolError(f"{host} resolves to a {reason} address; only public sites can be fetched")
 
 
-def _extract_text(ctype: str, body: bytes, final: str):
+def _extract_text(ctype: str, body: bytes, final: str) -> tuple[Callable[..., tuple[str, str]], tuple]:
     """The (callable, args) that turns a downloaded body into (title, text); ToolError for unreadable types."""
     if ctype in PDF_TYPES or body[:5] == b"%PDF-":
         return pdf_to_text, (body,)
