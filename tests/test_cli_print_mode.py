@@ -581,6 +581,8 @@ def _eraser_then_cleanup(result, cleanup_works):
     """`cli_domains.run_cmd`: `result` for the eraser's `docker run`; its cleanup confirms the container is gone, or
     Docker cannot be reached."""
     async def run_cmd(command, **_kwargs):
+        if command[1] == "volume":  # the session's volume exists
+            return 0, "[{}]", ""
         if command[1] == "run":
             return result
         if not cleanup_works:

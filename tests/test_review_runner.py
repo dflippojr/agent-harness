@@ -16,6 +16,8 @@ import uuid
 
 import pytest
 
+from stray_drive_guard import HOST_XDG_ENV, XDG_ENV
+
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "ops" / "review" / "run-review.ps1"
@@ -49,6 +51,19 @@ def require_powershell() -> None:
     pytest.skip("PowerShell 7 (pwsh) is not installed")
 
 
+def powershell_env() -> dict[str, str]:
+    """The environment of a PowerShell child: the user's own XDG_DATA_HOME, not this run's temp dir (#1057). On Linux
+    pwsh builds its user module path (where Pester is installed) from XDG_DATA_HOME, and the guard in conftest points
+    the run's copy at a temp dir. The suite keeps its own value; the child gets the one the user's session had."""
+    env = dict(os.environ)
+    host_value = env.get(HOST_XDG_ENV, "")
+    if host_value:
+        env[XDG_ENV] = host_value
+    else:
+        env.pop(XDG_ENV, None)
+    return env
+
+
 def run_powershell(
     tmp_path: Path, body: str, timeout: int = 30, invariant_culture: bool = False
 ) -> subprocess.CompletedProcess[str]:
@@ -68,6 +83,7 @@ def run_powershell(
         text=True,
         timeout=timeout,
         check=False,
+        env=powershell_env(),
     )
 
 
