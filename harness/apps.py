@@ -343,8 +343,7 @@ class AppToolBroker:
         key = f"{sid}:{call_id}"
         event = self._events.setdefault(key, asyncio.Event())
         deadline = row["created_at"] + tool["timeout_seconds"]
-        started = time.monotonic()
-        waited = cancelled = False
+        held = waited = cancelled = False
         try:
             while row["status"] == "pending":
                 remaining = deadline - time.time()
@@ -352,13 +351,16 @@ class AppToolBroker:
                     self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
                     raise ToolError(f"the app didn't return a result for {name} within {tool['timeout_seconds']} s")
                 # Quick answers keep the GPU slot (and llama-server's prompt cache); slow ones give it up.
-                if not waited and on_wait and time.monotonic() - started >= HOLD_SLOT_SECONDS:
+                if held and not waited and on_wait:
                     waited = True
                     on_wait()
+                timeout = min(remaining, 15 if waited else HOLD_SLOT_SECONDS)
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=min(remaining, 15 if waited else HOLD_SLOT_SECONDS))
+                    await asyncio.wait_for(event.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
-                    pass
+                    # The timer decides, not a second clock reading: it may fire a tick early, and the call would then
+                    # hold the slot for another whole period (#1246).
+                    held = timeout >= HOLD_SLOT_SECONDS
                 event.clear()
                 row = self.db.sessions.get_app_tool_call(sid, call_id)
         except asyncio.CancelledError:

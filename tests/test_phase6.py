@@ -917,6 +917,18 @@ def wait_for(fn, timeout=30.0):
     raise AssertionError("condition not met in time")
 
 
+def wait_on_loop(client, m, sid: str, status: str) -> None:
+    """Wait on the Server's own loop for the event that sets `status`; the limit only ends a hang. A failure shows
+    the session's status and its events."""
+    async def reached():
+        try:
+            await wait_status(m, sid, status)
+        except AssertionError as e:
+            seen = [(row["type"], row["data"]) for row in m.db.sessions.events(sid)]
+            raise AssertionError(f"{e}; events: {seen}") from e
+    client.portal.call(reached)
+
+
 def test_app_session_with_context_and_app_tool(tmp_path):
     steps = [Completion(tool_calls=[call("lookup_order", 0, order_id="A-17")]),
              Completion(content="Order A-17 ships Friday.")]
@@ -949,7 +961,8 @@ def test_app_session_with_context_and_app_tool(tmp_path):
         pending = wait_for(lambda: client.get(f"/api/v1/sessions/{sid}/tool_calls", headers=auth).json())
         assert pending[0]["name"] == "lookup_order"
         assert pending[0]["args"] == {"order_id": "A-17"}
-        wait_for(lambda: client.get(f"/api/v1/sessions/{sid}", headers=auth).json()["status"] == "waiting_app", 15)
+        wait_on_loop(client, m, sid, "waiting_app")
+        assert client.get(f"/api/v1/sessions/{sid}", headers=auth).json()["status"] == "waiting_app"
         assert m.scheduler.holder is None  # the GPU slot is free while the app works
         r = client.post(f"/api/v1/sessions/{sid}/tool_calls/{pending[0]['call_id']}", headers=auth,
                         json={"output": "ships Friday"})
