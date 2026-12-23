@@ -115,6 +115,11 @@ indistinguishable 404. Errors are `{"detail": "..."}`, with 401
 include `error: {code, message, retryable}`; `detail` remains for compatibility. The SDK exposes these as
 `HarnessError.code`, `.detail`, and `.retryable`.
 
+A request that fails validation answers 422 with `detail` as a list of `{type, loc, msg, input}` entries. `input`
+echoes a small rejected value. One over 4 KiB as JSON, or nested more than 512 deep, is replaced by a short text. A
+long path or message is cut, and a long `ctx` is left out. An answer that would pass 64 KiB, or that holds many large
+rejected values, ends with an entry of type `errors_not_shown` that counts the errors left out.
+
 ## App configuration
 
 `GET /api/v1/config/schema`, `GET /api/v1/config`, and `PATCH /api/v1/config` require a live app token. They return

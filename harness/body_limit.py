@@ -15,9 +15,10 @@ the error handlers as it was raised.
 A route with a body model decodes its JSON body with `request_body.loads_body`, the body read through that same
 limit: a body holding an unpaired surrogate in any string, a value or an object key at any depth, is refused before
 validation with a 422 in the shape of the model's own errors (type `string_unicode`, the path to the string as `loc`,
-the string as `input`), so the handler never runs and nothing is stored or sent on. A body too large for the walk that
-names the string (`request_body.WALK_ITEMS`) gets the same 422 for the body as a whole: `loc` `["body"]`, no input. One
-nested too deep to be checked at all gets a `json_invalid` 422 at `["body"]`.
+the string as `input`, each within the bounds of harness/validation_errors.py), so the handler never runs and nothing
+is stored or sent on. A body too large for the walk that names the string (`request_body.WALK_ITEMS`) gets the same
+422 for the body as a whole: `loc` `["body"]`, no input. One nested too deep to be checked at
+all gets a `json_invalid` 422 at `["body"]`.
 """
 from __future__ import annotations
 
