@@ -5,7 +5,7 @@ a 422 stays short and the OpenAPI document states the limits.
 
 - `BodyList[T]` for a list: at most LIST_ITEMS items, `maxItems` in the OpenAPI document. A list over its limit gets
   one `too_long` error for the list. A list whose items can get many errors each takes a lower limit of its own
-  (`tools`): the errors of nested lists multiply.
+  (`tools`): each tool has several fields to report.
 - `ClosedBody` for an object that refuses unknown keys: one with more keys than its number of fields plus UNKNOWN_KEYS
   gets one `too_long` error, before any key is looked at.
 

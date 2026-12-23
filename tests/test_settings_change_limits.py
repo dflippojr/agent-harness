@@ -106,6 +106,14 @@ def test_a_stale_change_is_audited_without_its_unknown_names(settings):
     assert (line["action"], line["keys"], line["unknown_keys"]) == ("revision_conflict", [known], 2)
 
 
+@pytest.mark.parametrize("revision,status", [(None, 400), (99, 409)], ids=["refused", "stale"])
+def test_an_app_naming_an_owner_setting_is_audited_as_an_unknown_name(app_settings, revision, status):
+    response, [line] = app_settings.patch({"revision": revision, "changes": {"sessions.max_turns": 5, CAPABILITIES: 5}})
+    refusal(response, status)
+    assert (line["keys"], line["unknown_keys"]) == ([CAPABILITIES], 1)
+    assert "sessions.max_turns" not in json.dumps(line)
+
+
 def test_a_message_that_quotes_many_values_is_cut(app_settings):
     response, [line] = app_settings.patch({"changes": {CAPABILITIES: [f"v{n}" for n in range(10_000)]}})
     [(name, entry)] = refusal(response)["keys"].items()

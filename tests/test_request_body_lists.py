@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import pytest
 from fastapi.exceptions import RequestValidationError
@@ -82,7 +82,7 @@ def test_a_body_with_many_wrong_items_builds_one_error(server, path, body, loc):
 
 
 def test_the_limits_on_tools_and_on_their_keys_hold_together(server):
-    """Each limit alone would not do: the errors of nested lists multiply."""
+    """Each limit alone would not do: each tool has several fields to report."""
     for tools, keys in [(TOOLS, UNKNOWN_KEYS), (TOOLS, UNKNOWN_KEYS + 4), (TOOLS, 500), (500, UNKNOWN_KEYS)]:
         body = {"prompt": "p", "tools": [unknown_keys(keys)] * tools, "context": [{}] * LIST_ITEMS}
         assert server.post(SESSIONS, body).status_code == 422
@@ -162,7 +162,7 @@ KEYWORDS = {"$defs", "title", "description", "default", "type", "properties", "r
 
 
 def most_errors(schema: dict, defs: dict) -> float:
-    """The most errors a value can get by its schema. Fails on a schema it cannot bound."""
+    """The most errors a value can get by its schema, at least one. Fails on a schema it cannot bound."""
     if "$ref" in schema:
         schema = defs[schema["$ref"].rsplit("/", 1)[-1]]
     assert schema.keys() <= KEYWORDS, f"cannot bound {sorted(schema.keys() - KEYWORDS)}"
@@ -171,15 +171,14 @@ def most_errors(schema: dict, defs: dict) -> float:
     if "anyOf" in schema:
         return sum(most_errors(choice, defs) for choice in schema["anyOf"] if choice.get("type") != "null")
     if schema.get("type") == "array":
-        each = most_errors(schema.get("items", {}), defs)
-        return max(1, schema.get("maxItems", math.inf) * each) if each else 1
+        return max(1, schema.get("maxItems", math.inf) * most_errors(schema.get("items", {}), defs))
     fields = schema.get("properties", {})
     inside = sum(most_errors(field, defs) for field in fields.values())
     if not extra:
         assert schema["title"] in {model.__name__ for model in ClosedBody.__subclasses__()}, \
             f"{schema['title']} refuses unknown keys, but is not a ClosedBody"
         inside += UNKNOWN_KEYS + len(fields)
-    return max(1 if "type" in schema else 0, inside)
+    return max(1, inside)
 
 
 def test_the_documented_limits_of_every_route_multiply_to_a_bounded_number(server):
@@ -212,6 +211,18 @@ def test_the_walk_fails_on_a_shape_it_cannot_bound(shape):
     schema = create_model("Body", field=(shape, ...)).model_json_schema()
     with pytest.raises(AssertionError, match="cannot bound|not a ClosedBody"):
         most_errors(schema, schema["$defs"] if "$defs" in schema else {})
+
+
+class Mixed(BaseModel):
+    values: BodyList[Literal[1, "a"]]  # its schema has no `type`
+
+
+@pytest.mark.parametrize("shape,most", [
+    (list[Any], math.inf), (BodyList[Any], LIST_ITEMS), (BodyList[Mixed], LIST_ITEMS**2),
+], ids=["any-without-a-length", "any", "mixed-literal"])
+def test_the_walk_counts_at_least_one_error_for_each_item(shape, most):
+    schema = TypeAdapter(shape).json_schema()
+    assert most_errors(schema, schema.get("$defs", {})) == most
 
 
 def test_the_walk_counts_a_list_without_a_length_as_unbounded():

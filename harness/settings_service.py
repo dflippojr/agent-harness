@@ -1034,8 +1034,10 @@ class SettingsService:
 
     def _audit_refusal(self, actor_kind: str, action: str, changes: dict[str, Any], revision: int | None,
                        actor: dict | None, errors: dict[str, dict] | None = None) -> None:
-        """Audit a refused change with the settings it names. Its other names are only counted."""
-        known = [name for name in changes if name in self.registry.specs]
+        """Audit a refused change with the settings it names. Its other names are only counted, and so are the owner's
+        settings when an App names them."""
+        specs = self.registry.specs
+        known = [name for name in changes if name in specs and (actor_kind != "app" or specs[name].scope == "app")]
         extra = None
         if errors is not None:
             extra = {"keys": {name: _shown_error(errors[name]) for name in known if name in errors}}
