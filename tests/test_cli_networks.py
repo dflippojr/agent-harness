@@ -299,7 +299,7 @@ def test_an_end_users_unlink_skips_the_logout_container_but_deletes_their_volume
     caplog.set_level("WARNING", logger="harness.end_users")
     asyncio.run(EndUserLogins(_cfg(tmp_path)).unlink("app-1", "dana", "claude"))
     assert not [c for c in calls if c[1:2] == ["run"]]
-    assert calls == [["docker", "volume", "rm", "-f", cli_domains.end_user_volume("claude", "app-1", "dana")]]
+    assert calls == [["docker", "volume", "rm", "-f", "--", cli_domains.end_user_volume("claude", "app-1", "dana")]]
     assert "logout was skipped" in caplog.text and unisolated == ["harness-cli-claude"]
 
 
