@@ -43,6 +43,7 @@ from . import response_docs as docs
 from .response_docs import documented
 from .modules import principal_capabilities
 from .origins import LOOPBACK_HOSTS, daemon_origins, normalize_origin
+from .validation_errors import bounded_errors
 from .webgzip import WebGzipMiddleware
 
 
@@ -500,16 +501,18 @@ def _finite(value):
 
 
 async def validation_error(request: Request, exc: Exception):
-    """FastAPI's own 422 for a request that fails validation, byte for byte. Only when that rendering cannot encode
-    the rejected input it echoes back (an unpaired surrogate, decoded from a `\\ud800` escape in a JSON body, or a
-    number no float holds, from `NaN`, `Infinity` or `1e999`) is the same body sent with ASCII escapes and those
-    numbers as strings instead of failing with a 500."""
+    """FastAPI's own 422 for a request that fails validation, byte for byte while the rejected input it echoes back is
+    small; one over the bounds in harness/validation_errors.py is not shown. Only when that rendering cannot encode the
+    input (an unpaired surrogate, decoded from a `\\ud800` escape in a JSON body, or a number no float holds, from
+    `NaN`, `Infinity` or `1e999`) is the same body sent with ASCII escapes and those numbers as strings instead of
+    failing with a 500."""
     if not isinstance(exc, RequestValidationError):
         raise exc
+    detail = bounded_errors(exc.errors())
     try:
-        return await request_validation_exception_handler(request, exc)
+        return await request_validation_exception_handler(request, RequestValidationError(detail))
     except ValueError:  # UnicodeEncodeError, or the renderer's allow_nan=False refusal
-        body = json.dumps({"detail": _finite(jsonable_encoder(exc.errors()))}, ensure_ascii=True, allow_nan=False,
+        body = json.dumps({"detail": _finite(jsonable_encoder(detail))}, ensure_ascii=True, allow_nan=False,
                           separators=(",", ":"))
         return Response(body.encode("ascii"), status_code=422, media_type="application/json")
 
