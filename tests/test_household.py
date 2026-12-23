@@ -889,8 +889,8 @@ def test_isolated_refresh_origin_stops_when_fetch_exceeds_max_bytes(tmp_path):
     assert (dest / "small.txt").exists()
 
 
-def _ref_names(repo):
-    """Remote-tracking ref names, one per line. Names only: a commit SHA in the output can contain "b000" (#1244)."""
+def _origin_ref_names(repo):
+    """Remote-tracking ref names as a list. Names only: a commit SHA in the output can contain "b000" (#1244)."""
     out = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname)", "refs/remotes/origin/"],
                          capture_output=True, text=True, check=True).stdout
     return out.splitlines()
@@ -911,14 +911,14 @@ def test_isolated_refresh_origin_counts_fetched_refs_against_quota(tmp_path):
                    check=True)
     ws = root / "workspaces" / "sessrf04"
     isolated_prepare(ws, src, "sessrf04", root / "workspaces")
-    before = _ref_names(ws)
+    before = _origin_ref_names(ws)
     for i in range(300):  # no new objects: only refs and reflogs grow
         subprocess.run(["git", "-C", str(src), "branch", f"b{i:03d}"], check=True)
     err = isolated_refresh_origin(ws, src, root, max_bytes=dir_size(ws) + 1_000)
     assert "quota" in err.lower()
-    assert _ref_names(ws) == before
+    assert _origin_ref_names(ws) == before
     assert isolated_refresh_origin(ws, src, root) == ""
-    assert "refs/remotes/origin/b299" in _ref_names(ws)
+    assert "refs/remotes/origin/b299" in _origin_ref_names(ws)
 
 
 def test_quota_ignores_links_and_cleanup_stays_contained(tmp_path):
