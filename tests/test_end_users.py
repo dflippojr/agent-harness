@@ -549,7 +549,7 @@ def test_unlink_runs_the_clis_logout_then_deletes_the_volume(tmp_path, monkeypat
     volume = cli_domains.end_user_volume("claude", app["id"], "dana")
     logout, remove = calls
     assert logout[-3:] == ["claude", "auth", "logout"] and f"{volume}:/home/agent/.claude" in logout
-    assert remove == ["docker", "volume", "rm", "-f", volume]
+    assert remove == ["docker", "volume", "rm", "-f", "--", volume]
 
 
 def test_a_failed_logout_logs_nothing_taken_from_the_request(tmp_path, monkeypatch, caplog):
