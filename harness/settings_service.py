@@ -33,19 +33,45 @@ from .settings_keys import (
 log = logging.getLogger("harness.settings")
 
 INVALID_CONFIG = "configuration is invalid"
+# What a refused change is answered and audited with, whatever names and values it holds.
+KEY_ERRORS = 100  # settings named in one refusal; more than there are settings
+NAME_CHARS = 100
+MESSAGE_CHARS = 500
+AUDIT_LINE_BYTES = 64 * 1024
 ADMIN_VIEW_KEYS = ("revision", "pending_revision", "confirmed", "supervised_restart", "restart_required",
                    "recovery", "etag", "warning")
 YAML_NAMES = ("harness.yaml", "harness.local.yaml", "profile.yaml")
 
 
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "... (cut)"
+
+
+def _unknown_setting(name: str) -> dict:
+    return {"code": "unknown_key", "message": f"unknown setting {_cut(name, NAME_CHARS)!r}"}
+
+
+def _shown_error(error: dict) -> dict:
+    return {**error, "message": _cut(error["message"], MESSAGE_CHARS)}
+
+
 class SettingsError(Exception):
+    """A refusal. `keys` holds the errors by setting: the first KEY_ERRORS of them, with long names and messages cut.
+    `details["keys_not_shown"]` counts the rest."""
+
     def __init__(self, status: int, message: str, code: str, keys: dict | None = None,
                  details: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
-        self.keys = keys or {}
-        self.details = details or {}
+        self.keys: dict[str, dict] = {}
+        for name, error in (keys or {}).items():
+            if len(self.keys) == KEY_ERRORS:
+                break
+            self.keys[_cut(name, NAME_CHARS)] = _shown_error(error)
+        self.details = dict(details or {})
+        if len(self.keys) < len(keys or {}):
+            self.details["keys_not_shown"] = len(keys or {}) - len(self.keys)
 
 
 @dataclass
@@ -672,8 +698,7 @@ class SettingsService:
             pending = old.pending
             current_revision = active_file.revision if active_file is not None else 0
             if revision is not None and revision != current_revision:
-                self._audit(_actor_kind(actor), "revision_conflict", list(changes), "failure",
-                            revision=current_revision, actor=actor)
+                self._audit_refusal(_actor_kind(actor), "revision_conflict", changes, current_revision, actor)
                 raise SettingsError(
                     409,
                     f"configuration revision {revision} is stale; current revision is {current_revision}",
@@ -683,8 +708,7 @@ class SettingsService:
             parsed, errors = self._parse_admin_changes(changes)
             plan = Plan(revision=current_revision, target_revision=current_revision + 1, errors=errors)
             if errors:
-                self._audit(_actor_kind(actor), "validate", list(changes), "failure", revision=current_revision,
-                            actor=actor, extra={"keys": errors})
+                self._audit_refusal(_actor_kind(actor), "validate", changes, current_revision, actor, errors)
                 raise SettingsError(400, INVALID_CONFIG, "validation_error", keys=errors)
 
             self._classify_changes(plan, parsed)
@@ -787,7 +811,7 @@ class SettingsService:
         for key, value in changes.items():
             spec = self.registry.specs.get(key)
             if spec is None:
-                errors[key] = {"code": "unknown_key", "message": f"unknown setting {key!r}"}
+                errors[key] = _unknown_setting(key)
                 continue
             if spec.scope != "admin":
                 errors[key] = {"code": "forbidden_key", "message": "app settings cannot be written on the owner API"}
@@ -837,7 +861,7 @@ class SettingsService:
         if spec is None:
             if _dormant_key(self.cfg, key):
                 return None  # an absent add-on module's key: kept in the overlay, applied when the module is back
-            return {"code": "unknown_key", "message": f"unknown setting {key!r}"}
+            return _unknown_setting(key)
         if spec.apply_mode == "installer_only":
             return {"code": "installer_only", "message": "installer-only keys cannot be applied"}
         try:
@@ -859,8 +883,7 @@ class SettingsService:
             raise SettingsError(400, "changes must be an object", "invalid_request")
         envelope = self._app_envelope(app_id)
         if revision is not None and revision != envelope.revision:
-            self._audit("app", "revision_conflict", list(changes), "failure", revision=envelope.revision,
-                        actor=key)
+            self._audit_refusal("app", "revision_conflict", changes, envelope.revision, key)
             raise SettingsError(
                 409,
                 f"configuration revision {revision} is stale; current revision is {envelope.revision}",
@@ -869,7 +892,7 @@ class SettingsService:
             )
         parsed, errors = self._parse_app_changes(key, changes)
         if errors:
-            self._audit("app", "validate", list(changes), "failure", actor=key, extra={"keys": errors})
+            self._audit_refusal("app", "validate", changes, None, key, errors)
             raise SettingsError(400, INVALID_CONFIG, "validation_error", keys=errors)
         plan_changes = []
         new_values = dict(envelope.values)
@@ -912,7 +935,7 @@ class SettingsService:
                           parsed: dict[str, Any]) -> dict | None:
         spec = self.registry.specs.get(name)
         if spec is None or spec.scope != "app":
-            return {"code": "unknown_key", "message": f"unknown setting {name!r}"}
+            return _unknown_setting(name)
         if any(cap not in scopes for cap in spec.capabilities):
             return {"code": "missing_capability", "message": f"this token lacks {', '.join(spec.capabilities)}"}
         try:
@@ -1009,8 +1032,18 @@ class SettingsService:
         assert self.db is not None, "App settings are stored in the database"
         self.db.apps.set_app_settings(app_id, envelope.revision, envelope.values)
 
+    def _audit_refusal(self, actor_kind: str, action: str, changes: dict[str, Any], revision: int | None,
+                       actor: dict | None, errors: dict[str, dict] | None = None) -> None:
+        """Audit a refused change with the settings it names. Its other names are only counted."""
+        known = [name for name in changes if name in self.registry.specs]
+        extra = None
+        if errors is not None:
+            extra = {"keys": {name: _shown_error(errors[name]) for name in known if name in errors}}
+        self._audit(actor_kind, action, known, "failure", revision=revision, actor=actor, extra=extra,
+                    unknown_keys=len(changes) - len(known))
+
     def _audit(self, actor_kind: str, action: str, keys: list[str], result: str, revision: int | None = None,
-               actor: dict | None = None, extra: dict | None = None) -> None:
+               actor: dict | None = None, extra: dict | None = None, unknown_keys: int = 0) -> None:
         record = {
             "ts": time.time(),
             "actor_kind": actor_kind,
@@ -1020,6 +1053,8 @@ class SettingsService:
             "result": result,
             "revision": revision,
         }
+        if unknown_keys:
+            record["unknown_keys"] = unknown_keys
         if extra:
             safe = dict(extra)
             if "changes" in safe:
@@ -1029,13 +1064,25 @@ class SettingsService:
                     for row in safe["changes"]
                 ]
             record["extra"] = safe
+        line = _audit_line(record)
         try:
             self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
             with open(self.audit_path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+                handle.write(line)
                 handle.flush()
         except OSError:
             log.warning("could not write config audit log")
+
+
+def _audit_line(record: dict[str, Any]) -> str:
+    """The record as one line of at most AUDIT_LINE_BYTES (ASCII, so characters are bytes). A longer one loses what the
+    change held, and then the names if they alone are over."""
+    not_shown = f"over {AUDIT_LINE_BYTES} bytes"
+    for smaller in ({}, {"extra": {"not_shown": not_shown}}, {"keys": [], "extra": {"not_shown": not_shown}}):
+        line = json.dumps({**record, **smaller}, sort_keys=True) + "\n"
+        if len(line) <= AUDIT_LINE_BYTES:
+            break
+    return line
 
 
 def _actor_kind(actor: dict | None) -> str:

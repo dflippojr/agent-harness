@@ -296,12 +296,18 @@ Stable error codes: `unknown_key`, `invalid_value`, `validation_error`, `revisio
 `dependency`, `installer_only`, `forbidden`, `confirmation_required`, `restart_not_supervised`,
 `nothing_to_rollback`, `apply_failed`. Per-key details never include hidden values.
 
+One change holds at most 1,000 keys in `changes` (or `values`) and 1,000 names in `reset`; more is a `422`. A refused
+change names the first 100 wrong keys in `error.keys`, and `error.details.keys_not_shown` counts the rest. A name over
+100 characters or a message over 500 is cut and ends in `... (cut)`.
+
 ## Audit
 
 `data_dir/config-audit.jsonl` records actor kind/id, timestamp, revision, action, keys, and
 before/after values only for explicitly non-sensitive settings. Hidden and path-like keys are
 redacted even if a bug marks them writable. Credentials, secret/file contents, authorization
-headers, machine-specific paths, and raw request bodies are never logged. The file has no rotation. Nightly backups carry a
+headers, machine-specific paths, and raw request bodies are never logged. A refused change is recorded with the settings
+it names; `unknown_keys` counts its other names. A line holds at most 64 KiB: a longer one is written without the
+values, with `extra.not_shown` in their place. The file has no rotation. Nightly backups carry a
 complete-line prefix of it and restore archives it (see `docs/INSTALL.md`, "Backups and restore").
 
 ## Adding a key

@@ -294,6 +294,7 @@
         "properties": {
           "changes": {
             "additionalProperties": true,
+            "maxProperties": 1000,
             "title": "Changes",
             "type": "object"
           },
@@ -325,6 +326,7 @@
             "anyOf": [
               {
                 "additionalProperties": true,
+                "maxProperties": 1000,
                 "type": "object"
               },
               {

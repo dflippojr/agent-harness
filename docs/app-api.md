@@ -131,7 +131,8 @@ its own error.
 
 `GET /api/v1/config/schema`, `GET /api/v1/config`, and `PATCH /api/v1/config` require a live app token. They return
 only that app's registered settings and effective caps. Owner, device, runner, guest, and anonymous credentials
-cannot impersonate this surface. The allowlist and cap rules are in [`config-registry.md`](config-registry.md).
+cannot impersonate this surface. The allowlist and cap rules are in [`config-registry.md`](config-registry.md), and so
+are the limits on one change.
 
 ## Where an App's data lives
 
