@@ -129,8 +129,15 @@ desktopTest('AH-18 desktop split panes', async ({ signedIn: page }) => {
     await page.reload();
     await expect(pane.locator('.note.bad')).toBeVisible();
     await expect(pane.locator('a.agent-row')).toHaveCount(0);
+    const retry = pane.getByRole('button', { name: 'Retry', exact: true });
     await page.unroute(down);
-    await pane.getByRole('button', { name: 'Retry', exact: true }).click();
+    // The event stream going live again makes the pane load the list by itself, which replaces the note and its button.
+    await retry.evaluate(el => { (el as HTMLElement).dataset.marker = 'old'; });
+    await page.context().setOffline(true);
+    await expect(page.locator('#conn')).toHaveAttribute('data-state', 'offline');
+    await page.context().setOffline(false);
+    await expect(pane.locator('button[data-marker=old]')).toHaveCount(0);
+    await retry.click();
     await expect(pane.locator('a.agent-row').first()).toBeVisible();
     await expect(pane.locator('.note.bad')).toHaveCount(0);
   });
