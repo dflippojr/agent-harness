@@ -117,8 +117,9 @@ include `error: {code, message, retryable}`; `detail` remains for compatibility.
 
 A request that fails validation answers 422 with `detail` as a list of `{type, loc, msg, input}` entries. `input`
 echoes a small rejected value. One over 4 KiB as JSON, or nested more than 512 deep, is replaced by a short text. A
-long path or message is cut, and a long `ctx` is left out. An answer that would pass 64 KiB, or that holds many large
-rejected values, ends with an entry of type `errors_not_shown` that counts the errors left out.
+long path or message is cut, and a long `ctx` is left out. An answer that would pass 64 KiB, counted with ASCII
+escapes, or that holds many large rejected values, ends with an entry of type `errors_not_shown` that counts the
+errors left out.
 
 ## App configuration
 

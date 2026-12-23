@@ -1,8 +1,9 @@
 """A validation error is answered with a bounded 422, whatever input it rejects.
 
-The 422 echoes the rejected input back. Each error's `input` is bounded in size (4 KiB, counted in the ASCII rendering)
-and in nesting (512 containers), and the whole answer in size (64 KiB) and in the values it looks at (32,768). A small input is answered exactly as FastAPI
-answers it; the tests whose docstring says "Guard" pin that. Synthetic data only.
+The 422 echoes the rejected input back. Each error's `input` is bounded in size (4 KiB, counted in the ASCII
+rendering) and in nesting (512 containers), and the whole answer in size (64 KiB) and in the values it looks at
+(32,768). A small input is answered exactly as FastAPI answers it; the tests whose docstring says "Guard" pin that.
+Synthetic data only.
 """
 from __future__ import annotations
 
