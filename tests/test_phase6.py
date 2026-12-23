@@ -972,6 +972,81 @@ def test_app_session_with_context_and_app_tool(tmp_path):
         assert any(e["type"] == "app_context" for e in m.db.sessions.events(sid))
 
 
+class TickLoop(asyncio.SelectorEventLoop):
+    """An event loop on a clock the test moves: Windows' 64 Hz tick count in whole milliseconds, so its steps are 15
+    or 16 ms while its resolution is 15.625 ms. asyncio runs a timer up to one resolution early, so a timer can fire
+    on the tick before it is due. Each idle wait takes one tick; `stall` is a loop that got no time to run."""
+    TICK = 1 / 64
+
+    def __init__(self):
+        super().__init__()
+        self._clock_resolution = self.TICK
+        self.ticks = 1  # from here, the tick before 3 s is 15 ms short of it: less than the resolution
+        select = self._selector.select
+
+        def idle(timeout=None):
+            if timeout is None or timeout > 0:
+                self.ticks += 1
+            return select(0)
+        self._selector.select = idle
+
+    def time(self) -> float:
+        return int(self.ticks * 1000 * self.TICK) / 1000
+
+    def stall(self, seconds: float) -> None:
+        self.ticks += int(seconds / self.TICK)
+
+
+def held_app_call(tmp_path, monkeypatch, answer_at: float, stall: float = 0) -> list[float]:
+    """Run one app tool call on a TickLoop, answered after `answer_at` seconds; when it gave up the GPU slot."""
+    import harness.apps as apps_mod
+    from types import SimpleNamespace
+    loop, wall = TickLoop(), time.time()
+    began = loop.time()
+    monkeypatch.setattr(apps_mod, "time", SimpleNamespace(
+        monotonic=loop.time, time=lambda: wall + loop.time() - began))
+    parked: list[float] = []
+
+    async def resume():
+        pass
+
+    async def body():
+        m = Manager(make_cfg(tmp_path), chat=Script([]))
+        m.db.sessions.insert_session({"id": "held000001", "title": "t", "project": "scratch", "target": "tower",
+                                      "model": "fake", "status": "running", "workspace": "", "context": [],
+                                      "run": {}, "totals": {}, "inbox": [], "created_at": wall, "updated_at": wall})
+        s = {"id": "held000001", "app_tools": [{"name": "lookup", "timeout_seconds": 120}]}
+        waiting = asyncio.create_task(m.app_tools.call(
+            s, "c1", "lookup", {}, on_wait=lambda: parked.append(loop.time() - began), on_resume=resume))
+        loop.call_later(answer_at, m.app_tools.submit, "held000001", "c1", "found", True)
+        if stall:
+            loop.call_later(1, loop.stall, stall)
+        assert await waiting == "found"
+        m.db.close()
+    try:
+        loop.run_until_complete(body())
+    finally:
+        loop.close()
+    return parked
+
+
+def test_an_app_call_gives_up_the_slot_after_one_hold_on_a_coarse_clock(tmp_path, monkeypatch):
+    """The hold's timer may fire a tick early. That is still the end of the hold: a second one would skip
+    `waiting_app` for an app that answers in 3 to 6 seconds, and keep the GPU from other sessions (#1246)."""
+    parked = held_app_call(tmp_path, monkeypatch, answer_at=4)
+    assert parked == [pytest.approx(3, abs=2 * TickLoop.TICK)]
+
+
+def test_a_quick_app_answer_keeps_the_slot(tmp_path, monkeypatch):
+    assert held_app_call(tmp_path, monkeypatch, answer_at=2.5) == []
+
+
+def test_a_stalled_loop_gives_up_the_slot_late_but_does_not_skip_it(tmp_path, monkeypatch):
+    """Nothing bounds how late a starved process parks the call, so no test may give it a fixed time (#1246)."""
+    parked = held_app_call(tmp_path, monkeypatch, answer_at=30, stall=20)
+    assert parked == [pytest.approx(21, abs=2 * TickLoop.TICK)]
+
+
 def test_sessions_all_read_vs_mutation_matrix(tmp_path):
     client, m = app_client(tmp_path, [Completion(content="ok")])
     with client:
