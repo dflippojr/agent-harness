@@ -6,7 +6,7 @@ from typing import Any, NotRequired, TypedDict
 
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict, with_config
-from harness.modules import HarnessError, RouteTable, documented, require_owner, manager as mgr
+from harness.modules import BodyList, HarnessError, RouteTable, documented, require_owner, manager as mgr
 from .service import SkillError
 
 owner_routes = RouteTable()
@@ -16,7 +16,7 @@ class SkillInstall(BaseModel):
 
 
 class SkillAllowlist(BaseModel):
-    projects: list[str] = []
+    projects: BodyList[str] = []
 
 
 class SkillReject(BaseModel):

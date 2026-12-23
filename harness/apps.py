@@ -36,6 +36,7 @@ from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
 from .policy import TOOLS_ONLY
+from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
 from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
 from . import audit_context, catalog_ids, compat, credential_audit, idempotency, namespace_audit
@@ -56,6 +57,7 @@ SCOPES = {
 TOOL_NAME = re.compile(r"^[a-zA-Z]\w{2,48}$", re.ASCII)
 MAX_CONTEXT_CHARS = 60_000
 MAX_TOOLS = 16
+MAX_TOOLS_VALIDATED = 64  # validation refuses more; up to it `validate_tools` answers with the limit above
 DEFAULT_TOOL_TIMEOUT = 600
 HOLD_SLOT_SECONDS = 3      # an app answering faster than this keeps the session on the GPU
 PAIRING_TTL_SECONDS = 10 * 60
@@ -96,10 +98,8 @@ class ContextBlock(BaseModel):
     content: str
 
 
-class AppTool(BaseModel):
-    # A misspelled field must not silently become a tool that takes no arguments (#357).
-    model_config = ConfigDict(extra="forbid")
-
+class AppTool(ClosedBody):
+    # Closed: a misspelled field must not silently become a tool that takes no arguments (#357).
     name: str
     description: str = Field(max_length=2000)
     parameters: dict = {"type": "object", "properties": {}}
@@ -121,8 +121,8 @@ class CreateAppSession(BaseModel):
     backend: str | None = None
     model: str | None = None
     title: str | None = None
-    context: list[ContextBlock] = []
-    tools: list[AppTool] = []
+    context: BodyList[ContextBlock] = []
+    tools: list[AppTool] = Field(default=[], max_length=MAX_TOOLS_VALIDATED)
     metadata: dict = {}
     tools_only: bool = Field(default=False, description=(
         "Start an App-tools-only session: only the tools sent here, no workspace, project, built-in or CLI tools. "
@@ -155,7 +155,7 @@ class ReviewComment(BaseModel):
     side: str
     start_line: int
     end_line: int | None = None
-    quoted: list[str]
+    quoted: BodyList[str]
     comment: str
     base: str = ""
     head: str = ""
@@ -166,7 +166,7 @@ class SecretDismissal(BaseModel):
 
 
 class AppContext(BaseModel):
-    context: list[ContextBlock]
+    context: BodyList[ContextBlock]
 
 
 class ToolResult(BaseModel):
@@ -182,7 +182,7 @@ class AppDecision(BaseModel):
 class PairingCodeRequest(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     origin: str = Field(max_length=500)
-    scopes: list[str] = Field(default_factory=lambda: ["sessions"])
+    scopes: BodyList[str] = Field(default_factory=lambda: ["sessions"])
     ttl_seconds: int = Field(default=PAIRING_TTL_SECONDS, ge=60, le=PAIRING_TTL_SECONDS)
     catalog_app_id: str = Field(default="",
                                 description="Optional catalog app id (a label, never part of a token)")

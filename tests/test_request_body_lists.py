@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import json
 import math
+from typing import Annotated, Literal
 
 import pytest
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
 from harness import api
 from harness.api import create_app
+from harness.body_fields import BodyList, ClosedBody
 from harness_modules.runners import service
 from test_module_runners import runner_manager
 
@@ -87,6 +89,16 @@ def test_the_limits_on_tools_and_on_their_keys_hold_together(server):
     assert len(server.built) == 4 and max(server.built) < MOST_ERRORS, server.built
 
 
+@pytest.mark.parametrize("item", [0, "a"], ids=["wrong", "valid"])
+def test_a_list_over_the_limit_is_not_validated_past_it(item):
+    """The one error is not what is left of many: validation stops at the first item past the limit."""
+    looked_at = []
+    adapter = TypeAdapter(BodyList[Annotated[str, BeforeValidator(lambda value: looked_at.append(value) or value)]])
+    with pytest.raises(ValidationError):
+        adapter.validate_python([item] * MANY)
+    assert len(looked_at) <= LIST_ITEMS + 1
+
+
 # Every route
 
 def body_adapters(manager) -> list:
@@ -142,27 +154,69 @@ def test_no_list_or_object_of_any_route_builds_many_errors(server):
     assert not over, "\n".join(over)
 
 
+# What the walk below can bound. A tuple (`prefixItems`), a union with a discriminator (`oneOf`), a set or a pattern of
+# keys has a keyword that is not here, and fails it: teach the walk that shape before a body model takes it.
+KEYWORDS = {"$defs", "title", "description", "default", "type", "properties", "required", "additionalProperties",
+            "maxProperties", "items", "maxItems", "anyOf", "enum", "const", "format", "pattern", "minLength",
+            "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "contentMediaType"}
+
+
 def most_errors(schema: dict, defs: dict) -> float:
-    """The most errors a value can get by its schema: at most one for each item, key or field it holds or misses."""
+    """The most errors a value can get by its schema. Fails on a schema it cannot bound."""
     if "$ref" in schema:
         schema = defs[schema["$ref"].rsplit("/", 1)[-1]]
-    choices = [*schema.get("anyOf", ()), *schema.get("oneOf", ()), *schema.get("allOf", ())]
-    most = 1 + sum(most_errors(choice, defs) for choice in choices)
-    if schema.get("type") == "array" and schema.get("items"):
-        most = max(most, schema.get("maxItems", math.inf) * most_errors(schema["items"], defs))
+    assert schema.keys() <= KEYWORDS, f"cannot bound {sorted(schema.keys() - KEYWORDS)}"
+    extra = schema.get("additionalProperties", True)
+    assert isinstance(extra, bool), "cannot bound a map with typed values: each value is validated"
+    if "anyOf" in schema:
+        return sum(most_errors(choice, defs) for choice in schema["anyOf"] if choice.get("type") != "null")
+    if schema.get("type") == "array":
+        each = most_errors(schema.get("items", {}), defs)
+        return max(1, schema.get("maxItems", math.inf) * each) if each else 1
     fields = schema.get("properties", {})
-    most += sum(most_errors(field, defs) for field in fields.values())
-    return most + (UNKNOWN_KEYS + len(fields) if schema.get("additionalProperties") is False else 0)
+    inside = sum(most_errors(field, defs) for field in fields.values())
+    if not extra:
+        assert schema["title"] in {model.__name__ for model in ClosedBody.__subclasses__()}, \
+            f"{schema['title']} refuses unknown keys, but is not a ClosedBody"
+        inside += UNKNOWN_KEYS + len(fields)
+    return max(1 if "type" in schema else 0, inside)
 
 
 def test_the_documented_limits_of_every_route_multiply_to_a_bounded_number(server):
-    over = {}
+    most = {}
     for path, adapter in body_adapters(server.manager):
         schema = adapter.json_schema()
-        most = most_errors(schema, schema.get("$defs", {}))
-        if most > 2 * MOST_ERRORS:  # counted generously: a missing field and a wrong one are not both possible
-            over[path] = most
-    assert not over
+        try:
+            most[path] = most_errors(schema, schema.get("$defs", {}))
+        except AssertionError as e:
+            pytest.fail(f"{path}: {e}")
+    assert {path: count for path, count in most.items() if count > MOST_ERRORS} == {}
+    assert most[SESSIONS] > 2 * LIST_ITEMS  # the walk went into the lists
+
+
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["closed"] = "closed"
+
+
+class Open(BaseModel):
+    kind: Literal["open"] = "open"
+
+
+@pytest.mark.parametrize("shape", [
+    tuple[list[int], int], dict[str, int], Annotated[dict[str, int], Field(max_length=5)], dict[str, Open], set[int],
+    Closed, list[Closed], Closed | None, Annotated[Closed | Open, Field(discriminator="kind")],
+], ids=["tuple", "typed-map", "typed-map-with-a-length", "map-of-models", "set", "closed", "list-of-closed",
+        "optional-closed", "discriminator"])
+def test_the_walk_fails_on_a_shape_it_cannot_bound(shape):
+    schema = create_model("Body", field=(shape, ...)).model_json_schema()
+    with pytest.raises(AssertionError, match="cannot bound|not a ClosedBody"):
+        most_errors(schema, schema["$defs"] if "$defs" in schema else {})
+
+
+def test_the_walk_counts_a_list_without_a_length_as_unbounded():
+    assert most_errors(TypeAdapter(list[int]).json_schema(), {}) == math.inf
+    assert most_errors(TypeAdapter(BodyList[int]).json_schema(), {}) == LIST_ITEMS
 
 
 # What stays as it was
@@ -201,6 +255,15 @@ def test_a_list_of_wrong_items_at_the_limit_reports_each(server):
     assert server.post(SESSIONS, {"prompt": "p", "tools": [{}] * TOOLS}).status_code == 422
     assert server.post(SESSIONS, {"prompt": "p", "tools": [unknown_keys(UNKNOWN_KEYS)]}).status_code == 422
     assert server.built == [LIST_ITEMS, 2 * TOOLS, UNKNOWN_KEYS + 2]
+
+
+def test_the_edge_of_the_unknown_key_limit_counts_all_keys(server):
+    """A tool has 4 fields, so it may hold 36 keys, whichever they are."""
+    fields = {"name": "one", "description": "d", "parameters": {}, "timeout_seconds": 60}
+    for tool, built in [(unknown_keys(36), 36 + 2), (unknown_keys(37), 1),
+                        ({**fields, **unknown_keys(32)}, 32), ({**fields, **unknown_keys(33)}, 1)]:
+        assert server.post(SESSIONS, {"prompt": "p", "tools": [tool]}).status_code == 422
+        assert server.built.pop() == built
 
 
 def test_a_poll_with_a_long_valid_list_is_answered(server):
