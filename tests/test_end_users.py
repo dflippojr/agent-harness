@@ -592,6 +592,25 @@ def test_app_erase_removes_every_end_users_volumes_and_the_registry(tmp_path, mo
     assert not any(cli_domains.end_user_volume("claude", "other-app", "dana") in c for c in removed)
 
 
+def test_app_erase_completes_with_a_disabled_backend_without_a_volume(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    manager.cfg.backends["codex"] = BackendConfig(enabled=False, volume="")  # allowed only while disabled
+    removed = []
+
+    async def run_cmd(command, **kwargs):
+        removed.append(command)
+        return 0, "", ""
+    monkeypatch.setattr(cli_domains, "run_cmd", run_cmd)
+    with TestClient(create_app(manager)) as client:
+        app, _ = _app(client)
+        manager.db.for_app(app["id"]).sessions.register_end_user("dana")
+        asyncio.run(manager.erase_app(app["id"]))  # completes: no App volume name is derived for codex
+    rm = [command for command in removed if command[1:3] == ["volume", "rm"]]
+    names = [n for command in rm for n in command if n not in ("docker", "volume", "rm", "-f", "--")]
+    assert names and all(n and not n.startswith("-") for n in names), names  # codex's derived names are never sent
+    assert set(cli_domains.end_user_volumes(app["id"], "dana")) <= set(names)
+
+
 def test_usage_is_tallied_per_end_user(tmp_path):
     manager = _manager(tmp_path)
     manager.db.usage.record_usage("claude", "s1", "app-1", 10, 5, 0.5, "subscription", "end_user_login", "dana")

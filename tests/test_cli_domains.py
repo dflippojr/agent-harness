@@ -857,6 +857,100 @@ def test_app_volumes_never_include_web_state_or_the_shared_login():
         cli_domains.app_volumes(backends, "")
 
 
+def _disabled_unnamed(backend: str) -> BackendConfig:
+    """A disabled backend with no volume: the only setting that may leave `volume` empty (#893)."""
+    return BackendConfig(enabled=False, volume="", network=f"harness-cli-{backend}")
+
+
+def _docker_like(calls: list):
+    """`run_cmd` for `docker volume rm`, as Docker reads its arguments: a name that starts with '-' before `--` is a
+    flag and fails (exit 125); `-f` ignores a volume that is not there."""
+    async def run_cmd(command, **_kwargs):
+        calls.append(command)
+        if command[1:3] == ["volume", "rm"]:
+            args = command[3:]
+            if "--" in args:
+                bad = any(a != "-f" for a in args[:args.index("--")])
+            else:
+                bad = any(a.startswith("-") and a != "-f" for a in args)
+            if bad:
+                return 125, "", f"unknown shorthand flag in {args}"
+            return 0, "", ""
+        return 1, "", f"Error: No such volume: {command[-1]}"
+    return run_cmd
+
+
+def test_app_erase_makes_no_docker_call_for_disabled_backends_without_a_volume(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_like(calls))
+    backends = {name: _disabled_unnamed(name) for name in ("claude", "codex", "cursor")}
+    asyncio.run(cli_domains.drop_app_volumes(backends, "k-1"))  # nothing to remove: no name is derived
+    assert calls == []
+
+
+def test_app_erase_of_a_mix_removes_only_the_enabled_backends_volumes(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_like(calls))
+    backends = {"claude": _disabled_unnamed("claude"), "codex": _disabled_unnamed("codex"),
+                "cursor": _standard("cursor")}
+    asyncio.run(cli_domains.drop_app_volumes(backends, "k-1"))
+    assert calls == [["docker", "volume", "rm", "-f", "--", "harness-cli-cursor-app-k-1"]]
+
+
+def test_app_erase_of_an_enabled_backend_whose_volume_name_is_invalid_still_fails_and_removes_nothing(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_like(calls))
+    backends = {"claude": BackendConfig(enabled=True, volume="")}  # not reachable from a loaded config; never skipped
+    with pytest.raises(RuntimeError, match="could not remove the CLI volumes of App k-1"):
+        asyncio.run(cli_domains.drop_app_volumes(backends, "k-1"))
+    sent = [name for command in calls for name in command[3:] if name != "-f"]
+    assert not any(name.startswith("-") for name in sent)  # never handed to Docker as a flag
+
+
+def test_both_volume_removals_end_their_options_before_the_volume_names(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli_domains, "run_cmd", _docker_like(calls))
+    backends = {"claude": _standard("claude"), "codex": _standard("codex")}
+    asyncio.run(cli_domains.drop_app_volumes(backends, "k-1"))
+    asyncio.run(cli_domains.drop_end_user_volumes("k-1", ["dana"]))
+    assert calls == [
+        ["docker", "volume", "rm", "-f", "--", "harness-cli-claude-app-k-1", "harness-cli-codex-app-k-1"],
+        ["docker", "volume", "rm", "-f", "--", *cli_domains.end_user_volumes("k-1", "dana")]]
+
+
+# The backends probe (`GET /backends` with check_auth): conftest stubs `_probe_subscription`, so keep the real one.
+_REAL_PROBE = backend_state._probe_subscription
+
+
+@pytest.mark.parametrize("app_id", ["", "k-1"])
+@pytest.mark.parametrize("backend", ["claude", "codex", "cursor"])
+def test_the_backends_probe_makes_no_docker_call_for_a_disabled_backend_without_a_volume(monkeypatch, backend,
+                                                                                         app_id):
+    calls = []
+    monkeypatch.setattr(backend_state, "_probe_subscription", _REAL_PROBE)
+    monkeypatch.setattr(backend_state.subprocess, "run",
+                        lambda command, **_kwargs: calls.append(command) or subprocess.CompletedProcess(command, 1))
+    monkeypatch.setattr("harness.sandbox.cli_network_problem",
+                        lambda network, _setting="": calls.append(["network", network]))
+    backend_state._auth_cache.clear()
+    assert backend_state.subscription_status(backend, _disabled_unnamed(backend), app_id) is False
+    assert calls == []
+    backend_state._auth_cache.clear()
+
+
+def test_an_enabled_backend_still_probes_its_own_login_volume(monkeypatch):
+    calls = []
+    monkeypatch.setattr(backend_state, "_probe_subscription", _REAL_PROBE)
+    monkeypatch.setattr(backend_state.subprocess, "run",
+                        lambda command, **_kwargs: calls.append(command) or subprocess.CompletedProcess(command, 1))
+    monkeypatch.setattr("harness.sandbox.cli_network_problem", lambda _network, _setting="": None)
+    backend_state._auth_cache.clear()
+    assert backend_state.subscription_status("claude", _standard("claude")) is False
+    runs = [command for command in calls if command[:2] == ["docker", "run"]]
+    assert len(runs) == 1 and "harness-login-claude:/home/agent/.claude-login" in runs[0]
+    backend_state._auth_cache.clear()
+
+
 def test_codex_is_unavailable_to_an_app_until_its_own_login_exists(tmp_path, monkeypatch):
     from harness.manager import Manager
     from test_daemon import make_cfg
