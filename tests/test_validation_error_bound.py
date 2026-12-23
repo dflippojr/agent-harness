@@ -222,12 +222,16 @@ def test_a_deeply_nested_rejected_input_gets_a_bounded_422(server, depth):
 
 
 def test_a_deep_path_to_an_unpaired_surrogate_is_bounded(server):
+    """Long keys, not many levels, take the path past the bound: how deep the parser goes depends on the platform."""
     client, _ = server
-    depth = 9_000
-    r = client.post(PAIR, content=b'{"name": ' + b"[" * depth + b'"\\ud800"' + b"]" * depth + b"}", headers=JSON)
-    [entry] = detail_of(r)
-    assert entry["input"] == "\ud800" and entry["loc"][:3] == ["body", "name", 0]
-    assert len(r.content) < 2 * INPUT_BOUND and "not shown" in entry["loc"][-1]
+    depth, key = 500, "k" * 20
+    assert depth * len(key) > 2 * INPUT_BOUND
+    body = b'{"name": ' + b'{"%s": ' % key.encode() * depth + b'"\\ud800"' + b"}" * depth + b"}"
+    [entry] = detail_of(client.post(PAIR, content=body, headers=JSON))
+    assert entry["input"] == "\ud800"
+    *steps, last = entry["loc"]
+    assert steps == ["body", "name"] + [key] * (len(steps) - 2) and "not shown" in last
+    assert INPUT_BOUND - 100 < len(json.dumps(steps, separators=(",", ":"))) <= INPUT_BOUND
 
 
 def test_nesting_one_past_the_bound_is_not_echoed(server):
