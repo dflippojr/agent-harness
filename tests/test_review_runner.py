@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 import uuid
@@ -3041,6 +3042,75 @@ exit 0
 JSHELL_PID_NAMES = ("backend", "sandbox", "jshell")
 
 
+def _file_text(path: Path) -> str:
+    """What path holds now, for a failure message: '(no file)' when it is missing or unreadable."""
+    try:
+        return path.read_bytes().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return "(no file)"
+
+
+def _json_when_complete(path: Path, process: subprocess.Popen, seconds: float = 30):
+    """The JSON in path once it parses. PowerShell's Set-Content creates the file before it writes the text, so a file
+    that exists can still be empty or half written: keep reading until it parses. At the deadline, fail with what the
+    file holds, so a missing or invalid result shows its content."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pass
+        assert process.poll() is None, (
+            f"pwsh exited before {path.name} held a complete result: {_file_text(path)!r}"
+        )
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"{path.name} held no complete JSON within {seconds:g} s; it held {_file_text(path)!r}"
+            )
+        time.sleep(0.05)
+
+
+def _sleeping_process() -> subprocess.Popen:
+    """A stand-in for pwsh: a process that stays alive until _stop ends it."""
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def test_json_reader_waits_for_a_writer_that_fills_the_file_after_creating_it(tmp_path):
+    """The Set-Content race: the file exists, still empty, before the writer fills it. The reader keeps reading."""
+    path = tmp_path / "result.json"
+    path.write_text("", encoding="utf-8")
+    process = _sleeping_process()
+
+    def fill_later() -> None:
+        time.sleep(0.5)
+        path.write_text('{"ExitCode": 0}', encoding="utf-8")
+
+    writer = threading.Thread(target=fill_later)
+    try:
+        writer.start()
+        assert _json_when_complete(path, process) == {"ExitCode": 0}
+    finally:
+        writer.join(timeout=30)
+        _stop(process)
+
+
+@pytest.mark.parametrize("content, shown", [("not json yet", "not json yet"), (None, "(no file)")])
+def test_json_reader_fails_at_the_deadline_and_shows_what_the_file_holds(tmp_path, content, shown):
+    path = tmp_path / "result.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    process = _sleeping_process()
+    try:
+        with pytest.raises(AssertionError, match="held no complete JSON") as error:
+            _json_when_complete(path, process, seconds=0.3)
+        assert shown in str(error.value)
+    finally:
+        _stop(process)
+
+
 def _recorded(pids: Path, names: tuple[str, ...]) -> dict[str, int]:
     recorded = {}
     for name in names:
@@ -3129,7 +3199,13 @@ def test_orphaned_sandbox_child_that_ignores_stdin_eof_dies_with_the_review(tmp_
     backend = tmp_path / "jshell-backend.sh"
     backend.write_text(FAKE_JSHELL_BACKEND, encoding="utf-8")
     mode = "exit" if ending == "backend-exits" else "hang"
-    tail = "$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{}'".format(_ps(tmp_path / "result.json"))
+    result_path = _ps(tmp_path / "result.json")
+    # As Set-Content does, create the file first and fill it later: a reader that sees the file at once reads it empty.
+    tail = (
+        f"Set-Content -LiteralPath '{result_path}' -Value ''\n"
+        "Start-Sleep -Milliseconds 1000\n"
+        f"$result | ConvertTo-Json -Compress | Set-Content -LiteralPath '{result_path}'"
+    )
     body = _review_command_body(tmp_path, backend, [str(pids), mode], containment, tail + "\nStart-Sleep -Seconds 30")
     process = _start_powershell(tmp_path, body)
     recorded: dict[str, int] = {}
@@ -3137,11 +3213,7 @@ def test_orphaned_sandbox_child_that_ignores_stdin_eof_dies_with_the_review(tmp_
         recorded = _wait_for_recorded(pids, JSHELL_PID_NAMES, process, seconds=30)
         assert set(recorded) == set(JSHELL_PID_NAMES), recorded
         if ending == "backend-exits":
-            deadline = time.monotonic() + 30
-            while not (tmp_path / "result.json").exists() and time.monotonic() < deadline:
-                assert process.poll() is None, "pwsh exited before the review command returned"
-                time.sleep(0.05)
-            attempt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8-sig"))
+            attempt = _json_when_complete(tmp_path / "result.json", process)
             assert attempt["ExitCode"] == 0
             assert attempt["Stdout"] == "review text\n"
         else:

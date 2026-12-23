@@ -79,6 +79,17 @@ def test_runner_result_auth_limits_and_update_errors(tmp_path, monkeypatch):
         assert failed.status_code == 409 and "failed download" in failed.json()["detail"]
 
 
+def test_runner_non_ascii_bearer_token_is_refused_like_a_wrong_one(tmp_path):
+    m = runner_manager(tmp_path)
+    with TestClient(create_app(m)) as client:
+        body = {"id": "no-request", "ok": True}
+        for token in (b"Bearer already-pair\xe9d", b"Bearer \xff", b"Bearer wrong"):
+            r = client.post("/runners/mac/results", json=body, headers={"Authorization": token})
+            assert r.status_code == 401 and r.json()["detail"] == "bad runner token", r.text
+        ok = client.post("/runners/mac/results", json=body, headers={"Authorization": "Bearer already-paired"})
+        assert ok.json() == {"accepted": False}
+
+
 def test_pairing_validation_and_token_file_failures(tmp_path, monkeypatch):
     m = runner_manager(tmp_path)
     rt = m.modules.get("runners")
