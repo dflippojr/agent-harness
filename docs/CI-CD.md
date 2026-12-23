@@ -332,8 +332,8 @@ choices to the CLIs when the variables were unset.
 
 Optional `REVIEW_MODEL_CLAUDE`, `REVIEW_MODEL_CURSOR`, and `REVIEW_MODEL_CODEX` pin the model each backend CLI is asked
 to use (`--model` on `claude`, Cursor `agent`, and `codex exec`). When a variable is set, the runner passes that flag and
-the PR comment footer plus `model=` job output name it, for example `Automated review backend: **claude (claude-opus-5-5)**.`.
-When a variable is unset, the workflow supplies a default model: `gpt-6.1-sol` for Codex and `claude-opus-5-5` for Claude
+the PR comment footer plus `model=` job output name it, for example `Automated review backend: **claude (claude-opus-5-6)**.`.
+When a variable is unset, the workflow supplies a default model: `gpt-6.1-sol` for Codex and `claude-opus-5-6` for Claude
 (Cursor has none: it keeps the CLI default and the footer names only the backend). Values must match
 `[A-Za-z0-9][A-Za-z0-9._:+/\-]*`; anything else (spaces, quotes, leading dashes, shell metacharacters) fails closed
 before a backend runs.
@@ -341,7 +341,7 @@ before a backend runs.
 Optional `REVIEW_EFFORT_CLAUDE` and `REVIEW_EFFORT_CODEX` pin reasoning effort: `--effort <value>` on `claude`
 (`low`, `medium`, `high`, `xhigh`, `max`) and `-c model_reasoning_effort="<value>"` on `codex exec` (`low`, `medium`,
 `high`, `xhigh`, `max`). When set, the footer and a new `effort=` job output include it, for example
-`Automated review backend: **claude (claude-opus-5-5, high)**.`. Unset falls back to the workflow defaults, `xhigh` for
+`Automated review backend: **claude (claude-opus-5-6, high)**.`. Unset falls back to the workflow defaults, `xhigh` for
 Codex and `high` for Claude; a whitespace-only value keeps the CLI default and the footer unchanged. Any other value
 fails closed before a backend runs, and all effort variables are validated up front even for backends not used. Cursor
 has no effort variable: choose effort through the model id (for example `cursor-grok-4.6-medium` in
