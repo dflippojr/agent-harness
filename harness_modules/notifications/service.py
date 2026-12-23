@@ -31,6 +31,7 @@ WATCHED = {"approval_requested", "approval_decided", "run_finished", "model_waki
            "target_online", "gpu_paused", "gpu_resumed", "waiting_memory", "memory_recovered"}
 
 MAX_HOST = 253  # the longest DNS name, so no valid host is cut
+MAX_LABEL = 20  # a protocol or port
 
 
 def _short(text: str, limit: int) -> str:
@@ -40,27 +41,23 @@ def _short(text: str, limit: int) -> str:
 
 def _network_target(args: dict, named_in: str) -> str:
     """The protocol, host and port of a network request's arguments, or "" when they name no host. A request without a
-    port says that it is unknown. Each part `named_in` (the text printed beside it) already names is left out."""
+    port says that it is unknown. Also "" when `named_in`, the text printed beside it, has the whole target as one
+    unit (https://one.example:443). The host alone is not enough: that text can name it in another role, such as the
+    source of untrusted content."""
     host = _short(str(args.get("host") or ""), MAX_HOST)
     if not host:
         return ""
-    protocol = _short(str(args.get("protocol") or ""), 20)
-    port = _short(str(args.get("port") or "unknown"), 10)
-    parts = {"protocol": protocol, "host": host, "port": f"port {port}"}
-    # A whole host only: neither sub.one.example nor one.example.org names one.example.
-    whole_host = rf"(?<![\w.:-]){re.escape(host)}(?![\w@-]|\.\w)"
-    if re.search(whole_host, named_in, re.IGNORECASE):
-        del parts["host"]
-        if re.search(rf"(?<!\w){re.escape(protocol)}(?!\w)", named_in, re.IGNORECASE):
-            del parts["protocol"]
-        if re.search(rf"(?:\bport |{whole_host}\]?:){re.escape(port)}(?!\w)", named_in, re.IGNORECASE):
-            del parts["port"]
-    return " ".join(part for part in parts.values() if part)
+    protocol = _short(str(args.get("protocol") or ""), MAX_LABEL)
+    port = _short(str(args.get("port") or "unknown"), MAX_LABEL)
+    target = f"{protocol} {host} port {port}".strip()
+    url = f"{protocol}://{host}:{port}"
+    whole = rf"(?<![^\s\"'(<`])(?:{re.escape(target)}|{re.escape(url)})(?![\w@])"
+    return "" if re.search(whole, named_in, re.IGNORECASE) else target
 
 
 def describe_call(tool: str, args: dict, named_in: str = "") -> str:
-    """One line for a tool call. `named_in` is text the notification prints beside it: a network target that text
-    names is not repeated."""
+    """One line for a tool call. `named_in` is text the notification prints beside it: a network target it
+    names in full is not repeated."""
     if tool == "run_shell" or tool == "Bash" or tool == "exec_command":
         command = args.get("command", "")
         # The target goes first, so that cutting a long command never hides it.

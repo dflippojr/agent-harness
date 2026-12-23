@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pytest
 
+from harness import taint
 from harness.manager import Manager
 from harness_modules.notifications.service import Notifier
 from test_daemon import make_cfg
@@ -61,31 +62,44 @@ def test_a_request_without_a_port_key_says_the_port_is_unknown(tmp_path):
     assert notifications(tmp_path, args)["approved"] == "🌐 https one.example port unknown"
 
 
-@pytest.mark.parametrize("reason, rest", [
-    ("Allow https to one.example port 443?", "🌐 "),
-    ("Fetch https://one.example:443/x", "🌐 "),
-    ("Connect to ONE.example.", "🌐 https port 443"),
-    ("Fetch https://one.example/443", "🌐 port 443"),
-    ("Fetch http://one.example:4430", "🌐 https port 443"),
-    ("Connect to one.example.org", "🌐 https one.example port 443"),
-    ("Connect to https://sub.one.example:443", "🌐 https one.example port 443"),
-    ("Connect to https://one.example@two.example:443", "🌐 https one.example port 443"),
-    ("Connect to oneXexample", "🌐 https one.example port 443"),
-])
-def test_the_question_adds_only_what_its_reason_does_not_name(tmp_path, reason, rest):
+@pytest.mark.parametrize("reason", [
+    "Allow https one.example port 443?", "Fetch https://one.example:443/x", "Fetch 'HTTPS://ONE.example:443'."])
+def test_the_question_does_not_repeat_a_target_its_reason_names_in_full(tmp_path, reason):
     messages = notifications(tmp_path, CODEX_ARGS, reason)
-    assert messages["asked"] == f"{reason}: {rest.strip()}"
+    assert messages["asked"] == f"{reason}: 🌐"
     assert messages["approved"] == messages["denied"] == "🌐 https one.example port 443"
+
+
+@pytest.mark.parametrize("reason", [
+    # The host in another role: the owner must still read where the request goes.
+    taint.reason([{"origin": "one.example"}]),
+    "Fetch https://two.example/one.example",
+    "Fetch https://two.example/?next=https://one.example:443",
+    # Another target, or only a part of this one.
+    "Fetch https://one.example/443",
+    "Fetch http://one.example:443",
+    "Fetch https://one.example:4430",
+    "Fetch https://one.example.org:443",
+    "Fetch https://sub.one.example:443",
+    "Fetch https://one.example:443@two.example",
+    "Fetch https://oneXexample:443",
+])
+def test_the_question_names_the_whole_target_unless_its_reason_does(tmp_path, reason):
+    assert notifications(tmp_path, CODEX_ARGS, reason)["asked"] == f"{reason}: 🌐 https one.example port 443"
+
+
+def test_an_unknown_port_is_said_even_when_the_reason_names_the_host(tmp_path):
+    asked = notifications(tmp_path, {**CODEX_ARGS, "port": None}, "Fetch https://one.example")["asked"]
+    assert asked == "Fetch https://one.example: 🌐 https one.example port unknown"
 
 
 @pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
 @pytest.mark.parametrize("args, text", [
     ({"command": "make test"}, "make test"),
     ({"command": "make fetch", "network": True}, "🌐 make fetch"),
-    ({"command": "", "network": True, "protocol": "https", "port": 443}, "🌐 "),
+    ({"command": "", "network": True, "protocol": "https", "port": 443}, "🌐"),
     ({"command": "ls", "host": ""}, "ls"),
 ])
 def test_a_shell_call_without_a_host_reads_as_before(tmp_path, tool, args, text):
-    text = text.strip()
     assert notifications(tmp_path, args, tool=tool) == {
         "asked": f"network access: {text}", "approved": text, "denied": text}
