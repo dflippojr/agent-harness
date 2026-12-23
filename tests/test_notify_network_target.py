@@ -4,6 +4,8 @@ Codex asks for a network request with no command, so without the target the "App
 showed only the globe."""
 from __future__ import annotations
 
+import pytest
+
 from harness.manager import Manager
 from harness_modules.notifications.service import Notifier
 from test_daemon import make_cfg
@@ -38,3 +40,52 @@ def test_every_notification_names_the_target_of_a_codex_network_request(tmp_path
         "asked": "network access: 🌐 https one.example port 443",
         "approved": "🌐 https one.example port 443",
         "denied": "🌐 https one.example port 443"}
+
+
+@pytest.mark.parametrize("args, text", [
+    ({"port": None}, "🌐 https one.example port unknown"),
+    ({"command": "make  fetch"}, "🌐 https one.example port 443: make fetch"),
+    ({"command": "x" * 500}, "🌐 https one.example port 443: " + "x" * 269 + "\u2026"),
+    ({"protocol": ""}, "🌐 one.example port 443"),
+    ({"host": "a" * 249 + ".com"}, "🌐 https " + "a" * 249 + ".com port 443"),
+    ({"host": "a" * 400}, "🌐 https " + "a" * 252 + "\u2026 port 443"),
+    ({"host": "one\n\n example"}, "🌐 https one example port 443"),
+])
+def test_the_target_beside_a_command_and_with_odd_values(tmp_path, args, text):
+    assert notifications(tmp_path, {**CODEX_ARGS, **args}) == {
+        "asked": f"network access: {text}", "approved": text, "denied": text}
+
+
+def test_a_request_without_a_port_key_says_the_port_is_unknown(tmp_path):
+    args = {k: v for k, v in CODEX_ARGS.items() if k != "port"}
+    assert notifications(tmp_path, args)["approved"] == "🌐 https one.example port unknown"
+
+
+@pytest.mark.parametrize("reason, rest", [
+    ("Allow https to one.example port 443?", "🌐 "),
+    ("Fetch https://one.example:443/x", "🌐 "),
+    ("Connect to ONE.example.", "🌐 https port 443"),
+    ("Fetch https://one.example/443", "🌐 port 443"),
+    ("Fetch http://one.example:4430", "🌐 https port 443"),
+    ("Connect to one.example.org", "🌐 https one.example port 443"),
+    ("Connect to https://sub.one.example:443", "🌐 https one.example port 443"),
+    ("Connect to https://one.example@two.example:443", "🌐 https one.example port 443"),
+    ("Connect to oneXexample", "🌐 https one.example port 443"),
+])
+def test_the_question_adds_only_what_its_reason_does_not_name(tmp_path, reason, rest):
+    messages = notifications(tmp_path, CODEX_ARGS, reason)
+    assert messages["asked"] == f"{reason}: {rest.strip()}"
+    assert messages["approved"] == messages["denied"] == "🌐 https one.example port 443"
+
+
+@pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
+@pytest.mark.parametrize("args, text", [
+    ({"command": "make test"}, "make test"),
+    ({"command": "make fetch", "network": True}, "🌐 make fetch"),
+    ({"command": "", "network": True, "protocol": "https", "port": 443}, "🌐 "),
+    ({"command": "ls", "host": ""}, "ls"),
+])
+def test_a_shell_call_without_a_host_reads_as_before(tmp_path, tool, args, text):
+    text = text.strip()
+    assert notifications(tmp_path, args, tool=tool) == {
+        "asked": f"network access: {text}", "approved": text, "denied": text}
