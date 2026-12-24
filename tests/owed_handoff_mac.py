@@ -51,7 +51,9 @@ class Mac:
         self.helpers: list[tuple[float, str, dict]] = []
         self.helper_delay = 1.0
         self.kill_at = ""               # where the process is ended, once
-        self.fail_bootstrap = 0
+        self.fail_bootstrap = self.fail_kickstart = 0   # how many of the next ones launchd refuses
+        self.stuck_bootouts = 0         # how many of the next ones leave the job loaded and the runner running
+        self.asked_launchd: list[str] = []
         self.at: list[tuple[float, object]] = []    # (time, what happens then)
         self.tasks: list[tuple[float, asyncio.Task]] = []
         self.on_result = lambda payload: None       # may raise in place of the Server's answer
@@ -224,8 +226,14 @@ class Mac:
     # launchd
     def launchctl(self, args, **_kwargs):
         command, code, out = args[1], 0, ""
-        if command == "bootout":
+        self.asked_launchd.append(command)
+        if command == "bootout" and self.stuck_bootouts:
+            self.stuck_bootouts -= 1
+        elif command == "bootout":
             self.loaded, self.dead = None, True
+        elif command == "kickstart" and self.fail_kickstart:
+            self.fail_kickstart -= 1
+            raise subprocess.CalledProcessError(3, args)
         elif command == "kickstart":
             assert self.loaded is not None
             self.dead = True

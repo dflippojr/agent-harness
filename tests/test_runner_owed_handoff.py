@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import urllib.error
 from email.message import Message
 
@@ -22,6 +23,7 @@ import old_mac_runner
 from harness import updater
 from harness.api import create_app
 from harness_modules.runners import mac_client
+from installer_support import BASH
 from old_mac_runner import BeforeDelivery, OldRunner
 from owed_handoff_mac import OWED, Killed, Mac
 from test_module_runners import runner_manager
@@ -184,6 +186,41 @@ def test_the_record_is_private_and_says_whether_the_definition_changed(mac):
         assert [p.stat().st_mode & 0o777 for p in written] == [0o600] * 3
 
 
+@pytest.mark.parametrize("end", ["installing", "installed"], ids=["before the files are in", "right after"])
+def test_an_update_that_was_cut_off_is_never_called_finished(mac, end):
+    """The process ends before the record could be written again after the install. The hand-over still comes, since
+    some of the new files may be in, but nothing says that the new version is installed."""
+    mac.start()
+    mac.ask()
+    mac.kill_at = end
+    mac.run_until_quiet()
+    old_files = (mac.base / "runner/app/old.txt").exists()
+    assert old_files == (end == "installing")
+    waiting = [m for m in mac.messages if WAITS in m]
+    assert waiting and all("has not finished" in m and "is installed and waits" not in m for m in waiting)
+    assert mac.handoffs == ["reloaded"] and not mac.owed.exists()
+    last = mac.last_update()
+    assert last["ok"] is False and "has not finished; update again" in last["message"]
+    assert mac.messages[-1] == last["message"]
+
+
+def test_the_record_says_that_the_update_is_finished_only_after_the_install(mac, monkeypatch):
+    install, seen = updater._install_targets, []
+
+    def installing(*args):
+        seen.append(mac.runner.executor.info()["last_update"])
+        install(*args)
+        seen.append(mac.runner.executor.info()["last_update"])
+    monkeypatch.setattr(updater, "_install_targets", installing)
+    mac.start()
+    mac.ask()
+    refuse_once(mac, seconds=1000)
+    mac.run(1)
+    assert [s["ok"] for s in seen] == [False, False] and all("has not finished" in s["message"] for s in seen)
+    shown = mac.runner.executor.info()["last_update"]
+    assert shown["ok"] is True and "is installed and waits" in shown["message"]
+
+
 def test_an_unchanged_definition_is_only_restarted(mac):
     mac.plist.write_text(mac.new_plist, encoding="utf-8")
     mac.loaded = mac.new_plist
@@ -243,6 +280,72 @@ def test_a_second_update_that_fails_while_it_installs_puts_the_record_back(mac, 
         updater.apply_update("https://tower.example", mac.base, restart=restart, home=mac.home)
     assert mac.owed.read_bytes() == before
     assert (mac.base / "runner/previous-plist").read_text() == "old plist"
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["definition unchanged", "definition changed"])
+def test_an_update_on_the_mac_that_launchd_does_not_load_leaves_the_first_one_owed(mac, changed):
+    """Neither the new version nor the restored one gets loaded, and the old process runs on. The first update's files
+    are back, so its hand-over is still owed, and the runner does it by itself."""
+    if not changed:
+        mac.plist.write_text(mac.new_plist, encoding="utf-8")
+        mac.loaded = mac.new_plist
+    mac.start()
+    mac.ask()
+    refuse_once(mac, mac.give_up, seconds=10)
+    mac.run(1)
+    before = json.loads(mac.owed.read_text(encoding="utf-8"))
+    mac.fail_kickstart, mac.stuck_bootouts = 1, 2 if changed else 1
+    with pytest.raises(RuntimeError, match="restored launchd job failed to reload"):
+        mac.update_in_terminal()
+    assert mac.handoffs == [] and not mac.dead
+    assert json.loads(mac.owed.read_text(encoding="utf-8")) == before
+    shown = mac.runner.executor.info()["last_update"]
+    assert shown["ok"] is False and "failed to reload" in shown["message"] and WAITS in shown["message"]
+    mac.fail_kickstart = 0
+    mac.run_until_quiet()
+    assert mac.handoffs == ["reloaded" if changed else "restarted"] and not mac.owed.exists()
+    assert mac.last_update()["ok"] is True and mac.loaded == mac.new_plist
+
+
+def test_the_restored_version_that_launchd_loads_is_the_handover(mac):
+    """Guard. The update on the Mac fails, and the reload that follows starts the first update's files."""
+    mac.start()
+    mac.ask()
+    refuse_once(mac, mac.give_up, seconds=10)
+    mac.run(1)
+    mac.fail_bootstrap = 1
+    with pytest.raises(RuntimeError, match="prior client preserved"):
+        mac.update_in_terminal()
+    assert mac.handoffs == ["reloaded"] and not mac.owed.exists()
+    mac.run_until_quiet()
+    assert mac.handoffs == ["reloaded"]
+
+
+def test_a_handover_that_launchd_does_not_do_is_tried_once_more_by_the_next_process(mac):
+    """The helper gets neither the new definition nor the old one loaded, and the old process runs on. It is not a
+    finished update any more: the old definition is back on disk."""
+    mac.start()
+    mac.ask()
+    mac.stuck_bootouts = 2
+    mac.run_until_quiet()
+    assert mac.asked_launchd.count("bootout") == 2 and mac.handoffs == []
+    assert mac.owed.is_file() and WAITS in mac.messages[-1] and "failed to reload" in mac.messages[-1]
+    mac.runner = None
+    mac.run_until_quiet()
+    assert mac.handoffs == ["reloaded"] and not mac.owed.exists()
+    assert mac.last_update()["ok"] is False and "update again" in mac.last_update()["message"]
+
+
+def test_a_launchd_that_never_reloads_is_not_asked_for_ever(mac):
+    mac.start()
+    mac.ask()
+    mac.stuck_bootouts = 1000
+    for _ in range(4):
+        mac.run_until_quiet()
+        mac.runner = None
+    assert mac.asked_launchd.count("bootout") == 4      # two helpers, each with one reload to go back
+    assert mac.handoffs == [] and not mac.owed.exists()
+    assert mac.last_update()["ok"] is False and "failed to reload" in mac.last_update()["message"]
 
 
 def test_a_record_that_can_not_be_put_back_is_still_owed(mac, monkeypatch):
@@ -437,12 +540,43 @@ def test_an_installed_version_without_the_record_is_handed_over_to(mac, monkeypa
     assert mac.handoffs == ["reloaded"] and not mac.owed.exists()
 
 
-def test_the_installer_drops_the_record_while_no_runner_is_loaded():
+def reload_as_the_installer(tmp_path, *, unloads: bool, starts: bool) -> tuple[int, list[str]]:
+    """The installer's own lines from the end of the old job to the start of the new one, and its clean-up, with
+    `launchctl` a shell function. Returns its exit code and, for each call, whether a runner would find the record."""
     lines = mac_client.source("macrunner/install.sh").read_text(encoding="utf-8").splitlines()
-    out = next(i for i, line in enumerate(lines) if line.startswith("launchctl bootout"))
-    dropped = next(i for i, line in enumerate(lines) if line.startswith(f'rm -f "$BASE/runner/{OWED}"'))
-    loaded = next(i for i, line in enumerate(lines) if line.startswith("launchctl bootstrap"))
-    assert out < dropped < loaded
+
+    def between(first: str, last: str) -> list[str]:
+        start = next(i for i, line in enumerate(lines) if line.startswith(first))
+        return lines[start:next(i for i in range(start, len(lines)) if lines[i].startswith(last)) + 1]
+    script = [
+        "set -euo pipefail", 'HOME="$1"; BASE="$1/.agent-harness"; LABEL=x; DOMAIN=gui/501; PLIST="$1/x.plist"', "sleep() { :; }",
+        "launchctl() {",
+        f'  if [[ -f "$BASE/runner/{OWED}" ]]; then echo "$1 owed"; else echo "$1 -"; fi >> "$HOME/calls"',
+        '  case "$1" in', f"    print) {'false' if unloads else 'true'} ;;", f"    bootstrap) {'true' if starts else 'false'} ;;",
+        "  esac", "}",
+        *between('TEMP_SRC=""', "trap cleanup EXIT"), *between("launchctl bootout", "launchctl enable")]
+    path = tmp_path / "reload.sh"
+    path.write_bytes(("\n".join(script) + "\n").encode("utf-8"))
+    assert BASH, "bash is not installed"
+    done = subprocess.run([BASH, path.as_posix(), tmp_path.as_posix()], capture_output=True, text=True, timeout=30,
+                          check=False)
+    return done.returncode, (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("unloads,starts", [(True, True), (True, False), (False, False)],
+                         ids=["starts", "does not start", "stays loaded"])
+@pytest.mark.parametrize("owed", [b'{"installed": true}', None], ids=["owed", "nothing owed"])
+def test_the_installer_drops_the_record_only_when_launchd_starts_the_runner(tmp_path, owed, unloads, starts):
+    runner = tmp_path / ".agent-harness/runner"
+    runner.mkdir(parents=True)
+    if owed is not None:
+        (runner / OWED).write_bytes(owed)
+    code, calls = reload_as_the_installer(tmp_path, unloads=unloads, starts=starts)
+    assert (code == 0) == starts
+    if unloads:
+        assert "bootstrap -" in calls       # the runner launchd starts here does not find it
+    left = {p.name: p.read_bytes() for p in runner.iterdir()}
+    assert left == ({} if starts or owed is None else {OWED: owed})
 
 
 def old_schedule(plist, *, definition_changed, previous_plist, base, python, app_dir):
