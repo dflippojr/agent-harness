@@ -2,7 +2,8 @@
 
 Tapping a notification opens the session in the web app; long-pressing it shows Approve / Deny buttons, which
 the ntfy iOS app sends straight to the daemon from the phone (so the phone must be on the tailnet). Those
-buttons carry a per-approval secret instead of a login.
+buttons carry a per-approval secret instead of a login. Approve is there only when the notification's text is the
+whole call, with its line ends marked. Otherwise the text says how much is missing.
 
 The iOS app doesn't dismiss a notification after an action button (ntfy issue #1728), so once an approval is
 decided the notification is replaced, using the approval id as ntfy's sequence id.
@@ -11,8 +12,10 @@ decided the notification is replaced, using the approval id as ntfy's sequence i
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from typing import Callable
 
@@ -30,8 +33,18 @@ class DeliveryError(Exception):
 WATCHED = {"approval_requested", "approval_decided", "run_finished", "model_waking", "target_waiting",
            "target_online", "gpu_paused", "gpu_resumed", "waiting_memory", "memory_recovered"}
 
-MAX_HOST = 253  # the longest DNS name, so no valid host is cut
-MAX_LABEL = 20  # a protocol or port
+# What a notification shows whole. ntfy holds 4096 bytes of text, but a push is about 4000 bytes in all and can carry
+# the text twice, beside the links and the title. A phone shows only so many lines at once.
+MAX_BYTES = 1000
+MAX_LINES = 12
+PREVIEW_CHARS = 400  # how much of a longer text is shown
+
+_LINE_END, _TAB, _END_SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
+_OWN_MARKS = {_LINE_END, _TAB, _END_SPACE, _NOT_SHOWN}
+_EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\u2800")  # letters and a symbol that look like a space
+_SHELL_TOOLS = ("run_shell", "Bash", "exec_command")
+# Its arguments only name a stored proposal: the change itself is in the approval's detail.
+_CHANGE_IN_DETAIL = "apply_delegated_edit"
 
 
 def _short(text: str, limit: int) -> str:
@@ -39,43 +52,120 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _shows(char: str) -> bool:
+    """Whether a phone shows this character as itself: a letter, digit, punctuation mark, symbol or plain space. Not a
+    control or format character, another kind of space, a mark on the character before, a letter or digit that turns
+    the direction of the text, or one of the notification's own marks."""
+    if char == " ":
+        return True
+    return (unicodedata.category(char)[0] in "LNPS" and unicodedata.bidirectional(char) not in ("R", "AL", "AN")
+            and char not in _EMPTY_PICTURES and char not in _OWN_MARKS)
+
+
+def _visible(text: str) -> tuple[str, int]:
+    """`text` with its line ends, tabs and closing spaces marked, and the number of characters that don't show."""
+    body = text.rstrip(" ")
+    unseen = {char for char in set(body) if char not in "\n\t" and not _shows(char)}
+    marks = {"\n": _LINE_END + "\n", "\t": _TAB, **dict.fromkeys(unseen, _NOT_SHOWN)}
+    return (body.translate(str.maketrans(marks)) + _END_SPACE * (len(text) - len(body)),
+            sum(body.count(char) for char in unseen))
+
+
+def _push_bytes(text: str) -> int:
+    """The bytes `text` takes in ntfy's push, a JSON text in which Go writes <, > and & as six bytes each."""
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) + 5 * sum(text.count(c) for c in "<>&")
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def _fit(text: str, unseen: int) -> tuple[str, bool]:
+    """The message for a text from _visible, and whether it holds all of it. One that does not opens with how much is
+    missing."""
+    if (len(text) <= MAX_BYTES and _push_bytes(text) <= MAX_BYTES
+            and text.removesuffix("\n").count("\n") < MAX_LINES):
+        if not unseen:
+            return text, True
+        return f"{_count(unseen, 'character')} not shown, open to read\n{text}", False
+    shown = "\n".join(text.split("\n", MAX_LINES)[:MAX_LINES])[:PREVIEW_CHARS]
+    while _push_bytes(shown) > MAX_BYTES // 2:
+        shown = shown[:-10]
+    rest = text[len(shown):].removesuffix("\n")
+    if "\n" in rest:
+        missing = _count(rest.count("\n") + (not rest.startswith("\n")), "line")
+    else:
+        missing = _count(len(rest), "character")
+    return f"{missing} not shown, open to read\n{shown}…", False
+
+
 def _network_target(args: dict, named_in: str) -> str:
     """The protocol, host and port of a network request's arguments, or "" when they name no host. A request without a
     port says that it is unknown. Also "" when `named_in`, the text printed beside it, has the whole target as one
     unit (https://one.example:443). The host alone is not enough: that text can name it in another role, such as the
     source of untrusted content."""
-    host = _short(str(args.get("host") or ""), MAX_HOST)
+    host = str(args.get("host") or "")
     if not host:
         return ""
-    protocol = _short(str(args.get("protocol") or ""), MAX_LABEL)
-    port = _short(str(args.get("port") or "unknown"), MAX_LABEL)
+    protocol, port = str(args.get("protocol") or ""), str(args.get("port") or "unknown")
     target = f"{protocol} {host} port {port}".strip()
+    if len(host) > len(named_in):
+        return target
     url = f"{protocol}://{host}:{port}"
     whole = rf"(?<![^\s\"'(<`])(?:{re.escape(target)}|{re.escape(url)})(?![\w@])"
     return "" if re.search(whole, named_in, re.IGNORECASE) else target
 
 
-def describe_call(tool: str, args: dict, named_in: str = "") -> str:
-    """One line for a tool call. `named_in` is text the notification prints beside it: a network target it
-    names in full is not repeated."""
-    if tool == "run_shell" or tool == "Bash" or tool == "exec_command":
-        command = args.get("command", "")
-        # The target goes first, so that cutting a long command never hides it.
-        target = _network_target(args, named_in)
-        if target:
-            command = f"{target}: {command}" if command else target
-        return ("🌐 " if args.get("network") else "") + command
-    if tool in ("write_file", "edit_file"):
-        return f"{tool} {args.get('path', '')}"
-    if tool == "git_clone":
-        return f"git clone {args.get('url', '')}"
-    if tool == "restart_service":
-        return f"restart {args.get('service', '')}"
-    if tool == "rebuild_service":
-        return f"rebuild and restart {args.get('service', '')}"
-    if tool in ("memory_edit", "memory_write"):
-        return f"{args.get('summary', '')} ({args.get('path', '')})"
-    return f"{tool} {args}"
+def _value(value: object, empty: str = '""') -> str:
+    return (value or empty) if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _shell_line(tool: str, args: dict, named_in: str) -> tuple[str, set[str]]:
+    """A shell call's first line, and the arguments that it covers."""
+    covered = {"command", "network"} | {key for key in ("cwd", "host") if not args.get(key)}
+    if args.get("host"):
+        covered |= {"host", "protocol", "port"}
+    # The target goes first, so that cutting a long command never hides it.
+    target, command = _network_target(args, named_in), _value(args.get("command") or "", empty="")
+    line = f"{target}: {command}" if target and command else target or command
+    return " ".join(part for part in ("🌐" if args.get("network") else "", line) if part) or tool, covered
+
+
+def describe_call(tool: str, args: dict, named_in: str = "", detail: str = "") -> list[str]:
+    """The whole of a tool call: a line that names it, then each argument which that line leaves out. `named_in` is
+    text the notification prints beside it: a network target it names in full is not repeated."""
+    def arg(key: str) -> str:
+        return _value(args.get(key, ""), empty="")
+
+    covered: set[str]
+    if tool in _SHELL_TOOLS:
+        first, covered = _shell_line(tool, args, named_in)
+    elif tool in ("write_file", "edit_file"):
+        first, covered = f"{tool} {arg('path')}", {"path"}
+    elif tool == "git_clone":
+        first, covered = f"git clone {arg('url')}", {"url"}
+    elif tool == "restart_service":
+        first, covered = f"restart {arg('service')}", {"service"}
+    elif tool == "rebuild_service":
+        first, covered = f"rebuild and restart {arg('service')}", {"service"}
+    elif tool in ("memory_edit", "memory_write"):
+        first, covered = f"{arg('summary')} ({arg('path')})", {"summary", "path"}
+    else:
+        first, covered = tool, set()
+    lines = [first] + [f"{key}: {_value(value)}" for key, value in args.items() if key not in covered]
+    if tool.removeprefix("mcp__harness__") == _CHANGE_IN_DETAIL:
+        lines.append(f"change: {_value(detail)}")
+    return lines
+
+
+def call_message(approval: dict, reason: str = "") -> tuple[str, bool]:
+    """The text about an approval's call, after `reason` when there is one, and whether all of it is there. The breaks
+    between its own lines carry no mark, so a line end inside the call can't pass for one."""
+    lines = describe_call(approval["tool"], approval["args"], reason, approval.get("detail") or "")
+    if reason:
+        lines[0] = f"{reason}: {lines[0]}"
+    parts = [_visible(line) for line in lines]
+    return _fit("\n".join(text for text, _ in parts), sum(unseen for _, unseen in parts))
 
 
 class Notifier:
@@ -203,12 +293,12 @@ class Notifier:
         approval = self.db.sessions.get_approval(d["id"])
         if approval is None or approval["status"] != "pending":
             return None
-        reason = d["reason"] or "needs approval"
+        message, whole = call_message(approval, approval["reason"] or "needs approval")
         payload = {
             **base,
             "sequence_id": approval["id"],
             "title": f"Approve? {title}",
-            "message": f"{reason}: {_short(describe_call(d['tool'], d['args'], named_in=reason), 300)}",
+            "message": message,
             "priority": 4,
             "tags": ["warning"],
             "click": self.link(f"/#/s/{sid}/approval/{approval['id']}"),
@@ -216,12 +306,11 @@ class Notifier:
         # Issued once, here: the store keeps only its digest, so a second notification has no buttons.
         token = self.db.sessions.issue_approval_link(approval["id"]) if self.cfg.public_url else None
         if token:
+            # Approve only beside the whole call. Otherwise a tap opens the card, which has all of it.
             payload["actions"] = [
-                {"action": "http", "label": "Approve", "method": "POST", "clear": True,
-                 "url": self.link(f"/a/{token}/approve")},
-                {"action": "http", "label": "Deny", "method": "POST", "clear": True,
-                 "url": self.link(f"/a/{token}/deny")},
-            ]
+                {"action": "http", "label": decision.capitalize(), "method": "POST", "clear": True,
+                 "url": self.link(f"/a/{token}/{decision}")}
+                for decision in (("approve", "deny") if whole else ("deny",))]
         return payload
 
     def _model_waking(self, sid: str, title: str, d: dict, base: dict, session: dict) -> dict | None:
@@ -277,7 +366,7 @@ class Notifier:
             return None
         mark = "✅ Approved" if d["status"] == "approved" else "🚫 Denied"
         return {**base, "sequence_id": approval["id"], "title": f"{mark}: {title}",
-                "message": _short(describe_call(approval["tool"], approval["args"]), 300),
+                "message": call_message(approval)[0],
                 "priority": 2, "click": self.link(f"/#/s/{sid}")}
 
     def _run_finished(self, sid: str, title: str, d: dict, base: dict, session: dict) -> dict | None:

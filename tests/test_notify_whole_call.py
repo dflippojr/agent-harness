@@ -7,9 +7,11 @@ import json
 import pytest
 
 from harness import delegate_edit
+from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.notifications.service import Notifier
-from test_daemon import make_cfg
+from test_api import PUBLIC as SERVER, make_client, wait_for
+from test_daemon import call, make_cfg
 
 SID = "s-whole-1"
 PUBLIC = "https://harness.example"
@@ -202,6 +204,20 @@ def test_letters_of_other_languages_keep_the_button(notify):
 
 
 # --- the decision itself ----------------------------------------------------------------------------------------------
+
+def test_a_running_server_sends_a_long_call_with_deny_only_and_deny_decides_it(tmp_path):
+    rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
+    steps = [Completion(tool_calls=[call("read_file", 0, path="d/" * 1000)]), Completion(content="all done")]
+    client, m, sent = make_client(tmp_path, steps, rules=rules)
+    with client:
+        sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]
+        note = wait_for(lambda: next((p for p in sent if p.get("actions")), None))
+        approval = m.db.sessions.pending_approvals(sid)[0]
+        assert buttons(note) == ["Deny"] and "characters not shown, open to read" in note["message"]
+        assert note["click"] == f"{SERVER}/#/s/{sid}/approval/{approval['id']}"
+        assert client.post(note["actions"][0]["url"][len(SERVER):]).json()["status"] == "denied"
+        wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
+
 
 def test_without_a_public_address_a_long_call_still_says_it_is_cut(tmp_path):
     m = Manager(make_cfg(tmp_path))
