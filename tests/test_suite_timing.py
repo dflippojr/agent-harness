@@ -6,8 +6,6 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 import suite_timing
 
 
@@ -50,7 +48,6 @@ def test_a_serial_run_prints_no_summary(monkeypatch):
 def test_a_crashed_worker_fails_its_test_and_the_run_goes_on(tmp_path):
     """xdist reports the test a worker died in with the phase "???" and no times, then gives its file to a new worker. The
     run must still finish every test, as it does without the summary, and the summary must still come."""
-    pytest.importorskip("xdist")
     (tmp_path / "conftest.py").write_text(
         "from suite_timing import pytest_runtest_logreport, pytest_terminal_summary\n", encoding="utf-8")
     (tmp_path / "test_a.py").write_text(
