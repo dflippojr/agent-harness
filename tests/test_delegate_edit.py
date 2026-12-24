@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from harness.llm import Completion, LLMError
 from harness.manager import Manager
 from harness.policy import Policy
 from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
+from waits import scaled
 
 SOURCE = "def greet():\n    return 'hello'\n\n\ndef part():\n    return 1\n"
 OTHER = "VALUE = 1\n"
@@ -282,6 +284,50 @@ def test_retry_limit_is_keyed_persisted_across_round_reset_and_reset_by_apply(tm
         assert m.db.sessions.get_session(sid)["run"]["delegate_edits"] == {"paths:other.py": 3}
         assert (root / "other.py").read_text(encoding="utf-8") == "VALUE = 2\n"
         await m.stop()
+    asyncio.run(body())
+
+
+def test_a_cancel_while_a_delegation_is_refused_ends_the_run(tmp_path, monkeypatch):
+    """#1194: the attempt limit is checked in a writer job. A cancel that arrives while that job refuses must still end
+    the run: the refusal must not take the cancel's place."""
+    async def body():
+        def delegate_once_more(_messages):
+            root = Path(m.db.sessions.get_session(sid)["workspace"])
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "other.py").write_text(OTHER, encoding="utf-8")
+            m.db.sessions.patch_run(sid, delegate_edits={"paths:other.py": delegate_edit.MAX_ATTEMPTS})
+            return Completion(tool_calls=[call("delegate_edit", 0, paths=["other.py"], instruction="bump")])
+        script = Script([delegate_once_more, Completion(content="went on")])
+        m = Manager(make_cfg(tmp_path), chat=script)
+        loop, cancels, cancelling, reading = asyncio.get_running_loop(), [], threading.Event(), []
+        read_inputs, get_session = delegate_edit.read_inputs, m.db.sessions.get_session
+
+        def inputs(*args):  # the attempt is counted next
+            reading.append(True)
+            return read_inputs(*args)
+
+        def start_cancel() -> None:
+            cancels.append(asyncio.create_task(m.cancel(sid)))
+            loop.call_soon(cancelling.set)
+
+        def during_the_job(*args, **kwargs):  # on the writer thread, inside the job's transaction
+            if reading and not cancels and m.db.in_transaction():
+                loop.call_soon_threadsafe(start_cancel)
+                assert cancelling.wait(scaled(10))
+            return get_session(*args, **kwargs)
+        monkeypatch.setattr(delegate_edit, "read_inputs", inputs)
+        monkeypatch.setattr(m.db.sessions, "get_session", during_the_job)
+        await m.start()
+        try:
+            sid = m.create("bump it")["id"]
+            s = await wait_status(m, sid, "cancelled", "done", "failed")
+            await asyncio.gather(*cancels)
+            assert cancels, "the cancel never came during the job"
+            assert (s["status"], s["stop_reason"]) == ("cancelled", "cancelled")
+            assert len(script.requests) == 1, "the run went on after the cancel"
+            assert s["run"]["delegate_edits"] == {"paths:other.py": delegate_edit.MAX_ATTEMPTS}
+        finally:
+            await m.stop()
     asyncio.run(body())
 
 
