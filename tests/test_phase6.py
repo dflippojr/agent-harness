@@ -748,8 +748,15 @@ def test_quality_fast_hashes_the_file_comfyui_would_load(tmp_path, monkeypatch):
     install = Path(m.cfg.images.comfy_dir) / "ComfyUI" / "models" / "loras"
     install.mkdir(parents=True)
     (install / LIGHTNING_LORA["filename"]).write_bytes(unpinned)
-    with pytest.raises(ToolError, match="SHA-256"):
+    from fastapi.testclient import TestClient
+    from harness.api import create_app
+    with TestClient(create_app(m)) as client:
+        refused = client.post("/images", json={"prompt": "poster text", "model": "quality-fast"})
+        assert refused.status_code == 400
+        assert "SHA-256 is" in refused.json()["detail"] and "shadowing" in refused.json()["detail"]
+    with pytest.raises(ToolError, match="has not passed its SHA-256 check"):
         m.images.submit("poster text", model="quality-fast")
+    assert ImageStore(m.db).list_images() == []
 
 
 def test_app_root_lists_quality_fast_without_enabling_it(tmp_path):

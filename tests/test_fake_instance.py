@@ -117,6 +117,17 @@ def test_start_cleans_up_after_a_failure_or_ctrl_c(monkeypatch, tmp_path, capsys
     assert ("FAILED seeding failed" in capsys.readouterr().err) == (code == 1)
 
 
+def _wait_for_command_line(proc, name: str) -> None:
+    """Until the process shows its command line: on Linux it can still be empty when Popen returns (#1087)."""
+    import psutil
+    deadline, seen = time.monotonic() + scaled(30), []
+    while name not in seen:
+        assert proc.poll() is None, f"process {proc.pid} exited with {proc.returncode} before it was looked at"
+        assert time.monotonic() < deadline, f"process {proc.pid} never showed {name} in its command line: {seen}"
+        time.sleep(0.01)
+        seen = psutil.Process(proc.pid).cmdline()
+
+
 def test_stop_ends_the_recorded_instance_process(tmp_path):
     import subprocess
     import sys
@@ -126,6 +137,7 @@ def test_stop_ends_the_recorded_instance_process(tmp_path):
     import psutil
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "harness.fake_instance"])
     try:
+        _wait_for_command_line(proc, "harness.fake_instance")
         created = psutil.Process(proc.pid).create_time()
         # The same pid with another start time is a reused pid (another instance, say): never killed.
         fake_instance.write_handle(instance, {"pid": proc.pid, "pid_created": created - 60})
@@ -134,10 +146,34 @@ def test_stop_ends_the_recorded_instance_process(tmp_path):
         # Only the clock-free fields are compared: two create_time() reads may differ after a clock adjustment.
         assert identity["pid"] == proc.pid and identity["pid_started"] == fake_instance._boot_start(proc.pid)
         fake_instance.write_handle(instance, identity)
+        found = fake_instance._instance_process(identity)
+        assert found is not None and found.pid == proc.pid  # or stop() would leave it running and the wait time out
         assert fake_instance.stop(instance) == 0
         assert proc.wait(timeout=30) is not None and not instance.exists()
     finally:
         proc.kill()
+
+
+def test_stop_never_kills_a_process_whose_command_line_is_empty(monkeypatch, tmp_path, capsys):
+    """The right pid and start are not enough (#1087): without a command line that names the instance the process is
+    left alone, and only the directory goes."""
+    import subprocess
+    import sys
+
+    import psutil
+    instance = tmp_path / "instance"
+    fake_instance.write_instance(instance, 0)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "harness.fake_instance"])
+    try:
+        identity = fake_instance.process_identity(proc.pid)
+        fake_instance.write_handle(instance, identity)
+        monkeypatch.setattr(psutil.Process, "cmdline", lambda self: [])
+        assert fake_instance._instance_process(identity) is None
+        assert fake_instance.stop(instance) == 0 and not instance.exists()
+        assert proc.poll() is None and "stopped process" not in capsys.readouterr().out
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
 
 
 def test_kill_survives_a_child_that_already_exited(monkeypatch):

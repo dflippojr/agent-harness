@@ -1,6 +1,7 @@
 """Owner skills routes, unchanged on both API surfaces."""
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from typing import Any, NotRequired, TypedDict
 
@@ -163,7 +164,8 @@ async def skill_proposal(pid: str, request: Request):
 async def skill_install(pid: str, body: SkillInstall, request: Request):
     """Install a proposal whose content hash matches the reviewed bytes; 409 if the hash is stale, rejected, or fails validation."""
     store = skills_owner(request)
-    return skill_op(lambda: store.install(pid, body.content_hash))
+    # Validation runs a container for up to 60 s. A second install waits for the lock in its own thread.
+    return await asyncio.to_thread(skill_op, lambda: store.install(pid, body.content_hash))
 
 
 @owner_routes.post("/skills/proposals/{pid}/reject", responses=documented(SkillProposal))

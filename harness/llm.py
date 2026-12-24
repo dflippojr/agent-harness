@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import ssl
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Awaitable, Callable
 
 import httpx
@@ -118,6 +120,13 @@ def _payload(model: ModelConfig, messages: list[dict], tools: list[dict] | None,
     return payload
 
 
+@lru_cache(maxsize=1)
+def _tls_context() -> ssl.SSLContext:
+    """httpx's own default context (certifi, or SSL_CERT_FILE or SSL_CERT_DIR), made on the first model call and kept:
+    loading the certificates takes milliseconds on the event loop, and each call has a new client (#1179)."""
+    return httpx.create_ssl_context()
+
+
 async def chat(
     model: ModelConfig,
     messages: list[dict],
@@ -135,7 +144,7 @@ async def chat(
     # Cold model loads take up to a minute and long prompts ~70 s, so only the connect timeout is short.
     limits = httpx.Timeout(timeout, connect=10)
     try:
-        async with httpx.AsyncClient(timeout=limits) as client:
+        async with httpx.AsyncClient(timeout=limits, verify=_tls_context()) as client:
             async with client.stream("POST", f"{model.base_url}/v1/chat/completions", json=payload) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode("utf-8", "replace")

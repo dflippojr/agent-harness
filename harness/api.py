@@ -1204,11 +1204,11 @@ def _stream_live(m: Manager, scope: str, epoch: int, key: dict | None) -> bool:
 
 def _session_list_payload(m: Manager, scope: str, e: dict) -> str | None:
     """SSE frame for a status-level event of one of this scope's agent sessions, else None. An App's session is never
-    one (#330 decision 3): its store is not even read."""
-    if m.db.app_of(e["session_id"]):
+    one (#330 decision 3): its store is not even read. Nor is any store for a type the list never shows (#1179)."""
+    if e["type"] not in GLOBAL_TYPES or m.db.app_of(e["session_id"]):
         return None
     session = m.db.sessions.get_session(e["session_id"])
-    if not (e["type"] in GLOBAL_TYPES and session and session.get("owner_id", "owner") == scope
+    if not (session and session.get("owner_id", "owner") == scope
             and (session.get("kind") or "agent") == "agent" and not session.get("app_id")):
         return None
     if e["type"] == "run_finished":

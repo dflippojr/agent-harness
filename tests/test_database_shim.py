@@ -9,7 +9,9 @@ made on its store (or, for sessions, a routing proxy), and that each route hands
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
 import inspect
 import os
 import sqlite3
@@ -704,6 +706,25 @@ MANAGER_CALLS = frozenset({
 })
 
 
+@functools.cache
+def _attributes(source: str) -> list[tuple[ast.Attribute, set[str], bool]]:
+    """Each attribute access in `source`, in `ast.walk` order, with the methods its innermost enclosing class defines, and
+    whether it is called, or handed as a bound method to `to_thread` or `awrite` (so never a data read). Every scan below
+    reads the same files, so each is parsed and walked once (#1238); no scan changes what it gets."""
+    tree = ast.parse(source)
+    own_methods: dict[int, set[str]] = {}
+    for cls_node in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):  # outer classes first
+        methods = {n.name for n in cls_node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for inner in ast.walk(cls_node):
+            own_methods[id(inner)] = methods
+    used = set()
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        used.add(id(call.func))
+        if getattr(call.func, "attr", getattr(call.func, "id", None)) in ("to_thread", "awrite"):
+            used.update(id(a) for a in call.args)
+    return [(n, own_methods.get(id(n), set()), id(n) in used) for n in ast.walk(tree) if isinstance(n, ast.Attribute)]
+
+
 def _uses_off_the_store(root, store: str, names: frozenset[str] | None = None,
                         allowed: set[tuple[str, str, str]] | None = None) -> list[str]:
     """Each use of a method name of core store `store` (or of `names`, some of them: a call, or a bound method handed
@@ -717,7 +738,6 @@ def _uses_off_the_store(root, store: str, names: frozenset[str] | None = None,
     receiver and name: `manager.set_app_provider_credential` in `harness/admin.py`), not through `.aio`; for accounts, an `accounts`
     stand-in (`principal.resolve_human`'s) or `operation_audit`'s `_audit_store(db)`. Each allowed data read or
     Manager call is added to `allowed`, when given."""
-    import ast
     cls = STORES[store]
     names = _store_methods(cls) if names is None else names
     own_file = Path(inspect.getsourcefile(cls)).name
@@ -725,20 +745,9 @@ def _uses_off_the_store(root, store: str, names: frozenset[str] | None = None,
     for path in _py_files(root):
         if path.name == own_file:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        own_methods: dict[int, set[str]] = {}  # each node -> the methods its innermost enclosing class defines
-        for cls_node in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):  # outer classes first
-            methods = {n.name for n in cls_node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-            for inner in ast.walk(cls_node):
-                own_methods[id(inner)] = methods
         rel = path.relative_to(root.parent).as_posix()
-        used = set()  # each node called, or handed as a bound method to `to_thread` or `awrite`: never a data read
-        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
-            used.add(id(call.func))
-            if getattr(call.func, "attr", getattr(call.func, "id", None)) in ("to_thread", "awrite"):
-                used.update(id(a) for a in call.args)
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Attribute) and node.attr in names):
+        for node, own_methods, used in _attributes(path.read_text(encoding="utf-8")):
+            if node.attr not in names:
                 continue
             on = node.value
             if isinstance(on, ast.Attribute) and on.attr == "aio":
@@ -749,12 +758,12 @@ def _uses_off_the_store(root, store: str, names: frozenset[str] | None = None,
             # `aio` passes, above).
             direct = on is node.value
             if store in ("apps", "sessions") and direct and isinstance(on, ast.Name) and on.id == "self" and \
-                    node.attr in own_methods.get(id(node), ()):
+                    node.attr in own_methods:
                 continue
             if store == "sessions" and direct and isinstance(on, ast.Name) and on.id == "m" and \
                     node.attr in vars(Manager):
                 continue
-            if store == "sessions" and direct and id(node) not in used and \
+            if store == "sessions" and direct and not used and \
                     (read := (rel, ast.unparse(on), node.attr)) in DATA_READS:
                 if allowed is not None:
                     allowed.add(read)
