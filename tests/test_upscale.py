@@ -243,6 +243,22 @@ def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path):
     asyncio.run(body())
 
 
+def test_a_job_cancelled_before_the_worker_starts_leaves_no_cancel_mark(tmp_path):
+    """A row a daemon restart left as running can be cancelled before the worker takes it up again."""
+    async def body():
+        m, _, state = image_manager(tmp_path, weights=True)
+        job = m.images.submit("interrupted by a restart")
+        ImageStore(m.db).update_image(job["id"], status="running")
+        await m.images.cancel(job["id"])
+        await m.start(maintenance=False)
+        ended = await asyncio.wait_for(m.images.wait(job["id"]), timeout=scaled(5))
+        assert (ended["status"], ended["error"]) == ("failed", "cancelled")
+        assert m.images._cancel == set()
+        assert state["graphs"] == []
+        await m.stop()
+    asyncio.run(body())
+
+
 def test_upscale_api_authorization_and_app_default(tmp_path):
     from harness.config import GuestAccess
 

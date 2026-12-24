@@ -847,6 +847,7 @@ class ImageService:
         if existing is not None:
             if existing["status"] in ("queued", "running", "done"):
                 return existing
+            self._cancel.discard(existing["id"])  # a cancel of the earlier request must not end this one
             self.db.update_image(existing["id"], status="queued", error="", started_at=None, finished_at=None,
                                  seconds=0, bytes=0)
             self._done[existing["id"]] = asyncio.Event()
@@ -1247,6 +1248,7 @@ class ImageService:
         if job is None or job["status"] in ("done", "failed", "cancelled"):
             return
         if job_id in self._cancel:
+            self._cancel.discard(job_id)
             self.db.update_image(job_id, status="failed", finished_at=time.time(), error="cancelled")
             self._release_waiters(job_id)
             return
