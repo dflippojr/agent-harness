@@ -306,9 +306,9 @@ def test_runner_endpoints_need_the_token(tmp_path):
     m = Manager(cfg, chat=Script([Completion(content="hi")]))
     with TestClient(create_app(m)) as client:
         body = {"instance": "abc", "inflight": [], "info": {"free_gb": 42}}
-        assert client.post("/runners/macbook/poll", json=body).status_code == 401
+        assert client.post("/runners/macbook/poll", json=body).status_code == 404
         assert client.post("/runners/macbook/poll", json=body,
-                           headers={"Authorization": "Bearer wrong"}).status_code == 401
+                           headers={"Authorization": "Bearer wrong"}).status_code == 404
         assert client.post("/runners/nope/poll", json=body,
                            headers={"Authorization": "Bearer s3cret-token"}).status_code == 404
         ok = client.post("/runners/macbook/poll", json=body, headers={"Authorization": "Bearer s3cret-token"})
@@ -331,7 +331,7 @@ def test_refused_runner_log_line_cannot_be_forged(tmp_path, caplog):
     with TestClient(create_app(m), client=("10.0.0.9\nCRITICAL forged entry\x1b[2J", 50000)) as client:
         with caplog.at_level("WARNING", logger="harness.api"):
             assert client.post("/runners/macbook/poll", json=body,
-                               headers={"Authorization": "Bearer wrong"}).status_code == 401
+                               headers={"Authorization": "Bearer wrong"}).status_code == 404
     refused = [r.getMessage() for r in caplog.records if "refused runner" in r.getMessage()]
     assert refused == ["refused runner macbook request from 10.0.0.9\\nCRITICAL forged entry\\x1b[2J"]
 

@@ -695,8 +695,9 @@ class Runner:
                                               "info": self.executor.info()}, timeout=POLL_TIMEOUT)
             return resp, 0.0, 1.0
         except urllib.error.HTTPError as e:
-            log.warning("poll refused: HTTP %s%s", e.code, " (check the token)" if e.code == 401 else "")
-            return None, 60 if e.code in (401, 404) else delay, min(30.0, delay * 2)
+            refused = e.code in (401, 404)  # a wrong token is a 404, as an unknown name is; a 401 from older Servers
+            log.warning("poll refused: HTTP %s%s", e.code, " (check the token and the runner's name)" if refused else "")
+            return None, 60 if refused else delay, min(30.0, delay * 2)
         except (OSError, ValueError) as e:  # offline, daemon restarting, just woke up
             log.info("poll failed: %s", e)
             return None, delay, min(30.0, delay * 2)
