@@ -1237,7 +1237,7 @@ def test_a_hosted_run_falling_back_to_an_api_key_waits_for_its_slot_queued(tmp_p
 
 def test_a_runs_time_spent_running_survives_a_daemon_restart(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
-    cfg.max_run_seconds = 3
+    cfg.max_run_seconds = 3600  # the first run has time left when the daemon stops, however slow the machine is
 
     async def body():
         m = Manager(cfg, chat=SleepyModel(0.1))
@@ -1245,10 +1245,14 @@ def test_a_runs_time_spent_running_survives_a_daemon_restart(tmp_path, monkeypat
         app = m.db.credentials.get_api_key(m.db.credentials.create_api_key("shop", "sessions", kind="app")[0]["id"])
         sid = m.create("loop", app=app)["id"]
         await wait_status(m, sid, "running")
-        await asyncio.sleep(2.2)
+        await _until(lambda: m.runner._run_seconds(sid) >= 0.5)
+        spent = m.runner._run_seconds(sid)
         await m.stop()                       # the daemon stops mid-run
-        kept = m.db.sessions.get_session(sid)["run"].get(RUN_SECONDS) or 0
-        assert kept >= 2.0
+        stopped = m.db.sessions.get_session(sid)
+        assert stopped["status"] == "running", stopped["stop_reason"]
+        kept = stopped["run"].get(RUN_SECONDS) or 0
+        assert kept >= spent
+        cfg.max_run_seconds = kept + 0.5     # what the restarted run may spend in all
         # The restarted run's clock goes on from what it had spent, not from 0: read what it starts with, rather than
         # how long the rest of the run takes, which grows with the machine's load.
         started_with = []
