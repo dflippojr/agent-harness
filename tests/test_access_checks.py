@@ -11,6 +11,7 @@ from harness import api as harness_api, apps
 from harness.access import guest_forbidden, resolve_access
 from harness.api import GLOBAL_TYPES
 from harness.config import GuestAccess
+from harness.session_store import SessionStore
 from test_api import make_client as guest_client
 from test_control_center import ORIGIN, make_client
 from test_hub_claim import CLAIM, HUB_ORIGIN, _bearer, _claim, _host
@@ -81,6 +82,44 @@ def test_device_search_queue_and_global_events_require_read_all(tmp_path, monkey
             assert not m.bus._subs["*"]
 
         asyncio.run(consume())
+
+
+@pytest.mark.parametrize("surface", ["web", "api"])
+def test_a_list_stream_reads_no_session_for_an_event_type_it_never_sends(tmp_path, monkeypatch, surface):
+    """#1179: a model call emits many events of types that are not in the list, each of which cost a full row read."""
+    client, m = make_client(tmp_path)
+    _, token = m.db.credentials.create_api_key("reader", "sessions sessions:all", "device")
+    key = m.db.credentials.api_key_by_secret(token)
+    key["scope_set"] = set(key["scopes"].split())
+    read, real = [], SessionStore.get_session
+
+    def get_session(self, sid):
+        read.append(sid)
+        return real(self, sid)
+
+    async def connected(_request=None):
+        return False
+
+    async def frames(stream):
+        assert await anext(stream) == ": connected\n\n"
+        m.bus.emit("owner00001", "assistant_delta", {"content": "x"})
+        m.bus.emit("owner00001", "tool_result", {"output": "x"})
+        m.bus.emit("owner00001", "status", {"status": "done"})
+        frame = await anext(stream)
+        await stream.aclose()
+        return frame
+
+    with client:
+        seed(m.db, "owner00001", "scratch", "stream", [])
+        if surface == "web":
+            stream = _open_admin_stream(client, monkeypatch, "/events", {})
+        else:
+            stream = apps._global_events_stream(SimpleNamespace(is_disconnected=connected), m, "owner", key, 0,
+                                                GLOBAL_TYPES)
+        monkeypatch.setattr(SessionStore, "get_session", get_session)
+        frame = asyncio.run(frames(stream))
+    assert '"type": "status"' in frame and '"seq": null' in frame
+    assert read == ["owner00001"]  # for the status event alone
 
 
 # The full surface x tick product for an app key; owner and device keys share the stream code, so each keeps one
