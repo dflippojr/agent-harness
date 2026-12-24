@@ -85,18 +85,24 @@ def changes_of(item: dict) -> list:
 
 
 def file_args(item: dict) -> dict:
-    """A fileChange item as apply_patch arguments: the paths under /workspace and the diffs."""
-    paths, patches = [], []
+    """A fileChange item as apply_patch arguments: the paths under /workspace, what it does to each file, and the
+    diffs. The diff of an added and of a deleted file are both the file's text. `diff_lines` says how many lines of
+    `patch` belong to a change."""
+    paths, patches, kinds = [], [], []
     for change in changes_of(item):
         if not isinstance(change, dict):
-            continue
+            change = {}  # named without a kind, not left out
         raw = str(change.get("path") or "").replace("\\", "/")
         path = raw if raw.startswith("/") else "/workspace/" + raw.lstrip("/")
         if raw:
             paths.append(path)
-        if change.get("diff"):
-            patches.append(str(change["diff"]))
-    return {"file_paths": paths, "patch": "\n".join(patches)}
+        diff, kind = str(change.get("diff") or ""), obj(change, "kind")
+        if diff:
+            patches.append(diff)
+        moved = {"move_path": str(kind["move_path"])} if kind.get("move_path") else {}
+        kinds.append({"path": str(change.get("path") or ""), "kind": str(kind.get("type") or ""), **moved,
+                      "diff_lines": len(diff.split("\n")) if diff else 0})
+    return {"file_paths": paths, "changes": kinds, "patch": "\n".join(patches)}
 
 
 def mcp_tool(item: dict) -> tuple[str, dict]:
@@ -250,8 +256,9 @@ class CodexTranslator:
                     detail = network_detail(target, detail or args["command"])
         else:
             name, args = "apply_patch", file_args(item)
-            if params.get("grantRoot") and not args["file_paths"]:
-                args["file_paths"] = [str(params["grantRoot"])]
+            if params.get("grantRoot"):
+                args["grant_root"] = str(params["grantRoot"])
+                args["file_paths"] = args["file_paths"] or [args["grant_root"]]
             if not args["file_paths"]:
                 return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
         return PermissionRequest(record.get("id"), name, args, item_id, detail)

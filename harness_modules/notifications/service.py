@@ -3,7 +3,8 @@
 Tapping a notification opens the session in the web app; long-pressing it shows Approve / Deny buttons, which
 the ntfy iOS app sends straight to the daemon from the phone (so the phone must be on the tailnet). Those
 buttons carry a per-approval secret instead of a login. Approve is there only when the notification's text is the
-whole call, with its line ends marked. Otherwise the text says how much is missing.
+whole call, with its line ends marked, and the card shows nothing more. Otherwise the text says how much is missing,
+and the secret only denies.
 
 The iOS app doesn't dismiss a notification after an action button (ntfy issue #1728), so once an approval is
 decided the notification is replaced, using the approval id as ntfy's sequence id.
@@ -16,6 +17,7 @@ import json
 import logging
 import re
 import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -34,17 +36,26 @@ WATCHED = {"approval_requested", "approval_decided", "run_finished", "model_waki
            "target_online", "gpu_paused", "gpu_resumed", "waiting_memory", "memory_recovered"}
 
 # What a notification shows whole. ntfy holds 4096 bytes of text, but a push is about 4000 bytes in all and can carry
-# the text twice, beside the links and the title. A phone shows only so many lines at once.
+# the text twice, beside the links and the title. A phone shows only so many lines at once, and a long line takes
+# several: COLUMNS is an estimate for a narrow phone (320 points wide, at the usual text size).
 MAX_BYTES = 1000
 MAX_LINES = 12
+COLUMNS = 32
 PREVIEW_CHARS = 400  # how much of a longer text is shown
 
-_LINE_END, _TAB, _END_SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
-_OWN_MARKS = {_LINE_END, _TAB, _END_SPACE, _NOT_SHOWN}
+_LINE_END, _TAB, _SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
+_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN}
 _EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\u2800")  # letters and a symbol that look like a space
 _SHELL_TOOLS = ("run_shell", "Bash", "exec_command")
 # Its arguments only name a stored proposal: the change itself is in the approval's detail.
 _CHANGE_IN_DETAIL = "apply_delegated_edit"
+# Calls whose card has nothing beside the arguments, unless its detail says more: they run a command, read something,
+# act on a service, or replace a text that the arguments hold too.
+_ARGUMENTS_ARE_ALL = frozenset((
+    *_SHELL_TOOLS, "git_clone", "restart_service", "rebuild_service", "open_claude_remote_control",
+    "read_file", "list_files", "search", "web_search", "web_fetch",
+    "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit"))
+_CODEX_CHANGES = ("add", "delete", "update")
 
 
 def _short(text: str, limit: int) -> str:
@@ -63,12 +74,31 @@ def _shows(char: str) -> bool:
 
 
 def _visible(text: str) -> tuple[str, int]:
-    """`text` with its line ends, tabs and closing spaces marked, and the number of characters that don't show."""
+    """`text` with its line ends, tabs, closing spaces and each space after another one marked, and the number of
+    characters that don't show."""
     body = text.rstrip(" ")
-    unseen = {char for char in set(body) if char not in "\n\t" and not _shows(char)}
+    unseen = {char: number for char, number in Counter(body).items() if char not in "\n\t" and not _shows(char)}
     marks = {"\n": _LINE_END + "\n", "\t": _TAB, **dict.fromkeys(unseen, _NOT_SHOWN)}
-    return (body.translate(str.maketrans(marks)) + _END_SPACE * (len(text) - len(body)),
-            sum(body.count(char) for char in unseen))
+    shown = re.sub("(?<= ) ", _SPACE, body.translate(str.maketrans(marks)))
+    return shown + _SPACE * (len(text) - len(body)), sum(unseen.values())
+
+
+def _rows(text: str) -> int:
+    """The rows a phone of COLUMNS columns needs for `text`. It breaks a line between words, and inside a word that is
+    longer than a row."""
+    rows = 0
+    for line in text.removesuffix("\n").split("\n"):
+        rows, used = rows + 1, 0
+        for word in line.split(" "):
+            width = sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in word)
+            if used and used + 1 + width > COLUMNS:
+                rows, used = rows + 1, 0
+            elif used:
+                used += 1
+            used += width
+            if used > COLUMNS:
+                rows, used = rows + (used - 1) // COLUMNS, (used - 1) % COLUMNS + 1
+    return rows
 
 
 def _push_bytes(text: str) -> int:
@@ -80,16 +110,14 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}" + ("" if number == 1 else "s")
 
 
-def _fit(text: str, unseen: int) -> tuple[str, bool]:
-    """The message for a text from _visible, and whether it holds all of it. One that does not opens with how much is
-    missing."""
-    if (len(text) <= MAX_BYTES and _push_bytes(text) <= MAX_BYTES
-            and text.removesuffix("\n").count("\n") < MAX_LINES):
-        if not unseen:
-            return text, True
-        return f"{_count(unseen, 'character')} not shown, open to read\n{text}", False
+def _fit(text: str, unseen: int, missing: str = "") -> tuple[str, bool]:
+    """The message for a text from _visible, and whether it holds all of the call. One that does not opens with how
+    much is missing. `missing` is what the text leaves to the card."""
+    if len(text) <= MAX_BYTES and _push_bytes(text) <= MAX_BYTES and _rows(text) <= MAX_LINES:
+        missing = _count(unseen, "character") if unseen else missing
+        return (f"{missing} not shown, open to read\n{text}", False) if missing else (text, True)
     shown = "\n".join(text.split("\n", MAX_LINES)[:MAX_LINES])[:PREVIEW_CHARS]
-    while _push_bytes(shown) > MAX_BYTES // 2:
+    while _push_bytes(shown) > MAX_BYTES // 2 or _rows(shown) > MAX_LINES:
         shown = shown[:-10]
     rest = text[len(shown):].removesuffix("\n")
     if "\n" in rest:
@@ -158,14 +186,61 @@ def describe_call(tool: str, args: dict, named_in: str = "", detail: str = "") -
     return lines
 
 
+def _removed_lines(diff: str) -> Counter[str] | None:
+    """The lines that a file change's diff (fileops.file_diff) removes, or None when it does not read as one."""
+    lines = diff.split("\n")
+    if len(lines) < 3 or not lines[0].startswith("--- ") or not lines[1].startswith("+++ "):
+        return None
+    if not all(line.startswith((" ", "+", "-", "@@ ", "\\ ")) for line in lines[2:]):
+        return None
+    return Counter(line[1:] for line in lines[2:] if line.startswith("-"))
+
+
+def _detail_adds(args: dict, detail: str) -> bool:
+    """Whether a card's detail says something that the arguments do not. A network request's detail opens with its
+    target (backends/codex.py network_detail)."""
+    if args.get("network"):
+        first, _, rest = detail.partition("\n")
+        if first == f"Network request: {_network_target(args, '')}":
+            detail = rest
+    return bool(detail) and detail not in [value for value in args.values() if isinstance(value, str)]
+
+
+def _only_on_card(tool: str, args: dict, detail: str) -> str:
+    """What the card shows about a call and its described arguments do not, or "" when there is nothing. Each kind of
+    call has its own reason for "": one that is not named here is decided on the card."""
+    name = tool.removeprefix("mcp__harness__")
+    whole = False
+    if name == _CHANGE_IN_DETAIL:
+        whole = bool(detail)  # describe_call shows it
+    elif name in ("write_file", "edit_file", "memory_write", "memory_edit"):
+        # A memory card opens with the summary and a blank line.
+        removed = _removed_lines(detail.split("\n\n", 1)[-1] if name.startswith("memory_") else detail)
+        if removed is not None:
+            if name in ("edit_file", "memory_edit"):
+                removed -= Counter(str(args.get("old_text") or "").split("\n"))
+            whole = not removed
+            if removed:
+                return _count(removed.total(), "removed line")
+    elif name == "apply_patch":
+        changes = args.get("changes")
+        whole = (isinstance(changes, list) and bool(changes) and not _detail_adds(args, detail)
+                 and all(isinstance(change, dict) and change.get("kind") in _CODEX_CHANGES for change in changes))
+    elif name in _ARGUMENTS_ARE_ALL:
+        whole = not _detail_adds(args, detail)
+    return "" if whole else "details"
+
+
 def call_message(approval: dict, reason: str = "") -> tuple[str, bool]:
-    """The text about an approval's call, after `reason` when there is one, and whether all of it is there. The breaks
-    between its own lines carry no mark, so a line end inside the call can't pass for one."""
-    lines = describe_call(approval["tool"], approval["args"], reason, approval.get("detail") or "")
+    """The text about an approval's call, after `reason` when there is one, and whether it leaves nothing to the card.
+    The breaks between its own lines carry no mark, so a line end inside the call can't pass for one."""
+    tool, args, detail = approval["tool"], approval["args"], approval.get("detail") or ""
+    lines = describe_call(tool, args, reason, detail)
     if reason:
         lines[0] = f"{reason}: {lines[0]}"
     parts = [_visible(line) for line in lines]
-    return _fit("\n".join(text for text, _ in parts), sum(unseen for _, unseen in parts))
+    return _fit("\n".join(text for text, _ in parts), sum(unseen for _, unseen in parts),
+                _only_on_card(tool, args, detail))
 
 
 class Notifier:
@@ -304,7 +379,8 @@ class Notifier:
             "click": self.link(f"/#/s/{sid}/approval/{approval['id']}"),
         }
         # Issued once, here: the store keeps only its digest, so a second notification has no buttons.
-        token = self.db.sessions.issue_approval_link(approval["id"]) if self.cfg.public_url else None
+        token = (self.db.sessions.issue_approval_link(approval["id"], may_approve=whole)
+                 if self.cfg.public_url else None)
         if token:
             # Approve only beside the whole call. Otherwise a tap opens the card, which has all of it.
             payload["actions"] = [
