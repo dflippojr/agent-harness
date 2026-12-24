@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import itertools
 import sqlite3
 import time
 from operator import methodcaller
@@ -505,11 +506,11 @@ EDIT_KEY = "paths:a.txt"
 
 
 def _another_entry(name: str, value):
-    """The other writer adds an entry of its own to the dict `run[name]`."""
+    """The other writer adds an entry of its own to the dict `run[name]`, under a new key each time."""
+    number = itertools.count()
+
     def change(run, _totals) -> None:
-        entries = dict(run.get(name) or {})
-        entries[f"other-{len(entries)}"] = value
-        run[name] = entries
+        run[name] = {**(run.get(name) or {}), f"other-{next(number)}": value}
     return change
 
 
@@ -560,7 +561,9 @@ def test_delegate_apply_keeps_a_field_written_meanwhile(manager, monkeypatch):
     manager.db.sessions.patch_run(sid, delegate_edits={EDIT_KEY: 2}, files_touched=["first.txt"],
                                   delegate_proposals={"p-1": {"key": EDIT_KEY, "hashes": {"a.txt": "h"}}})
     monkeypatch.setattr(delegate_edit, "apply", lambda *_args: "says two")
+    manager.runner.scheduler.holder = sid  # the session holds the slot: `_acquire` returns at once
     ws = manager.runner.workspace(manager.db.sessions.get_session(sid))
+    call = {"id": "c1", "type": "function", "function": {"name": "apply_delegated_edit", "arguments": "{}"}}
     proposal, attempt = _another_entry("delegate_proposals", {"key": "x"}), _another_entry("delegate_edits", 1)
 
     def another_edit(run, totals) -> None:
@@ -568,7 +571,7 @@ def test_delegate_apply_keeps_a_field_written_meanwhile(manager, monkeypatch):
         attempt(run, totals)
         run["files_touched"] = [*run["files_touched"], f"other-{len(run['files_touched'])}.txt"]
     with EveryRead(manager.db, sid, another_edit) as every:
-        asyncio.run(manager.runner._delegate_apply(sid, {"patch_id": "p-1"}, ws))
+        asyncio.run(manager.runner._execute(sid, call, "apply_delegated_edit", {"patch_id": "p-1"}, ws))
     run, _ = every.check()
     assert "p-1" not in run["delegate_proposals"] and EDIT_KEY not in run["delegate_edits"]
     assert {"first.txt", "a.txt"} <= set(run["files_touched"])

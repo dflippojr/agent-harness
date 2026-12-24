@@ -287,6 +287,24 @@ def test_retry_limit_is_keyed_persisted_across_round_reset_and_reset_by_apply(tm
     asyncio.run(body())
 
 
+def _stop_in_the_next_job(m: Manager, monkeypatch, ready: list, stop) -> list:
+    """Once `ready` holds something, the next writer job that reads a session waits, inside its transaction, until
+    `stop()` has run on the loop: the stop is requested while that job is in progress. Returns what `stop` returned."""
+    loop, stopped, requested, get_session = asyncio.get_running_loop(), [], threading.Event(), m.db.sessions.get_session
+
+    def request() -> None:
+        stopped.append(stop())
+        loop.call_soon(requested.set)  # after the first step of a task `stop` started
+
+    def during_the_job(*args, **kwargs):
+        if ready and not requested.is_set() and m.db.in_transaction():
+            loop.call_soon_threadsafe(request)
+            assert requested.wait(scaled(10))
+        return get_session(*args, **kwargs)
+    monkeypatch.setattr(m.db.sessions, "get_session", during_the_job)
+    return stopped
+
+
 def test_a_cancel_while_a_delegation_is_refused_ends_the_run(tmp_path, monkeypatch):
     """#1194: the attempt limit is checked in a writer job. A cancel that arrives while that job refuses must still end
     the run: the refusal must not take the cancel's place."""
@@ -299,24 +317,14 @@ def test_a_cancel_while_a_delegation_is_refused_ends_the_run(tmp_path, monkeypat
             return Completion(tool_calls=[call("delegate_edit", 0, paths=["other.py"], instruction="bump")])
         script = Script([delegate_once_more, Completion(content="went on")])
         m = Manager(make_cfg(tmp_path), chat=script)
-        loop, cancels, cancelling, reading = asyncio.get_running_loop(), [], threading.Event(), []
-        read_inputs, get_session = delegate_edit.read_inputs, m.db.sessions.get_session
+        reading, read_inputs = [], delegate_edit.read_inputs
 
         def inputs(*args):  # the attempt is counted next
+            texts = read_inputs(*args)
             reading.append(True)
-            return read_inputs(*args)
-
-        def start_cancel() -> None:
-            cancels.append(asyncio.create_task(m.cancel(sid)))
-            loop.call_soon(cancelling.set)
-
-        def during_the_job(*args, **kwargs):  # on the writer thread, inside the job's transaction
-            if reading and not cancels and m.db.in_transaction():
-                loop.call_soon_threadsafe(start_cancel)
-                assert cancelling.wait(scaled(10))
-            return get_session(*args, **kwargs)
+            return texts
         monkeypatch.setattr(delegate_edit, "read_inputs", inputs)
-        monkeypatch.setattr(m.db.sessions, "get_session", during_the_job)
+        cancels = _stop_in_the_next_job(m, monkeypatch, reading, lambda: asyncio.create_task(m.cancel(sid)))
         await m.start()
         try:
             sid = m.create("bump it")["id"]
@@ -326,6 +334,63 @@ def test_a_cancel_while_a_delegation_is_refused_ends_the_run(tmp_path, monkeypat
             assert (s["status"], s["stop_reason"]) == ("cancelled", "cancelled")
             assert len(script.requests) == 1, "the run went on after the cancel"
             assert s["run"]["delegate_edits"] == {"paths:other.py": delegate_edit.MAX_ATTEMPTS}
+        finally:
+            await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("stop", ["cancel", "time-budget"])
+@pytest.mark.parametrize("tool", ["write_file", "apply_delegated_edit"])
+def test_a_stop_just_after_a_change_keeps_its_result(tmp_path, monkeypatch, tool, stop):
+    """#1194: the run is stopped during the first write after the file changed. The call's result is the tool's own,
+    not a failed one, and what the run keeps of the change (its files, the applied proposal) is written with it."""
+    async def body():
+        def change_a_file(_messages):
+            if tool == "write_file":
+                return Completion(tool_calls=[call(tool, 0, path="other.py", content="VALUE = 2\n")])
+            root = Path(m.db.sessions.get_session(sid)["workspace"])
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "other.py").write_text(OTHER, encoding="utf-8", newline="")
+            edits = [{"path": "other.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}]
+            patch_id, proposal = delegate_edit.new_proposal({"other.py": OTHER}, edits, "paths:other.py", "bumped")
+            m.db.sessions.patch_run(sid, delegate_proposals={patch_id: proposal}, delegate_edits={"paths:other.py": 1})
+            return Completion(tool_calls=[call(tool, 0, patch_id=patch_id)])
+        script = Script([change_a_file, Completion(content="went on")])
+        m = Manager(make_cfg(tmp_path), chat=script)
+        changed, dispatch, apply = [], m.runner._dispatch, delegate_edit.apply
+
+        async def dispatched(*args):
+            output = await dispatch(*args)
+            changed.append(True)
+            return output
+
+        def applied(*args):
+            written = apply(*args)
+            changed.append(True)
+            return written
+        if tool == "write_file":
+            m.runner._dispatch = dispatched
+        else:
+            monkeypatch.setattr(delegate_edit, "apply", applied)
+        stopped = _stop_in_the_next_job(m, monkeypatch, changed, lambda: (
+            asyncio.create_task(m.cancel(sid)) if stop == "cancel"
+            else m.runner._stop_on_deadline(sid, m.tasks[sid], "budget_time")))
+        await m.start()
+        try:
+            sid = m.create("bump it")["id"]
+            s = await wait_status(m, sid, "cancelled", "done", "failed")
+            assert len(stopped) == 1
+            if stop == "cancel":
+                await stopped[0]
+            assert s["stop_reason"] == ("cancelled" if stop == "cancel" else "budget_time")
+            assert len(script.requests) == 1
+            assert (Path(s["workspace"]) / "other.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+            results = [e["data"] for e in m.db.sessions.events(sid) if e["type"] == "tool_result"]
+            assert [(r["name"], r["ok"]) for r in results] == [(tool, True)], results
+            assert [c["content"] for c in s["context"] if c["role"] == "tool"] == [results[0]["output"]]
+            assert s["run"].get("tool_errors", 0) == 0
+            assert s["run"]["files_touched"] == ["other.py"]
+            assert not s["run"].get("delegate_proposals") and not s["run"].get("delegate_edits")
         finally:
             await m.stop()
     asyncio.run(body())
