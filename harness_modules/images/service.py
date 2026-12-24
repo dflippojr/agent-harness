@@ -1394,7 +1394,7 @@ class ImageService:
         prefix = f"harness/{job['id']}"
         graph = upscale_mod.workflow(image_name, spec.filename, job["width"], job["height"], prefix)
         result = await self._comfy_png(job["id"], graph, started, stage="upscaling")
-        content = upscale_mod.preserve_alpha(source, result)
+        content = await asyncio.to_thread(upscale_mod.preserve_alpha, source, result)
         size = upscale_mod.png_size(content)
         if size:
             job["width"], job["height"] = size

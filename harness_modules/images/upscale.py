@@ -270,7 +270,8 @@ def workflow(image_name: str, model_filename: str, width: int, height: int, pref
 
 
 def preserve_alpha(source_png: bytes, result_png: bytes) -> bytes:
-    """Reattach a resized source alpha channel. RGB results pass through. Invalid PNGs are left unchanged."""
+    """Reattach a resized source alpha channel. Without one, the result's bytes are returned as they are, and so are
+    invalid PNGs. The merge decodes and encodes the whole image, which takes seconds: call it in a worker thread."""
     try:
         from PIL import Image
     except ImportError:
@@ -281,9 +282,7 @@ def preserve_alpha(source_png: bytes, result_png: bytes) -> bytes:
     except Exception:  # noqa: BLE001 - keep the ComfyUI bytes if either file isn't a real PNG
         return result_png
     if "A" not in src.getbands():
-        buf = io.BytesIO()
-        out.save(buf, format="PNG")
-        return buf.getvalue()
+        return result_png
     alpha = src.getchannel("A").resize(out.size, Image.Resampling.LANCZOS)
     merged = out.convert("RGBA")
     merged.putalpha(alpha)
