@@ -2194,15 +2194,18 @@ class Runner(HostedRuns):
                                 and self.artifact_tool_available(s) else None)
         elif not self.artifact_tool_available(s):
             artifact_content = None
+        change = None  # what the run keeps of a change to the files: written with its result, so no stop comes between
         if ok and name in ("write_file", "edit_file"):
             path = str(args.get("path") or "").replace("\\", "/")
             if path:
-                await self.db.for_session(sid).awrite(self._touch, sid, path)
+                change = functools.partial(self._touch, sid, path)
+        elif ok and name == delegate_edit.APPLY:
+            change = functools.partial(self._proposal_applied, sid, str(args.get("patch_id", "")))
         output_chars = len(output)
         if len(banner) + len(output) > max_chars:
             output = self._cut_to_fit(output, artifact_content, name == "verify", max(0, max_chars - len(banner)),
                                       max_chars)
-        await self._record_result(sid, call, name, output, ok=ok, seconds=time.monotonic() - started,
+        await self._record_result(sid, call, name, output, ok=ok, change=change, seconds=time.monotonic() - started,
                             artifact_content=artifact_content, extra=extra, output_chars=output_chars, banner=banner)
         return banner + output
 
@@ -2351,7 +2354,8 @@ class Runner(HostedRuns):
 
     async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
         """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry. An
-        approved apply writes only while the change worked out again is the one its card showed."""
+        approved apply writes only while the change worked out again is the one its card showed. The proposal goes off
+        the run with the call's result (`_proposal_applied`)."""
         patch_id = str(args.get("patch_id", ""))
         proposal = (self.db.sessions.get_session(sid)["run"].get("delegate_proposals") or {}).get(patch_id)
         try:
@@ -2373,16 +2377,19 @@ class Runner(HostedRuns):
             written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal, binding)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
-
-        def applied() -> None:
-            run = self.db.sessions.get_session(sid)["run"]
-            self.db.sessions.patch_run(
-                sid, delegate_proposals={k: v for k, v in (run.get("delegate_proposals") or {}).items()
-                                         if k != patch_id},
-                delegate_edits={k: v for k, v in (run.get("delegate_edits") or {}).items() if k != proposal["key"]})
-            self._touch(sid, *proposal["hashes"])
-        await self.db.for_session(sid).awrite(applied)
         return self._delegate_result(patch_id, written, status="applied")
+
+    def _proposal_applied(self, sid: str, patch_id: str) -> None:
+        """Take an applied proposal off the run, with the attempts at its edit, and count its files as touched. Run it
+        in a writer job."""
+        run = self.db.sessions.get_session(sid)["run"]
+        proposals = dict(run.get("delegate_proposals") or {})
+        proposal = proposals.pop(patch_id, None)
+        if proposal is None:
+            return
+        edits = {k: v for k, v in (run.get("delegate_edits") or {}).items() if k != proposal["key"]}
+        self.db.sessions.patch_run(sid, delegate_proposals=proposals, delegate_edits=edits)
+        self._touch(sid, *proposal["hashes"])
 
     def _add_delegate_tokens(self, sid: str, c: llm.Completion) -> None:
         """A delegate call's tokens go to session totals (not a turn) and to a separate delegate_tokens tally, on
@@ -2430,12 +2437,16 @@ class Runner(HostedRuns):
 
     async def _record_result(self, sid: str, call: dict, name: str, output: str, ok: bool, seconds: float = 0.0,
                        artifact_content: str | None = None, extra: dict | None = None,
-                       output_chars: int | None = None, banner: str = "", invalid: bool = False) -> None:
+                       output_chars: int | None = None, banner: str = "", invalid: bool = False,
+                       change: Callable[[], None] | None = None) -> None:
         """Append the tool message to the context and emit tool_result. `banner` opens the context message only;
         the event and any artifact keep the plain output. `invalid` marks a call the harness rejected before running
-        it (bad JSON, unknown tool, bad arguments), for the stuck caps."""
+        it (bad JSON, unknown tool, bad arguments), for the stuck caps. `change` writes what else the run keeps of the
+        call, in the same transaction."""
         def record_result() -> None:
             nonlocal output, output_chars
+            if change is not None:
+                change()  # before the row is read, as `run` is written back whole below
             s = self.db.sessions.get_session(sid)
             run = s["run"]
             run["tool_calls"] = run.get("tool_calls", 0) + 1
