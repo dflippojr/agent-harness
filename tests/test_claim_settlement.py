@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from harness import checkpointer, checkpoints, cli_domains, namespace_audit
+from harness import checkpointer, checkpoints, claims, cli_domains, namespace_audit
 from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -833,3 +833,59 @@ def test_a_cancel_is_raised_once_failing_work_under_the_claim_has_ended(tmp_path
         run(body)
     finally:
         m.db.close()
+
+
+# The loop's earlier default executor, replaced by the pool that records a claim's work (#1184)
+@contextlib.asynccontextmanager
+async def _claimed():
+    async def take():
+        pass
+    async with claims.held(take, lambda: None):
+        yield
+
+
+def test_the_first_claim_shuts_the_loops_earlier_executor_down():
+    async def body():
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: None)
+        earlier = loop._default_executor
+        threads = list(earlier._threads)
+        async with _claimed():
+            assert loop._default_executor is not earlier
+        with pytest.raises(RuntimeError):
+            earlier.submit(lambda: None)
+        for thread in threads:  # its idle threads end, and nothing waited for them
+            await asyncio.to_thread(thread.join, WAIT)
+            assert not thread.is_alive()
+    asyncio.run(body())
+
+
+def test_jobs_running_and_queued_on_the_earlier_executor_still_finish():
+    async def body():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        worker = Blocked(then=lambda: "running")
+        running = loop.run_in_executor(None, worker)
+        await worker.started.wait()
+        queued = loop.run_in_executor(None, lambda: "queued")
+        async with _claimed():
+            assert not running.done() and not queued.done()  # the claim did not wait for them
+            assert await asyncio.to_thread(lambda: "claimed") == "claimed"
+        worker.go.set()
+        assert await asyncio.wait_for(asyncio.gather(running, queued), WAIT) == ["running", "queued"]
+    run(body)
+
+
+@pytest.mark.parametrize("attribute", [True, False], ids=["no-executor-yet", "no-such-attribute"])
+def test_a_loop_without_an_earlier_executor_gets_one_pool_for_every_claim(attribute):
+    async def body():
+        loop = asyncio.get_running_loop()
+        if not attribute:  # a loop that is not asyncio's own may not have the private name
+            del loop._default_executor
+        async with _claimed():
+            pool = loop._default_executor
+            assert await asyncio.to_thread(lambda: 1) == 1
+        async with _claimed():
+            assert loop._default_executor is pool
+            assert await asyncio.to_thread(lambda: 2) == 2
+    asyncio.run(body())
