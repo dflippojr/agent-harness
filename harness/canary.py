@@ -524,7 +524,10 @@ class Nightly:
             await asyncio.sleep(max(1.0, wait))
             try:
                 await self.canary.nightly(self.sha())
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancel:
+                # A cancel that came while a failed run's result was being written: its context is the failure.
+                if isinstance(cancel.__context__, Exception):
+                    log.error("nightly canary failed", exc_info=cancel.__context__)
                 raise
             except Exception:
                 log.exception("nightly canary failed")
