@@ -1330,6 +1330,17 @@ class Runner(HostedRuns):
         context = current["context"] + [{"role": "user", "content": m} for m in current["inbox"]]
         self.db.sessions.update_session(sid, context=context, inbox=[])
 
+    def _goes_on_for_inbox(self, sid: str) -> bool:
+        """Whether a run about to end with an answer goes on instead, for a message sent since its last look at the
+        inbox (#1195): then the message is in the context. Call it in the writer job that would end the run, once the
+        turn is written: a later message finds the run ended and starts a new one. A run out of budget has no turn to
+        answer with, so it ends with its answer, and the message waits for the next run (`Manager.deliver`)."""
+        current = self.db.sessions.get_session(sid)
+        if current is None or not current["inbox"] or self._budget_reason(current["run"], current):
+            return False
+        self._drain_inbox(sid)
+        return True
+
     @staticmethod
     def _close_span(span) -> telemetry.NoopSpan:
         span.end()
@@ -1511,10 +1522,13 @@ class Runner(HostedRuns):
             if final:
                 run["idle"] = 0
                 self._write_run_changes(sid, before, run)
-                self.db.sessions.update_session(sid, context=context, totals=totals, status="done",
-                                       stop_reason="final_message", answer=completion.content)
-                self._flag_end_pending(sid, "done")
+                self.db.sessions.update_session(sid, context=context, totals=totals)
                 self.bus.emit(sid, "assistant", event)
+                if self._goes_on_for_inbox(sid):
+                    return False
+                self.db.sessions.update_session(sid, status="done", stop_reason="final_message",
+                                                answer=completion.content)
+                self._flag_end_pending(sid, "done")
                 self.bus.emit(sid, "status", {"status": "done", "stop_reason": "final_message",
                                               "answer": completion.content})
                 return True
@@ -1717,7 +1731,8 @@ class Runner(HostedRuns):
             await self._record_result(sid, call, call["function"].get("name", ""), reason, ok=False)
 
     async def _finish_call(self, s: dict, call: dict, args: dict, rest: list[dict]) -> bool:
-        """The agent called `finish`: True when the task is done, False when its quotes need fixing first."""
+        """The agent called `finish`: True when the task is done, False when its quotes need fixing first or a message
+        came meanwhile."""
         sid = s["id"]
         answer = str(args.get("answer", ""))
         run = self.db.sessions.get_session(sid)["run"]
@@ -1732,8 +1747,15 @@ class Runner(HostedRuns):
             return False
         await self._record_bounded(sid, call, "finish", "Task finished.")
         await self._skip_rest(sid, rest, "Not run: the task was already finished.")
-        await self.aset_status(sid, "done", stop_reason="finished", answer=answer)
-        return True
+        await self._join_checkpoint(sid)  # as `aset_status` does: a message can come during the wait
+        set_done = self._status_writer(sid, "done", {"stop_reason": "finished", "answer": answer})
+
+        def finished() -> bool:
+            if self._goes_on_for_inbox(sid):
+                return False
+            set_done()
+            return True
+        return await self.db.for_session(sid).awrite(finished)
 
     async def _over_quota(self, sid: str) -> bool:
         """Stop the run when the workspace outgrows its quota. Shrinking is always allowed, so a follow-up run

@@ -1099,8 +1099,11 @@ class Manager:
                     turns, tokens = self.settings.session_budgets(app_key, session=current)
                     run["max_turns"] = turns
                     run["max_completion_tokens"] = tokens
-                context_ = current["context"] + [{"role": "user", "content": model_content}]
-                self.db.sessions.update_session(sid, context=context_, run=run, status="queued", stop_reason="", answer="")
+                # What the last run left in the inbox was sent first (#1195). A hosted run sends its inbox to the CLI.
+                waiting = current["inbox"] if current.get("backend", "local") == "local" else []
+                context_ = current["context"] + [{"role": "user", "content": c} for c in [*waiting, model_content]]
+                self.db.sessions.update_session(sid, context=context_, inbox=current["inbox"][len(waiting):], run=run,
+                                                status="queued", stop_reason="", answer="")
                 self.bus.emit(sid, "status", {"status": "queued"})
             # With the commit, not after the await: a request cancelled mid-write still gets its run.
             self.db.after_commit(lambda: sid in self.tasks or self._spawn(sid))
