@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 
 from harness.modules import (APP_STORE_FILE, OWNER_USER_ID, ManagedStore, app_dir, backup_sqlite,
-                             remove_tree, storage, operation_audit, audit_context)
+                             remove_tree, storage, operation_audit, audit_context, raise_pending_cancel)
 
 from .audit import AUDIT_FILE, AuditError, stable_prefix
 from .member_key import WARNING, snapshot_key
@@ -140,10 +140,19 @@ class BackupService:
     async def _backup_logged(self) -> None:
         try:
             await self.backup()
+        except asyncio.CancelledError as cancel:
+            # A cancel that came while a failed backup's audit record was being written: its context is the failure.
+            if isinstance(cancel.__context__, Exception):
+                self._record_failure(cancel.__context__)
+            raise
         except Exception as e:  # noqa: BLE001 - keep the loop alive; the failure is in the status and metrics
-            log.exception("backup failed")
-            self.last_backup = {**self.last_backup, "error": f"{type(e).__name__}: {e}", "error_at": time.time()}
-            self._write_backup_status()
+            self._record_failure(e)
+        raise_pending_cancel()  # whatever the backup made of it, a cancelled loop never sleeps on (#1233)
+
+    def _record_failure(self, error: Exception) -> None:
+        log.error("backup failed", exc_info=error)
+        self.last_backup = {**self.last_backup, "error": f"{type(error).__name__}: {error}", "error_at": time.time()}
+        self._write_backup_status()
 
     def _write_backup_status(self) -> None:
         try:

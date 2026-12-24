@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from .db import finish_then_cancel
+from .db import finish_then_cancel, raise_pending_cancel
 
 log = logging.getLogger("harness.canary")
 
@@ -515,6 +515,7 @@ class Nightly:
         except Exception:
             log.exception("canary silence check failed")
         while True:
+            raise_pending_cancel()  # whatever the step before made of it, a cancelled loop never sleeps on (#1233)
             try:
                 wait = (next_slot(self.now(), self.cfg.at) - self.now()).total_seconds()
             except Exception:  # config.load rejects a bad `at`; a value set some other way must not kill the daemon
@@ -523,7 +524,10 @@ class Nightly:
             await asyncio.sleep(max(1.0, wait))
             try:
                 await self.canary.nightly(self.sha())
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancel:
+                # A cancel that came while a failed run's result was being written: its context is the failure.
+                if isinstance(cancel.__context__, Exception):
+                    log.error("nightly canary failed", exc_info=cancel.__context__)
                 raise
             except Exception:
                 log.exception("nightly canary failed")
