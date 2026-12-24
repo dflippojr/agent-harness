@@ -8,7 +8,8 @@ request ends in a 413 that names the limit (`too_large_response`); `request_body
 BodyTooLarge, so the routes that read by hand answer as they always did.
 
 The limit is the route's `body_limit` (set with the `body_limit` decorator), read when the request arrives, so it may
-follow a setting: a number of bytes, or a function of the request giving one. Without it a route takes
+follow a setting: a number of bytes, or a function of the request giving one. The function may also refuse the request
+by raising a HarnessError, which is answered before any of the body is read. Without a limit a route takes
 JSON_BODY_BYTES. The wrapper sits inside the routing, below the HTTP middleware, so its 413 reaches the handler and
 the error handlers as it was raised.
 

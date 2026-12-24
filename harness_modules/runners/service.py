@@ -88,7 +88,7 @@ class RunnerHub:
             return ""
         try:
             return Path(rc.token_file).read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):  # missing, or not UTF-8 text: no token is right
             log.warning("runner token file %s is unreadable", rc.token_file)
             return ""
 
@@ -96,7 +96,8 @@ class RunnerHub:
         expected = self.token(name)
         given = (header or "").removeprefix("Bearer ").strip()
         # Bytes, not str: the header is decoded as Latin-1, and compare_digest raises on non-ASCII str.
-        return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+        same = hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))  # for an unknown name too
+        return bool(expected) and same
 
     # presence
     def online(self, name: str) -> bool:

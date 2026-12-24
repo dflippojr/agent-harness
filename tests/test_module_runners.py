@@ -58,7 +58,7 @@ def test_runner_result_auth_limits_and_update_errors(tmp_path, monkeypatch):
     m.hub.call = AsyncMock(return_value=UPDATED)
     with TestClient(create_app(m)) as client:
         body = {"id": "no-request", "ok": True}
-        assert client.post("/runners/mac/results", json=body).status_code == 401
+        assert client.post("/runners/mac/results", json=body).status_code == 404
         headers = {"Authorization": "Bearer already-paired"}
         assert client.post("/runners/missing/results", json=body, headers=headers).status_code == 404
         assert client.post("/runners/mac/results", json=body, headers=headers).json() == {"accepted": False}
@@ -85,7 +85,7 @@ def test_runner_non_ascii_bearer_token_is_refused_like_a_wrong_one(tmp_path):
         body = {"id": "no-request", "ok": True}
         for token in (b"Bearer already-pair\xe9d", b"Bearer \xff", b"Bearer wrong"):
             r = client.post("/runners/mac/results", json=body, headers={"Authorization": token})
-            assert r.status_code == 401 and r.json()["detail"] == "bad runner token", r.text
+            assert r.status_code == 404 and r.json()["detail"] == "unknown runner", r.text
         ok = client.post("/runners/mac/results", json=body, headers={"Authorization": "Bearer already-paired"})
         assert ok.json() == {"accepted": False}
 
