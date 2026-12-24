@@ -47,6 +47,13 @@ SPLIT_TOOLS = ("run_shell", "read_file", "write_file", "edit_file", "search", "l
 # sends its tool_use id, Codex its call id (the mcpToolCall item id the approval was asked under).
 TOOL_USE_META = "claudecode/toolUseId"
 CODEX_CALL_META = "callId"
+# A JSON-RPC batch. The CLIs send one message in each POST and no batches: Claude Code 2.1.272 encodes the one message
+# its MCP client hands to the transport, and the rmcp 3.2.0 client in Codex 0.154.0 has no batch type. MCP 2025-06-18
+# dropped batches, and the two older versions served here allow them, so a short one is still answered.
+BATCH_MESSAGES = 32
+BATCH_ANSWER_BYTES = 4 * 2**20      # the whole answer to a batch, in UTF-8; the relay takes a request of the same size
+_REFUSAL_BYTES = 512                # kept free for each message, so that an error for it always fits
+_REFUSAL_ID_BYTES = 128             # a longer id is not repeated in that error
 
 
 class McpRelayError(Exception):
@@ -101,11 +108,18 @@ def mcp_tool(schema: dict) -> dict:
             "inputSchema": fn.get("parameters") or {"type": "object", "properties": {}}}
 
 
-def _reply(status: int, payload: dict | list | None = None) -> dict:
+def _reply(status: int, payload: dict | None = None) -> dict:
     if payload is None:
         return {"status": status, "headers": {}, "body": ""}
-    return {"status": status, "headers": {"Content-Type": "application/json"},
-            "body": json.dumps(payload, ensure_ascii=False)}
+    return _json_reply(status, _encode(payload))
+
+
+def _json_reply(status: int, body: str) -> dict:
+    return {"status": status, "headers": {"Content-Type": "application/json"}, "body": body}
+
+
+def _encode(payload) -> str:
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _text(value) -> str:
@@ -115,6 +129,19 @@ def _text(value) -> str:
 
 def _error(id_, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": id_, "error": {"code": code, "message": message}}
+
+
+def _wants_reply(message) -> bool:
+    """False for a notification, or a response to a request we never send."""
+    return not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or ("method" in message and "id" in message)
+
+
+def _batch_refusal(message, reason: str) -> str:
+    """The encoded error for a message of a batch whose answer is full, at most _REFUSAL_BYTES long."""
+    id_ = message.get("id") if isinstance(message, dict) else None
+    if isinstance(id_, (list, dict)) or len(_encode(id_).encode("utf-8")) > _REFUSAL_ID_BYTES:
+        id_ = None
+    return _encode(_error(id_, -32000, reason))
 
 
 class McpServer:
@@ -147,16 +174,45 @@ class McpServer:
         except BODY_PARSE_ERRORS:   # #965: deep nesting raises RecursionError, not ValueError
             return _reply(400, _error(None, -32700, "parse error"))
         if isinstance(message, list):
-            replies = [r for r in [await self._rpc(sid, m) for m in message] if r is not None]
-            return _reply(200, replies) if replies else _reply(202)
+            return await self._batch(sid, message)
         reply = await self._rpc(sid, message)
         return _reply(200, reply) if reply is not None else _reply(202)
+
+    async def _batch(self, sid: str, messages: list) -> dict:
+        """The answer to a batch. One of more than BATCH_MESSAGES messages gets one error and none of them runs. The
+        messages run in order until a reply would take the answer past BATCH_ANSWER_BYTES: that reply is replaced by
+        an error, no later message runs, and each later request gets an error too."""
+        if len(messages) > BATCH_MESSAGES:
+            return _reply(400, _error(None, -32600,
+                                      f"invalid request: a batch has at most {BATCH_MESSAGES} messages"))
+        replies: list[str] = []
+        left = BATCH_ANSWER_BYTES - BATCH_MESSAGES * _REFUSAL_BYTES
+        full = False
+        for message in messages:
+            if full:
+                if _wants_reply(message):
+                    replies.append(_batch_refusal(message, "this message was not run: the answer to the batch is full. "
+                                                           "Send it on its own"))
+                continue
+            reply = await self._rpc(sid, message)
+            if reply is None:
+                continue
+            encoded = _encode(reply)
+            left -= len(encoded.encode("utf-8", "replace")) + 2     # with its separator, or the brackets
+            if left >= 0:
+                replies.append(encoded)
+                continue
+            full = True
+            called = isinstance(message, dict) and message.get("method") == "tools/call"
+            replies.append(_batch_refusal(message, "the reply does not fit in the answer to the batch. " + (
+                "The call may have run: check before you send it again" if called else "Send the message on its own")))
+        return _json_reply(200, f"[{', '.join(replies)}]") if replies else _reply(202)
 
     async def _rpc(self, sid: str, message) -> dict | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _error(None, -32600, "invalid request")
-        if "method" not in message or "id" not in message:
-            return None  # a notification, or a response to a request we never send
+        if not _wants_reply(message):
+            return None
         # An id is a string, a number or null, and a method is a string: a nested value is refused, never echoed back
         # or formatted (deep nesting exhausts the recursion limit, #965).
         if isinstance(message["id"], (list, dict)) or not isinstance(message["method"], str):
