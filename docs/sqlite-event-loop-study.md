@@ -108,6 +108,7 @@ What landed (owner decisions of 2026-10-02, one PR):
   the quote check and `run_finished` in one transaction.
 - `/metrics` renders on a pooled read connection, and the heavy session/event aggregates (`_core_rows`) are cached
   for `CORE_CACHE_SECONDS` (10 s), so frequent scrapes don't repeat them. No counters were added to write paths.
+  Since #1176 the event totals are tallies in memory, and a scrape reads only the events added since the last one.
 
 The benchmark now drives the same paths as the daemon: sessions await `db.aio.insert_event` (as `EventBus.aemit`
 does), and the searcher runs `search.search` and the `session_search` tool in worker threads (as `api.search` and

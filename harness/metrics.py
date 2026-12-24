@@ -2,8 +2,9 @@
 
 Counters are computed from SQLite (sessions and events are never deleted, so they only grow); gauges come from the
 live scheduler, guard, runners, and maintenance state. Every query runs on a pooled read-only connection, so a scrape
-never holds up the writer (#294). The heavy session/event aggregates are cached for `CORE_CACHE_SECONDS`, so scrapes
-closer together than that reuse one computation.
+never holds up the writer (#294). Event totals are kept per session and each scrape adds only the events since the last
+one (#1176). They and the session and approval aggregates are cached for `CORE_CACHE_SECONDS`, so scrapes closer
+together than that reuse one computation.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import shutil
 import threading
 import time
 import weakref
+from collections import Counter
+from contextlib import contextmanager
 
 from . import telemetry
 from .manager import Manager
@@ -21,6 +24,8 @@ from .runner import ACTIVE
 CORE_CACHE_SECONDS = 10.0
 _core_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # Database -> (computed_at, rows)
 _core_cache_lock = threading.Lock()
+_event_tallies: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # Database -> _EventTallies
+_event_tallies_lock = threading.Lock()
 
 STATUSES = ("queued", "running", "waiting_approval", "waiting_target", "waiting_app", "waiting_limit",
             "done", "failed", "cancelled")
@@ -71,59 +76,135 @@ def _telemetry_metrics(out: _Out) -> None:
                      [({}, telemetry.loop_stall)])
 
 
+_COUNTED_KINDS = ("error", "llm_retry", "compaction", "gpu_paused", "model_waking")
+_RETRY_TIERS = ("elide", "summary", "round_reset")
+# Sums over `turn_metrics` events. `recomputed_tokens` counts only beside `cache_tokens`, and `elide_only_compactions`
+# only beside `edit_mismatches`: a turn without the first field did not measure the second.
+_TURN_SUMS = {
+    "dead_end_retries": "json_extract(data, '$.dead_end_retries')",
+    **{f"correlated.{tier}": f"json_extract(data, '$.compaction_correlated_retries.{tier}')" for tier in _RETRY_TIERS},
+    "cache_tokens": "json_extract(data, '$.cache_tokens')",
+    "recomputed_tokens": "CASE WHEN json_extract(data, '$.cache_tokens') IS NOT NULL "
+                         "THEN json_extract(data, '$.recomputed_tokens') END",
+    "edit_mismatches": "json_extract(data, '$.edit_mismatches')",
+    "elide_only_compactions": "CASE WHEN json_extract(data, '$.edit_mismatches') IS NOT NULL "
+                              "THEN json_extract(data, '$.elide_only_compactions') END",
+}
+# Each query yields (session_id, *key, amount) or, for the turn sums, one column per `_TURN_SUMS` name.
+_TOOLS_SQL = ("SELECT session_id, json_extract(data, '$.name'), json_extract(data, '$.ok'), COUNT(*) FROM events {rows} "
+              "AND type = 'tool_result' GROUP BY 1, 2, 3")
+_KINDS_SQL = ("SELECT session_id, type, COUNT(*), SUM(CASE WHEN type = 'compaction' "
+              "THEN json_extract(data, '$.tier') = 'round_reset' END) FROM events {rows} "
+              f"AND type IN ({', '.join(repr(k) for k in _COUNTED_KINDS)}) GROUP BY 1, 2")
+_TURNS_SQL = (f"SELECT session_id, {', '.join(f'SUM({expr})' for expr in _TURN_SUMS.values())} FROM events {{rows}} "
+              "AND type = 'turn_metrics' GROUP BY 1")
+# NOT INDEXED leaves only the rowid (`seq`) to search by: the (session_id, seq) index would serve the GROUP BY, but by
+# walking every old event.
+_NEW_ROWS = "NOT INDEXED WHERE seq > ?"
+_SESSION_ROWS = "WHERE session_id = ?"
+
+
+def _sql_order(value) -> tuple:
+    """SQLite's sort order for a json_extract value: NULL, then numbers, then text."""
+    if value is None:
+        return (0, 0)
+    return (2, value) if isinstance(value, str) else (1, value)
+
+
+@contextmanager
+def _snapshot(conn):
+    """Every query in the block sees the same commit: the newest one when the block's first query runs."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK")  # it only read
+
+
+class _EventTallies:
+    """One database's event totals, per session (#1176). Events are only inserted, or deleted with their session, and
+    `events.seq` is never reused, so `seq > last` finds exactly the ones not yet counted. Kept per session so that a
+    deleted session's events leave the totals. In memory only: the first scrape after a start reads the whole table."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._last = 0
+        self._by_session: dict[str, Counter] = {}  # session id -> {(group, *key): amount}
+
+    @staticmethod
+    def _count(conn, rows: str, param) -> dict[str, Counter]:
+        found: dict[str, Counter] = {}
+        for sid, name, ok, n in conn.execute(_TOOLS_SQL.format(rows=rows), (param,)):
+            found.setdefault(sid, Counter())["tool", name, ok] += n
+        for sid, kind, n, round_resets in conn.execute(_KINDS_SQL.format(rows=rows), (param,)):
+            tally = found.setdefault(sid, Counter())
+            tally["kind", kind] += n
+            tally["round_resets",] += round_resets or 0
+        for sid, *sums in conn.execute(_TURNS_SQL.format(rows=rows), (param,)):
+            tally = found.setdefault(sid, Counter())
+            for name, amount in zip(_TURN_SUMS, sums, strict=True):
+                tally["turn", name] += amount or 0
+        return found
+
+    def totals(self, conn) -> Counter:
+        """Add the events since the last call and sum the sessions that still exist. Must be the first to read in a
+        `_snapshot` of `conn`: the snapshot then starts under this lock, so no call sees an older state than the one
+        before it (which would drop the sessions made in between)."""
+        with self._lock:
+            newest = conn.execute("SELECT MAX(seq) FROM events").fetchone()[0] or 0
+            added = self._count(conn, _NEW_ROWS, self._last) if newest > self._last else {}
+            live = {r[0] for r in conn.execute("SELECT id FROM sessions")}
+            # A deleted session took its events along, except any that a late writer added after the delete: count
+            # what the table still holds for it, by index and nearly always nothing.
+            gone = {}
+            for sid in (self._by_session.keys() | added.keys()) - live:
+                gone.update(self._count(conn, _SESSION_ROWS, sid))
+            # all reads are done: a query that failed above has changed nothing
+            for sid, tally in added.items():
+                self._by_session.setdefault(sid, Counter()).update(tally)
+            for sid in self._by_session.keys() - live - gone.keys():
+                del self._by_session[sid]
+            self._by_session.update(gone)
+            self._last = max(self._last, newest)
+            total: Counter = Counter()
+            for tally in self._by_session.values():
+                total.update(tally)
+            return total
+
+
+def _event_rows(db) -> dict:
+    """The event totals behind `_core_metrics`."""
+    with _event_tallies_lock:
+        tallies = _event_tallies.setdefault(db, _EventTallies())
+    total = tallies.totals(db.conn)
+    tools = [(*key[1:], n) for key, n in total.items() if key[0] == "tool"]
+    return {
+        "tools": sorted(tools, key=lambda row: (_sql_order(row[0]), _sql_order(row[1]))),
+        "kinds": {key[1]: n for key, n in total.items() if key[0] == "kind"},
+        "round_resets": total["round_resets",],
+        "dead_end": total["turn", "dead_end_retries"],
+        "correlated": {tier: total["turn", f"correlated.{tier}"] for tier in _RETRY_TIERS},
+        "cache_row": (total["turn", "cache_tokens"], total["turn", "recomputed_tokens"]),
+        "activity": (total["turn", "edit_mismatches"], total["turn", "elide_only_compactions"]),
+    }
+
+
 def _core_rows(db) -> dict:
-    """The aggregate queries behind `_core_metrics`: whole-table scans of sessions, events and approvals."""
-    with db.lock:
+    """The totals behind `_core_metrics`: the event tallies, and aggregates over all of sessions and approvals, whose
+    rows change in place and so cannot be counted by adding."""
+    with db.lock, _snapshot(db.conn):
+        events = _event_rows(db)
         tokens = db.conn.execute(
             "SELECT model, COALESCE(SUM(json_extract(totals, '$.prompt_tokens')), 0), "
             "COALESCE(SUM(json_extract(totals, '$.completion_tokens')), 0), "
             "COALESCE(SUM(json_extract(totals, '$.turns')), 0) FROM sessions GROUP BY model").fetchall()
-        tools = db.conn.execute(
-            "SELECT json_extract(data, '$.name'), json_extract(data, '$.ok'), COUNT(*) FROM events "
-            "WHERE type = 'tool_result' GROUP BY 1, 2").fetchall()
-        kinds = dict(db.conn.execute(
-            "SELECT type, COUNT(*) FROM events WHERE type IN ('error', 'llm_retry', 'compaction', 'gpu_paused', "
-            "'model_waking') GROUP BY type").fetchall())
-        round_resets = db.conn.execute(
-            "SELECT COUNT(*) FROM events WHERE type = 'compaction' AND json_extract(data, '$.tier') = 'round_reset'"
-        ).fetchone()[0]
-        dead_end = db.conn.execute(
-            "SELECT COALESCE(SUM(json_extract(data, '$.dead_end_retries')), 0) FROM events "
-            "WHERE type = 'turn_metrics' AND json_extract(data, '$.dead_end_retries') IS NOT NULL"
-        ).fetchone()[0]
-        correlated = {
-            "elide": db.conn.execute(
-                "SELECT COALESCE(SUM(json_extract(data, '$.compaction_correlated_retries.elide')), 0) "
-                "FROM events WHERE type = 'turn_metrics' "
-                "AND json_extract(data, '$.compaction_correlated_retries') IS NOT NULL").fetchone()[0],
-            "summary": db.conn.execute(
-                "SELECT COALESCE(SUM(json_extract(data, '$.compaction_correlated_retries.summary')), 0) "
-                "FROM events WHERE type = 'turn_metrics' "
-                "AND json_extract(data, '$.compaction_correlated_retries') IS NOT NULL").fetchone()[0],
-            "round_reset": db.conn.execute(
-                "SELECT COALESCE(SUM(json_extract(data, '$.compaction_correlated_retries.round_reset')), 0) "
-                "FROM events WHERE type = 'turn_metrics' "
-                "AND json_extract(data, '$.compaction_correlated_retries') IS NOT NULL").fetchone()[0],
-        }
-        cache_row = db.conn.execute(
-            "SELECT COALESCE(SUM(json_extract(data, '$.cache_tokens')), 0), "
-            "COALESCE(SUM(json_extract(data, '$.recomputed_tokens')), 0) FROM events "
-            "WHERE type = 'turn_metrics' AND json_extract(data, '$.cache_tokens') IS NOT NULL"
-        ).fetchone()
-        activity = db.conn.execute(
-            "SELECT COALESCE(SUM(json_extract(data, '$.edit_mismatches')), 0), "
-            "COALESCE(SUM(json_extract(data, '$.elide_only_compactions')), 0) FROM events "
-            "WHERE type = 'turn_metrics' AND json_extract(data, '$.edit_mismatches') IS NOT NULL"
-        ).fetchone()
         approvals = db.conn.execute(
             "SELECT status, COUNT(*), COALESCE(SUM(decided_at - created_at), 0) FROM approvals GROUP BY status"
         ).fetchall()
         finished = db.conn.execute(
             "SELECT status, stop_reason, COUNT(*) FROM sessions WHERE status IN ('done', 'failed', 'cancelled') "
             "GROUP BY 1, 2").fetchall()
-    return {"tokens": tokens, "tools": tools, "kinds": kinds, "round_resets": round_resets,
-            "dead_end": dead_end, "correlated": correlated, "cache_row": cache_row, "activity": activity,
-            "approvals": approvals, "finished": finished}
+    return {**events, "tokens": tokens, "approvals": approvals, "finished": finished}
 
 
 def _cached_core_rows(db) -> dict:
