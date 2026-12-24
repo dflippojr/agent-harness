@@ -22,6 +22,8 @@ from harness.fileops import grant_tree_owner_access
 from harness_modules.local_model import service as gpu_guard
 from harness_modules.local_model.warmup import READY, ModelWarmer
 from stray_drive_guard import pytest_sessionfinish  # noqa: F401 - pytest finds this hook by name
+from suite_timing import pytest_runtest_logreport, pytest_terminal_summary  # noqa: F401 - likewise
+import shared_setup
 import sse_event_capture
 
 # Every event the Server emits during a test must match its documented SSE schema (#1014).
@@ -151,6 +153,9 @@ def scanner_tools_dir(environ) -> Path:
 
 
 SCANNER_TOOLS = scanner_tools_dir(os.environ)
+
+# The setup work that gives every test the same result is done once per process (#1238).
+shared_setup.install(SCANNER_TOOLS)
 
 
 def retrying(fetch, attempts: int = FETCH_ATTEMPTS, sleep=time.sleep):

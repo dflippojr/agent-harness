@@ -69,6 +69,7 @@ REJECTABLE_STATUSES = (
 REVIEWABLE_STATUSES = ("draft", "validating", "validated", "review_pending")
 INSTALL_FROM_STATUSES = REJECTABLE_STATUSES + ("installed",)
 INSTALL_LOCK_NAME = "install.lock"
+UNINSTALLED_PREFIX = "uninstalled-"  # in the staging folder: a skill's files between its uninstall and their deletion
 SKILL_MD = "SKILL.md"
 MANIFEST_JSON = "manifest.json"
 NO_SUCH_PROPOSAL = "no skill proposal with that id"
@@ -568,6 +569,8 @@ class SkillStore:
         return sandbox_command(self.sandbox_image, proposal_dir, validator)
 
     # --- owner lifecycle ---
+    # `install` runs in a worker thread, so a change to an installed skill reads and writes in one transaction: an
+    # install commits before it or after it, never in between.
     def list_overview(self) -> dict:
         return {
             "enabled": self.cfg.enabled,
@@ -648,10 +651,9 @@ class SkillStore:
                 raise SkillError(409, "proposal bytes changed after validation; propose and review again")
             self._check_install_validation(bundle, live_hash)
             try:
-                result, slug = self.db.write(self._install_in_tx, self.db, pid, want, bundle, live_hash)
+                return self.db.write(self._install_in_tx, self.db, pid, want, bundle, live_hash)
             except sqlite3.IntegrityError as exc:
                 raise SkillError(409, "skill store constraint failed") from exc
-            return result if result is not None else self._public_installed(self.db.skill_installed(slug))
 
     def _check_install_validation(self, bundle: dict, live_hash: str) -> None:
         static = validate_bundle(bundle)
@@ -662,9 +664,9 @@ class SkillStore:
             codes = ",".join(sandbox.get("codes") or [f.get("code", "") for f in sandbox.get("findings") or []])
             raise SkillError(409, f"sandbox validation failed ({codes or 'invalid'}); nothing was installed")
 
-    def _install_in_tx(self, db, pid: str, want: str, bundle: dict, live_hash: str) -> tuple[dict | None, str]:
-        """Record the install inside the open transaction; returns (public result or None if it must be
-        read back after commit, slug)."""
+    def _install_in_tx(self, db, pid: str, want: str, bundle: dict, live_hash: str) -> dict:
+        """Record the install inside the open transaction and return its public row. Read after the commit, that row
+        could be gone: an uninstall can follow at once."""
         latest = db.skill_proposal(pid)
         if latest is None:
             raise SkillError(404, NO_SUCH_PROPOSAL)
@@ -675,7 +677,7 @@ class SkillStore:
         existing = db.skill_installed(latest["slug"])
         if existing and existing.get("current_hash") == live_hash:
             self._cas_status(db, pid, "installed", INSTALL_FROM_STATUSES)
-            return self._public_installed(existing), latest["slug"]
+            return self._public_installed(existing)
         already = db.skill_version_by_hash(live_hash)
         if already:
             if already["slug"] != latest["slug"]:
@@ -689,9 +691,9 @@ class SkillStore:
                 "updated_at": now,
             })
             self._cas_status(db, pid, "installed", INSTALL_FROM_STATUSES)
-            return self._public_installed(db.skill_installed(latest["slug"])), latest["slug"]
+            return self._public_installed(db.skill_installed(latest["slug"]))
         self._install_new_version(db, pid, latest, existing, bundle, live_hash)
-        return None, latest["slug"]
+        return self._public_installed(db.skill_installed(latest["slug"]))
 
     def _install_new_version(self, db, pid: str, latest: dict, existing: dict | None, bundle: dict,
                              live_hash: str) -> None:
@@ -717,59 +719,84 @@ class SkillStore:
                     status="superseded")
 
     def set_enabled(self, slug: str, enabled: bool) -> dict:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-        self.db.upsert_skill_installed({**row, "enabled": 1 if enabled else 0, "updated_at": time.time()})
-        return self._public_installed(self.db.skill_installed(slug))
+        def set_enabled() -> dict:
+            row = self.db.skill_installed(slug)
+            if row is None:
+                raise SkillError(404, NO_SUCH_SKILL)
+            self.db.upsert_skill_installed({**row, "enabled": 1 if enabled else 0, "updated_at": time.time()})
+            return self._public_installed(self.db.skill_installed(slug))
+        return self.db.write(set_enabled)
 
     def rollback(self, slug: str) -> dict:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-        versions = self.db.list_skill_versions(slug)
-        older = [v for v in versions if v["version"] < row["current_version"]]
-        if not older:
-            raise SkillError(409, "no previous version to roll back to")
-        target = older[-1]
-        now = time.time()
-
-        def rollback() -> None:
+        def rollback() -> dict:
+            row = self.db.skill_installed(slug)
+            if row is None:
+                raise SkillError(404, NO_SUCH_SKILL)
+            versions = self.db.list_skill_versions(slug)
+            older = [v for v in versions if v["version"] < row["current_version"]]
+            if not older:
+                raise SkillError(409, "no previous version to roll back to")
+            target = older[-1]
             self.db.upsert_skill_installed({
                 **row, "current_version": target["version"], "current_hash": target["content_hash"],
-                "title": target["title"], "purpose": target["purpose"], "updated_at": now,
+                "title": target["title"], "purpose": target["purpose"], "updated_at": time.time(),
             })
-        self.db.write(rollback)
-        return self._public_installed(self.db.skill_installed(slug))
+            return self._public_installed(self.db.skill_installed(slug))
+        return self.db.write(rollback)
 
     def uninstall(self, slug: str) -> None:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-
         def uninstall() -> None:
+            if self.db.skill_installed(slug) is None:
+                raise SkillError(404, NO_SUCH_SKILL)
             self.db.delete_skill_installed(slug)
             self.db.clear_skill_allowlist(slug)
+            self._remove_installed_files(slug)
         self.db.write(uninstall)
-        dest = self.installed_dir / slug
-        if dest.exists():
-            shutil.rmtree(dest)
+
+    def _remove_installed_files(self, slug: str) -> None:
+        """Take an uninstalled skill's folder away in the open transaction, as an install writes it in one, and delete
+        it after the commit. The owner can always turn a skill off, so files that cannot be moved or deleted are only
+        logged: sessions read a skill from the database, and the next install of the slug replaces its files."""
+        folder = self.installed_dir / slug
+        removed = self.staging_dir / f"{UNINSTALLED_PREFIX}{slug}-{uuid.uuid4().hex[:8]}"
+        try:
+            folder.rename(removed)
+        except OSError as e:
+            if isinstance(e, FileNotFoundError) and not folder.exists():
+                return  # it had no files
+            log.warning("skill %s is uninstalled, but its files could not be moved away: %s", slug, e)
+            return
+
+        def put_back() -> None:
+            try:
+                removed.rename(folder)
+            except OSError as e:
+                log.warning("the files of skill %s could not be put back: %s", slug, e)
+
+        def delete() -> None:
+            try:
+                shutil.rmtree(removed)
+            except OSError as e:
+                log.warning("skill %s is uninstalled, but its files could not all be deleted: %s", slug, e)
+        self.db.core.after_rollback(put_back)
+        self.db.after_commit(delete)
 
     def set_allowlist(self, slug: str, projects: list[str], known_projects: list[str]) -> dict:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-        clean = []
-        for name in projects:
-            name = str(name).strip()
-            if not name:
-                continue
-            if name not in known_projects:
-                raise SkillError(400, f"unknown project {name!r}")
-            if name not in clean:
-                clean.append(name)
-        self.db.set_skill_allowlist(slug, clean)
-        return self._public_installed(self.db.skill_installed(slug))
+        def set_allowlist() -> dict:
+            if self.db.skill_installed(slug) is None:
+                raise SkillError(404, NO_SUCH_SKILL)
+            clean = []
+            for name in projects:
+                name = str(name).strip()
+                if not name:
+                    continue
+                if name not in known_projects:
+                    raise SkillError(400, f"unknown project {name!r}")
+                if name not in clean:
+                    clean.append(name)
+            self.db.set_skill_allowlist(slug, clean)
+            return self._public_installed(self.db.skill_installed(slug))
+        return self.db.write(set_allowlist)
 
     def export_bundle(self, slug: str) -> dict:
         row = self.db.skill_installed(slug)
@@ -842,7 +869,18 @@ class SkillStore:
         return [{k: item[k] for k in ("slug", "title", "version", "content_hash")} for item in frozen]
 
     def reconcile(self) -> None:
-        """Drop partial install dirs left by a crash; never treat them as current."""
+        """Drop partial install dirs left by a crash, and what an uninstall could not delete; never treat them as
+        current. Put back the folder of an uninstall that a crash stopped before its commit."""
+        for left in self.staging_dir.glob(f"{UNINSTALLED_PREFIX}*"):
+            slug = left.name.removeprefix(UNINSTALLED_PREFIX).rpartition("-")[0]
+            folder = self.installed_dir / slug
+            if slug and not folder.exists() and self.db.skill_installed(slug) is not None:
+                try:
+                    left.rename(folder)
+                except OSError as e:
+                    log.warning("the files of skill %s could not be put back: %s", slug, e)
+            else:
+                shutil.rmtree(left, ignore_errors=True)
         if not self.installed_dir.is_dir():
             return
         for slug_dir in self.installed_dir.iterdir():

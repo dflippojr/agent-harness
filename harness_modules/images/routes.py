@@ -126,6 +126,7 @@ async def create_image(body: ImageRequest, request: Request):
     """Queue an image generation and return its job; the image is not ready until its status is done."""
     svc = images_service(request)
     try:
+        await svc.prepare_submit(body.prompt, body.model)
         return svc.submit(body.prompt, model=body.model, aspect_ratio=body.aspect_ratio,
                           resolution=body.resolution, seed=body.seed, upscale=body.upscale)
     except ToolError as e:
@@ -288,6 +289,7 @@ async def app_image(body: AppImageRequest, request: Request):
     if svc is None:
         raise HarnessError(400, "image generation is disabled on this harness")
     try:
+        await svc.prepare_submit(body.prompt, body.model)
         job = svc.submit(body.prompt, model=body.model, aspect_ratio=body.aspect_ratio,
                          source=f"app:{key['name']}"[:40], upscale=body.upscale)
     except ToolError as e:
