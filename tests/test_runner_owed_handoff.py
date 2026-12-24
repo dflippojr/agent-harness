@@ -245,6 +245,33 @@ def test_a_second_update_that_fails_while_it_installs_puts_the_record_back(mac, 
     assert (mac.base / "runner/previous-plist").read_text() == "old plist"
 
 
+def test_a_record_that_can_not_be_put_back_is_still_owed(mac, monkeypatch):
+    """The second update fails, and then the disk has no room: the first one's hand-over is not lost with it."""
+    mac.start()
+    mac.ask()
+    refuse_once(mac, mac.give_up, seconds=10)
+    mac.run(1)
+    write, records = updater.write_atomic, []
+
+    def full_after_the_first(path, text, **kwargs):
+        if path.name == OWED:
+            records.append(text)
+            if len(records) > 1:
+                raise OSError("no space left on device")
+        write(path, text, **kwargs)
+
+    def broken(*_args):
+        raise OSError("the disk failed")
+    with monkeypatch.context() as m:
+        m.setattr(updater, "write_atomic", full_after_the_first)
+        m.setattr(updater, "_install_targets", broken)
+        with pytest.raises(RuntimeError, match="the disk failed"):
+            updater.apply_update("https://tower.example", mac.base, restart=False, home=mac.home)
+    assert len(records) == 2 and mac.owed.is_file()
+    mac.run_until_quiet()
+    assert mac.handoffs == ["reloaded"] and mac.loaded == mac.new_plist
+
+
 def test_the_definition_launchd_had_is_restored_when_a_second_update_can_not_be_loaded(mac):
     """Two updates, one hand-over, and launchd refuses the new definition: the one it had loaded comes back, not the
     one the first update brought. It is recorded as failed and not tried again."""
