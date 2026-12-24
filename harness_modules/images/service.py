@@ -521,6 +521,7 @@ class ImageService:
         self._cancel: set[str] = set()
         self._lora_available: bool | None = None  # tests force Lightning LoRA presence; None = inspect disk
         self._lora_hash_ok: bool | None = None
+        self._lora_check: asyncio.Task[str] | None = None  # the hash in progress, shared by everyone who needs it
         self.on_stored = None          # optional archive hook: callable(job) after a PNG is written
         self._flux_verify_lock = threading.Lock()
         self._flux_verify_in_flight = False
@@ -581,18 +582,30 @@ class ImageService:
             catalog[name] = entry
         return catalog
 
-    def _require_quality_fast(self) -> None:
+    def _quality_fast_verified(self) -> bool:
+        """Whether the LoRA passed its hash check since the daemon started. Raises if it is missing now."""
         if not self.mode_available("quality-fast"):
             raise ToolError(self.mode_catalog()["quality-fast"].get("setup") or lightning_lora_setup(self.cfg))
-        if self._lora_available is True:
+        return self._lora_available is True or bool(self._lora_hash_ok)
+
+    async def _check_quality_fast(self) -> None:
+        """Hash the LoRA (1.7 GB) in a worker thread until one check has passed. Callers at the same time share one
+        hash, and it goes on when one of them is cancelled."""
+        if self._quality_fast_verified():
             return
-        if self._lora_hash_ok:
-            return
-        error = verify_lightning_candidates(self.cfg)
+        if self._lora_check is None:
+            self._lora_check = asyncio.create_task(self._hash_lora(), name="quality-fast-hash")
+        error = await asyncio.shield(self._lora_check)
         if error:
-            self._lora_hash_ok = False
             raise ToolError(error)
-        self._lora_hash_ok = True
+
+    async def _hash_lora(self) -> str:
+        try:
+            error = await asyncio.to_thread(verify_lightning_candidates, self.cfg)
+            self._lora_hash_ok = not error
+            return error
+        finally:
+            self._lora_check = None
 
     @property
     def gpu_taken(self) -> bool:
@@ -775,8 +788,8 @@ class ImageService:
             unavailable = self.mode_catalog()[model]
             raise ToolError(unavailable.get("setup") or unavailable.get("unavailable_reason") or
                             f"{model} is not available")
-        if model == "quality-fast":
-            self._require_quality_fast()
+        if model == "quality-fast" and not self._quality_fast_verified():
+            raise ToolError("the quality-fast LoRA has not passed its SHA-256 check yet")
         if aspect_ratio not in ASPECTS:
             raise ToolError(f"aspect_ratio must be one of {', '.join(ASPECTS)}")
         if resolution == "auto":
@@ -803,16 +816,27 @@ class ImageService:
         if self.control is None:
             raise ToolError("image generation requires the local_model supervision module")
 
-    # jobs
-    def submit(self, prompt: str, model: str = "fast", aspect_ratio: str = "1:1", resolution: str = "auto",
-               source: str = "phone", session_id: str = "", seed: int | None = None,
-               upscale: str = "none") -> dict:
+    def _require_request(self, prompt: str, model: str) -> str:
         self._require_control()
         prompt = prompt.strip()
         if not prompt:
             raise ToolError("prompt is empty")
         if model not in MODELS:
             raise ToolError(f"model must be one of {', '.join(MODELS)}")
+        return prompt
+
+    # jobs
+    async def prepare_submit(self, prompt: str, model: str) -> None:
+        """Await this before `submit`: the check of a request that is too slow for the event loop. `submit` refuses a
+        quality-fast job whose LoRA has not passed it."""
+        self._require_request(prompt, model)
+        if model == "quality-fast":
+            await self._check_quality_fast()
+
+    def submit(self, prompt: str, model: str = "fast", aspect_ratio: str = "1:1", resolution: str = "auto",
+               source: str = "phone", session_id: str = "", seed: int | None = None,
+               upscale: str = "none") -> dict:
+        prompt = self._require_request(prompt, model)
         resolution, requested = self._validate_submit(model, aspect_ratio, resolution, upscale)
         width, height = RESOLUTION_SIZES[resolution][aspect_ratio]
         job = {"id": uuid.uuid4().hex[:12], "session_id": session_id, "source": source, "prompt": prompt[:4000],
@@ -1369,7 +1393,7 @@ class ImageService:
 
     async def _run_generate(self, job: dict, started: float) -> bytes:
         if job["model"] == "quality-fast":
-            self._require_quality_fast()
+            await self._check_quality_fast()
         prefix = f"harness/{job['id']}"
         encoder = self.flux_status()["encoder_name"] if job["model"] == "flux-fast" else None
         graph = workflow(job["model"], job["prompt"], job["width"], job["height"], job["seed"], prefix,
@@ -1555,7 +1579,9 @@ class ImageService:
         elif put_bytes is None:
             raise ToolError("generate_image needs a workspace path or a runner transfer")
         requested = upscale_mod.parse_choice(args.get("upscale"))
-        job = self.submit(args["prompt"], model=args.get("model") or "fast",
+        model = args.get("model") or "fast"
+        await self.prepare_submit(args["prompt"], model)
+        job = self.submit(args["prompt"], model=model,
                           aspect_ratio=args.get("aspect_ratio") or "1:1", resolution=args.get("resolution") or "auto",
                           source="agent",
                           session_id=args.get("_session", ""), upscale=requested)

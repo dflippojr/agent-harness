@@ -568,6 +568,8 @@ class SkillStore:
         return sandbox_command(self.sandbox_image, proposal_dir, validator)
 
     # --- owner lifecycle ---
+    # `install` runs in a worker thread, so a change to an installed skill reads and writes in one transaction: an
+    # install commits before it or after it, never in between.
     def list_overview(self) -> dict:
         return {
             "enabled": self.cfg.enabled,
@@ -717,43 +719,41 @@ class SkillStore:
                     status="superseded")
 
     def set_enabled(self, slug: str, enabled: bool) -> dict:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-        self.db.upsert_skill_installed({**row, "enabled": 1 if enabled else 0, "updated_at": time.time()})
-        return self._public_installed(self.db.skill_installed(slug))
+        def set_enabled() -> dict:
+            row = self.db.skill_installed(slug)
+            if row is None:
+                raise SkillError(404, NO_SUCH_SKILL)
+            self.db.upsert_skill_installed({**row, "enabled": 1 if enabled else 0, "updated_at": time.time()})
+            return self._public_installed(self.db.skill_installed(slug))
+        return self.db.write(set_enabled)
 
     def rollback(self, slug: str) -> dict:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-        versions = self.db.list_skill_versions(slug)
-        older = [v for v in versions if v["version"] < row["current_version"]]
-        if not older:
-            raise SkillError(409, "no previous version to roll back to")
-        target = older[-1]
-        now = time.time()
-
-        def rollback() -> None:
+        def rollback() -> dict:
+            row = self.db.skill_installed(slug)
+            if row is None:
+                raise SkillError(404, NO_SUCH_SKILL)
+            versions = self.db.list_skill_versions(slug)
+            older = [v for v in versions if v["version"] < row["current_version"]]
+            if not older:
+                raise SkillError(409, "no previous version to roll back to")
+            target = older[-1]
             self.db.upsert_skill_installed({
                 **row, "current_version": target["version"], "current_hash": target["content_hash"],
-                "title": target["title"], "purpose": target["purpose"], "updated_at": now,
+                "title": target["title"], "purpose": target["purpose"], "updated_at": time.time(),
             })
-        self.db.write(rollback)
-        return self._public_installed(self.db.skill_installed(slug))
+            return self._public_installed(self.db.skill_installed(slug))
+        return self.db.write(rollback)
 
     def uninstall(self, slug: str) -> None:
-        row = self.db.skill_installed(slug)
-        if row is None:
-            raise SkillError(404, NO_SUCH_SKILL)
-
         def uninstall() -> None:
+            if self.db.skill_installed(slug) is None:
+                raise SkillError(404, NO_SUCH_SKILL)
             self.db.delete_skill_installed(slug)
             self.db.clear_skill_allowlist(slug)
+            dest = self.installed_dir / slug  # an install writes these files in its transaction too
+            if dest.exists():
+                shutil.rmtree(dest)
         self.db.write(uninstall)
-        dest = self.installed_dir / slug
-        if dest.exists():
-            shutil.rmtree(dest)
 
     def set_allowlist(self, slug: str, projects: list[str], known_projects: list[str]) -> dict:
         row = self.db.skill_installed(slug)
