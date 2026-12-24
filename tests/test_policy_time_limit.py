@@ -18,7 +18,7 @@ from harness import pattern_search
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
-from loop_watch import assert_loop_free, watching
+from loop_watch import assert_loop_free, assert_loop_not_computing, watching
 from test_daemon import Script, call, make_cfg, wait_status
 from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT, _trace
 
@@ -56,14 +56,10 @@ def test_a_rule_pattern_decides_as_re_search_does(pattern):
         assert decision is not None and decision.action == expected, (pattern, value)
 
 
-def _assert_matched_off_the_loop(watch):
-    assert_loop_free(watch)
-
-
 def test_a_loop_thread_that_waits_without_cpu_is_not_matching_on_the_loop():
     """What a Windows runner reported (#1256): for 0.16 s the loop's thread stood still in a callback while the other
     threads ticked, and the process used no CPU. Nothing matched a pattern then."""
-    _assert_matched_off_the_loop(_trace(("sleep", 0.16)))
+    assert_loop_not_computing(_trace(("sleep", 0.16)))
 
 
 @pytest.mark.parametrize("parts", [
@@ -73,7 +69,7 @@ def test_a_loop_thread_that_waits_without_cpu_is_not_matching_on_the_loop():
 ], ids=["matching", "matching after a wait", "matching with the interpreter lock held"])
 def test_matching_on_the_loop_is_counted(parts):
     with pytest.raises(AssertionError, match="the event loop was held"):
-        _assert_matched_off_the_loop(_trace(*parts))
+        assert_loop_not_computing(_trace(*parts))
 
 
 def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, short_limit):
@@ -100,7 +96,7 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
         results = asyncio.run(body(watch))
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
-    _assert_matched_off_the_loop(watch)
+    assert_loop_not_computing(watch)
 
 
 def test_a_rule_pattern_the_matcher_refuses_blocks_the_call(tmp_path):
