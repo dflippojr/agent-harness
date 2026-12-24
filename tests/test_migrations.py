@@ -337,20 +337,23 @@ def test_key_listing_counts_each_keys_requests_through_the_key_index(tmp_path, k
     assert not any(d.startswith("SCAN endpoint_requests") for d in details), details
 
 
-_SESSION_INDEXES = {"sessions_list", "sessions_owner_status"}
+_SESSION_INDEXES = {"sessions_list", "sessions_owner_status", "sessions_job"}
 
 
 def _session_indexes(db: Database) -> set[str]:
     return {r["name"] for r in db.conn.execute("PRAGMA index_list(sessions)")} & _SESSION_INDEXES
 
 
-def test_session_scan_indexes_reach_old_and_fresh_databases(tmp_path):
-    """#668: a database one step behind gains the owner count's index; a fresh one has both scan indexes."""
+@pytest.mark.parametrize("step,added", [(62, "sessions_owner_status"), (68, "sessions_job")])
+def test_session_scan_indexes_reach_old_and_fresh_databases(tmp_path, step, added):
+    """#668, #1169: a database from before an index's step gains it; a fresh one has every scan index."""
     shipped = _REAL_DISCOVER()
     old = tmp_path / "old" / "harness.db"
     old.parent.mkdir()
     _seed_session(old)
-    Database(old, migrations=[step for step in shipped if step[0] < 62]).close()
+    before = Database(old, migrations=[s for s in shipped if s[0] < step])
+    assert added not in _session_indexes(before)
+    before.close()
     db = Database(old, migrations=shipped)
     assert _session_indexes(db) == _SESSION_INDEXES
     assert db.sessions.get_session("s1")["title"] == "hello"
@@ -394,6 +397,20 @@ def test_owner_session_count_searches_the_owner_status_index(tmp_path, holding):
     db.close()
     assert _searches_an_index(details) and any("sessions_owner_status (owner_id=? AND status=?)" in d
                                                for d in details), details
+
+
+def test_a_jobs_recent_runs_search_the_job_index_in_order(tmp_path):
+    """#1169: `job_sessions` (once per job in `GET /jobs`) reads `sessions_job` newest first: no scan, no sort."""
+    db = Database(tmp_path / "harness.db", migrations=_REAL_DISCOVER())
+    seen: list[str] = []
+    with db.reading() as conn:  # the method runs on the connection this thread holds
+        conn.set_trace_callback(seen.append)  # the statement as run, its parameters bound
+        assert db.sessions.job_sessions("j-1") == []
+        conn.set_trace_callback(None)
+    [sql] = [s for s in seen if "FROM sessions" in s]
+    details = _plan(db, sql, ())
+    db.close()
+    assert details == ["SEARCH sessions USING INDEX sessions_job (job_id=?)"], details
 
 
 def test_stables_registry_name_reaches_old_databases(tmp_path):
@@ -561,6 +578,12 @@ def test_approval_link_upgrade_compacts_a_store_whose_linked_rows_were_deleted(t
                 assert link.encode() not in stored_file.read_bytes(), stored_file
 
 
+def _through_link_digests() -> list:
+    """The shipped steps up to 0067. A start that 0067's cleanup cut short is at version 67 already, so a later step
+    would add a snapshot of its own (which holds digests, as the live store does) to the ones these tests check."""
+    return [step for step in _REAL_DISCOVER() if step[0] <= 67]
+
+
 def _cleanup_marker(path: Path):
     with closing(sqlite3.connect(str(path))) as conn:
         return conn.execute("SELECT value FROM meta WHERE key = 'approval_link_storage_cleanup'").fetchone()
@@ -569,7 +592,7 @@ def _cleanup_marker(path: Path):
 def test_approval_link_upgrade_retries_a_snapshot_another_reader_holds_open(tmp_path):
     """While another connection reads an earlier snapshot, its compacted copy cannot replace the main file, so
     startup stops and keeps the cleanup pending; the next start, after the reader closes, finishes it."""
-    shipped = _REAL_DISCOVER()
+    shipped = _through_link_digests()
     path = tmp_path / "harness.sqlite3"
     link = "SyntheticApprovalLinkInHeldCopy01"
     _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
@@ -627,7 +650,7 @@ def _assert_snapshots_clean(folder: Path, link: str) -> None:
 def test_approval_link_upgrade_writes_nothing_more_to_a_held_snapshot_on_later_starts(tmp_path):
     """Each start that finds a snapshot still held open stops before writing to it, so repeated restarts do not
     add to its WAL; once the reader closes, the next start finishes the cleanup."""
-    shipped = _REAL_DISCOVER()
+    shipped = _through_link_digests()
     path = tmp_path / "harness.sqlite3"
     link = "SyntheticApprovalLinkHeldTwice001"
     _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
@@ -657,7 +680,7 @@ def test_approval_link_upgrade_writes_nothing_more_to_a_held_snapshot_on_later_s
 def test_approval_link_upgrade_keeps_cleanup_pending_until_every_snapshot_is_clean(tmp_path):
     """With one snapshot held open and another still holding link text, startup stops and the cleanup stays
     pending; after the reader closes, the next start cleans both."""
-    shipped = _REAL_DISCOVER()
+    shipped = _through_link_digests()
     path = tmp_path / "harness.sqlite3"
     link = "SyntheticApprovalLinkTwoCopies001"
     _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
@@ -720,7 +743,7 @@ def test_approval_link_upgrade_leaves_linked_files_outside_its_folder_alone(tmp_
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_approval_link_upgrade_resumes_storage_cleanup(tmp_path, blocked):
-    shipped = _REAL_DISCOVER()
+    shipped = _through_link_digests()
     path = tmp_path / "harness.sqlite3"
     legacy = "SyntheticApprovalLinkForRestart01"
     with closing(Database(path, migrations=[step for step in shipped if step[0] < 67])) as db:
