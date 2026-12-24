@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from .db import finish_then_cancel
+from .db import finish_then_cancel, raise_pending_cancel
 
 log = logging.getLogger("harness.canary")
 
@@ -515,6 +515,7 @@ class Nightly:
         except Exception:
             log.exception("canary silence check failed")
         while True:
+            raise_pending_cancel()  # whatever the step before made of it, a cancelled loop never sleeps on (#1233)
             try:
                 wait = (next_slot(self.now(), self.cfg.at) - self.now()).total_seconds()
             except Exception:  # config.load rejects a bad `at`; a value set some other way must not kill the daemon
