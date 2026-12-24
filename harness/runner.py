@@ -2317,14 +2317,16 @@ class Runner(HostedRuns):
         texts = await asyncio.to_thread(delegate_edit.read_inputs, ws.files, paths, cap)
         key = delegate_edit.edit_key(list(texts), args.get("task_id"))
 
-        def count_attempt() -> None:  # the limit is checked on the count it adds to
+        def count_attempt() -> int:  # the attempts already made; one more is counted while the limit allows it
             counts = dict(self.db.sessions.get_session(sid)["run"].get("delegate_edits") or {})
-            if counts.get(key, 0) >= delegate_edit.MAX_ATTEMPTS:
-                raise ToolError(f"this edit was already delegated {counts[key]} times without being applied; make "
-                                "the change yourself with edit_file")
-            counts[key] = counts.get(key, 0) + 1
-            self.db.sessions.patch_run(sid, delegate_edits=counts)
-        await self.db.for_session(sid).awrite(count_attempt)
+            made = counts.get(key, 0)
+            if made < delegate_edit.MAX_ATTEMPTS:
+                self.db.sessions.patch_run(sid, delegate_edits={**counts, key: made + 1})
+            return made
+        made = await self.db.for_session(sid).awrite(count_attempt)
+        if made >= delegate_edit.MAX_ATTEMPTS:  # raised here: raised in the job, it would take a cancel's place
+            raise ToolError(f"this edit was already delegated {made} times without being applied; make "
+                            "the change yourself with edit_file")
         try:
             completion = await self._model_call(
                 sid, model, delegate_edit.request(str(args.get("instruction", "")), texts), None, None,
@@ -2388,14 +2390,15 @@ class Runner(HostedRuns):
         def add_tokens() -> None:
             s = self.db.sessions.get_session(sid)
             totals = self._add_totals(s["totals"], c, turn=False)
-            run = s["run"]
-            for holder in (totals, run):
+
+            def tally(holder: dict) -> dict:
                 d = dict(holder.get("delegate_tokens") or {})
                 d["prompt_tokens"] = d.get("prompt_tokens", 0) + c.prompt_tokens
                 d["completion_tokens"] = d.get("completion_tokens", 0) + c.completion_tokens
                 d["calls"] = d.get("calls", 0) + 1
-                holder["delegate_tokens"] = d
-            self.db.sessions.update_session(sid, totals=totals, run=run)
+                return d
+            self.db.sessions.patch_run(sid, delegate_tokens=tally(s["run"]))
+            self.db.sessions.update_session(sid, totals={**totals, "delegate_tokens": tally(totals)})
         self.db.for_session(sid).write(add_tokens)
 
     def _read_artifact(self, sid: str, args: dict) -> str:
