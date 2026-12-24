@@ -212,6 +212,37 @@ def test_dimension_cap_and_oom_failure(tmp_path):
     asyncio.run(body())
 
 
+def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path):
+    """#1171: the retry reuses the job's id, so the first cancel must not end it too."""
+    from types import SimpleNamespace
+
+    async def body():
+        m, _, state = image_manager(tmp_path, weights=True)
+        await m.start(maintenance=False)
+        parent = await m.images.wait(m.images.submit("a lighthouse")["id"])
+        guard = SimpleNamespace(active=False, manual=True)
+        m.runner.guard = guard  # holds the queue, so the upscale stays queued
+
+        first = m.images.submit_upscale(parent["id"], "2x")
+        for _ in range(2):  # a retry is cancelled in the queue like the first request was
+            assert ImageStore(m.db).get_image(first["id"])["status"] == "queued"
+            cancelled = await m.images.cancel(first["id"])
+            assert (cancelled["status"], cancelled["error"]) == ("failed", "cancelled")
+            retried = m.images.submit_upscale(parent["id"], "2x")
+            assert (retried["id"], retried["status"], retried["error"]) == (first["id"], "queued", "")
+
+        guard.manual = False
+        m.images._guard_wake.set()
+        done = await asyncio.wait_for(m.images.wait(first["id"]), timeout=scaled(5))
+        assert (done["status"], done["error"]) == ("done", "")
+        # The cancelled requests left their queue entries behind. They must not run the job again.
+        await m.images.wait(m.images.submit("the next job")["id"])
+        kinds = [n["class_type"] for g in state["graphs"] for n in g.values()]
+        assert kinds.count("ImageUpscaleWithModel") == 1
+        await m.stop()
+    asyncio.run(body())
+
+
 def test_upscale_api_authorization_and_app_default(tmp_path):
     from harness.config import GuestAccess
 
