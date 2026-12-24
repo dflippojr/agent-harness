@@ -44,7 +44,8 @@ COLUMNS = 32
 PREVIEW_CHARS = 400  # how much of a longer text is shown
 
 _LINE_END, _TAB, _SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
-_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN}
+_MODEL_SAYS = "▸"  # starts a line that the model wrote about its request, so nothing in a call may show it or its like
+_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂"}
 _EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\u2800")  # letters and a symbol that look like a space
 _SHELL_TOOLS = ("run_shell", "Bash", "exec_command")
 # Its arguments only name a stored proposal: the change itself is in the approval's detail.
@@ -56,6 +57,10 @@ _ARGUMENTS_ARE_ALL = frozenset((
     "read_file", "list_files", "search", "web_search", "web_fetch",
     "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit"))
 _CODEX_CHANGES = ("add", "delete", "update")
+# Hosted commands and file changes whose detail is what the model says about the request, and the card's words for it.
+_ABOUT_REQUEST = {**dict.fromkeys(("exec_command", "apply_patch"), "Reason from Codex"),
+                  **dict.fromkeys(("Bash", "Edit", "MultiEdit"), "About this request, written by the model")}
+_DESCRIPTION = "Description, written by the model"  # a Bash call's own
 
 
 def _short(text: str, limit: int) -> str:
@@ -148,11 +153,19 @@ def _value(value: object, empty: str = '""') -> str:
     return (value or empty) if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
+def _own_description(tool: str, args: dict) -> str:
+    """What the model wrote about its command in a Bash call's own arguments: shown after the call (_model_lines)."""
+    description = args.get("description")
+    return description if tool == "Bash" and isinstance(description, str) else ""
+
+
 def _shell_line(tool: str, args: dict, named_in: str) -> tuple[str, set[str]]:
     """A shell call's first line, and the arguments that it covers."""
     covered = {"command", "network"} | {key for key in ("cwd", "host") if not args.get(key)}
     if args.get("host"):
         covered |= {"host", "protocol", "port"}
+    if _own_description(tool, args):
+        covered.add("description")
     # The target goes first, so that cutting a long command never hides it.
     target, command = _network_target(args, named_in), _value(args.get("command") or "", empty="")
     line = f"{target}: {command}" if target and command else target or command
@@ -160,8 +173,9 @@ def _shell_line(tool: str, args: dict, named_in: str) -> tuple[str, set[str]]:
 
 
 def describe_call(tool: str, args: dict, named_in: str = "", detail: str = "") -> list[str]:
-    """The whole of a tool call: a line that names it, then each argument which that line leaves out. `named_in` is
-    text the notification prints beside it: a network target it names in full is not repeated."""
+    """The whole of a tool call: a line that names it, then each argument which that line leaves out, except what
+    _model_lines shows. `named_in` is text the notification prints beside it: a network target it names in full is not
+    repeated."""
     def arg(key: str) -> str:
         return _value(args.get(key, ""), empty="")
 
@@ -196,21 +210,37 @@ def _removed_lines(diff: str) -> Counter[str] | None:
     return Counter(line[1:] for line in lines[2:] if line.startswith("-"))
 
 
-def _detail_adds(args: dict, detail: str) -> bool:
-    """Whether a card's detail says something that the arguments do not. A network request's detail opens with its
-    target (backends/codex.py network_detail)."""
+def _detail_adds(args: dict, detail: str) -> str | None:
+    """What a card's detail says that the arguments do not, "" for nothing, or None when it has a form that is not
+    known here. A network request's detail opens with its target, then has Codex's reason or else the command, on one
+    line (backends/codex.py network_detail)."""
+    if not detail or detail in [value for value in args.values() if isinstance(value, str)]:
+        return ""
     if args.get("network"):
-        first, _, rest = detail.partition("\n")
-        if first == f"Network request: {_network_target(args, '')}":
-            detail = rest
-    return bool(detail) and detail not in [value for value in args.values() if isinstance(value, str)]
+        first, _, detail = detail.partition("\n")
+        if first != f"Network request: {_network_target(args, '')}" or "\n" in detail:
+            return None
+        command = str(args.get("command") or "")
+        if detail == "".join(c if c.isprintable() and c != "\\" else
+                             c.encode("unicode_escape", "surrogatepass").decode("ascii") for c in command):
+            return ""
+    return None if _MODEL_SAYS in detail else detail
+
+
+def _model_lines(tool: str, args: dict, detail: str) -> list[tuple[str, str]]:
+    """What the model wrote about its request, each text with the card's words for it."""
+    about = (_detail_adds(args, detail) or "") if tool in _ABOUT_REQUEST else ""
+    return [(label, text) for label, text in ((_DESCRIPTION, _own_description(tool, args)),
+                                              (_ABOUT_REQUEST.get(tool, ""), about)) if text]
 
 
 def _only_on_card(tool: str, args: dict, detail: str) -> str:
-    """What the card shows about a call and its described arguments do not, or "" when there is nothing. Each kind of
-    call has its own reason for "": one that is not named here is decided on the card."""
+    """What the card shows about a call and the notification does not, or "" when there is nothing. Each kind of call
+    has its own reason for "": one that is not named here is decided on the card."""
     name = tool.removeprefix("mcp__harness__")
     whole = False
+    adds = _detail_adds(args, detail)
+    detail_shown = adds == "" or (adds is not None and tool in _ABOUT_REQUEST)  # _model_lines shows it
     if name == _CHANGE_IN_DETAIL:
         whole = bool(detail)  # describe_call shows it
     elif name in ("write_file", "edit_file", "memory_write", "memory_edit"):
@@ -224,21 +254,25 @@ def _only_on_card(tool: str, args: dict, detail: str) -> str:
                 return _count(removed.total(), "removed line")
     elif name == "apply_patch":
         changes = args.get("changes")
-        whole = (isinstance(changes, list) and bool(changes) and not _detail_adds(args, detail)
+        whole = (isinstance(changes, list) and bool(changes) and detail_shown
                  and all(isinstance(change, dict) and change.get("kind") in _CODEX_CHANGES for change in changes))
     elif name in _ARGUMENTS_ARE_ALL:
-        whole = not _detail_adds(args, detail)
+        whole = detail_shown
     return "" if whole else "details"
 
 
 def call_message(approval: dict, reason: str = "") -> tuple[str, bool]:
     """The text about an approval's call, after `reason` when there is one, and whether it leaves nothing to the card.
-    The breaks between its own lines carry no mark, so a line end inside the call can't pass for one."""
+    The breaks between its own lines carry no mark, so a line end inside the call can't pass for one. What the model
+    says about its request comes last, each text on one line behind a mark that the call can't show."""
     tool, args, detail = approval["tool"], approval["args"], approval.get("detail") or ""
     lines = describe_call(tool, args, reason, detail)
     if reason:
         lines[0] = f"{reason}: {lines[0]}"
     parts = [_visible(line) for line in lines]
+    for label, says in _model_lines(tool, args, detail):
+        text, unseen = _visible(says)
+        parts.append((f"{_MODEL_SAYS} {label}: {text.replace(chr(10), '')}", unseen))
     return _fit("\n".join(text for text, _ in parts), sum(unseen for _, unseen in parts),
                 _only_on_card(tool, args, detail))
 
