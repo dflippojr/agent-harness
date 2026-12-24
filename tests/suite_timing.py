@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-SLOWEST_TESTS = 200
-SLOWEST_FILES = 400
+SLOWEST_TESTS = 30
+SLOWEST_FILES = 40
 PHASES = ("setup", "call", "teardown")
 
 
