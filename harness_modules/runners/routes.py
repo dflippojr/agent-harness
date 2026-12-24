@@ -12,7 +12,7 @@ from harness.modules import (BodyList, HarnessError, RouteTable, documented, res
 from .store import RunnerPairingStore
 
 log = logging.getLogger("harness.runners")
-RUNNER_BODY_LIMIT = 16 * 2**20
+RUNNER_BODY_LIMIT = compat.RUNNER_RESULT_BYTES
 PAIRING_TTL_SECONDS = 10 * 60
 owner_routes = RouteTable()
 public_routes = RouteTable()

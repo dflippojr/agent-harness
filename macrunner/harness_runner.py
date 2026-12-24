@@ -43,7 +43,7 @@ sys.path.insert(0, str(APP_DIR))
 from harness import projects  # noqa: E402
 from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
                              workspace_changes)
-from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION  # noqa: E402
+from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION, RUNNER_RESULT_BYTES  # noqa: E402
 from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
                              dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, schedule_launchd_handoff  # noqa: E402
@@ -586,6 +586,10 @@ def _quote(arg: str) -> str:
     return shlex.quote(arg)
 
 
+class ResultTooLarge(Exception):
+    """A result over the Server's limit for one."""
+
+
 class Client:
     def __init__(self, server: str, name: str, token: str):
         self.base = f"{server.rstrip('/')}/runners/{name}"
@@ -593,6 +597,9 @@ class Client:
 
     def post(self, path: str, body: dict, timeout: float) -> dict:
         data = json.dumps(body).encode("utf-8")
+        if path == "/results" and len(data) > RUNNER_RESULT_BYTES:
+            # Not sent: the Server refuses it unread, and may close the connection before its answer can be read.
+            raise ResultTooLarge(f"{len(data)} bytes")
         req = urllib.request.Request(self.base + path, data=data, method="POST", headers={
             "Content-Type": "application/json", "Authorization": f"Bearer {self.token}",
             "X-Agent-Harness-Client": f"runner/{CLIENT_PROTOCOLS['runner']}",
@@ -625,7 +632,8 @@ class Runner:
             log.info("task idle; the Mac may sleep again")
 
     def post_result(self, payload: dict) -> bool:
-        """Post a result until the server takes it (True), refuses it, or the time for it is up (False)."""
+        """Post a result until the server takes it (True), refuses it, or the time for it is up (False). Raises
+        ResultTooLarge for one over the limit."""
         delay = 1.0
         deadline = time.monotonic() + 24 * 3600
         while not self.stopping.is_set() and time.monotonic() < deadline:
@@ -633,7 +641,9 @@ class Runner:
                 self.client.post("/results", payload, timeout=120)
                 return True
             except urllib.error.HTTPError as e:
-                if e.code in (400, 404, 413, 422):
+                if e.code == 413:
+                    raise ResultTooLarge("refused: HTTP 413") from e
+                if e.code in (400, 404, 422):
                     log.exception("result %s refused: HTTP %s", payload["id"], e.code)
                     return False
                 log.warning("posting result %s failed: HTTP %s", payload["id"], e.code)
@@ -643,10 +653,30 @@ class Runner:
             delay = min(30.0, delay * 2)
         return False
 
+    def deliver(self, op: str, payload: dict) -> bool:
+        """Post a request's result; True once the server has an answer. One that is too large is replaced, in memory
+        too, by a small failure that names the limit: posted again it would only be refused again."""
+        try:
+            return self.post_result(payload)
+        except ResultTooLarge as e:
+            log.warning("result %s (%s) is too large: %s", payload["id"], op, e)
+        if op == "update_client" and payload["ok"]:
+            return False  # an installed update is never reported as a failure
+        failure = {"id": payload["id"], "ok": False, "kind": "tool", "error": (
+            f"the request ran, but its result is too large to send: a runner's result may be at most "
+            f"{RUNNER_RESULT_BYTES // 2**20} MiB. Ask for less at a time")}
+        with self.lock:
+            self.results[payload["id"]] = failure
+        try:
+            return self.post_result(failure)
+        except ResultTooLarge as e:
+            log.warning("the failure for result %s is refused as too large as well: %s", payload["id"], e)
+            return False
+
     def answer(self, op: str, payload: dict) -> None:
         """Post a request's result, new or remembered. An installed update replaces this process, once, and only after
         the server has its result: until then the server would report a restart instead of the update."""
-        if not self.post_result(payload) or op != "update_client" or not payload["ok"]:
+        if not self.deliver(op, payload) or op != "update_client" or not payload["ok"]:
             return
         with self.lock:
             if payload["id"] in self.handed_off:
