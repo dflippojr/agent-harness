@@ -5,7 +5,7 @@ from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from harness.modules import (HarnessError, RouteTable, documented, response_docs, manager as mgr, runtime,
+from harness.modules import (BodyList, HarnessError, RouteTable, documented, response_docs, manager as mgr, runtime,
                              require_admin, log_safe, compat, API_VERSION, credential_audit,
                              refuse_hub_owner_key, repo_file, body_limit, UNAUTHENTICATED_BODY_BYTES)
 
@@ -20,7 +20,7 @@ public_routes = RouteTable()
 
 class RunnerPoll(BaseModel):
     instance: str
-    inflight: list[str] = []
+    inflight: BodyList[str] = []
     info: dict = {}
 
 

@@ -127,6 +127,8 @@ _PUBLIC = {
     "read_body_limited": ("harness.request_body", "read_limited"),  # a request body up to a size, never past it
     "BodyTooLarge": ("harness.request_body", "BodyTooLarge"),
     "loads_body": ("harness.request_body", "loads_body"),  # a request body's JSON; a lone surrogate is a ValueError
+    "BodyList": ("harness.body_fields", "BodyList"),  # a list in a request body, with a greatest length
+    "ClosedBody": ("harness.body_fields", "ClosedBody"),  # a body model that refuses unknown keys
     "body_limit": ("harness.body_limit", "body_limit"),  # a route's request body limit, in place of the 1 MiB default
     "JSON_BODY_BYTES": ("harness.request_body", "JSON_BODY_BYTES"),  # a route's body limit unless it sets its own
     "UNAUTHENTICATED_BODY_BYTES": ("harness.request_body", "UNAUTHENTICATED_BODY_BYTES"),  # a no-token route's body

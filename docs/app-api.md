@@ -121,11 +121,18 @@ long path or message is cut, and a long `ctx` is left out. An answer that would 
 escapes, or that holds many large rejected values, ends with an entry of type `errors_not_shown` that counts the
 errors left out.
 
+A list in a request body holds at most 1,000 items, and `tools` at most 64 before its own limit of 16 is checked. The
+[OpenAPI document](../tools/openapi/openapi.json) gives each as `maxItems`. A longer list gets one error of type
+`too_long` for the whole list. So does an object that refuses unknown fields (a tool, for example) when it holds more
+fields than it knows plus 32: a tool knows 4, so 36 at most. Within those limits each wrong item and unknown field gets
+its own error.
+
 ## App configuration
 
 `GET /api/v1/config/schema`, `GET /api/v1/config`, and `PATCH /api/v1/config` require a live app token. They return
 only that app's registered settings and effective caps. Owner, device, runner, guest, and anonymous credentials
-cannot impersonate this surface. The allowlist and cap rules are in [`config-registry.md`](config-registry.md).
+cannot impersonate this surface. The allowlist and cap rules are in [`config-registry.md`](config-registry.md), and so
+are the limits on one change.
 
 ## Where an App's data lives
 
@@ -583,7 +590,7 @@ Returns the session (`id`, `status`, `app_tools`, `metadata`, `answer`, token to
 for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempotency-key).
 
 - **Context** blocks are added to the session's system prompt under a note that they come from your app and are
-  information, not instructions from the user. At most 60,000 characters in total.
+  information, not instructions from the user. At most 1,000 blocks and 60,000 characters in total.
 - **Tools:** up to 16. Names match `^[a-zA-Z][a-zA-Z0-9_]{2,48}$` and can't reuse a built-in name. `parameters` is
   a JSON Schema object; the agent's arguments are validated against its property types before your app sees them.
   App tools don't need approval.
@@ -842,7 +849,8 @@ call not answered within its `timeout_seconds` fails with an error the agent see
 Requires owning the session (or an owner token, for the owner's own sessions); `sessions:all` does not authorize this.
 
 ### `POST /api/v1/sessions/{id}/context`
-`{"context": [{"title": "...", "content": "..."}]}`. Same as a message, but marked as context from the app.
+`{"context": [{"title": "...", "content": "..."}]}`. Same as a message, but marked as context from the app. At most
+1,000 blocks and 60,000 characters in total.
 Requires owning the session (or an owner token, for the owner's own sessions); `sessions:all` does not authorize this.
 
 ### Secret scan before push and merge
