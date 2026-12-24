@@ -411,6 +411,33 @@ def test_an_uninstall_that_rolls_back_keeps_the_files(tmp_path):
     assert list(store.staging_dir.iterdir()) == []
 
 
+def test_a_start_puts_back_the_files_of_an_uninstall_that_never_committed(tmp_path):
+    """A crash between the move and the commit: the skill is still installed, its folder lies in staging."""
+    store, _, folder = installed_skill(tmp_path)
+    folder.rename(store.staging_dir / "uninstalled-commit-style-0123abcd")
+    store.reconcile()
+    assert store.db.skill_installed("commit-style")["enabled"]
+    assert (folder / "v1" / "SKILL.md").is_file()
+    assert list(store.staging_dir.iterdir()) == []
+
+
+def test_an_uninstall_logs_files_it_left_behind_without_a_staging_folder(tmp_path, caplog):
+    store, _, folder = installed_skill(tmp_path)
+    store.staging_dir.rmdir()
+    store.uninstall("commit-style")
+    assert_off(store)
+    assert folder.exists()
+    assert "its files could not be moved away" in caplog.text
+
+
+def test_an_uninstall_of_a_skill_without_files_logs_nothing(tmp_path, caplog):
+    store, _, folder = installed_skill(tmp_path)
+    folder.rename(tmp_path / "elsewhere")
+    store.uninstall("commit-style")
+    assert_off(store)
+    assert "could not be moved away" not in caplog.text
+
+
 def test_an_install_answers_with_the_skill_when_an_uninstall_follows_its_commit(tmp_path, monkeypatch):
     _, store = skills_store(tmp_path)
     row = propose(store)
