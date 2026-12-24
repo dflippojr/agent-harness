@@ -2,20 +2,24 @@
 Otherwise it says how much is missing, keeps Deny, and opens the card when tapped."""
 from __future__ import annotations
 
+import itertools
 import json
+import sys
 
 import pytest
 
 from harness import delegate_edit
+from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
+from harness.fileops import file_diff
 from harness.llm import Completion
-from harness.manager import Manager
+from harness.manager import HarnessError, Manager
 from harness_modules.notifications.service import Notifier
 from test_api import PUBLIC as SERVER, make_client, wait_for
 from test_daemon import call, make_cfg
 
 SID = "s-whole-1"
 PUBLIC = "https://harness.example"
-MAX_BYTES, MAX_LINES = 1000, 12  # what a notification shows whole
+MAX_BYTES, MAX_LINES, COLUMNS = 1000, 12, 32  # what a notification shows whole; a long line counts as it wraps
 
 
 @pytest.fixture
@@ -26,20 +30,26 @@ def notify(tmp_path):
     m.db.sessions.insert_session({"id": SID, "title": "t", "project": "guarded", "target": "tower", "model": "m",
                                   "backend": "local", "status": "running", "workspace": "", "created_at": 1.0,
                                   "updated_at": 1.0, "context": [], "run": {}})
-    notifier = Notifier(m.cfg, m.db)
+    notifier, ids = Notifier(m.cfg, m.db), itertools.count(1)
 
     def build(tool: str, args: dict, reason: str = "asks", detail: str = "") -> tuple[dict, dict]:
-        approval = {"id": "a1", "session_id": SID, "tool_call_id": "c1", "tool": tool, "args": args,
+        aid = f"a{next(ids)}"
+        approval = {"id": aid, "session_id": SID, "tool_call_id": "c1", "tool": tool, "args": args,
                     "reason": reason, "detail": detail}
         m.db.sessions.insert_approval(approval)
         asked = notifier.build({"type": "approval_requested", "session_id": SID, "data": approval})
         decided = notifier.build({"type": "approval_decided", "session_id": SID,
-                                  "data": {"id": "a1", "status": "approved"}})
+                                  "data": {"id": aid, "status": "approved"}})
         assert asked is not None and decided is not None
-        assert asked["click"] == f"{PUBLIC}/#/s/{SID}/approval/a1"  # a tap opens the card in every case
+        assert asked["click"] == f"{PUBLIC}/#/s/{SID}/approval/{aid}"  # a tap opens the card in every case
         return asked, decided
 
     return build
+
+
+def card(old: str, new: str, path: str = "a.txt") -> str:
+    """The diff on a file change's card."""
+    return "\n".join(file_diff(old, new, f"a/{path}", f"b/{path}"))
 
 
 def buttons(note: dict) -> list[str]:
@@ -58,8 +68,8 @@ def shown_whole(note: dict) -> bool:
 @pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
 def test_a_command_with_line_breaks_shows_where_its_lines_end(notify, tool):
     asked, decided = notify(tool, {"command": "cd app\n\nmake  test\n"})
-    assert asked["message"] == "asks: cd app⏎\n⏎\nmake  test⏎\n"
-    assert decided["message"] == "cd app⏎\n⏎\nmake  test⏎\n"
+    assert asked["message"] == "asks: cd app⏎\n⏎\nmake ␣test⏎\n"
+    assert decided["message"] == "cd app⏎\n⏎\nmake ␣test⏎\n"
     assert buttons(asked) == ["Approve", "Deny"]
 
 
@@ -68,14 +78,10 @@ def test_a_command_with_line_breaks_shows_where_its_lines_end(notify, tool):
     ("run_shell", {"command": "make", "network": False}, "make"),
     ("Bash", {"command": "make", "run_in_background": True}, "make\nrun_in_background: true"),
     ("exec_command", {"command": "make", "cwd": "/workspace/app"}, "make\ncwd: /workspace/app"),
-    ("write_file", {"path": "a.txt", "content": "one\ntwo\n"}, "write_file a.txt\ncontent: one⏎\ntwo⏎\n"),
-    ("write_file", {"path": "a.txt", "content": ""}, 'write_file a.txt\ncontent: ""'),
-    ("edit_file", {"path": "a.txt", "old_text": "x", "new_text": "y"}, "edit_file a.txt\nold_text: x\nnew_text: y"),
     ("git_clone", {"url": "https://one.example/r", "dest": "d", "branch": "b"},
      "git clone https://one.example/r\ndest: d\nbranch: b"),
     ("restart_service", {"service": "web"}, "restart web"),
     ("rebuild_service", {"service": "web"}, "rebuild and restart web"),
-    ("memory_write", {"path": "n.md", "content": "c", "summary": "add n"}, "add n (n.md)\ncontent: c"),
     ("WebFetch", {"url": "https://one.example/", "prompt": "sum it up"},
      "WebFetch\nurl: https://one.example/\nprompt: sum it up"),
     ("MultiEdit", {"file_path": "/x", "edits": [{"old_string": "a\nb", "new_string": "æ"}]},
@@ -87,6 +93,22 @@ def test_every_argument_is_in_the_text(notify, tool, args, text):
     assert shown_whole(asked)
 
 
+@pytest.mark.parametrize("tool, args, text, detail", [
+    ("write_file", {"path": "a.txt", "content": "one\ntwo\n"}, "write_file a.txt\ncontent: one⏎\ntwo⏎\n",
+     card("", "one\ntwo\n")),
+    ("edit_file", {"path": "a.txt", "old_text": "x", "new_text": "y"}, "edit_file a.txt\nold_text: x\nnew_text: y",
+     card("a\nx\n", "a\ny\n")),
+    ("edit_file", {"path": "a.txt", "old_text": "x", "new_text": ""}, 'edit_file a.txt\nold_text: x\nnew_text: ""',
+     card("a\nx\n", "a\n\n")),
+    ("memory_write", {"path": "n.md", "content": "c", "summary": "add n"}, "add n (n.md)\ncontent: c",
+     "add n\n\n" + card("", "c")),
+])
+def test_every_argument_of_a_file_change_is_in_the_text(notify, tool, args, text, detail):
+    asked, decided = notify(tool, args, detail=detail)
+    assert asked["message"] == f"asks: {text}" and decided["message"] == text
+    assert shown_whole(asked)
+
+
 def test_an_argument_does_not_read_as_a_line_of_the_command(notify):
     """Only a line break inside the call carries the mark; the break before the next argument does not."""
     asked, _ = notify("run_shell", {"command": "make\ntimeout: 5", "timeout": 600})
@@ -94,8 +116,8 @@ def test_an_argument_does_not_read_as_a_line_of_the_command(notify):
 
 
 def test_a_command_longer_than_300_characters_keeps_its_button(notify):
-    command = "python -m pytest " + " ".join(f"tests/test_module_{n}.py" for n in range(20))
-    assert 400 < len(command) < 600
+    command = "git commit -m '" + "The parser now reads its last line once. " * 8 + "'"
+    assert 300 < len(command) < 350
     asked, _ = notify("run_shell", {"command": command})
     assert asked["message"] == f"asks: {command}" and shown_whole(asked)
 
@@ -119,15 +141,26 @@ def test_a_long_line_says_how_many_characters_are_missing(notify):
     assert buttons(asked) == ["Deny"]
 
 
-def test_the_last_character_that_fits_decides(notify):
-    room = MAX_BYTES - len(json.dumps("asks: "))
-    asked, _ = notify("run_shell", {"command": "x" * room})
-    assert shown_whole(asked) and asked["message"] == "asks: " + "x" * room
-
-
-def test_one_character_more_does_not_fit(notify):
-    asked, _ = notify("run_shell", {"command": "x" * (MAX_BYTES - len(json.dumps("asks: ")) + 1)})
+def test_the_last_byte_that_fits_decides(notify):
+    room = (MAX_BYTES - len(json.dumps("asks: "))) // 6  # ntfy writes < as six bytes
+    asked, _ = notify("run_shell", {"command": "<" * room})
+    assert shown_whole(asked) and asked["message"] == "asks: " + "<" * room
+    asked, _ = notify("run_shell", {"command": "<" * (room + 1)})
     assert not shown_whole(asked)
+
+
+@pytest.mark.parametrize("command, more", [
+    ("x" * COLUMNS * (MAX_LINES - 1), "x"),              # one word, on the rows after "asks:"
+    ("日" * (COLUMNS // 2) * (MAX_LINES - 1), "日"),      # letters of two columns
+    (" ".join(["y" * 17] * MAX_LINES), " " + "y" * 17),  # a row has room for one of these words
+    ("\n".join(["z" * COLUMNS] * 6), "\nz"),             # its line-end mark puts each line on two rows
+], ids=["one word", "wide letters", "words", "lines"])
+def test_a_long_line_counts_as_the_rows_it_takes_on_a_narrow_phone(notify, command, more):
+    asked, _ = notify("run_shell", {"command": command})
+    assert shown_whole(asked)
+    asked, _ = notify("run_shell", {"command": command + more})
+    assert not shown_whole(asked)
+    assert "\nasks: " in asked["message"] and not asked["message"].startswith("0 ")
 
 
 @pytest.mark.parametrize("char", ["æ", "🙂", "&", "<", '"', "\n"], ids=ascii)
@@ -172,6 +205,155 @@ def test_a_long_change_that_only_the_card_holds_has_no_approve_button(notify):
     assert not shown_whole(asked)
 
 
+# --- what only the card has -------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("prefix", ["", "mcp__harness__"])
+@pytest.mark.parametrize("tool, args, summary", [
+    ("write_file", {"path": "a.txt", "content": "x\n"}, ""),
+    ("memory_write", {"path": "a.txt", "content": "x\n", "summary": "s"}, "s\n\n"),
+])
+@pytest.mark.parametrize("old, missing", [
+    ("one\ntwo\nthree\n", "3 removed lines"), ("x\none\n", "1 removed line"), ("x\nx\n", "1 removed line")])
+def test_a_write_that_removes_lines_is_decided_on_the_card(notify, prefix, tool, args, summary, old, missing):
+    asked, decided = notify(prefix + tool, args, detail=summary + card(old, "x\n"))
+    assert asked["message"].startswith(f"{missing} not shown, open to read\nasks: ")
+    assert decided["message"].startswith(f"{missing} not shown, open to read\n")
+    assert not shown_whole(asked)
+
+
+def test_a_write_that_only_adds_lines_keeps_its_button(notify):
+    asked, _ = notify("write_file", {"path": "a.txt", "content": "one\ntwo\n"}, detail=card("one\n", "one\ntwo\n"))
+    assert shown_whole(asked)
+
+
+def test_an_edit_that_joins_the_next_line_removes_that_line_too(notify):
+    asked, _ = notify("edit_file", {"path": "a.txt", "old_text": "b\n", "new_text": "new "},
+                      detail=card("a\nb\nc\n", "a\nnew c\n"))
+    assert not shown_whole(asked) and asked["message"].startswith("1 removed line not shown, open to read\n")
+
+
+@pytest.mark.parametrize("tool, more, summary", [("edit_file", {}, ""), ("memory_edit", {"summary": "s"}, "s\n\n")])
+@pytest.mark.parametrize("old_text, whole", [("  b = 1\n", True), ("  b = 1\n  c = 2", True), ("b = 1", False)])
+def test_an_edit_shows_every_line_it_removes_or_has_no_approve_button(notify, tool, more, summary, old_text, whole):
+    old, new_text = "a = 0\n  b = 1\n  c = 2\n", "new\n" if old_text.endswith("\n") else "new"
+    detail = summary + card(old, old.replace(old_text, new_text))
+    asked, _ = notify(tool, {"path": "a.txt", "old_text": old_text, "new_text": new_text, **more}, detail=detail)
+    assert shown_whole(asked) == whole
+    assert whole or asked["message"].startswith("1 removed line not shown, open to read\n")
+
+
+@pytest.mark.parametrize("detail", ["", "not a diff", "s\n\nnot a diff", "--- a/x\n+++ b/x\nnot a diff"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "memory_write", "memory_edit"])
+def test_a_file_change_without_a_readable_diff_is_decided_on_the_card(notify, tool, detail):
+    asked, _ = notify(tool, {"path": "x", "content": "a", "old_text": "a", "new_text": "b", "summary": "s"},
+                      detail=detail)
+    assert not shown_whole(asked)
+
+
+def test_a_stored_change_without_its_text_is_decided_on_the_card(notify):
+    asked, _ = notify(delegate_edit.APPLY, {"patch_id": "p1"})
+    assert not shown_whole(asked)
+
+
+COMMAND = {"command": "make test", "description": "Run the tests"}
+NETWORK = {"command": "", "cwd": "", "network": True, "host": "one.example", "protocol": "https", "port": 443}
+
+
+@pytest.mark.parametrize("tool, args, detail, whole", [
+    ("Bash", COMMAND, "Run the tests", True),
+    ("Bash", COMMAND, "Run the tests and publish", False),
+    ("exec_command", COMMAND, "make test", True),
+    ("exec_command", COMMAND, "needs to write outside the workspace", False),
+    ("exec_command", NETWORK, "Network request: https one.example port 443", True),
+    ("exec_command", {**NETWORK, "command": "make"}, "Network request: https one.example port 443\nmake", True),
+    ("exec_command", NETWORK, "Network request: https one.example port 443\nto read the list", False),
+    ("exec_command", NETWORK, "Network request: https two.example port 443", False),
+    ("WebFetch", {"url": "https://one.example/"}, "", True),
+    ("WebFetch", {"url": "https://one.example/"}, "Read a page", False),
+])
+def test_text_that_only_the_card_has_takes_the_button_away(notify, tool, args, detail, whole):
+    asked, _ = notify(tool, args, detail=detail)
+    assert shown_whole(asked) == whole
+    assert whole or asked["message"].startswith("details not shown, open to read\nasks: ")
+
+
+@pytest.mark.parametrize("tool", ["mcp__one__tool", "mcp__harness__new_tool", "new_tool", "Task", "Write",
+                                  "NotebookEdit", "propose_skill", ""])
+def test_a_kind_of_call_that_nobody_has_looked_at_has_no_approve_button(notify, tool):
+    asked, _ = notify(tool, {"body": "x"})
+    assert not shown_whole(asked) and asked["message"].startswith("details not shown, open to read\n")
+
+
+# --- a file change that Codex asks about ------------------------------------------------------------------------------
+
+def codex_change(kind: object, path: str = "/data/x.conf", **params) -> tuple[str, dict, str]:
+    """The tool, arguments and detail of the approval for one file change."""
+    translator = CodexTranslator()
+    translator.translate({"method": "item/started", "params": {"item": {
+        "id": "i1", "type": "fileChange", "changes": [{"path": path, "kind": kind, "diff": "a=1\n"}]}}})
+    [event] = translator.translate({"id": 1, "method": FILE_APPROVAL, "params": {"itemId": "i1", **params}})
+    return event.tool, event.args, event.description
+
+
+@pytest.mark.parametrize("kind", ["add", "delete", "update"])
+def test_a_codex_file_change_says_what_it_does_to_the_file(notify, kind):
+    tool, args, detail = codex_change({"type": kind})
+    asked, _ = notify(tool, args, detail=detail)
+    assert f'"kind": "{kind}"' in asked["message"] and shown_whole(asked)
+
+
+def test_a_codex_file_change_names_the_new_path_of_a_moved_file(notify):
+    tool, args, detail = codex_change({"type": "update", "move_path": "/data/y.conf"})
+    asked, _ = notify(tool, args, detail=detail)
+    assert "/data/y.conf" in asked["message"] and shown_whole(asked)
+
+
+def test_a_codex_file_change_names_the_folder_it_asks_for(notify):
+    tool, args, detail = codex_change({"type": "add"}, grantRoot="/data")
+    asked, _ = notify(tool, args, detail=detail)
+    assert "\ngrant_root: /data" in asked["message"] and shown_whole(asked)
+
+
+@pytest.mark.parametrize("kind", [None, "delete", {}, {"type": ""}, {"type": "link"}, {"type": ["add"]}])
+def test_a_codex_file_change_of_an_unknown_kind_has_no_approve_button(notify, kind):
+    tool, args, detail = codex_change(kind)
+    asked, _ = notify(tool, args, detail=detail)
+    assert not shown_whole(asked)
+
+
+@pytest.mark.parametrize("args", [
+    {"file_paths": ["/x"], "patch": "a"},  # an approval stored before the arguments said what a change does
+    {"file_paths": ["/x"], "patch": "", "changes": [], "grant_root": "/x"},
+    {"file_paths": ["/x"], "patch": "a", "changes": "add"},
+    {"file_paths": ["/x"], "patch": "a", "changes": [{"path": "/x", "kind": "add"}, "y"]},
+])
+def test_a_codex_file_change_that_does_not_name_its_changes_has_no_approve_button(notify, args):
+    asked, _ = notify("apply_patch", args)
+    assert not shown_whole(asked)
+
+
+def test_an_entry_of_a_codex_file_change_that_is_no_change_is_not_left_out(notify):
+    translator = CodexTranslator()
+    translator.translate({"method": "item/started", "params": {"item": {"id": "i1", "type": "fileChange", "changes": [
+        {"path": "/data/x", "kind": {"type": "add"}, "diff": "a"}, "odd"]}}})
+    [event] = translator.translate({"id": 1, "method": FILE_APPROVAL, "params": {"itemId": "i1"}})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert not shown_whole(asked)
+
+
+def test_a_reason_that_codex_gives_is_on_the_card(notify):
+    tool, args, detail = codex_change({"type": "add"}, reason="needs more access")
+    asked, _ = notify(tool, args, detail=detail)
+    assert detail == "needs more access" and not shown_whole(asked)
+
+
+def test_a_codex_command_without_a_reason_keeps_its_button(notify):
+    [event] = CodexTranslator().translate({"id": 1, "method": COMMAND_APPROVAL, "params": {
+        "command": "make test", "cwd": "/workspace"}})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert shown_whole(asked)
+
+
 # --- characters the phone does not show as they are --------------------------------------------------------------------
 
 @pytest.mark.parametrize("char", [
@@ -198,6 +380,35 @@ def test_tabs_and_spaces_at_the_end_are_marked(notify):
     assert asked["message"] == "asks: printf⇥x␣␣" and shown_whole(asked)
 
 
+def test_a_run_of_spaces_is_marked(notify):
+    asked, decided = notify("run_shell", {"command": "a b  c\n    d"})
+    assert asked["message"] == "asks: a b ␣c⏎\n ␣␣␣d" and shown_whole(asked)
+    assert decided["message"] == "a b ␣c⏎\n ␣␣␣d"
+
+
+def test_a_long_run_of_spaces_takes_the_button_away(notify):
+    asked, _ = notify("run_shell", {"command": "make test" + " " * 850 + "; make clean"})
+    assert not shown_whole(asked) and "make test ␣␣␣" in asked["message"]
+
+
+def test_characters_that_do_not_show_are_counted_in_one_pass(notify):
+    """Thousands of different ones do not each search the whole text again."""
+    searches = []
+
+    def watch(frame, event, function):
+        if event == "c_call" and getattr(function, "__name__", "") == "count":
+            searches.append(function)
+
+    text = "".join(map(chr, range(0xE000, 0xE000 + 5000)))
+    before = sys.getprofile()
+    sys.setprofile(watch)
+    try:
+        asked, _ = notify("run_shell", {"command": text})
+    finally:
+        sys.setprofile(before)
+    assert not shown_whole(asked) and len(searches) < 1000
+
+
 def test_letters_of_other_languages_keep_the_button(notify):
     asked, _ = notify("run_shell", {"command": "git commit -m 'blåbær — 日本 🙂'"})
     assert asked["message"] == "asks: git commit -m 'blåbær — 日本 🙂'" and shown_whole(asked)
@@ -215,7 +426,14 @@ def test_a_running_server_sends_a_long_call_with_deny_only_and_deny_decides_it(t
         approval = m.db.sessions.pending_approvals(sid)[0]
         assert buttons(note) == ["Deny"] and "characters not shown, open to read" in note["message"]
         assert note["click"] == f"{SERVER}/#/s/{sid}/approval/{approval['id']}"
-        assert client.post(note["actions"][0]["url"][len(SERVER):]).json()["status"] == "denied"
+        deny = note["actions"][0]["url"][len(SERVER):]
+        approve = deny.removesuffix("/deny") + "/approve"
+        refused = client.post(approve)
+        assert refused.status_code == 403 and "open the approval" in refused.text
+        assert m.db.sessions.get_approval(approval["id"])["status"] == "pending"
+        assert client.post(deny).json()["status"] == "denied"
+        assert client.post(deny).json()["status"] == "denied"  # a repeated press is harmless
+        assert client.post(approve).status_code == 403
         wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
 
 
@@ -230,3 +448,25 @@ def test_without_a_public_address_a_long_call_still_says_it_is_cut(tmp_path):
     asked = Notifier(m.cfg, m.db).build({"type": "approval_requested", "session_id": SID,
                                          "data": {"id": "a1"}})
     assert asked is not None and "actions" not in asked and "not shown, open to read" in asked["message"]
+
+
+def test_a_link_keeps_what_it_may_decide_when_its_text_changes(tmp_path):
+    """What a link may decide is part of the token, and the stored digest covers it."""
+    m = Manager(make_cfg(tmp_path))
+    m.db.sessions.insert_session({"id": SID, "title": "t", "project": "guarded", "target": "tower", "model": "m",
+                                  "backend": "local", "status": "running", "workspace": "", "created_at": 1.0,
+                                  "updated_at": 1.0, "context": [], "run": {}})
+    for aid in ("a1", "a2"):
+        m.db.sessions.insert_approval({"id": aid, "session_id": SID, "tool_call_id": aid, "tool": "run_shell",
+                                       "args": {"command": "ls"}, "reason": "asks"})
+    deny_only = m.db.sessions.issue_approval_link("a1", may_approve=False)
+    full = m.db.sessions.issue_approval_link("a2", may_approve=True)
+    for changed in (deny_only.partition(".")[2], deny_only.replace(".", ""), "x" + deny_only, deny_only.upper()):
+        with pytest.raises(HarnessError) as error:
+            m.decide_by_token(changed, True)
+        assert error.value.status == 404
+    with pytest.raises(HarnessError) as error:
+        m.decide_by_token(deny_only, True)
+    assert error.value.status == 403 and m.db.sessions.get_approval("a1")["status"] == "pending"
+    assert m.decide_by_token(deny_only, False)["status"] == "denied"
+    assert m.decide_by_token(full, True)["status"] == "approved"

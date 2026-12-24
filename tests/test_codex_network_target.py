@@ -81,8 +81,9 @@ def test_a_network_request_gives_an_approval_and_notifications_that_name_its_tar
             decided = notifier.build({"type": "approval_decided", "session_id": SID,
                                       "data": {"id": approval["id"], "status": "approved"}})
             assert asked is not None and decided is not None
-            assert asked["message"] == "command needs network access: 🌐 https one.example port 443"
-            assert decided["message"] == "🌐 https one.example port 443"
+            more = "details not shown, open to read\n"  # Codex's own reason is on the card
+            assert asked["message"] == more + "command needs network access: 🌐 https one.example port 443"
+            assert decided["message"] == more + "🌐 https one.example port 443"
 
     asyncio.run(body())
 

@@ -45,11 +45,11 @@ def test_every_notification_names_the_target_of_a_codex_network_request(tmp_path
 
 @pytest.mark.parametrize("args, text", [
     ({"port": None}, "🌐 https one.example port unknown"),
-    ({"command": "make  fetch"}, "🌐 https one.example port 443: make  fetch"),
-    ({"command": "x" * 500}, "🌐 https one.example port 443: " + "x" * 500),
+    ({"command": "make  fetch"}, "🌐 https one.example port 443: make ␣fetch"),
+    ({"command": "x" * 300}, "🌐 https one.example port 443: " + "x" * 300),
     ({"protocol": ""}, "🌐 one.example port 443"),
     ({"host": "a" * 249 + ".com"}, "🌐 https " + "a" * 249 + ".com port 443"),
-    ({"host": "a" * 400}, "🌐 https " + "a" * 400 + " port 443"),
+    ({"host": "a" * 300}, "🌐 https " + "a" * 300 + " port 443"),
     ({"host": "one\n\n example"}, "🌐 https one⏎\n⏎\n example port 443"),
 ])
 def test_the_target_beside_a_command_and_with_odd_values(tmp_path, args, text):

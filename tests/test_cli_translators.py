@@ -123,7 +123,9 @@ def test_codex_replays_a_turn_with_each_kind_of_approval_tool_errors_and_rate_li
     thread = turn[0]["params"]["thread"]["id"]
     cmd, patch, mcp = (turn[i]["params"]["item"] for i in (4, 7, 10))
     run = {"command": cmd["command"], "cwd": "/workspace"}
-    edit = {"file_paths": ["/workspace/src/settings.py"], "patch": patch["changes"][0]["diff"]}
+    diff = patch["changes"][0]["diff"]
+    edit = {"file_paths": ["/workspace/src/settings.py"], "patch": diff,
+            "changes": [{"path": patch["changes"][0]["path"], "kind": "update", "diff_lines": len(diff.split("\n"))}]}
     search = {"query": "pytest 9 changelog"}
     answer = turn[15]["params"]["item"]["text"]
     windows = {"five_hour": {"utilization": 0.34, "resetsAt": 1794819600},
