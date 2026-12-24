@@ -418,19 +418,26 @@ def test_the_searches_over_many_files_get_ten_seconds_of_matching_and_the_finds_
                        "file search": {10.0}, "file search on the runner": set()}  # it reads FILE_SEARCH_SECONDS
 
 
+CPU_CLOCK_SECONDS = 1 / 64  # the step Windows' process CPU clock moves in
+
+
 def _trace(*parts: tuple[str, float]) -> Watch:
     """The Watch over a call made of `parts`, each a kind and a length in seconds, between two stretches in which the
     loop and the witness both tick. The kinds: "stall" (the host runs none of the process), "hold" (a step holds the
     interpreter lock), "late" (the host runs all but the loop's thread, which has an event to handle), "sleep" (the
-    loop's own code sleeps). Exact: no host is involved."""
+    loop's own code sleeps), "match" (the loop's own code matches a pattern with the interpreter lock free, and the
+    process's CPU clock moves in Windows' steps). Exact: no host is involved."""
     watch, at, cpu = Watch(), 0.0, 0.0
     for kind, seconds in (("free", 0.1), *parts, ("free", 0.1)):
         if kind in ("stall", "hold"):
             at, cpu = at + seconds, cpu + (seconds if kind == "hold" else 0.0)
             continue
-        for _ in range(round(seconds / HEARTBEAT_SECONDS)):
+        before = cpu
+        for i in range(1, round(seconds / HEARTBEAT_SECONDS) + 1):
             at += HEARTBEAT_SECONDS
-            watch.beats.append(Beat(at, cpu, loop=False, busy=kind == "sleep"))
+            if kind == "match":
+                cpu = before + i * HEARTBEAT_SECONDS // CPU_CLOCK_SECONDS * CPU_CLOCK_SECONDS
+            watch.beats.append(Beat(at, cpu, loop=False, busy=kind in ("sleep", "match")))
             if kind == "free":
                 watch.beats.append(Beat(at, cpu, loop=True, busy=True))
     return watch
