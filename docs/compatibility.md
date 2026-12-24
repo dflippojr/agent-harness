@@ -51,6 +51,18 @@ The owner can also choose **Update Mac client** beside a compatible online Runne
 dedicated update operation—not a command or URL. A Runner too old to understand that operation is given the exact
 manual `harness update`/installer fallback instead.
 
+A Runner that installs an update hands over to it once the Server has the update's result. Until then the hand-over is
+recorded in `~/.agent-harness/runner/handoff-owed.json`, with whether the launchd definition changed, and **Last
+update** says that the installed version waits for the Mac Runner to restart. If the Server never takes the result (it
+gave up or restarted, or the Runner itself did), the Runner hands over after a later accepted poll in which the request
+is not repeated and no other request is running. A second update, `harness update` or the installer takes over what is
+still owed.
+
+The record says that an update is installed only once all its files are in. If the Runner ends before that, **Last
+update** says that the update has not finished, before and after the Runner restarts into whatever files are there:
+update again. The hand-over stays owed when launchd starts no Runner: after a `harness update` or an installer run that
+fails there, and once more after the Runner's own hand-over.
+
 Recovery: run `harness update` again. If the command itself is missing, make a new Mac pairing code on the daemon host (the Hub cannot mint owner credentials)
 with `harness runner-pairing-codes create --runner <name>` and run the installer command again; pairing credentials and user configuration are stored outside the replaced
 runtime and are not overwritten.

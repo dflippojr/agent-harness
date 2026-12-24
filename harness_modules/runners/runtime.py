@@ -46,6 +46,8 @@ class RunnersRuntime(ModuleRuntime):
                     pass
         except OSError as exc:
             raise HarnessError(500, f"runner token file is unavailable: {exc}") from exc
+        except UnicodeError as exc:  # its text names a byte of the file
+            raise HarnessError(500, "runner token file is unavailable: it is not UTF-8 text") from exc
         if not token:
             raise HarnessError(500, f"runner token file for {name!r} is empty")
         return token

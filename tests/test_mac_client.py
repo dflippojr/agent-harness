@@ -87,6 +87,46 @@ def test_owner_pairs_native_client_and_runner_once_without_storing_runner_secret
         assert client.post("/runner-pairing-codes", json={"runner": "missing"}).status_code == 404
 
 
+NOT_TEXT = b"\xff\xfe\x00not text"
+
+
+@pytest.mark.parametrize("broken", ["not text", "missing"])
+def test_a_pairing_code_for_an_unusable_token_file_says_so(tmp_path, broken):
+    """A token file that is not UTF-8 text, and a missing one that can't be made: one message, and no code is made.
+    The file is left as it is."""
+    manager = mac_manager(tmp_path)
+    token_file = tmp_path / "secrets" / "runner.token"
+    if broken == "not text":
+        token_file.parent.mkdir()
+        token_file.write_bytes(NOT_TEXT)
+    else:
+        token_file.parent.write_text("a file where the folder belongs", encoding="utf-8")
+    with TestClient(create_app(manager), raise_server_exceptions=False) as client:
+        refused = client.post("/runner-pairing-codes", json={"runner": "macbook"})
+        assert refused.status_code == 500
+        assert refused.json()["detail"].startswith("runner token file is unavailable: "), refused.text
+        assert "0xff" not in refused.text  # nothing of the file's content
+        assert client.get("/runner-pairing-codes").json() == []
+    if broken == "not text":
+        assert token_file.read_bytes() == NOT_TEXT
+
+
+def test_a_code_redeemed_while_the_token_file_is_not_text_still_works_afterwards(tmp_path):
+    manager = mac_manager(tmp_path)
+    token_file = tmp_path / "secrets" / "runner.token"
+    with TestClient(create_app(manager), raise_server_exceptions=False) as client:
+        code = client.post("/runner-pairing-codes", json={"runner": "macbook"}).json()["code"]
+        token = token_file.read_bytes()
+        keys = len(manager.db.listed_api_keys())
+        token_file.write_bytes(NOT_TEXT)
+        refused = client.post("/api/v1/runner-pair", json={"code": code})
+        assert refused.status_code == 500
+        assert refused.json()["detail"].startswith("runner token file is unavailable: "), refused.text
+        assert len(manager.db.listed_api_keys()) == keys
+        token_file.write_bytes(token)
+        assert client.post("/api/v1/runner-pair", json={"code": code}).status_code == 201
+
+
 def test_mac_package_is_version_matched_and_contains_no_credentials(tmp_path):
     manager = mac_manager(tmp_path)
     with TestClient(create_app(manager)) as client:

@@ -1200,16 +1200,20 @@ class FileOps:
             return f"start_line={start} is past the end of the file ({len(lines)} lines total)"
         page = self._page_lines(max_lines)
         end = min(len(lines), end_line or len(lines), start + page - 1)
-        body, shown_end = [], start - 1
+        body, shown_end, cut = [], start - 1, ""
         size = 0
         for n in range(start, end + 1):
             line = f"{n}\t{lines[n - 1]}"
-            if size + len(line) > self.read_chars and body:
-                break
+            if size + len(line) > self.read_chars:
+                if body:
+                    break
+                shown = self.read_chars - len(f"{n}\t")
+                cut = f"\n... (line {n} is cut: {shown} of {len(lines[n - 1])} characters shown)"
+                line = line[:self.read_chars]
             body.append(line)
             size += len(line) + 1
             shown_end = n
-        text = "\n".join(body)
+        text = "\n".join(body) + cut
         if shown_end < len(lines):
             text += f"\n... ({len(lines)} lines total; continue with start_line={shown_end + 1})"
         return text or "(empty file)"

@@ -34,7 +34,9 @@ the runner's PATH puts it first.)
 
 - **Transport.** The runner long-polls the daemon through `tailscale serve` (HTTPS with the tailnet cert; the Mac's
   stock Python verifies it). A poll is held up to 25 s and returns queued requests plus `keep_awake`. Results are
-  posted separately and retried until accepted. A WebSocket was the plan; long-polling was chosen instead because
+  posted separately and retried until accepted. A result over 16 MiB is not sent: the runner answers with a small
+  failure that names the limit. A wrong token and an unknown runner name get the same 404, before the body of the
+  request is read. A WebSocket was the plan; long-polling was chosen instead because
   it needs no third-party package on the Mac's Python 3.9 and needs no reconnect logic across sleep.
 - **Presence.** A runner that hasn't polled for 45 s is offline. For 45 s after a daemon restart, sessions wait
   quietly for the runner to reconnect before announcing a wait.
