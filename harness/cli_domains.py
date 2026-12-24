@@ -382,6 +382,13 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
                       stopped=stopped, name=name)
 
 
+def unnamed_disabled(cfg, names: list[str]) -> bool:
+    """Whether a disabled backend's derived volume names include one that is no Docker volume name. A disabled backend
+    may have `volume: ""`, so its names can be `-app-<id>` or `-login`: Docker is not asked about them. An
+    enabled backend is never skipped here (config refuses its invalid volume at load), so its names go to Docker."""
+    return not getattr(cfg, "enabled", False) and not all(is_volume_name(n) for n in names)
+
+
 def app_volumes(backends: dict, app_id: str) -> list[str]:
     """Every CLI volume that belongs to App `app_id` alone (never the shared login or Web's state)."""
     if not app_id:
@@ -389,7 +396,9 @@ def app_volumes(backends: dict, app_id: str) -> list[str]:
     names = []
     for backend, cfg in backends.items():
         if has_state(backend, cfg):
-            names += [state_volume(backend, cfg, app_id), login_volume(backend, cfg, app_id)]
+            derived = [state_volume(backend, cfg, app_id), login_volume(backend, cfg, app_id)]
+            if not unnamed_disabled(cfg, derived):
+                names += derived
     return list(dict.fromkeys(n for n in names if n not in {login_volume(b, c) for b, c in backends.items()
                                                            if has_state(b, c)}))
 
@@ -399,7 +408,9 @@ async def drop_app_volumes(backends: dict, app_id: str) -> None:
     names = app_volumes(backends, app_id)
     if not names:
         return
-    code, out, err = await run_cmd(["docker", "volume", "rm", "-f", *names], timeout=120)
+    if not all(is_volume_name(n) for n in names):  # an enabled backend's invalid name: refused, as Docker refused it
+        raise RuntimeError(f"could not remove the CLI volumes of App {app_id}: a volume name is not a Docker volume name")
+    code, out, err = await run_cmd(["docker", "volume", "rm", "-f", "--", *names], timeout=120)
     if code != 0:
         raise RuntimeError(f"could not remove the CLI volumes of App {app_id}: {(err or out).strip()[:300]}")
     log.info("removed the CLI volumes of App %s", app_id)
@@ -416,7 +427,7 @@ async def drop_end_user_volumes(app_id: str, end_users: list[str], backends=END_
         return
     for key in [k for k in _prepared if k[-1] in names]:  # a re-link must prepare (and chown) the new volume
         _prepared.discard(key)
-    code, out, err = await run_cmd(["docker", "volume", "rm", "-f", *names], timeout=120)
+    code, out, err = await run_cmd(["docker", "volume", "rm", "-f", "--", *names], timeout=120)
     if code != 0:
         raise RuntimeError(f"could not remove end-user volumes of App {app_id}: {(err or out).strip()[:300]}")
     log.info("removed %s end-user volumes", len(names))

@@ -111,8 +111,9 @@ def parse_fragment(name: str, text: str) -> Fragment:
     unknown = sorted(str(k) for k in set(data) - KEYS)
     if unknown:
         bad(f"unknown field(s) {', '.join(unknown)}; allowed: {', '.join(sorted(KEYS))}")
-    if data.get("schema_version") != SCHEMA_VERSION:
-        bad(f"schema_version must be {SCHEMA_VERSION}, got {data.get('schema_version')!r}")
+    version = data.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:  # true and 1.0 equal 1 too
+        bad(f"schema_version must be {SCHEMA_VERSION}, got {version!r}")
     kind = data.get("kind")
     if kind not in KINDS:
         bad(f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
