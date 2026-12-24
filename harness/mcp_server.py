@@ -49,7 +49,7 @@ TOOL_USE_META = "claudecode/toolUseId"
 CODEX_CALL_META = "callId"
 # A JSON-RPC batch. The CLIs send one message in each POST and no batches: Claude Code 2.1.272 encodes the one message
 # its MCP client hands to the transport, and the rmcp 3.2.0 client in Codex 0.154.0 has no batch type. MCP 2025-06-18
-# dropped batches, and the two older versions served here allow them, so a short one is still answered.
+# dropped batches, but 2025-03-26, also served here, has them, so a short one is still answered.
 BATCH_MESSAGES = 32
 BATCH_ANSWER_BYTES = 4 * 2**20      # the whole answer to a batch, in UTF-8; the relay takes a request of the same size
 _REFUSAL_BYTES = 512                # kept free for each message, so that an error for it always fits
