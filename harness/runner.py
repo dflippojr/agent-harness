@@ -630,14 +630,16 @@ class Runner(HostedRuns):
             output = truncate_middle(output, clamp_tool_limit(args.get("max_chars"), limits.run_shell_chars,
                                                               limits.run_shell_chars_max))
         elif name in ("write_file", "edit_file") and args.get("path"):
-            sid, path = s["id"], str(args["path"]).replace("\\", "/")
-
-            def touch() -> None:  # the list is read and extended in one transaction
-                touched = list(self.db.sessions.get_session(sid)["run"].get("files_touched") or [])
-                if path not in touched:
-                    self.db.sessions.patch_run(sid, files_touched=(touched + [path])[:agent_state.FILES_MODIFIED_MAX])
-            await self.db.for_session(sid).awrite(touch)
+            await self.db.for_session(s["id"]).awrite(self._touch, s["id"], str(args["path"]).replace("\\", "/"))
         return output
+
+    def _touch(self, sid: str, *paths: str) -> None:
+        """Add `paths` to the files the run touched. Run it in a writer job: the list is read and extended in one
+        transaction."""
+        touched = list(self.db.sessions.get_session(sid)["run"].get("files_touched") or [])
+        added = [path for path in paths if path not in touched]
+        if added:
+            self.db.sessions.patch_run(sid, files_touched=(touched + added)[:agent_state.FILES_MODIFIED_MAX])
 
     async def _resume_from_app(self, sid: str) -> None:
         """A hosted session the App answered runs again once nothing else parks it (another call waiting on the App, a
@@ -1480,12 +1482,12 @@ class Runner(HostedRuns):
             if not efficiency.has_increments(counts):
                 return
             pending = {"turn": (s.get("run") or {}).get("turns", 0)}
-        run = {k: v for k, v in s["run"].items() if k != "pending_turn_metrics"}
         payload = {**pending, **counts}
 
         def emit_turn_metrics() -> None:
             totals = efficiency.add_activity(self.db.sessions.get_session(sid)["totals"], counts)
-            self.db.sessions.update_session(sid, run=run, totals=totals)
+            self.db.sessions.unset_run(sid, "pending_turn_metrics")
+            self.db.sessions.update_session(sid, totals=totals)
             self.bus.emit(sid, "turn_metrics", payload)
         self.db.for_session(sid).write(emit_turn_metrics)
 
@@ -1739,7 +1741,7 @@ class Runner(HostedRuns):
         quotes = self._quote_check(s, run, answer)
         if quotes:
             def quote_check() -> None:
-                self.db.sessions.update_session(sid, run=run)
+                self.db.sessions.patch_run(sid, quote_check=run["quote_check"])
                 self.bus.emit(sid, "quote_check", {"quotes": quotes})
             await self.db.for_session(s["id"]).awrite(quote_check)
             await self._record_result(sid, call, "finish", "Not finished yet. " + grounding.nudge(quotes), ok=False)
@@ -2195,11 +2197,7 @@ class Runner(HostedRuns):
         if ok and name in ("write_file", "edit_file"):
             path = str(args.get("path") or "").replace("\\", "/")
             if path:
-                run = self.db.sessions.get_session(sid)["run"]
-                touched = list(run.get("files_touched") or [])
-                if path not in touched:
-                    run["files_touched"] = (touched + [path])[:agent_state.FILES_MODIFIED_MAX]
-                    self.db.sessions.update_session(sid, run=run)
+                await self.db.for_session(sid).awrite(self._touch, sid, path)
         output_chars = len(output)
         if len(banner) + len(output) > max_chars:
             output = self._cut_to_fit(output, artifact_content, name == "verify", max(0, max_chars - len(banner)),
@@ -2318,14 +2316,15 @@ class Runner(HostedRuns):
         cap = int(delegate_edit.INPUT_SHARE * model.context_tokens * s["run"].get("chars_per_token", 3.0))
         texts = await asyncio.to_thread(delegate_edit.read_inputs, ws.files, paths, cap)
         key = delegate_edit.edit_key(list(texts), args.get("task_id"))
-        run = self.db.sessions.get_session(sid)["run"]
-        counts = dict(run.get("delegate_edits") or {})
-        if counts.get(key, 0) >= delegate_edit.MAX_ATTEMPTS:
-            raise ToolError(f"this edit was already delegated {counts[key]} times without being applied; make "
-                            "the change yourself with edit_file")
-        counts[key] = counts.get(key, 0) + 1
-        run["delegate_edits"] = counts
-        self.db.sessions.update_session(sid, run=run)
+
+        def count_attempt() -> None:  # the limit is checked on the count it adds to
+            counts = dict(self.db.sessions.get_session(sid)["run"].get("delegate_edits") or {})
+            if counts.get(key, 0) >= delegate_edit.MAX_ATTEMPTS:
+                raise ToolError(f"this edit was already delegated {counts[key]} times without being applied; make "
+                                "the change yourself with edit_file")
+            counts[key] = counts.get(key, 0) + 1
+            self.db.sessions.patch_run(sid, delegate_edits=counts)
+        await self.db.for_session(sid).awrite(count_attempt)
         try:
             completion = await self._model_call(
                 sid, model, delegate_edit.request(str(args.get("instruction", "")), texts), None, None,
@@ -2339,11 +2338,13 @@ class Runner(HostedRuns):
         new_texts = delegate_edit.apply_to_texts(texts, edits)
         summary = delegate_edit.summarize(summary, edits, new_texts, texts)
         patch_id, proposal = delegate_edit.new_proposal(texts, edits, key, summary)
-        run = self.db.sessions.get_session(sid)["run"]
-        proposals = {k: v for k, v in (run.get("delegate_proposals") or {}).items() if v.get("key") != key}
-        proposals[patch_id] = proposal  # a new proposal for the same edit supersedes the old one
-        run["delegate_proposals"] = proposals
-        self.db.sessions.update_session(sid, run=run)
+
+        def store_proposal() -> None:
+            run = self.db.sessions.get_session(sid)["run"]
+            proposals = {k: v for k, v in (run.get("delegate_proposals") or {}).items() if v.get("key") != key}
+            proposals[patch_id] = proposal  # a new proposal for the same edit supersedes the old one
+            self.db.sessions.patch_run(sid, delegate_proposals=proposals)
+        await self.db.for_session(sid).awrite(store_proposal)
         return self._delegate_result(patch_id, summary)
 
     async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
@@ -2370,30 +2371,32 @@ class Runner(HostedRuns):
             written = await asyncio.to_thread(delegate_edit.apply, ws.files, proposal, binding)
         except ToolError as e:
             raise ToolError(self._delegate_result(patch_id, status="error", error=str(e))) from None
-        run = self.db.sessions.get_session(sid)["run"]
-        run["delegate_proposals"] = {k: v for k, v in (run.get("delegate_proposals") or {}).items()
-                                     if k != patch_id}
-        run["delegate_edits"] = {k: v for k, v in (run.get("delegate_edits") or {}).items()
-                                 if k != proposal["key"]}
-        touched = list(run.get("files_touched") or [])
-        touched += [p for p in proposal["hashes"] if p not in touched]
-        run["files_touched"] = touched[:agent_state.FILES_MODIFIED_MAX]
-        self.db.sessions.update_session(sid, run=run)
+
+        def applied() -> None:
+            run = self.db.sessions.get_session(sid)["run"]
+            self.db.sessions.patch_run(
+                sid, delegate_proposals={k: v for k, v in (run.get("delegate_proposals") or {}).items()
+                                         if k != patch_id},
+                delegate_edits={k: v for k, v in (run.get("delegate_edits") or {}).items() if k != proposal["key"]})
+            self._touch(sid, *proposal["hashes"])
+        await self.db.for_session(sid).awrite(applied)
         return self._delegate_result(patch_id, written, status="applied")
 
     def _add_delegate_tokens(self, sid: str, c: llm.Completion) -> None:
         """A delegate call's tokens go to session totals (not a turn) and to a separate delegate_tokens tally, on
         the run and in totals; run["completion_tokens"], which the budget uses, stays the worker's alone."""
-        s = self.db.sessions.get_session(sid)
-        totals = self._add_totals(s["totals"], c, turn=False)
-        run = s["run"]
-        for holder in (totals, run):
-            d = dict(holder.get("delegate_tokens") or {})
-            d["prompt_tokens"] = d.get("prompt_tokens", 0) + c.prompt_tokens
-            d["completion_tokens"] = d.get("completion_tokens", 0) + c.completion_tokens
-            d["calls"] = d.get("calls", 0) + 1
-            holder["delegate_tokens"] = d
-        self.db.sessions.update_session(sid, totals=totals, run=run)
+        def add_tokens() -> None:
+            s = self.db.sessions.get_session(sid)
+            totals = self._add_totals(s["totals"], c, turn=False)
+            run = s["run"]
+            for holder in (totals, run):
+                d = dict(holder.get("delegate_tokens") or {})
+                d["prompt_tokens"] = d.get("prompt_tokens", 0) + c.prompt_tokens
+                d["completion_tokens"] = d.get("completion_tokens", 0) + c.completion_tokens
+                d["calls"] = d.get("calls", 0) + 1
+                holder["delegate_tokens"] = d
+            self.db.sessions.update_session(sid, totals=totals, run=run)
+        self.db.for_session(sid).write(add_tokens)
 
     def _read_artifact(self, sid: str, args: dict) -> str:
         """The model-facing read of a masked result: characters [start, end) of this session's artifact."""
@@ -2577,14 +2580,12 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         if s.get("kind", "agent") != "agent" or s.get("target") != "tower" or s.get("workspace_removed"):
             return
-        run = s["run"]
-        if "git_baseline" in run:
+        if "git_baseline" in s["run"]:
             return
         snapshot = agent_state.snapshot_git_baseline(Path(s["workspace"]))
         if snapshot is None:
             return
-        run["git_baseline"] = snapshot
-        self.db.sessions.update_session(sid, run=run)
+        self.db.sessions.patch_run(sid, git_baseline=snapshot)  # the row as it is after git, not the copy from before
 
     def _files_modified(self, s: dict) -> list[str]:
         """Git changes since the run-start HEAD on tower agent sessions; otherwise write/edit paths."""
