@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tarfile
 import io
+import threading
+import urllib.error
+from email.message import Message
 
 import pytest
 from fastapi.testclient import TestClient
@@ -427,6 +430,83 @@ def test_runner_schedules_shared_handoff_after_posting_update_result(tmp_path, m
     assert "kickstart" not in " ".join(argv[0][0])
     assert "perform_launchd_handoff" in argv[0][0][2]
     assert "HARNESS_LAUNCHD_HANDOFF" in argv[0][1]["env"]
+
+
+class RunnerClient:
+    """Stands in for the runner's HTTP client: each post raises or returns the next outcome."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.posted: list[dict] = []
+
+    def post(self, _path, body, timeout):
+        self.posted.append(body)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, int):
+            raise urllib.error.HTTPError("https://tower.example", outcome, "refused", Message(), None)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def updating_runner(tmp_path, monkeypatch, *outcomes):
+    """(runner, handled, scheduled): a real Runner whose update succeeds and whose hand-off is only recorded."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent.parent / "macrunner"))
+    import harness_runner
+    home, _base = installed_runtime(tmp_path)
+    handled, scheduled = [], []
+    monkeypatch.setattr(harness_runner, "schedule_launchd_handoff", lambda *a, **kw: scheduled.append((a, kw)))
+    monkeypatch.setattr(harness_runner.time, "sleep", lambda _seconds: None)
+    executor = harness_runner.Executor(workspaces=tmp_path / "ws", repo_roots=[tmp_path], profile=None, home=home,
+                                       min_free_gb=0, server="https://tower.example")
+
+    def handle(rid, _op, _params):
+        handled.append(rid)
+        return {"ok": True, "version": "4.2", "plist_changed": True}
+
+    monkeypatch.setattr(executor, "handle", handle)
+    return harness_runner.Runner(RunnerClient(*outcomes), executor), handled, scheduled
+
+
+def dispatch(runner, request: dict) -> None:
+    """Hand the runner a request as its poll loop does, and wait for the thread that answers it."""
+    before = set(threading.enumerate())
+    runner.dispatch(request)
+    for thread in set(threading.enumerate()) - before:
+        thread.join(10)
+        assert not thread.is_alive()
+
+
+UPDATE = {"id": "req-1", "op": "update_client", "params": {}}
+
+
+@pytest.mark.parametrize("refusal", [400, 404, 413, 422])
+def test_an_update_whose_result_is_refused_does_not_replace_the_runner(tmp_path, monkeypatch, refusal):
+    """The Server never got the result: replacing the process now would report a restart, not a finished update."""
+    runner, _, scheduled = updating_runner(tmp_path, monkeypatch, refusal)
+    dispatch(runner, UPDATE)
+    assert len(runner.client.posted) == 1
+    assert scheduled == []
+
+
+def test_an_update_delivered_on_a_repeated_request_replaces_the_runner_once(tmp_path, monkeypatch):
+    """The Server asks again for a result it refused. The runner answers from memory and only then is replaced."""
+    runner, handled, scheduled = updating_runner(tmp_path, monkeypatch, 404, {"accepted": True}, {"accepted": False})
+    dispatch(runner, UPDATE)
+    assert scheduled == []
+    dispatch(runner, UPDATE)
+    assert len(scheduled) == 1 and scheduled[0][1]["definition_changed"] is True
+    dispatch(runner, UPDATE)
+    assert len(scheduled) == 1
+    assert handled == ["req-1"] and len(runner.client.posted) == 3
+
+
+def test_an_update_result_that_is_retried_replaces_the_runner_after_it_is_delivered(tmp_path, monkeypatch):
+    """Guard: a refused token on another status and a lost connection are still retried."""
+    runner, handled, scheduled = updating_runner(tmp_path, monkeypatch, 401, OSError("reset"), {"accepted": True})
+    dispatch(runner, UPDATE)
+    assert len(runner.client.posted) == 3 and handled == ["req-1"]
+    assert len(scheduled) == 1
 
 
 def test_old_runner_gets_exact_manual_update_fallback(tmp_path):
