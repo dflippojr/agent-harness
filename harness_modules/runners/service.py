@@ -88,7 +88,7 @@ class RunnerHub:
             return ""
         try:
             return Path(rc.token_file).read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeError):  # missing, or not UTF-8 text: no token is right
             log.warning("runner token file %s is unreadable", rc.token_file)
             return ""
 

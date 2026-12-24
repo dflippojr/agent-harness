@@ -608,6 +608,7 @@ class Runner:
         self.instance = uuid.uuid4().hex
         self.inflight: dict = {}
         self.results: OrderedDict = OrderedDict()  # recent results, to answer a redelivered request
+        self.handed_off: set = set()  # update requests whose hand-off to launchd was scheduled
         self.lock = threading.Lock()
         self.caffeinate: subprocess.Popen | None = None
         self.stopping = threading.Event()
@@ -623,22 +624,46 @@ class Runner:
             self.caffeinate = None
             log.info("task idle; the Mac may sleep again")
 
-    def post_result(self, payload: dict) -> None:
+    def post_result(self, payload: dict) -> bool:
+        """Post a result until the server takes it (True), refuses it, or the time for it is up (False)."""
         delay = 1.0
         deadline = time.monotonic() + 24 * 3600
         while not self.stopping.is_set() and time.monotonic() < deadline:
             try:
                 self.client.post("/results", payload, timeout=120)
-                return
+                return True
             except urllib.error.HTTPError as e:
                 if e.code in (400, 404, 413, 422):
                     log.exception("result %s refused: HTTP %s", payload["id"], e.code)
-                    return
+                    return False
                 log.warning("posting result %s failed: HTTP %s", payload["id"], e.code)
             except (OSError, ValueError) as e:
                 log.warning("posting result %s failed: %s", payload["id"], e)
             time.sleep(delay)
             delay = min(30.0, delay * 2)
+        return False
+
+    def answer(self, op: str, payload: dict) -> None:
+        """Post a request's result, new or remembered. An installed update replaces this process, once, and only after
+        the server has its result: until then the server would report a restart instead of the update."""
+        if not self.post_result(payload) or op != "update_client" or not payload["ok"]:
+            return
+        with self.lock:
+            if payload["id"] in self.handed_off:
+                return
+            self.handed_off.add(payload["id"])
+        value = payload.get("value") if isinstance(payload.get("value"), dict) else {}
+        base = self.executor.home / ".agent-harness"
+        plist = self.executor.home / "Library" / "LaunchAgents" / "dev.agent-harness.runner.plist"
+        previous = base / "runner" / "previous-plist"
+        schedule_launchd_handoff(
+            plist,
+            definition_changed=bool(value.get("plist_changed", True)),
+            previous_plist=previous if previous.is_file() else None,
+            base=base,
+            python=sys.executable,
+            app_dir=base / "runner" / "app",
+        )
 
     def work(self, req: dict) -> None:
         rid, op, params = req["id"], req["op"], req.get("params") or {}
@@ -658,24 +683,10 @@ class Runner:
             while len(self.results) > 200:
                 self.results.popitem(last=False)
         try:
-            self.post_result(payload)
+            self.answer(op, payload)
         finally:
             with self.lock:
                 self.inflight.pop(rid, None)
-        if op == "update_client" and payload["ok"]:
-            # The result reaches the server before launchd replaces this process.
-            value = payload.get("value") if isinstance(payload.get("value"), dict) else {}
-            base = self.executor.home / ".agent-harness"
-            plist = self.executor.home / "Library" / "LaunchAgents" / "dev.agent-harness.runner.plist"
-            previous = base / "runner" / "previous-plist"
-            schedule_launchd_handoff(
-                plist,
-                definition_changed=bool(value.get("plist_changed", True)),
-                previous_plist=previous if previous.is_file() else None,
-                base=base,
-                python=sys.executable,
-                app_dir=base / "runner" / "app",
-            )
 
     def poll_once(self, delay: float) -> tuple[dict | None, float, float]:
         """One poll. Returns (response or None, seconds to sleep before the next poll, next backoff delay)."""
@@ -703,7 +714,7 @@ class Runner:
             if cached is None:
                 self.inflight[rid] = req
         if cached is not None:
-            threading.Thread(target=self.post_result, args=(cached,), daemon=True).start()
+            threading.Thread(target=self.answer, args=(req["op"], cached), daemon=True).start()
         else:
             threading.Thread(target=self.work, args=(req,), name=f"req-{rid}", daemon=True).start()
 
