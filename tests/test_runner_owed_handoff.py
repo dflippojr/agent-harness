@@ -321,19 +321,24 @@ def test_the_restored_version_that_launchd_loads_is_the_handover(mac):
     assert mac.handoffs == ["reloaded"]
 
 
-def test_a_handover_that_launchd_does_not_do_is_tried_once_more_by_the_next_process(mac):
-    """The helper gets neither the new definition nor the old one loaded, and the old process runs on. It is not a
-    finished update any more: the old definition is back on disk."""
+@pytest.mark.parametrize("changed", [False, True], ids=["definition unchanged", "definition changed"])
+def test_a_handover_that_launchd_does_not_do_is_tried_once_more_by_the_next_process(mac, changed):
+    """The helper gets nothing loaded, and the old process runs on. With a changed definition the old one is back on
+    disk, so the update is not finished any more; otherwise only the restart is missing."""
+    if not changed:
+        mac.plist.write_text(mac.new_plist, encoding="utf-8")
+        mac.loaded = mac.new_plist
     mac.start()
     mac.ask()
-    mac.stuck_bootouts = 2
+    mac.fail_kickstart, mac.stuck_bootouts = 1, 2 if changed else 1
     mac.run_until_quiet()
-    assert mac.asked_launchd.count("bootout") == 2 and mac.handoffs == []
+    mac.fail_kickstart = 0
+    assert mac.asked_launchd.count("bootout") == (2 if changed else 1) and mac.handoffs == []
     assert mac.owed.is_file() and WAITS in mac.messages[-1] and "failed to reload" in mac.messages[-1]
     mac.runner = None
     mac.run_until_quiet()
-    assert mac.handoffs == ["reloaded"] and not mac.owed.exists()
-    assert mac.last_update()["ok"] is False and "update again" in mac.last_update()["message"]
+    assert mac.handoffs == ["reloaded" if changed else "restarted"] and not mac.owed.exists()
+    assert mac.last_update()["ok"] is not changed and ("update again" in mac.last_update()["message"]) == changed
 
 
 def test_a_launchd_that_never_reloads_is_not_asked_for_ever(mac):

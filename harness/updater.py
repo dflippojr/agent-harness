@@ -88,19 +88,23 @@ def _read_result(path: Path) -> dict | None:
 
 # The owed hand-over: an update the runner installed under itself runs only once launchd has replaced the runner, which
 # waits until the Server has the update's result. What is owed is the update's result in a file of its own. It is
-# written before the new files go in, so nothing is installed that is not remembered, and whoever does the hand-over
+# written before the new files go in, so nothing is installed that is not remembered, and again once they are in: only
+# then it says `installed`, and an update cut off in between is never reported as finished. Whoever does the hand-over
 # takes the file first, by renaming it to last-update.json: of two helpers one gets it, and the runner launchd starts
-# next does not find it.
+# next does not find it. It is owed again if launchd then loads neither the new definition nor the one before.
 
 def _owed_handoff_path(base: Path) -> Path:
     return base / "runner" / OWED_HANDOFF_NAME
 
 
 def _owed(result: dict | None) -> dict:
-    """The owed result, for one that can't be read too: then the definition counts as changed, which is always safe."""
+    """The owed result. One that can't be read counts as an update that has not finished, with a changed definition:
+    reloading is always safe."""
     result = result or {}
-    return {**result, "ok": True, "version": str(result.get("version") or ""),
-            "message": str(result.get("message") or "Mac client updated"),
+    version, installed = str(result.get("version") or ""), result.get("installed") is True
+    unfinished = f"the update to Mac client {version} has not finished" if version else "the last update has not finished"
+    return {**result, "installed": installed, "ok": installed, "version": version,
+            "message": "Mac client updated" if installed else unfinished,
             "plist_changed": result.get("plist_changed") is not False}
 
 
@@ -115,6 +119,27 @@ def _drop_owed_handoff(base: Path) -> None:
         _owed_handoff_path(base).unlink()
 
 
+def _set_aside(base: Path) -> Path | None:
+    """Give the record another name while launchd is asked to start a runner, which must not find it. Renaming it, there
+    and back, needs no room on the disk."""
+    path = _owed_handoff_path(base)
+    aside = path.with_name(path.name + ".aside")
+    try:
+        os.replace(path, aside)
+    except OSError:
+        return None
+    return aside
+
+
+def _settle_aside(base: Path, aside: Path | None, *, started: bool) -> None:
+    """Drop the record if launchd started a runner: that was the hand-over. Otherwise put it back."""
+    with contextlib.suppress(OSError):
+        if aside is not None and started:
+            aside.unlink()
+        elif aside is not None:
+            os.replace(aside, _owed_handoff_path(base))
+
+
 def _when(result: dict) -> float:
     at = result.get("at")
     return at if isinstance(at, (int, float)) else 0.0
@@ -125,7 +150,8 @@ def update_status(base: Path) -> dict | None:
     last, owed = _read_result(_last_update_path(base)), owed_handoff(base)
     if owed is None:
         return last
-    waits = f"Mac client {owed['version']}".rstrip() + " is installed and waits for the Mac Runner to restart"
+    waits = (f"Mac client {owed['version']}".rstrip() + " is installed and" if owed["installed"]
+             else f"{owed['message']}; what is installed") + " waits for the Mac Runner to restart"
     if last is not None and last.get("ok") is False and _when(last) > _when(owed):  # a later update failed
         return {**last, "message": f"{last.get('message')}; {waits}"}
     return {**owed, "message": waits}
@@ -223,15 +249,24 @@ def perform_launchd_handoff(plist: Path, *, definition_changed: bool,
     previous plist and reloads it.
     """
     _drop_owed_handoff(base)  # this is it, also when a runner that knows no record asked for it
-    prior = _read_result(_last_update_path(base)) or {}
+    return _hand_off(None, plist, definition_changed=definition_changed, previous_plist=previous_plist, base=base,
+                     uid=uid)
+
+
+def _hand_off(owed: dict | None, plist: Path, *, definition_changed: bool, previous_plist: Path | None, base: Path,
+              uid: int | None) -> dict:
+    """perform_launchd_handoff, for the record that was taken if there is one."""
+    prior = owed or _read_result(_last_update_path(base)) or {}
+    finished = owed is None or owed["installed"]
+    message = str(prior.get("message") or "Mac client updated")
     try:
         activate_launch_agent(plist, definition_changed=definition_changed, uid=uid)
         result = {
-            "ok": True,
+            "ok": finished,
             "version": str(prior.get("version") or ""),
             "build_id": prior.get("build_id", ""),
             "at": time.time(),
-            "message": str(prior.get("message") or "Mac client updated"),
+            "message": message if finished else f"{message}; update again",
             "plist_changed": definition_changed,
         }
         _write_result(base, result)
@@ -248,6 +283,11 @@ def perform_launchd_handoff(plist: Path, *, definition_changed: bool,
                 verify_launch_agent_loaded(plist, uid=uid)
         except Exception as reload_exc:
             message = f"{message}; restored launchd job failed to reload: {reload_exc}"
+            if owed is not None and not owed.get("retried"):  # once, or a launchd that never does it goes on for ever
+                installed = finished and not definition_changed  # a changed one was just put back to the old one
+                with contextlib.suppress(OSError):
+                    _write_result(base, _owed({**owed, "installed": installed, "retried": True}),
+                                  _owed_handoff_path(base))
         result = {
             "ok": False,
             "version": str(prior.get("version") or ""),
@@ -270,8 +310,8 @@ def perform_owed_handoff(plist: Path, *, definition_changed: bool, previous_plis
     owed = _owed(_read_result(_last_update_path(base)))
     with contextlib.suppress(OSError):  # only matters for a record that could not be read
         _write_result(base, owed)
-    return perform_launchd_handoff(plist, definition_changed=definition_changed or owed["plist_changed"],
-                                   previous_plist=previous_plist, base=base, uid=uid)
+    return _hand_off(owed, plist, definition_changed=definition_changed or owed["plist_changed"],
+                     previous_plist=previous_plist, base=base, uid=uid)
 
 
 def schedule_launchd_handoff(plist: Path, *, definition_changed: bool,
@@ -399,6 +439,7 @@ def apply_update(server: str, base: Path | None = None, *, restart: bool = True,
     Any failure rolls the prior runtime back before it is reported. Without `restart` the hand-over to launchd is
     recorded as owed (owed_handoff). An update installed while one is owed takes it over: launchd still runs the
     definition from before the first, so that is the one kept to go back to, and a change since then still counts.
+    With `restart` this start is the hand-over that was owed, unless launchd starts nothing.
     """
     base = (base or Path.home() / ".agent-harness").expanduser()
     home = (home or Path.home()).expanduser()
@@ -408,6 +449,7 @@ def apply_update(server: str, base: Path | None = None, *, restart: bool = True,
     moved: list[tuple[Path, Path]] = []
     installed: list[Path] = []
     launchd_unloaded = False
+    aside: Path | None = None
     owed = owed_handoff(base)
     recorded = False
     result = {"ok": False, "version": "", "at": time.time(), "message": "update did not complete"}
@@ -425,14 +467,17 @@ def apply_update(server: str, base: Path | None = None, *, restart: bool = True,
             if prior_plist_text is not None and not (owed and previous.is_file()):
                 write_atomic(previous, prior_plist_text, private=True)
             recorded = True
-            _write_result(base, done, _owed_handoff_path(base))
+            _write_result(base, _owed({**done, "installed": False}), _owed_handoff_path(base))
         _install_targets(targets, work / "backup", moved, installed)
         if restart:
-            _drop_owed_handoff(base)  # before launchd starts a runner that would find it
+            aside = _set_aside(base)
             launchd_unloaded = True
             activate_launch_agent(plist_target, definition_changed=plist_changed)
             done["at"] = time.time()
+        else:
+            _write_result(base, _owed({**done, "installed": True}), _owed_handoff_path(base))
         _write_result(base, done)
+        _settle_aside(base, aside, started=True)
         return done
     except Exception as exc:
         _roll_back(installed, moved)
@@ -443,12 +488,15 @@ def apply_update(server: str, base: Path | None = None, *, restart: bool = True,
                 with contextlib.suppress(OSError):  # replaced in one step: this update's record serves as well
                     _write_result(base, owed, _owed_handoff_path(base))
         message = f"update failed; prior client preserved: {exc}"
+        started = False
         if launchd_unloaded and plist_target.is_file():
             try:
                 reload_launch_agent(plist_target)
                 verify_launch_agent_loaded(plist_target)
+                started = True
             except Exception as reload_exc:
                 message = f"{message}; restored launchd job failed to reload: {reload_exc}"
+        _settle_aside(base, aside, started=started)
         result.update({"at": time.time(), "message": message})
         _write_result(base, result)
         raise RuntimeError(result["message"]) from exc

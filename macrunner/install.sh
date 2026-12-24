@@ -17,7 +17,11 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 TEMP_SRC=""
-cleanup() { [[ -z "$TEMP_SRC" ]] || rm -rf "$TEMP_SRC"; }
+OWED="$HOME/.agent-harness/runner/handoff-owed.json"  # the hand-over an earlier update still owes (harness/updater.py)
+cleanup() {
+  [[ -z "$TEMP_SRC" ]] || rm -rf "$TEMP_SRC"
+  [[ ! -f "$OWED.aside" ]] || mv -f "$OWED.aside" "$OWED"  # launchd started no runner: it is still owed
+}
 trap cleanup EXIT
 if [[ ! -f "$SRC/app/harness_runner.py" ]]; then
   [[ -n "$SERVER" ]] || { echo "--server is required when installing without an unpacked package" >&2; exit 2; }
@@ -88,8 +92,10 @@ for _ in 1 2 3 4 5; do  # bootout is asynchronous
   launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
   sleep 1
 done
-rm -f "$BASE/runner/handoff-owed.json"  # this start is the hand-over an earlier update may still owe
+# This start is the hand-over an earlier update may still owe, and the runner it starts must not find the record.
+if [[ -f "$OWED" ]] && ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then mv -f "$OWED" "$OWED.aside"; fi
 launchctl bootstrap "$DOMAIN" "$PLIST"
+rm -f "$OWED.aside"
 launchctl enable "$DOMAIN/$LABEL"
 
 sleep 3
