@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from harness.canary import SILENT_SLOTS, Nightly
 from harness.config import CanaryConfig
 
 from test_canary_silence import DAY, NIGHT, BlockedSuite, Nights, _canary
-from test_maintenance_cancel import LIMIT, FailingStep
+from test_maintenance_cancel import LIMIT, FailingStep, _end
 from test_module_backup import make
 
 LOOPS = ("canary-nightly", "backup")
@@ -55,12 +56,6 @@ class LoopWaits:
             while not task.done() and (loop or task) not in self.parked:
                 await self._real(0.005)
         return task.done()
-
-
-async def _end(*tasks: asyncio.Task) -> None:
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class Case:
@@ -242,6 +237,46 @@ def test_a_failed_backup_cancelled_while_its_audit_record_is_written_still_repor
         asyncio.run(scenario())
     assert "backup failed" in caplog.text
     assert _status_error(tmp_path) == "OSError: synthetic full disk"
+
+
+def test_a_failed_canary_suite_cancelled_while_its_result_is_written_still_logs_its_error(
+        tmp_path, monkeypatch, caplog):
+    """The same order for the canary: the suite has failed already, and the cancel comes while the commit's row is
+    being finished."""
+    gate = threading.Event()
+    started = threading.Event()
+    case = _nightly(tmp_path, monkeypatch, FailingStep(), "first_run", silent=False)  # first_run is never reached
+    canary = case.service.canary
+    finish = canary.store.finish
+
+    async def suite(sha, only):
+        raise OSError("synthetic suite failure")
+
+    def slow_finish(*args):
+        started.set()
+        gate.wait(LIMIT)
+        return finish(*args)
+    monkeypatch.setattr(canary, "run_suite", suite)
+    monkeypatch.setattr(canary.store, "finish", slow_finish)
+
+    async def scenario() -> None:
+        waits = LoopWaits(monkeypatch, case.waits)
+        case.service.start()
+        task = case.task()
+        try:
+            assert await asyncio.to_thread(started.wait, LIMIT)
+            task.cancel()
+            await waits.settle()
+            gate.set()
+            assert await waits.ended(task) and task.cancelled()
+        finally:
+            gate.set()
+            await _end(task)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scenario())
+    assert "nightly canary failed" in caplog.text and "synthetic suite failure" in caplog.text
+    assert canary.store.get("a" * 40)["status"] == "blocked"  # and the row is finished
 
 
 @pytest.mark.parametrize("make_case", [pytest.param(_nightly_start, id="canary"), pytest.param(_backup, id="backup")])
