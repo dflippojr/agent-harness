@@ -35,9 +35,16 @@ class _Endpoint:
         return self._result, True
 
     def post(self, message) -> tuple[int, str]:
+        return self.post_text(json.dumps(message, ensure_ascii=False))
+
+    def post_text(self, body: str) -> tuple[int, str]:
         response = asyncio.run(self._server.handle("s1", {
-            "method": "POST", "path": "/mcp", "headers": {"Authorization": f"Bearer {self._token}"},
-            "body": json.dumps(message, ensure_ascii=False)}))
+            "method": "POST", "path": "/mcp", "headers": {"Authorization": f"Bearer {self._token}"}, "body": body}))
+        return response["status"], response["body"]
+
+    def batch(self, messages: list) -> tuple[int, str]:
+        """The answer to a batch that is already decoded, past the endpoint's own check of its strings."""
+        response = asyncio.run(self._server._batch("s1", messages))
         return response["status"], response["body"]
 
 
@@ -120,6 +127,24 @@ def test_long_ids_do_not_take_the_answer_past_its_size():
     replies = json.loads(body)
     assert len(replies) == MESSAGES and "result" in replies[0]
     assert _refused(replies[-1]) and replies[-1]["id"] is None    # an id too long to repeat in an error is left out
+
+
+@pytest.mark.parametrize("before", [2, 1], ids=["after the answer is full", "its own reply does not fit"])
+def test_an_id_that_is_not_utf_8_does_not_lose_the_answer(before):
+    endpoint = _Endpoint(result="x" * 3_000_000)
+    status, body = endpoint.batch([*(_call(n) for n in range(before)), {**_call(before), "id": "\ud800"}])
+    assert status == 200 and len(body.encode()) <= ANSWER_BYTES
+    replies = json.loads(body)
+    assert [r["id"] for r in replies] == [*range(before), None]
+    assert "result" in replies[0] and all(_refused(r) for r in replies[1:])
+    assert endpoint.called == ["call-0", "call-1"]
+
+
+def test_the_endpoint_refuses_such_an_id_before_any_message_runs():
+    endpoint = _Endpoint()
+    status, body = endpoint.post_text(json.dumps([_call(0), {**_call(1), "id": "\ud800"}]))
+    assert (status, json.loads(body)["error"]["code"]) == (400, -32700)
+    assert endpoint.called == []
 
 
 def test_a_message_sent_on_its_own_is_answered_whole():
