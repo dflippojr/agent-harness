@@ -304,33 +304,54 @@ def _iter_comfy_python(comfy_root: Path):
             yield path
 
 
-def scan_node_classes(comfy_root: Path) -> set[str]:
-    """Find `class Foo:` / `class Foo(Base):` definitions under a portable ComfyUI tree without starting it.
-    Core nodes (KSampler, SaveImage, UNETLoader...) are plain `class Foo:` in nodes.py."""
-    found: set[str] = set()
-    if not comfy_root.exists():
-        return found
-    pattern = re.compile(r"^class\s+([A-Za-z_]\w*)\s*[(:]", re.M | re.A)
+_NODE_CLASS = re.compile(r"^class\s+([A-Za-z_]\w*)\s*[(:]", re.M | re.A)
+# The last scan of each ComfyUI root: (path, mtime_ns, size) of every file it read, the classes, the CLIP type. A tool
+# schema is built several times a turn, so only the listing and the stats are done each time (#1175).
+_COMFY_SCANS: dict[Path, tuple[tuple, frozenset[str], bool]] = {}
+_COMFY_SCANS_LOCK = threading.Lock()
+
+
+def _comfy_scan(comfy_root: Path) -> tuple[frozenset[str], bool]:
+    """(the node classes, whether the FLUX.2 CLIP type is there) in the Python source under a portable ComfyUI tree,
+    without starting it. The files are read again only when one was changed, added or removed."""
+    files, readable = [], True
     for path in _iter_comfy_python(comfy_root):
+        try:
+            st = path.stat()
+        except OSError:
+            readable = False
+            continue
+        files.append((path, _mtime_ns(st), st.st_size))  # before the read, so a later change always shows
+    stamp = tuple(files)
+    with _COMFY_SCANS_LOCK:
+        kept = _COMFY_SCANS.get(comfy_root)
+    if kept is not None and readable and kept[0] == stamp:
+        return kept[1], kept[2]
+    found: set[str] = set()
+    clip = False
+    for path, _, _ in files:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
+            readable = False
             continue
-        found.update(pattern.findall(text))
-    return found
+        found.update(_NODE_CLASS.findall(text))
+        clip = clip or f'"{REQUIRED_CLIP_TYPE}"' in text
+    classes = frozenset(found)
+    if readable:  # a file that could not be read may be readable next time, with the same stamp
+        with _COMFY_SCANS_LOCK:
+            _COMFY_SCANS[comfy_root] = (stamp, classes, clip)
+    return classes, clip
 
 
-def clip_type_present(comfy_root: Path, clip_type: str = REQUIRED_CLIP_TYPE) -> bool:
-    if not comfy_root.exists():
-        return False
-    needle = f'"{clip_type}"'
-    for path in _iter_comfy_python(comfy_root):
-        try:
-            if needle in path.read_text(encoding="utf-8", errors="ignore"):
-                return True
-        except OSError:
-            continue
-    return False
+def scan_node_classes(comfy_root: Path) -> set[str]:
+    """Find `class Foo:` / `class Foo(Base):` definitions under a portable ComfyUI tree without starting it.
+    Core nodes (KSampler, SaveImage, UNETLoader...) are plain `class Foo:` in nodes.py."""
+    return set(_comfy_scan(comfy_root)[0])
+
+
+def clip_type_present(comfy_root: Path) -> bool:
+    return _comfy_scan(comfy_root)[1]
 
 
 def nodes_from_object_info(object_info: dict | None) -> set[str]:
@@ -381,8 +402,8 @@ def _node_presence(object_info: dict | None, comfy_root: Path, required: list, h
                 clip_ok = REQUIRED_CLIP_TYPE in combo
         return nodes_from_object_info(object_info), clip_ok
     if hash_if_needed or not assets_pending:
-        present = scan_node_classes(comfy_root)
-        return present, clip_type_present(comfy_root) if present else False
+        present, clip_ok = _comfy_scan(comfy_root)
+        return set(present), clip_ok and bool(present)
     return set(required), True
 
 
