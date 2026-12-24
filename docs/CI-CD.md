@@ -160,6 +160,10 @@ job runs `coverage combine` on the two, `coverage report --fail-under=88` (the o
 `sonar` to download before scanning. `.coveragerc` records relative file paths (`relative_files = True`), so the
 Windows and Linux data combine. Worker count is fixed at 4 (not pytest's auto count) because the public-repo hosted runners have 4
 vCPUs.
+Each of these runs ends with a "where the time went" section (`tests/suite_timing.py`): the slowest tests, the slowest
+files and how long each worker was busy. Read it before splitting the suite or changing how files are spread. Setup work
+that gives every test the same result (an empty migrated database, parsed YAML, request and response validators, the
+pinned gitleaks' version) is done once per process, and each test gets a copy of its own (`tests/shared_setup.py`, #1238).
 `COVERAGE_CORE=sysmon` is not used: `.coveragerc` sets `branch = True`, and coverage.py's sysmon core cannot
 measure branches on Python 3.12 (this job; sysmon branch support starts at 3.14). The scan still uses
 `sonar.qualitygate.wait=true`. Tests of Windows-only behaviour (consoles, ACLs, Windows paths) emulate Windows
