@@ -322,20 +322,119 @@ def test_a_change_does_not_undo_an_install_that_commits_meanwhile(tmp_path, monk
     assert store.db.skill_installed("commit-style")["current_version"] == 3
 
 
-def test_an_uninstall_does_not_remove_the_files_of_an_install_that_follows(tmp_path, monkeypatch):
-    from harness_modules.skills import service
+def installed_skill(tmp_path) -> tuple:
+    """A store with commit-style installed, enabled and allowed in a project; its proposal and its files' folder."""
     _, store = skills_store(tmp_path)
     row = propose(store)
     store.install(row["id"], row["content_hash"])
-    meanwhile = InstallMeanwhile(store, row)
-    remove = service.shutil.rmtree
+    store.set_enabled("commit-style", True)
+    store.set_allowlist("commit-style", ["scratch"], ["scratch"])
+    return store, row, store.installed_dir / "commit-style"
 
-    def install_then_remove(path, *args, **kwargs):
-        if path == store.installed_dir / "commit-style":
-            meanwhile()
-        remove(path, *args, **kwargs)
-    monkeypatch.setattr(service.shutil, "rmtree", install_then_remove)
+
+@pytest.mark.parametrize("moment", ["inside the transaction", "before the files are deleted"])
+def test_an_uninstall_does_not_remove_the_files_of_an_install_that_follows(tmp_path, monkeypatch, moment):
+    from harness_modules.skills import service
+    store, row, folder = installed_skill(tmp_path)
+    meanwhile = InstallMeanwhile(store, row)
+    owner, name = ((type(store.db), "clear_skill_allowlist") if moment == "inside the transaction"
+                   else (service.shutil, "rmtree"))
+    original = getattr(owner, name)
+
+    def install_then_continue(*args, **kwargs):
+        meanwhile()
+        return original(*args, **kwargs)
+    monkeypatch.setattr(owner, name, install_then_continue)
     store.uninstall("commit-style")
     meanwhile.thread.join(scaled(5))
     assert store.db.skill_installed("commit-style")["current_version"] == 1
-    assert (store.installed_dir / "commit-style" / "v1" / "SKILL.md").is_file()
+    assert (folder / "v1" / "SKILL.md").is_file()
+
+
+def assert_off(store) -> None:
+    assert store.db.skill_installed("commit-style") is None
+    assert store.list_enabled() == []
+    assert store.db.skill_allowlist("commit-style") == []
+
+
+def test_a_skill_is_off_after_an_uninstall_that_cannot_delete_a_file(tmp_path, monkeypatch, caplog):
+    """A file that is open elsewhere, on Windows for example, must not keep the skill installed and enabled."""
+    from harness_modules.skills import service
+    store, row, folder = installed_skill(tmp_path)
+    remove = service.shutil.rmtree
+
+    def refuse_halfway(path, *args, **kwargs):
+        next(path.rglob("SKILL.md")).unlink()
+        raise PermissionError("the file is in use")
+    monkeypatch.setattr(service.shutil, "rmtree", refuse_halfway)
+    store.uninstall("commit-style")
+    assert_off(store)
+    assert not folder.exists()  # what is left lies outside the installed skills
+    assert "the file is in use" in caplog.text
+
+    monkeypatch.setattr(service.shutil, "rmtree", remove)
+    assert store.install(row["id"], row["content_hash"])["version"] == 1
+    assert (folder / "v1" / "SKILL.md").is_file()
+    assert len(list(store.staging_dir.iterdir())) == 1
+    store.reconcile()  # the next start removes the leftovers
+    assert list(store.staging_dir.iterdir()) == []
+    assert (folder / "v1" / "SKILL.md").is_file()
+
+
+def test_a_skill_is_off_after_an_uninstall_that_cannot_move_its_files(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+    store, row, folder = installed_skill(tmp_path)
+
+    def refuse(self, target):
+        raise PermissionError("the folder is in use")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", refuse)
+        store.uninstall("commit-style")
+    assert_off(store)
+    assert "the folder is in use" in caplog.text
+    assert (folder / "v1" / "SKILL.md").is_file()  # left behind, and replaced by the next install
+    assert store.install(row["id"], row["content_hash"])["enabled"] is False
+    store.uninstall("commit-style")
+    assert not folder.exists()
+
+
+def test_an_uninstall_that_rolls_back_keeps_the_files(tmp_path):
+    store, _, folder = installed_skill(tmp_path)
+
+    def uninstall_then_fail():
+        store.uninstall("commit-style")
+        raise RuntimeError("the commit failed")
+    with pytest.raises(RuntimeError, match="the commit failed"):
+        store.db.write(uninstall_then_fail)
+    assert store.db.skill_installed("commit-style")["enabled"]
+    assert (folder / "v1" / "SKILL.md").is_file()
+    assert list(store.staging_dir.iterdir()) == []
+
+
+def test_an_install_answers_with_the_skill_when_an_uninstall_follows_its_commit(tmp_path, monkeypatch):
+    _, store = skills_store(tmp_path)
+    row = propose(store)
+    write = store.db.write
+
+    def commit_then_uninstall(fn, *args, **kwargs):
+        result = write(fn, *args, **kwargs)
+        if fn == store._install_in_tx:
+            store.uninstall("commit-style")
+        return result
+    monkeypatch.setattr(store.db, "write", commit_then_uninstall)
+    answer = store.install(row["id"], row["content_hash"])
+    assert (answer["slug"], answer["version"], answer["content_hash"]) == ("commit-style", 1, row["content_hash"])
+    assert store.db.skill_installed("commit-style") is None
+
+
+def test_an_allowlist_is_checked_and_written_in_one_transaction(tmp_path, monkeypatch):
+    store, _, _ = installed_skill(tmp_path)
+    read = type(store.db).skill_installed
+    inside = []
+
+    def watched(db, slug):
+        inside.append(db.in_transaction())
+        return read(db, slug)
+    monkeypatch.setattr(type(store.db), "skill_installed", watched)
+    assert store.set_allowlist("commit-style", ["other"], ["scratch", "other"])["projects"] == ["other"]
+    assert inside == [True, True]
