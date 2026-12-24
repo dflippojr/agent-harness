@@ -32,6 +32,7 @@ from . import audit_context, credential_audit
 from . import compat
 from . import response_docs as docs
 from .response_docs import documented
+from .body_fields import BodyList
 from .app_usage import AppsUsageResponse, snapshot as app_usage_snapshot
 from .manager import HarnessError
 from .origins import check_key_origin, daemon_origins, normalize_origin_or_403 as _normalized_origin
@@ -210,7 +211,7 @@ class ProviderCredentialRequest(BaseModel):
     backend: str
     secret_ref: str = ""
     policy: str = "api_key"
-    models: list[str] = Field(default_factory=list)
+    models: BodyList[str] = Field(default_factory=list)
 
 
 class AccountCreateRequest(BaseModel):
