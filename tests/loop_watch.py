@@ -10,6 +10,10 @@ have gone to the waiting threads slowly. So the watch counts only what shows a h
   in a callback (not waiting for events), and its heartbeat does not tick. The time between the witness's ticks counts,
   each at most 10 ms, so a stall of the host adds nothing to speak of.
 
+A loop's thread also stands still in a callback when a disk write waits, or when the host runs every thread but that
+one. A test whose subject is a computation (does matching a pattern run on the loop?) can tell those apart with
+`assert_loop_not_computing`, which counts a block only as far as the process used CPU time in it.
+
 While it watches, the interpreter lock changes hands fast (`_quick_handover`), so a busy Python thread that gives the
 lock up when asked does not look like one that holds it.
 
@@ -69,25 +73,29 @@ class Watch:
         """The longest hold of the interpreter lock, in seconds: the most CPU time used while no thread ticked."""
         return max((min(b.at - a.at, b.cpu - a.cpu) for a, b in pairwise(self._sorted())), default=0.0)
 
-    def longest_block(self) -> float:
-        """The longest time the loop's own code kept it from ticking while the witness ticked, in seconds."""
-        longest = blocked = 0.0
+    def longest_block(self, computing: bool = False) -> float:
+        """The longest time the loop's own code kept it from ticking while the witness ticked, in seconds. With
+        `computing`, a block counts as the CPU time the process used in it, at most its length: summed over the whole
+        block, since the CPU clock moves in steps longer than a tick on Windows (15.6 ms)."""
+        longest = blocked = used = 0.0
         last: Beat | None = None  # the witness's last tick since the loop's
         for beat in self._sorted():
             if beat.loop:
-                last, blocked = None, 0.0
+                last, blocked, used = None, 0.0, 0.0
                 continue
             if last is not None and last.busy and beat.busy:
                 blocked += min(beat.at - last.at, 2 * HEARTBEAT_SECONDS)
-                longest = max(longest, blocked)
+                used += beat.cpu - last.cpu
+                longest = max(longest, min(blocked, used) if computing else blocked)
             last = beat
         return longest
 
     def report(self) -> str:
         """The longest gaps of any thread's ticks and of the loop's, with what is needed to judge them."""
         beats = self._sorted()
-        lines = [f"longest hold {self.longest_hold():.3f}s, longest block {self.longest_block():.3f}s, "
-                 f"tick {tick_seconds():.4f}s, {threading.active_count()} threads"]
+        lines = [f"longest hold {self.longest_hold():.3f}s, longest block {self.longest_block():.3f}s "
+                 f"({self.longest_block(computing=True):.3f}s computing), tick {tick_seconds():.4f}s, "
+                 f"{threading.active_count()} threads"]
         for name, ticks in (("all threads", beats), ("the loop", [b for b in beats if b.loop])):
             for a, b in sorted(pairwise(ticks), key=lambda gap: gap[0].at - gap[1].at)[:3]:
                 overlaps = [min(b.at, d) - max(a.at, c) for c, d in pairwise(self.control)]
@@ -145,6 +153,14 @@ class Watch:
 
 def assert_loop_free(watch: Watch) -> None:
     held = max(watch.longest_hold(), watch.longest_block())
+    assert held < MAX_HOLD_SECONDS, f"the event loop was held for {held:.3f}s\n{watch.report()}"
+
+
+def assert_loop_not_computing(watch: Watch) -> None:
+    """`assert_loop_free` for a test that asks only whether a computation ran on the loop: a callback that waits without
+    CPU, such as one behind a slow disk write, passes. The CPU time is the whole process's, so one that waits for a
+    computation in another thread is counted."""
+    held = max(watch.longest_hold(), watch.longest_block(computing=True))
     assert held < MAX_HOLD_SECONDS, f"the event loop was held for {held:.3f}s\n{watch.report()}"
 
 
