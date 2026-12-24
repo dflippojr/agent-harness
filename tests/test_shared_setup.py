@@ -2,6 +2,7 @@
 and nothing another test left behind."""
 
 import sqlite3
+import sys
 from contextlib import closing
 from types import SimpleNamespace
 from typing import Annotated, Literal
@@ -73,9 +74,19 @@ def test_a_test_that_changes_the_migrations_runs_them_for_real(tmp_path, monkeyp
     steps.append((steps[-1][0] + 1, add_table))
     given = tmp_path / "given.sqlite3"
     db.Database(given, migrations=steps).close()
-    monkeypatch.setattr(migrations, "discover", lambda: steps)
-    db.Database(tmp_path / "patched.sqlite3").close()
-    for path in (given, tmp_path / "patched.sqlite3"):
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "discover", lambda: steps)
+        db.Database(tmp_path / "patched.sqlite3").close()
+    # One step replaced inside its own module, as `discover` finds it.
+    number, last = migrations.discover()[-1]
+    module = next(m for name, m in sys.modules.items() if name.startswith(f"harness.migrations.{number:04d}_"))
+
+    def last_and_a_table(conn):
+        last(conn)
+        add_table(conn)
+    monkeypatch.setattr(module, "up", last_and_a_table)
+    db.Database(tmp_path / "step.sqlite3").close()
+    for path in (given, tmp_path / "patched.sqlite3", tmp_path / "step.sqlite3"):
         assert "added_by_this_test" in _content(path)["rows"]
 
 
@@ -107,22 +118,36 @@ def test_validators_are_shared_only_between_equal_fields():
 
 
 def test_an_app_with_shared_validators_has_the_same_document(tmp_path, monkeypatch):
-    def document(name):
+    real_type_adapter = shared_setup.real_type_adapter
+    built = []
+
+    def build(annotated, *, config=None):
+        built.append(annotated)
+        return real_type_adapter(annotated, config=config)
+
+    def app(name):
+        """An app, and how many validators were built for it."""
         folder = tmp_path / name
         folder.mkdir()
         manager = runner_manager(folder)
         try:
-            return api.create_app(manager).openapi()
+            built.clear()
+            return api.create_app(manager), len(built)
         finally:
             manager.db.close()
-    shared = [document("one"), document("two")]
-    monkeypatch.setattr(shared_setup.fastapi_fields, "TypeAdapter", shared_setup.real_type_adapter)
-    real = document("real")
-    assert shared == [real, real]
+    monkeypatch.setattr(shared_setup, "real_type_adapter", build)
+    first, _ = app("one")
+    kept = dict(shared_setup._adapters)
+    second, built_again = app("two")
+    monkeypatch.setattr(shared_setup.fastapi_fields, "TypeAdapter", build)
+    real, all_of_them = app("real")
+    # A FastAPI or pydantic change that ends the sharing, or keeps something new for every app, shows here.
+    assert built_again < all_of_them / 4 and shared_setup._adapters == kept
+    assert first.openapi() == real.openapi() == second.openapi()
 
 
-def _scanner(tools, monkeypatch, versions):
-    """A Scanner on a stand-in binary in `tools`, and the version it reports each time it is run."""
+def _stand_in_binary_runs(tools, monkeypatch, versions):
+    """Puts a stand-in binary in `tools` that reports each of `versions` in turn; returns the list of its runs."""
     runs = []
 
     def run(*args, **kwargs):
@@ -137,7 +162,7 @@ def _scanner(tools, monkeypatch, versions):
 
 def test_the_pinned_binary_is_run_again_only_once_it_changed(tmp_path, monkeypatch):
     monkeypatch.setattr(secret_scan.Scanner, "problem", shared_setup._problem_in(tmp_path))
-    runs = _scanner(tmp_path, monkeypatch, [secret_scan.VERSION, "0.0.1"])
+    runs = _stand_in_binary_runs(tmp_path, monkeypatch, [secret_scan.VERSION, "0.0.1"])
     assert [secret_scan.Scanner(tmp_path).problem() for _ in range(3)] == ["", "", ""] and len(runs) == 1
     secret_scan.Scanner(tmp_path).binary.write_bytes(b"another build")
     for count in (2, 3):  # a failed check is made again
@@ -146,5 +171,5 @@ def test_the_pinned_binary_is_run_again_only_once_it_changed(tmp_path, monkeypat
 
 def test_a_binary_outside_the_shared_tools_is_checked_by_every_scanner(tmp_path, monkeypatch):
     monkeypatch.setattr(secret_scan.Scanner, "problem", shared_setup._problem_in(tmp_path / "shared"))
-    runs = _scanner(tmp_path / "own", monkeypatch, [secret_scan.VERSION])
+    runs = _stand_in_binary_runs(tmp_path / "own", monkeypatch, [secret_scan.VERSION])
     assert [secret_scan.Scanner(tmp_path / "own").problem() for _ in range(2)] == ["", ""] and len(runs) == 2

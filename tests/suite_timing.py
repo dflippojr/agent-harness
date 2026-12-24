@@ -21,6 +21,8 @@ class Timings:
         self.workers: dict[str, dict[str, float]] = {}
 
     def add(self, report) -> None:
+        if report.when not in PHASES:  # xdist's report of a crashed worker: phase "???", no times
+            return
         file = report.nodeid.split("::", 1)[0]
         self.tests[report.nodeid] += report.duration
         self.files[file][report.when] += report.duration

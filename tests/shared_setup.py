@@ -10,6 +10,7 @@ import copy
 import functools
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 import fastapi._compat.v2 as fastapi_fields
@@ -26,14 +27,15 @@ real_type_adapter = TypeAdapter
 real_problem = secret_scan.Scanner.problem
 
 _template: bytes | None = None
+_starting = threading.Lock()
 
 
 # A new database ---------------------------------------------------------------------------------------------------------
 def _what_migrates() -> tuple:
-    """Everything that decides what a new database looks like. A test that patches any of it, or passes its own
-    `migrations`, runs the real bootstrap and steps."""
-    return (migrations.discover, migrations.apply_pending, migrations.validate, db.Database._bootstrap,
-            db.Database._ensure_search_index_columns, db.SCHEMA, db.APP_SETTINGS_SCHEMA, tuple(db.LEGACY_COLUMNS),
+    """Everything that decides what a new database looks like, each migration step included. A test that patches any of
+    it, or passes its own `migrations`, runs the real bootstrap and steps."""
+    return (tuple(migrations.discover()), migrations.discover, migrations.apply_pending, migrations.validate,
+            db.Database._bootstrap, db.Database._ensure_search_index_columns, db.SCHEMA, db.APP_SETTINGS_SCHEMA, tuple(db.LEGACY_COLUMNS),
             db.BASELINE_VERSION, db.sqlite3.connect)
 
 
@@ -59,14 +61,9 @@ def template() -> bytes:
 def _start_from_template(path: Path) -> None:
     """Put a migrated, empty database at `path` if nothing is there yet."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if any(os.path.lexists(f"{path}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")):
-        return
-    data = template()
-    try:
-        with open(path, "xb") as file:
-            file.write(data)
-    except FileExistsError:
-        pass  # another thread opened the same new path first
+    with _starting:  # a second thread that opens the same new path finds the whole file
+        if not any(os.path.lexists(f"{path}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")):
+            path.write_bytes(template())
 
 
 @functools.wraps(real_init)
@@ -115,7 +112,8 @@ def _adapter_key(annotated) -> tuple | None:
     if any(type(value) not in PLAIN for value in settings.values()):
         return None
     name = repr(annotation)
-    if "<locals>" in name:  # a class made anew for each app: nothing would ever find it again
+    # A class made anew for each app, by a function here or by FastAPI for a form: nothing would ever find it again.
+    if "<locals>" in name or getattr(annotation, "__module__", "") == fastapi_fields.__name__:
         return None
     try:
         hash(annotation)
