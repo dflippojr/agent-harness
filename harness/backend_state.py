@@ -75,7 +75,7 @@ def _probe_subscription(name: str, cfg, app_id: str = "", end_user: str = "") ->
     if name not in commands:
         return False
     if not end_user and cli_domains.unnamed_disabled(cfg, [cli_domains.login_volume(name, cfg, app_id)]):
-        return False  # a disabled backend with no volume (#893): Docker is not asked about the name it derives
+        return False  # a disabled backend with no volume: Docker is not asked about the name it derives
     # An end user's own login (#365) and an App's (#371): don't create the volume just to find it empty.
     if end_user and not _volume_exists(cli_domains.end_user_volume(name, app_id, end_user)):
         return False

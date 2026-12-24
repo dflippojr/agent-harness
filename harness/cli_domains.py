@@ -384,7 +384,7 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
 
 def unnamed_disabled(cfg, names: list[str]) -> bool:
     """Whether a disabled backend's derived volume names include one that is no Docker volume name. A disabled backend
-    may have `volume: ""` (#893), so its names can be `-app-<id>` or `-login`: Docker is not asked about them. An
+    may have `volume: ""`, so its names can be `-app-<id>` or `-login`: Docker is not asked about them. An
     enabled backend is never skipped here (config refuses its invalid volume at load), so its names go to Docker."""
     return not getattr(cfg, "enabled", False) and not all(is_volume_name(n) for n in names)
 

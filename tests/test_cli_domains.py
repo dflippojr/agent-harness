@@ -858,7 +858,7 @@ def test_app_volumes_never_include_web_state_or_the_shared_login():
 
 
 def _disabled_unnamed(backend: str) -> BackendConfig:
-    """A disabled backend with no volume: the only setting that may leave `volume` empty (#893)."""
+    """A disabled backend with no volume: the only setting that may leave `volume` empty."""
     return BackendConfig(enabled=False, volume="", network=f"harness-cli-{backend}")
 
 
