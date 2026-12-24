@@ -105,6 +105,33 @@ def mcp_tool(item: dict) -> tuple[str, dict]:
     return f"mcp__{item.get('server') or ''}__{item.get('tool') or ''}", obj(item, "arguments")
 
 
+def network_target(context: object) -> dict:
+    """A networkApprovalContext as the arguments `host`, `protocol` and `port`, each only when Codex gave a usable
+    one: the values are kept exactly (two targets never become equal), and nothing is guessed. Codex 0.154.0 sends no
+    port, so its targets are incomplete (policy.reusable_decision)."""
+    context = context if isinstance(context, dict) else {}
+    target = {key: context[key] for key in ("host", "protocol") if isinstance(context.get(key), str) and context[key]}
+    port = context.get("port")
+    if type(port) is int and 0 < port < 65536:  # not a bool
+        target["port"] = port
+    return target
+
+
+def plain(text: str) -> str:
+    """Text on one line with every character that does not print (control, line break, bidi, surrogate) and the
+    backslash written as an escape, so it can neither hide nor imitate another part of an approval card."""
+    return "".join(c if c.isprintable() and c != "\\" else c.encode("unicode_escape", "surrogatepass").decode("ascii")
+                   for c in text)
+
+
+def network_detail(target: dict, why: str) -> str:
+    """The card's text for a network request: its whole target first, then Codex's reason or the command. The card
+    shows this text in place of the arguments."""
+    protocol = plain(target.get("protocol", "")) or "protocol unknown,"
+    line = f"Network request: {protocol} {plain(target['host'])} port {target.get('port', 'unknown')}"
+    return f"{line}\n{plain(why)}" if why else line
+
+
 class CodexTranslator:
     """One app-server process's messages as neutral events. It keeps the thread's items by id (an approval request
     names only the item), which MCP calls were already asked about, the agent's last message and the latest token
@@ -210,20 +237,24 @@ class CodexTranslator:
         empty change."""
         item_id = str(params.get("itemId") or "")
         item = self.items.get(item_id, {}) if item_id else {}
+        detail = str(params.get("reason") or params.get("command") or "")
         if method == COMMAND_APPROVAL:
             name = "exec_command"
             command = params.get("command") if params.get("command") is not None else item.get("command")
             args: dict = {"command": str(command or ""), "cwd": str(params.get("cwd") or item.get("cwd") or "")}
             if params.get("networkApprovalContext"):
                 args["network"] = True
+                target = network_target(params["networkApprovalContext"])
+                args.update(target)
+                if "host" in target:
+                    detail = network_detail(target, detail or args["command"])
         else:
             name, args = "apply_patch", file_args(item)
             if params.get("grantRoot") and not args["file_paths"]:
                 args["file_paths"] = [str(params["grantRoot"])]
             if not args["file_paths"]:
                 return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
-        return PermissionRequest(record.get("id"), name, args, item_id,
-                                 str(params.get("reason") or params.get("command") or ""))
+        return PermissionRequest(record.get("id"), name, args, item_id, detail)
 
     def _elicitation(self, record: dict, params: dict) -> PermissionRequest:
         """Codex asks before every harness MCP call (default_tools_approval_mode "prompt") with an MCP elicitation
