@@ -436,11 +436,11 @@ def apply_update(server: str, base: Path | None = None, *, restart: bool = True,
         return done
     except Exception as exc:
         _roll_back(installed, moved)
-        if recorded:
+        if recorded and not owed:
             _drop_owed_handoff(base)
-            if owed:
-                with contextlib.suppress(OSError):
-                    _write_result(base, owed, _owed_handoff_path(base))
+        elif recorded:
+            with contextlib.suppress(OSError):  # replaced in one step: this update's record serves as well
+                _write_result(base, owed, _owed_handoff_path(base))
         message = f"update failed; prior client preserved: {exc}"
         if launchd_unloaded and plist_target.is_file():
             try:
