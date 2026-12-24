@@ -88,6 +88,7 @@ for _ in 1 2 3 4 5; do  # bootout is asynchronous
   launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || break
   sleep 1
 done
+rm -f "$BASE/runner/handoff-owed.json"  # this start is the hand-over an earlier update may still owe
 launchctl bootstrap "$DOMAIN" "$PLIST"
 launchctl enable "$DOMAIN/$LABEL"
 

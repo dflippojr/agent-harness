@@ -46,10 +46,12 @@ from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, publ
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION, RUNNER_RESULT_BYTES  # noqa: E402
 from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
                              dir_size, remove_tree, resolve_path)
-from harness.updater import apply_update, schedule_launchd_handoff  # noqa: E402
+from harness.updater import apply_update, owed_handoff, schedule_launchd_handoff, update_status  # noqa: E402
 
 VERSION = MAC_CLIENT_VERSION
 POLL_TIMEOUT = 60           # the daemon holds a poll for up to 25 s
+REPEAT_SECONDS = 60         # the daemon repeats a request it has no result for after 20 s
+HANDOFF_SECONDS = 30        # how long launchd may take to replace this process
 OUTPUT_CAP = 1_000_000      # characters of command output kept (the daemon trims further for the model)
 SESSION_RE = re.compile(r"^[0-9a-f]{10}$")
 HTTPS_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(:\d+)?/[^\s'\"`$\\]+")
@@ -216,17 +218,12 @@ class Executor:
 
     def info(self) -> dict:
         free_gb, total_gb = self.disk()
-        last_update = None
-        try:
-            last_update = json.loads((self.home / ".agent-harness/runner/last-update.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
         return {"version": VERSION, "protocol": CLIENT_PROTOCOLS["runner"],
                 "python": platform.python_version(), "macos": platform.mac_ver()[0],
                 "arch": platform.machine(), "free_gb": free_gb, "total_gb": total_gb,
                 "workspaces": str(self.workspaces),
                 "sandbox": self.profile_template is not None, "repo_roots": [str(r) for r in self.repo_roots],
-                "last_update": last_update}
+                "last_update": update_status(self.home / ".agent-harness")}
 
     # dispatch
     def handle(self, rid: str, op: str, params: dict):
@@ -616,6 +613,9 @@ class Runner:
         self.inflight: dict = {}
         self.results: OrderedDict = OrderedDict()  # recent results, to answer a redelivered request
         self.handed_off: set = set()  # update requests whose hand-off to launchd was scheduled
+        self.handoffs_tried: set = set()  # owed hand-overs this process started a helper for
+        self.handoff_at: float | None = None  # when it started the last one
+        self.update_asked_at: float | None = None  # when the server last handed out an update request
         self.lock = threading.Lock()
         self.caffeinate: subprocess.Popen | None = None
         self.stopping = threading.Event()
@@ -683,17 +683,50 @@ class Runner:
                 return
             self.handed_off.add(payload["id"])
         value = payload.get("value") if isinstance(payload.get("value"), dict) else {}
+        self.hand_over(bool(value.get("plist_changed", True)))
+
+    def hand_over(self, definition_changed: bool) -> None:
+        """Start the helper that has launchd replace this process. If it can't start, the hand-over stays owed."""
         base = self.executor.home / ".agent-harness"
         plist = self.executor.home / "Library" / "LaunchAgents" / "dev.agent-harness.runner.plist"
         previous = base / "runner" / "previous-plist"
-        schedule_launchd_handoff(
-            plist,
-            definition_changed=bool(value.get("plist_changed", True)),
-            previous_plist=previous if previous.is_file() else None,
-            base=base,
-            python=sys.executable,
-            app_dir=base / "runner" / "app",
-        )
+        owed = owed_handoff(base)
+        tried = {repr(owed.get("at"))} if owed is not None else set()
+        with self.lock:
+            self.handoff_at = time.monotonic()
+            self.handoffs_tried |= tried
+        try:
+            schedule_launchd_handoff(
+                plist,
+                definition_changed=definition_changed,
+                previous_plist=previous if previous.is_file() else None,
+                base=base,
+                python=sys.executable,
+                app_dir=base / "runner" / "app",
+            )
+        except OSError:
+            log.exception("the installed update can't replace the runner yet; trying again after a later poll")
+            with self.lock:
+                self.handoff_at = None
+                self.handoffs_tried -= tried
+
+    def handing_over(self) -> bool:
+        """Launchd is about to replace this process: new requests are for the next one."""
+        return self.handoff_at is not None and time.monotonic() - self.handoff_at < HANDOFF_SECONDS
+
+    def settle_handoff(self, poll_started: float) -> None:
+        """After an accepted poll: hand over to an installed update whose result the server no longer asks for (it
+        gave up or restarted, or this process did). The server would have repeated the request in a poll that began
+        REPEAT_SECONDS after it last handed it out. Nobody waits for this one, so it cuts no running request short."""
+        owed = owed_handoff(self.executor.home / ".agent-harness")
+        if owed is None:
+            return
+        with self.lock:
+            if (self.inflight or repr(owed.get("at")) in self.handoffs_tried
+                    or self.update_asked_at is not None and poll_started - self.update_asked_at < REPEAT_SECONDS):
+                return
+        log.info("handing over to the installed update; the server no longer asks for its result")
+        self.hand_over(owed["plist_changed"])
 
     def work(self, req: dict) -> None:
         rid, op, params = req["id"], req["op"], req.get("params") or {}
@@ -739,10 +772,15 @@ class Runner:
     def dispatch(self, req: dict) -> None:
         rid = req["id"]
         with self.lock:
+            if req["op"] == "update_client":
+                self.update_asked_at = time.monotonic()
             if rid in self.inflight:
                 return
             cached = self.results.get(rid)
             if cached is None:
+                if self.handing_over():
+                    log.info("not taking request %s: an installed update is replacing this process", rid)
+                    return
                 self.inflight[rid] = req
         if cached is not None:
             threading.Thread(target=self.answer, args=(req["op"], cached), daemon=True).start()
@@ -753,6 +791,10 @@ class Runner:
         log.info("runner %s (instance %s) polling %s", VERSION, self.instance[:8], self.client.base)
         delay = 1.0
         while not self.stopping.is_set():
+            if self.handing_over():
+                time.sleep(1.0)
+                continue
+            started = time.monotonic()
             resp, sleep_for, delay = self.poll_once(delay)
             if resp is None:
                 time.sleep(sleep_for)
@@ -760,6 +802,7 @@ class Runner:
             self.keep_awake(bool(resp.get("keep_awake")))
             for req in resp.get("requests", []):
                 self.dispatch(req)
+            self.settle_handoff(started)
 
 
 def main() -> None:
