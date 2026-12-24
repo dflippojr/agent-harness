@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from typing import Annotated
 
 from fastapi import FastAPI, Request, Response
 from pydantic import BaseModel, Field
 
+from .body_fields import LIST_ITEMS, BodyList
 from .settings_service import SettingsError, schedule_exit
 from . import response_docs as docs
 from .response_docs import documented
 
 
+# The keys are checked by the settings service; there are about 100 settings.
+Changes = Annotated[dict, Field(max_length=LIST_ITEMS)]
+
+
 class AdminPatch(BaseModel):
     revision: int | None = None
     dry_run: bool = False
-    changes: dict = Field(default_factory=dict)
-    values: dict | None = None  # alias for changes
-    reset: list[str] = Field(default_factory=list)
+    changes: Changes = Field(default_factory=dict)
+    values: Changes | None = None  # alias for changes
+    reset: BodyList[str] = Field(default_factory=list)
 
 
 class AdminRevision(BaseModel):

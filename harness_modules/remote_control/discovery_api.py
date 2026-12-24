@@ -3,21 +3,19 @@ import asyncio
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from .discovery_paths import DiscoveryError
-from harness.modules import HarnessError
+from harness.modules import ClosedBody, HarnessError
 import sys
 
 PREFIX = '/api/admin/v1/remote-control'
 
 
-class Promotion(BaseModel):
+class Promotion(ClosedBody):
     slug: str = Field(max_length=64)
     confirmed_path: str = Field(max_length=32768)
     confirmed_markers: list[str] = Field(max_length=500)
-
-    model_config = ConfigDict(extra='forbid')
 
 
 def register(app, mgr, require_admin):

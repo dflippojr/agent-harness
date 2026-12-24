@@ -294,6 +294,7 @@
         "properties": {
           "changes": {
             "additionalProperties": true,
+            "maxProperties": 1000,
             "title": "Changes",
             "type": "object"
           },
@@ -306,6 +307,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Reset",
             "type": "array"
           },
@@ -324,6 +326,7 @@
             "anyOf": [
               {
                 "additionalProperties": true,
+                "maxProperties": 1000,
                 "type": "object"
               },
               {
@@ -464,6 +467,7 @@
             "items": {
               "$ref": "#/components/schemas/ContextBlock"
             },
+            "maxItems": 1000,
             "title": "Context",
             "type": "array"
           }
@@ -1614,6 +1618,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Scopes",
             "type": "array"
           }
@@ -3390,6 +3395,7 @@
             "items": {
               "$ref": "#/components/schemas/ContextBlock"
             },
+            "maxItems": 1000,
             "title": "Context",
             "type": "array"
           },
@@ -3474,6 +3480,7 @@
             "items": {
               "$ref": "#/components/schemas/AppTool"
             },
+            "maxItems": 64,
             "title": "Tools",
             "type": "array"
           },
@@ -3524,6 +3531,7 @@
             "items": {
               "$ref": "#/components/schemas/CompareChoice"
             },
+            "maxItems": 1000,
             "title": "Choices",
             "type": "array"
           },
@@ -3581,6 +3589,7 @@
                 "items": {
                   "type": "string"
                 },
+                "maxItems": 1000,
                 "type": "array"
               },
               {
@@ -3658,6 +3667,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Scopes",
             "type": "array"
           }
@@ -3735,6 +3745,7 @@
                 "items": {
                   "type": "string"
                 },
+                "maxItems": 1000,
                 "type": "array"
               },
               {
@@ -6333,6 +6344,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Scopes",
             "type": "array"
           },
@@ -6613,6 +6625,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Scopes",
             "type": "array"
           }
@@ -6816,6 +6829,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Models",
             "type": "array"
           },
@@ -7440,6 +7454,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Quoted",
             "type": "array"
           },
@@ -7800,6 +7815,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Inflight",
             "type": "array"
           },
@@ -9082,6 +9098,7 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 1000,
             "title": "Projects",
             "type": "array"
           }
