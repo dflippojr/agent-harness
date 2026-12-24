@@ -152,23 +152,29 @@ def check_reuse(m: Manager, stored: dict, record: dict, path: str, status: str, 
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("context, bound", [(without("port"), True), (without("host"), False)])
-def test_after_a_restart_an_undecided_card_that_names_the_host_is_kept(manager, context, bound):
+@pytest.mark.parametrize("context, old_reason, bound", [
+    (without("port"), "Fetch https://one.example:8443/y", True),
+    (without("port"), "Fetch https://one.example:443/x", False),  # equal arguments, but the card names another port
+    (without("port"), "", False),
+    (without("host"), "Fetch https://one.example:8443/y", False),
+])
+def test_after_a_restart_an_undecided_card_is_kept_only_when_it_reads_the_same(manager, context, old_reason, bound):
     """The owner sees one card, not two, and decides the live request; the decision answers it once."""
     m = manager
+    old, reason = permission(request(context, reason=old_reason)), "Fetch https://one.example:8443/y"
     m.db.sessions.insert_approval({"id": "a-old", "session_id": SID, "tool_call_id": "item-0", "tool": "exec_command",
-                                   "args": permission(request(context)).args, "reason": "asks"})
+                                   "args": old.args, "reason": "asks", "detail": old.description})
     m.db.sessions.update_session(SID, status="waiting_approval")
     m.runner._recovery_unanswered[SID] = {"a-old"}
 
     async def body():
-        async with asking(m, request(context), recovered=True) as (cli, task):
+        async with asking(m, request(context, reason=reason), recovered=True) as (cli, task):
             assert (len(m.db.sessions.pending_approvals(SID)) == 1) is bound
             if bound:
                 m.decide(SID, "a-old", approve=True)
                 await asyncio.wait_for(task, 5)
                 assert cli.answers == [(7, "allow")]
-        async with asking(m, request(context, 8), recovered=True) as (cli, _task):
+        async with asking(m, request(context, 8, reason=reason), recovered=True) as (cli, _task):
             assert cli.answers == []
 
     asyncio.run(body())
