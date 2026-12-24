@@ -13,11 +13,15 @@ import http.server
 import importlib.util
 import ipaddress
 import socket
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import pytest
+
+from waits import scaled
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("harness_app_api_proxy", ROOT / "ops" / "app-api" / "harness_app_api_proxy.py")
@@ -102,7 +106,7 @@ def chain():
 
 
 def request(port, method, target, headers=None, body=None, source=MEMBER):
-    conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=10, source_address=(source, 0))
+    conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=scaled(10), source_address=(source, 0))
     try:
         conn.request(method, target, body=body, headers=headers or {})
         resp = conn.getresponse()
@@ -226,7 +230,7 @@ def test_refused_paths_and_methods_never_reach_the_daemon(chain):
 
 def test_bodies_need_a_length_within_the_cap(chain, monkeypatch):
     upstream, port = chain
-    conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=10, source_address=(MEMBER, 0))
+    conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=scaled(10), source_address=(MEMBER, 0))
     conn.putrequest("POST", "/api/v1/sessions")
     conn.putheader("Transfer-Encoding", "chunked")
     conn.endheaders()
@@ -271,7 +275,7 @@ def test_a_repeated_content_length_or_forwarded_header_is_refused(chain):
     for name, values in (("Content-Length", ("2", "2")), ("Content-Length", ("2", "3")),
                          ("Authorization", ("Bearer ha-app", "Bearer ha-other")),
                          ("Content-Type", ("application/json", "text/plain"))):
-        conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=10, source_address=(MEMBER, 0))
+        conn = http.client.HTTPConnection(str(GATEWAY), port, timeout=scaled(10), source_address=(MEMBER, 0))
         try:
             conn.putrequest("POST", "/api/v1/sessions")
             for value in values:
@@ -288,8 +292,6 @@ def test_a_repeated_content_length_or_forwarded_header_is_refused(chain):
 def test_handler_slots_are_released_after_every_kind_of_request(monkeypatch):
     """With one slot, a held connection turns the next one away. Once it closes, and after each forwarded, refused,
     malformed or failed request, the slot is free again."""
-    from waits import scaled
-
     upstream = Upstream()
     monkeypatch.setattr(proxy, "MAX_CONNECTIONS", 1)
     server = start_proxy(upstream.port)
@@ -302,7 +304,7 @@ def test_handler_slots_are_released_after_every_kind_of_request(monkeypatch):
         return server.slots._value  # noqa: SLF001
 
     try:
-        held = socket.create_connection((str(GATEWAY), port), timeout=10, source_address=(MEMBER, 0))
+        held = socket.create_connection((str(GATEWAY), port), timeout=scaled(10), source_address=(MEMBER, 0))
         held.sendall(b"GET /api/v1 HTTP/1.0\r\n")  # the handler waits for the rest of the request in its slot
         assert free_slots(0) == 0
         with pytest.raises((http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError,
@@ -343,6 +345,16 @@ def test_a_daemon_that_is_down_is_a_502():
 LOGIN = "owner@example.com"
 
 
+def _print_state(server, thread) -> None:
+    """How the daemon stands as a test ends. pytest shows it with the daemon's log lines when the test failed, so a
+    request that timed out says more than that."""
+    print(f"daemon thread alive: {thread.is_alive()}, started: {server.started}, "
+          f"open connections: {len(server.server_state.connections)}")
+    frame = sys._current_frames().get(thread.ident)
+    if frame is not None:
+        print("daemon thread at:\n" + "".join(traceback.format_stack(frame)[-6:]))
+
+
 @pytest.fixture
 def daemon(tmp_path):
     import httpx
@@ -354,7 +366,6 @@ def daemon(tmp_path):
     from harness.manager import Manager
 
     from test_daemon import Script, make_cfg
-    from waits import scaled
 
     cfg = make_cfg(tmp_path)
     cfg.allowed_logins = [LOGIN]
@@ -377,16 +388,17 @@ def daemon(tmp_path):
         assert server.started
         direct = f"http://127.0.0.1:{cfg.port}"
         local = {local_owner.HEADER: local_owner.read_token(cfg.data_dir)}
-        app = httpx.post(f"{direct}/keys", headers=local, timeout=10,
+        app = httpx.post(f"{direct}/keys", headers=local, timeout=scaled(10),
                          json={"name": "planner", "kind": "app", "scopes": ["sessions"]}).json()["key"]
-        owner = httpx.post(f"{direct}/keys", headers=local, timeout=10,
+        owner = httpx.post(f"{direct}/keys", headers=local, timeout=scaled(10),
                            json={"name": "o", "kind": "owner", "scopes": ["admin"]}).json()["key"]
         yield {"direct": direct, "port": front.server_address[1], "local": local, "app": app, "owner": owner}
     finally:
+        _print_state(server, thread)
         front.shutdown()
         front.server_close()
         server.should_exit = True
-        thread.join(timeout=10)
+        thread.join(timeout=scaled(10))
 
 
 def test_an_app_discovers_the_daemon_through_the_proxy_with_its_token(daemon):
@@ -408,7 +420,7 @@ def test_forged_identity_and_the_local_owner_token_never_make_a_proxied_request_
 
     tailnet = {"Tailscale-User-Login": LOGIN}
     for headers in (tailnet, daemon["local"], {**tailnet, **daemon["local"]}):
-        direct = httpx.get(f"{daemon['direct']}/api/v1/me", headers=headers, timeout=10)
+        direct = httpx.get(f"{daemon['direct']}/api/v1/me", headers=headers, timeout=scaled(10))
         assert direct.status_code == 200, headers
         status, _, _ = request(daemon["port"], "GET", "/api/v1/me", headers=headers)
         assert status == 401, headers
@@ -419,7 +431,7 @@ def test_the_owner_admin_token_reaches_no_owner_route_through_the_proxy(daemon):
     import httpx
 
     admin = {"Authorization": f"Bearer {daemon['owner']}"}
-    assert httpx.get(f"{daemon['direct']}/api/admin/v1/keys", headers=admin, timeout=10).status_code == 200
+    assert httpx.get(f"{daemon['direct']}/api/admin/v1/keys", headers=admin, timeout=scaled(10)).status_code == 200
     for target in ("/api/admin/v1/keys", "/keys", "/me", "/settings"):
         assert request(daemon["port"], "GET", target, headers=admin)[0] == 404, target
 
@@ -431,7 +443,7 @@ def test_native_runner_pairing_is_reached_directly_but_never_through_the_proxy(d
 
     app = {"Authorization": f"Bearer {daemon['app']}", "Content-Type": "application/json"}
     direct = httpx.post(f"{daemon['direct']}/api/v1/runner-pair", headers=app, json={"code": "ah909-unknown-code"},
-                        timeout=10)
+                        timeout=scaled(10))
     assert (direct.status_code, direct.json()["detail"]) == (400, "invalid runner pairing code")
     for target in ("/api/v1/runner-pair", "/api/v1/%72unner-pair", "/api/v1/runner-p%61ir"):
         status, _, body = request(daemon["port"], "POST", target, headers=app, body=b'{"code":"ah909-unknown-code"}')
