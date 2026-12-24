@@ -71,8 +71,11 @@ class _Pool(ThreadPoolExecutor):
 def _track_default_pool() -> None:
     loop = asyncio.get_running_loop()
     if loop not in _TRACKED_LOOPS:
+        earlier = getattr(loop, "_default_executor", None)  # asyncio has no public way to read it
         loop.set_default_executor(_Pool(thread_name_prefix="asyncio"))
         _TRACKED_LOOPS.add(loop)
+        if earlier is not None:
+            earlier.shutdown(wait=False)  # its jobs, queued ones too, still finish; its idle threads end (#1184)
 
 
 def outside() -> contextvars.Context:
