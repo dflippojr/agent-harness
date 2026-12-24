@@ -1,21 +1,24 @@
 """A Mac runner as installed before it knew of an owed hand-over, a result that is too large, or a 404 for a wrong token.
 
 Installed runners keep talking to a newer Server until they are updated. `OldRunner` carries the methods of client 4.3
-from before those changes, copied unchanged, over the current Executor. `BeforeDelivery` is the 4.3 before that, which
-replaced itself even when the Server had refused its update result. Tests drive both against the Server's answers.
+from before those changes, copied unchanged, over the current Executor, and `OldClient` its HTTP client.
+`BeforeDelivery` is the 4.3 before that, which replaced itself even when the Server had refused its update result.
+Tests drive them against the Server's answers.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import threading
 import time
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "macrunner"))
 import harness_runner  # noqa: E402
-from harness_runner import POLL_TIMEOUT, VERSION, OpError  # noqa: E402
+from harness_runner import CLIENT_PROTOCOLS, POLL_TIMEOUT, VERSION, OpError  # noqa: E402
 
 log = logging.getLogger("runner.old")
 
@@ -23,6 +26,17 @@ log = logging.getLogger("runner.old")
 def schedule_launchd_handoff(*args, **kwargs):
     """What the test put in the runner's place for it."""
     return harness_runner.schedule_launchd_handoff(*args, **kwargs)
+
+
+class OldClient(harness_runner.Client):
+    def post(self, path: str, body: dict, timeout: float) -> dict:
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers={
+            "Content-Type": "application/json", "Authorization": f"Bearer {self.token}",
+            "X-Agent-Harness-Client": f"runner/{CLIENT_PROTOCOLS['runner']}",
+            "User-Agent": f"agent-harness-runner/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
 
 class OldRunner(harness_runner.Runner):
