@@ -450,12 +450,15 @@ async def test_scanner_never_reads_files_or_runs_commands_or_network(tmp_path, m
     started = await service.start('owner')
     await service._task
     scan = service.get(started['id'])
-    monkeypatch.setattr(service, 'audit', lambda *a, **kw: None)
-    monkeypatch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('command invoked'))
-    monkeypatch.setattr(socket, 'socket', lambda *a, **kw: pytest.fail('network invoked'))
-    monkeypatch.setattr('builtins.open', lambda *a, **kw: pytest.fail('file opened'))
     scan.reason = ''
-    service._run(scan)
+    # Only while it scans: on Windows the event loop needs the real socket.socket to be woken again, and a loop that
+    # can't be woken waits 300 s for its worker thread when it closes (#1238).
+    with monkeypatch.context() as patch:
+        patch.setattr(service, 'audit', lambda *a, **kw: None)
+        patch.setattr(subprocess, 'Popen', lambda *a, **kw: pytest.fail('command invoked'))
+        patch.setattr(socket, 'socket', lambda *a, **kw: pytest.fail('network invoked'))
+        patch.setattr('builtins.open', lambda *a, **kw: pytest.fail('file opened'))
+        service._run(scan)
     assert scan.status == 'finished'
 
 
