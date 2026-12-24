@@ -25,13 +25,15 @@ from pathlib import Path
 
 import pytest
 
-from harness import telemetry
+from harness import delegate_edit, efficiency, grounding, telemetry
+from harness import state as agent_state
 from harness.app_stores import SessionStores
 from harness.backends.events import RateLimits, Result, Session, ToolResult
 from harness.config import BackendConfig, Project
 from harness.db import Database
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
+from harness.tools import ToolError
 from test_daemon import make_cfg
 
 INTERLEAVED = "interleaved_by_another_writer"
@@ -388,6 +390,226 @@ def test_bump_keeps_a_field_written_meanwhile(manager):
     _check(manager, sid, interleave, invalid_tool_calls=3)
 
 
+# --- the rest of the runner's pairs (#1194) ----------------------------------------------------------------------------
+
+class EveryRead(Interleave):
+    """`Interleave` after every read of the session outside a transaction, not only the first: some of these
+    functions read it several times, and the copy they write is not the first one. Each time the other writer sets a
+    `run` field of its own, adds one to a counter of its own in `totals`, and applies `change` to `run` and `totals`:
+    an addition to the very value the code changes."""
+
+    def __init__(self, db, sid: str, change=lambda run, totals: None):
+        super().__init__(db, sid)
+        self.change, self.times = change, 0
+
+    def _outside(self, sid: str) -> bool:
+        return sid == self.sid and not self.db.in_transaction()
+
+    def _fire(self) -> None:
+        self.fired, self.times = True, self.times + 1
+        get, update = self.real["get_session"], self.real["update_session"]
+
+        def another_writer() -> None:
+            row = get(self.sid)
+            run, totals = dict(row["run"]), dict(row["totals"])
+            run[f"{INTERLEAVED}_{self.times}"] = True
+            totals[INTERLEAVED] = totals.get(INTERLEAVED, 0) + 1
+            self.change(run, totals)
+            update(self.sid, run=run, totals=totals)
+        self.real["for_session"](self.sid).write(another_writer)
+
+    def check(self) -> tuple[dict, dict]:
+        """The session's `run` and `totals`, once nothing the other writer did is missing from them."""
+        assert self.fired, "the code under test never read or wrote the session"
+        row = self.db.sessions.get_session(self.sid)
+        lost = [n for n in range(1, self.times + 1) if row["run"].get(f"{INTERLEAVED}_{n}") is not True]
+        assert not lost, f"fields another writer set meanwhile were lost: {lost} of {self.times}"
+        assert row["totals"].get(INTERLEAVED) == self.times, "an addition another writer made to totals was lost"
+        return row["run"], row["totals"]
+
+
+def test_turn_metrics_keep_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 1: every native turn takes its pending metrics off `run` and adds its activity to `totals`."""
+    sid = manager.create("metrics")["id"]
+    manager.db.sessions.patch_run(sid, pending_turn_metrics={"turn": 4})
+    counts = {**efficiency.turn_counts([]), "read_artifact_calls": 2}
+    monkeypatch.setattr(efficiency, "turn_counts", lambda _events: counts)
+
+    def another_count(_run, totals) -> None:
+        totals["read_artifact_calls"] = totals.get("read_artifact_calls", 0) + 100
+    with EveryRead(manager.db, sid, another_count) as every:
+        manager.runner._emit_turn_metrics(sid)
+    run, totals = every.check()
+    assert "pending_turn_metrics" not in run
+    assert totals["read_artifact_calls"] == 2 + 100 * every.times
+    assert [e["data"]["turn"] for e in manager.db.sessions.events(sid) if e["type"] == "turn_metrics"] == [4]
+
+
+def test_finish_quote_check_keeps_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 2: `finish` with a quote nothing read contains marks the run's one chance to fix it."""
+    monkeypatch.setattr(grounding, "ungrounded_quotes", lambda *_args: ["never said"])
+    sid = manager.create("finish")["id"]
+    call = {"id": "c1", "type": "function", "function": {"name": "finish", "arguments": "{}"}}
+    s = manager.db.sessions.get_session(sid)
+    with EveryRead(manager.db, sid) as every:
+        assert asyncio.run(manager.runner._finish_call(s, call, {"answer": "He said 'never said'."}, [])) is False
+    run, _ = every.check()
+    assert run["quote_check"] == 1
+
+
+def test_files_touched_keep_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 3: `_execute` adds the file a tool wrote to the run's list."""
+    sid = manager.create("execute")["id"]
+    runner = manager.runner
+    runner.scheduler.holder = sid  # the session holds the slot: `_acquire` returns at once
+
+    async def dispatch(*_args):
+        return "ok"
+    monkeypatch.setattr(runner, "_dispatch", dispatch)
+    call = {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}
+    ws = runner.workspace(manager.db.sessions.get_session(sid))
+
+    def another_file(run, _totals) -> None:
+        run["files_touched"] = [*(run.get("files_touched") or []), f"other-{len(run.get('files_touched') or [])}.txt"]
+    with EveryRead(manager.db, sid, another_file) as every:
+        asyncio.run(runner._execute(sid, call, "write_file", {"path": "a\\b.txt", "content": "hi"}, ws))
+    run, _ = every.check()
+    assert "a/b.txt" in run["files_touched"]
+    assert len(run["files_touched"]) == every.times + 1, "a file another writer added was lost"
+
+
+class Delegate:
+    """A session whose workspace has a file to delegate an edit of. `propose` runs the real `_delegate_propose_inner`
+    with `reply` for its model call (an exception is raised), after `on_call`."""
+
+    def __init__(self, manager, monkeypatch, reply, on_call=lambda: None):
+        self.manager, self.sid = manager, manager.create("delegate")["id"]
+        self.ws = manager.runner.workspace(manager.db.sessions.get_session(self.sid))
+        self.ws.files.root.mkdir(parents=True, exist_ok=True)
+        (self.ws.files.root / "a.txt").write_text("one\n", encoding="utf-8")
+
+        async def model_call(*_args, **_kwargs):
+            on_call()
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        monkeypatch.setattr(manager.runner, "_model_call", model_call)
+
+    def propose(self) -> str:
+        return asyncio.run(self.manager.runner._delegate_propose_inner(
+            self.sid, {"paths": ["a.txt"], "instruction": "say two"}, self.ws))
+
+
+EDIT_REPLY = ('{"summary": "says two", "edits": [{"path": "a.txt", "old_text": "one", "new_text": "two"}]}')
+EDIT_KEY = "paths:a.txt"
+
+
+def _another_entry(name: str, value):
+    """The other writer adds an entry of its own to the dict `run[name]`."""
+    def change(run, _totals) -> None:
+        entries = dict(run.get(name) or {})
+        entries[f"other-{len(entries)}"] = value
+        run[name] = entries
+    return change
+
+
+def test_delegate_attempts_keep_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 4: each delegation counts as an attempt before its model call, and the limit still refuses."""
+    delegate = Delegate(manager, monkeypatch, LLMError("the model went away"))
+    with EveryRead(manager.db, delegate.sid, _another_entry("delegate_edits", 1)) as every:
+        with pytest.raises(ToolError, match="the delegate call failed"):
+            delegate.propose()
+    run, _ = every.check()
+    assert run["delegate_edits"][EDIT_KEY] == 1
+    assert len(run["delegate_edits"]) == every.times + 1, "an attempt another writer counted was lost"
+
+    for _ in range(delegate_edit.MAX_ATTEMPTS - 1):
+        with pytest.raises(ToolError, match="the delegate call failed"):
+            delegate.propose()
+    before = _run(manager, delegate.sid)
+    with pytest.raises(ToolError, match=f"already delegated {delegate_edit.MAX_ATTEMPTS} times"):
+        delegate.propose()
+    assert before["delegate_edits"][EDIT_KEY] == delegate_edit.MAX_ATTEMPTS
+    assert _run(manager, delegate.sid) == before, "a refused delegation writes nothing"
+
+
+def test_delegate_proposal_keeps_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 5: the proposal is stored after the model call, in place of an older one for the same edit."""
+    started = []
+
+    def from_the_model_call() -> None:  # the attempt count before it is pair 4's, the tokens after it pair 7's
+        started.append(every.__enter__())
+    delegate = Delegate(manager, monkeypatch, Completion(content=EDIT_REPLY), from_the_model_call)
+    monkeypatch.setattr(manager.runner, "_add_delegate_tokens", lambda *_args: None)
+    manager.db.sessions.patch_run(delegate.sid, delegate_proposals={"older": {"key": EDIT_KEY}})
+    every = EveryRead(manager.db, delegate.sid, _another_entry("delegate_proposals", {"key": "another edit"}))
+    try:
+        delegate.propose()
+    finally:
+        every.__exit__()
+    assert started
+    run, _ = every.check()
+    keys = [p["key"] for p in run["delegate_proposals"].values()]
+    assert "older" not in run["delegate_proposals"] and keys.count(EDIT_KEY) == 1
+    assert keys.count("another edit") == every.times, "a proposal another writer stored was lost"
+
+
+def test_delegate_apply_keeps_a_field_written_meanwhile(manager, monkeypatch):
+    """Pair 6: an applied proposal goes off the run with its attempts, and its files count as touched."""
+    sid = manager.create("apply")["id"]
+    manager.db.sessions.patch_run(sid, delegate_edits={EDIT_KEY: 2}, files_touched=["first.txt"],
+                                  delegate_proposals={"p-1": {"key": EDIT_KEY, "hashes": {"a.txt": "h"}}})
+    monkeypatch.setattr(delegate_edit, "apply", lambda *_args: "says two")
+    ws = manager.runner.workspace(manager.db.sessions.get_session(sid))
+    proposal, attempt = _another_entry("delegate_proposals", {"key": "x"}), _another_entry("delegate_edits", 1)
+
+    def another_edit(run, totals) -> None:
+        proposal(run, totals)
+        attempt(run, totals)
+        run["files_touched"] = [*run["files_touched"], f"other-{len(run['files_touched'])}.txt"]
+    with EveryRead(manager.db, sid, another_edit) as every:
+        asyncio.run(manager.runner._delegate_apply(sid, {"patch_id": "p-1"}, ws))
+    run, _ = every.check()
+    assert "p-1" not in run["delegate_proposals"] and EDIT_KEY not in run["delegate_edits"]
+    assert {"first.txt", "a.txt"} <= set(run["files_touched"])
+    assert (len(run["delegate_proposals"]), len(run["delegate_edits"]), len(run["files_touched"])) == (
+        every.times, every.times, every.times + 2), "an entry another writer added was lost"
+
+
+def test_delegate_tokens_keep_a_field_written_meanwhile(manager):
+    """Pair 7: a delegate call's tokens are added to `totals` and to the tally in both `totals` and `run`."""
+    sid = manager.create("tokens")["id"]
+
+    def another_call(run, totals) -> None:
+        totals["prompt_tokens"] = totals.get("prompt_tokens", 0) + 100
+        for holder in (run, totals):
+            tally = dict(holder.get("delegate_tokens") or {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0})
+            holder["delegate_tokens"] = {**tally, "prompt_tokens": tally["prompt_tokens"] + 100,
+                                         "calls": tally["calls"] + 1}
+    with EveryRead(manager.db, sid, another_call) as every:
+        manager.runner._add_delegate_tokens(sid, Completion(prompt_tokens=7, completion_tokens=3))
+    run, totals = every.check()
+    expected = {"prompt_tokens": 7 + 100 * every.times, "completion_tokens": 3, "calls": 1 + every.times}
+    assert run["delegate_tokens"] == totals["delegate_tokens"] == expected
+    assert (totals["prompt_tokens"], totals["completion_tokens"]) == (expected["prompt_tokens"], 3)
+
+
+def test_git_baseline_keeps_a_field_written_during_the_git_call(manager, monkeypatch):
+    """Pair 8: the run's start reads the session, runs `git status`, then records the baseline."""
+    sid = manager.create("baseline")["id"]
+    baseline = {"head": "abc123", "dirty": {}}
+
+    def snapshot(_root):
+        manager.db.sessions.patch_run(sid, **{INTERLEAVED: True})  # another writer, while git runs
+        return baseline
+    monkeypatch.setattr(agent_state, "snapshot_git_baseline", snapshot)
+    with EveryRead(manager.db, sid) as every:
+        manager.runner._snapshot_git_baseline(sid)
+    run, _ = every.check()
+    assert run.get(INTERLEAVED) is True, "the field another writer set during the git call was lost"
+    assert run["git_baseline"] == baseline
+
+
 # --- patch_run itself -------------------------------------------------------------------------------------------------
 
 def _row(sid: str, app_id: str = "", run: dict | None = None) -> dict:
@@ -505,9 +727,100 @@ def _spreads_run(node) -> bool:
                                  for key, value in zip(node.keys, node.values, strict=True))
 
 
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _own_nodes(function):
+    """The nodes of `function` itself, without those of the functions defined in it."""
+    todo = list(ast.iter_child_nodes(function))
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, FUNCTIONS):
+            todo += ast.iter_child_nodes(node)
+
+
+def _is_job(function, parent) -> bool:
+    """Whether `function` runs as one writer transaction: a store method marked `_writes`, or a function that the one
+    around it hands by name to `write` or `awrite`."""
+    if any(isinstance(d, ast.Name) and d.id == "_writes" for d in function.decorator_list):
+        return True
+    return parent is not None and any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("write", "awrite")
+        and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == function.name
+        for node in _own_nodes(parent))
+
+
+def _bound(function, name: str) -> list[ast.expr]:
+    """The values `function` itself assigns to `name`."""
+    values = []
+    for node in _own_nodes(function):
+        targets = (node.targets if isinstance(node, ast.Assign)
+                   else [node.target] if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) else [])
+        if any(isinstance(n, ast.Name) and n.id == name for target in targets
+               for n in (target.elts if isinstance(target, ast.Tuple) else [target])) and node.value is not None:
+            values.append(node.value)
+    return values
+
+
+def _reads_session(node) -> bool:
+    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get_session"
+               for n in ast.walk(node))
+
+
+def _row_of_run(node):
+    """`row` when `node` is `row["run"]` or `row.get("run")`, else None."""
+    if isinstance(node, ast.Subscript):
+        key, row = node.slice, node.value
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" and node.args:
+        key, row = node.args[0], node.func.value
+    else:
+        return None
+    return row if isinstance(key, ast.Constant) and key.value == "run" else None
+
+
+def _stale_run(node, chain: list, jobs: list[bool], seen: frozenset = frozenset()) -> bool:
+    """Whether the value `node`, in the innermost function of `chain`, holds a session's `run` read outside the writer
+    job it is in (or outside any): followed through the names it was assigned to, in this function and those around
+    it. A `run` that came in as a parameter, and a new run (`new_run(...)`), are not such a copy."""
+    in_job = any(jobs)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "new_run":
+        return False
+    row = _row_of_run(node)
+    if row is not None:
+        fresh = _reads_session(row) or (isinstance(row, ast.Name) and any(
+            _reads_session(value) for function in chain[jobs.index(True) if in_job else 0:]
+            for value in _bound(function, row.id)))
+        return not (in_job and fresh)
+    if isinstance(node, ast.Name) and node.id not in seen:
+        for depth in range(len(chain), 0, -1):
+            values = _bound(chain[depth - 1], node.id)
+            if values:
+                return any(_stale_run(v, chain[:depth], jobs[:depth], seen | {node.id}) for v in values)
+        return False
+    return any(_stale_run(child, chain, jobs, seen) for child in ast.iter_child_nodes(node))
+
+
+def _stale_writes(tree: ast.AST) -> list[tuple[str, int]]:
+    """Where a whole `run` read outside the writer job is passed as `run=` (#1194)."""
+    found: list[tuple[str, int]] = []
+
+    def visit(node, chain: list, jobs: list[bool]) -> None:
+        if isinstance(node, FUNCTIONS):
+            jobs = [*jobs, _is_job(node, chain[-1] if chain else None)]
+            chain = [*chain, node]
+        elif isinstance(node, ast.Call) and chain:
+            found.extend((chain[-1].name, node.lineno) for keyword in node.keywords
+                         if keyword.arg == "run" and _stale_run(keyword.value, chain, jobs))
+        for child in ast.iter_child_nodes(node):
+            visit(child, chain, jobs)
+    visit(tree, [], [])
+    return found
+
+
 def _run_rewrites(tree: ast.AST) -> list[tuple[str, int]]:
-    """Where a function writes `run` from a copy: `run={**...}`, `"run": {**...}`, or a name holding a spread copy of
-    a run that is then passed as `run=`."""
+    """Where a function writes `run` from a copy: `run={**...}`, `"run": {**...}`, a name holding a spread copy of
+    a run that is then passed as `run=`, or a whole `run` read outside the writer job that writes it."""
     found: list[tuple[str, int]] = []
 
     def scan(function, name: str) -> None:
@@ -527,7 +840,7 @@ def _run_rewrites(tree: ast.AST) -> list[tuple[str, int]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scan(node, node.name)
-    return sorted(set(found))
+    return sorted({*found, *_stale_writes(tree)})
 
 
 def _scan() -> list[str]:
@@ -556,3 +869,46 @@ def test_the_audit_flags_each_form_of_a_rewrite_from_a_copy():
     assert scan("def f(db, sid):\n    db.patch_run(sid, x=1)\n") == []
     assert scan("def f(db, sid, run):\n    db.update_session(sid, run=run)\n") == []  # not a copy it made
     assert scan("def f(e):\n    return {**e, 'data': {}}\n") == []
+
+
+READ_BEFORE_THE_JOB = """
+def f(db, sid):
+    run = db.get_session(sid)["run"]
+    run["x"] = 1
+    def job():
+        db.update_session(sid, run=run)
+    db.write(job)
+"""
+READ_IN_THE_JOB = """
+def f(db, sid):
+    def job():
+        run = db.get_session(sid)["run"]
+        run["x"] = 1
+        db.update_session(sid, run=run)
+    db.write(job)
+"""
+
+
+@pytest.mark.parametrize("flagged, source", [
+    (True, READ_BEFORE_THE_JOB),
+    (False, READ_IN_THE_JOB),
+    (True, READ_IN_THE_JOB.replace("db.write(job)", "job()")),  # never handed to the writer: no transaction
+    (True, "def f(db, sid):\n    run = db.get_session(sid)['run']\n    db.update_session(sid, run=run)\n"),
+    (True, "def f(db, sid):\n    s = db.get_session(sid)\n    run = s['run']\n    db.update_session(sid, run=run)\n"),
+    (True, "def f(db, sid):\n    db.update_session(sid, run=db.get_session(sid)['run'])\n"),
+    (True, "def f(db, s):\n    run = dict(s.get('run') or {})\n    db.update_session(s['id'], run=run)\n"),
+    # `emit_turn_metrics` as it was: a filtered copy
+    (True, "def f(db, s):\n    run = {k: v for k, v in s['run'].items() if k != 'x'}\n    db.update_session(1, run=run)\n"),
+    # a job that reads the row but writes the copy from before it
+    (True, READ_BEFORE_THE_JOB.replace("    def job():\n", "    def job():\n        s = db.get_session(sid)\n")),
+    # a job that takes `run` from a row read before it
+    (True, "def f(db, s):\n    def job():\n        run = s['run']\n        db.update_session(1, run=run)\n    db.write(job)\n"),
+    (False, "@_writes\ndef f(self, sid):\n    current = self.get_session(sid)\n    run = dict(current.get('run') or {})\n"
+            "    self.update_session(sid, run=run)\n"),
+    (False, "def f(db, sid, run):\n    db.update_session(sid, run=run)\n"),
+    (False, "def f(db, s):\n    run = new_run(carry=s['run'])\n    db.update_session(s['id'], run=run)\n"),
+], ids=["before-the-job", "in-the-job", "not-a-job", "no-job", "through-the-row", "inline", "copied", "filtered",
+        "job-reads-but-writes-the-copy", "row-from-before-the-job", "store-method", "parameter", "new-run"])
+def test_the_audit_flags_a_whole_run_read_outside_its_writer_job(flagged, source):
+    """#1194: the read and the whole-value write must be one writer transaction."""
+    assert bool(_run_rewrites(ast.parse(source))) is flagged
