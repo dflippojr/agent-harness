@@ -1,7 +1,7 @@
 """Prometheus metrics (GET /metrics), scraped by the observability stack for the "Agent Harness" dashboard.
 
-Counters are computed from SQLite (sessions and events are never deleted, so they only grow); gauges come from the
-live scheduler, guard, runners, and maintenance state. Every query runs on a pooled read-only connection, so a scrape
+Counters are computed from SQLite (they grow, except that a deleted session leaves them); gauges come from the live
+scheduler, guard, runners, and maintenance state. Every query runs on a pooled read-only connection, so a scrape
 never holds up the writer (#294). Event totals are kept per session and each scrape adds only the events since the last
 one (#1176). They and the session and approval aggregates are cached for `CORE_CACHE_SECONDS`, so scrapes closer
 together than that reuse one computation.
@@ -139,7 +139,7 @@ class _EventTallies:
         for sid, kind, n, round_resets in conn.execute(_KINDS_SQL.format(rows=rows), (param,)):
             tally = found.setdefault(sid, Counter())
             tally["kind", kind] += n
-            tally["round_resets",] += round_resets or 0
+            tally["compaction", "round_reset"] += round_resets or 0
         for sid, *sums in conn.execute(_TURNS_SQL.format(rows=rows), (param,)):
             tally = found.setdefault(sid, Counter())
             for name, amount in zip(_TURN_SUMS, sums, strict=True):
@@ -181,7 +181,7 @@ def _event_rows(db) -> dict:
     return {
         "tools": sorted(tools, key=lambda row: (_sql_order(row[0]), _sql_order(row[1]))),
         "kinds": {key[1]: n for key, n in total.items() if key[0] == "kind"},
-        "round_resets": total["round_resets",],
+        "round_resets": total["compaction", "round_reset"],
         "dead_end": total["turn", "dead_end_retries"],
         "correlated": {tier: total["turn", f"correlated.{tier}"] for tier in _RETRY_TIERS},
         "cache_row": (total["turn", "cache_tokens"], total["turn", "recomputed_tokens"]),
@@ -193,7 +193,7 @@ def _core_rows(db) -> dict:
     """The totals behind `_core_metrics`: the event tallies, and aggregates over all of sessions and approvals, whose
     rows change in place and so cannot be counted by adding."""
     with db.lock, _snapshot(db.conn):
-        events = _event_rows(db)
+        events = _event_rows(db)  # keep first: the snapshot must start under the tallies' lock
         tokens = db.conn.execute(
             "SELECT model, COALESCE(SUM(json_extract(totals, '$.prompt_tokens')), 0), "
             "COALESCE(SUM(json_extract(totals, '$.completion_tokens')), 0), "
@@ -257,8 +257,7 @@ def _core_metrics(m: Manager, out: _Out, db) -> dict:
     out.metric("harness_tool_calls_total", "counter", "Tool calls by tool and outcome.",
                [({"tool": name or "?", "ok": "true" if ok else "false"}, n) for name, ok, n in tools])
     out.metric("harness_events_total", "counter", "Errors, model-call retries, compactions, GPU pauses, and wakes.",
-               [({"type": t}, kinds.get(t, 0)) for t in ("error", "llm_retry", "compaction", "gpu_paused",
-                                                          "model_waking")])
+               [({"type": t}, kinds.get(t, 0)) for t in _COUNTED_KINDS])
     out.metric("harness_round_resets_total", "counter",
                "Context round resets from compaction events with tier round_reset.",
                [({}, round_resets)])
@@ -267,7 +266,7 @@ def _core_metrics(m: Manager, out: _Out, db) -> dict:
                [({}, dead_end)])
     out.metric("harness_compaction_correlated_retries_total", "counter",
                "Dead-end retries within 5 model turns after elide, summary, or round_reset. Unit: retries.",
-               [({"tier": tier}, correlated[tier]) for tier in ("elide", "summary", "round_reset")])
+               [({"tier": tier}, correlated[tier]) for tier in _RETRY_TIERS])
     out.metric("harness_edit_mismatch_total", "counter",
                "edit_file calls rejected because old_text did not match exactly once. Unit: calls.",
                [({}, edit_mismatches)])
