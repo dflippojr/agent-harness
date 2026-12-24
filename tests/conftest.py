@@ -24,6 +24,10 @@ from harness_modules.local_model.warmup import READY, ModelWarmer
 from stray_drive_guard import pytest_sessionfinish  # noqa: F401 - pytest finds this hook by name
 from suite_timing import pytest_runtest_logreport, pytest_terminal_summary  # noqa: F401 - likewise
 import sse_event_capture
+import setup_cost_probe
+
+setup_cost_probe.install()
+pytest_plugins = ["setup_cost_probe"]
 
 # Every event the Server emits during a test must match its documented SSE schema (#1014).
 sse_event_capture.install()
