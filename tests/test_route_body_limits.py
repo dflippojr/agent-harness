@@ -10,7 +10,7 @@ from harness.body_limit import BODY_LIMIT_ATTR, LimitedRoute
 from harness.request_body import JSON_BODY_BYTES, UNAUTHENTICATED_BODY_BYTES
 from harness_modules.endpoint.service import MAX_BODY, ROUTES
 from harness_modules.images.routes import upload_form_limit
-from harness_modules.runners.routes import runner_result_limit
+from harness_modules.runners.routes import runner_poll_limit, runner_result_limit
 from test_module_runners import runner_manager
 
 EXPECTED = {
@@ -19,6 +19,7 @@ EXPECTED = {
     ("POST", "/api/v1/pair/requests/{rid}/token"): UNAUTHENTICATED_BODY_BYTES,
     ("POST", "/api/v1/pair"): UNAUTHENTICATED_BODY_BYTES,
     ("POST", "/api/v1/runner-pair"): UNAUTHENTICATED_BODY_BYTES,
+    ("POST", "/runners/{name}/poll"): runner_poll_limit,  # the default, only with the runner's token
     ("POST", "/runners/{name}/results"): runner_result_limit,  # 16 MiB, only with the runner's token
     **{("POST", path): MAX_BODY for path in ROUTES},
 }

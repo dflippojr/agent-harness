@@ -24,6 +24,7 @@ PROTOCOLS = {
     "runner": {"min": 2, "max": 3},
 }
 CLIENT_PROTOCOLS = {"web": 2, "cli": 2, "runner": 3}
+RUNNER_RESULT_BYTES = 16 * 2**20  # the largest result, as JSON, the Server takes from a runner
 MINIMUM_CLIENTS = {"web": "2026.09.16", "cli": "4.1", "runner": "4.2"}
 
 CLIENT_HEADER = "X-Agent-Harness-Client"
