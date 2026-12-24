@@ -70,6 +70,9 @@ def test_crlf_files_keep_crlf(repo):
 
 @pytest.mark.parametrize("text, message", [
     (frag().replace("schema_version: 1", "schema_version: 2"), "schema_version must be 1"),
+    (frag().replace("schema_version: 1", "schema_version: true"), "schema_version must be 1, got True"),
+    (frag().replace("schema_version: 1", "schema_version: 1.0"), "schema_version must be 1, got 1.0"),
+    (frag().replace("schema_version: 1\n", ""), "schema_version must be 1, got None"),
     (frag().replace("doc-index", "bogus"), "kind must be one of"),
     (frag(target="nowhere"), "unknown target 'nowhere'"),
     (frag(title="a | b"), "title must be"),
