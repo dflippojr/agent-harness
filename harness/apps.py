@@ -851,8 +851,8 @@ async def api_queue(request: Request):
     return out
 
 
-def _global_event_visible(e: dict, session: dict | None, user_id: str, key: dict, global_types) -> bool:
-    if not (e["type"] in global_types and session and session.get("owner_id", "owner") == user_id
+def _global_event_visible(session: dict | None, user_id: str, key: dict) -> bool:
+    if not (session and session.get("owner_id", "owner") == user_id
             and (session.get("kind") or "agent") == "agent"):
         return False
     if session.get("app_id"):  # an App's session: that App's alone (#330 decision 3)
@@ -888,11 +888,13 @@ async def _global_events_stream(request: Request, m, user_id: str, key: dict, ep
                 continue
             if not _stream_active(m, key, user_id, epoch):
                 return
+            if e["type"] not in global_types:  # never sent: no store is read for it (#1179)
+                continue
             if m.db.app_of(e["session_id"]) not in ("", calling_app(key)):  # another App's: its store stays unread
                 continue
             if not m.db.app_of(e["session_id"]) and not reaches_web(key):  # Web's store: unread without sessions:all
                 continue
-            if _global_event_visible(e, m.db.sessions.get_session(e["session_id"]), user_id, key, global_types):
+            if _global_event_visible(m.db.sessions.get_session(e["session_id"]), user_id, key):
                 # Live-only list stream: drop the global seq so gaps cannot reveal other accounts.
                 yield sse({**e, "seq": None})
     finally:

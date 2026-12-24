@@ -3,7 +3,9 @@
 - `web_search` asks the local SearXNG (D:/Docker/searxng) and returns titles, URLs and snippets.
 - `web_fetch` downloads one page (size- and time-capped, no cookies, no proxy settings from the environment), turns
   HTML into Markdown-ish text with trafilatura, replaces inline base64 images with placeholders, and returns it in
-  pages of `page_chars`; the full text is cached so `start` pages through it without downloading again.
+  pages of `page_chars`; the full text is cached so `start` pages through it without downloading again. The README on
+  a GitHub repository or folder page is cleaned of images the same way. A GitHub file page (/blob/ or /raw/) read
+  through the raw host keeps them: that file's content is what the agent asked for.
 
 The daemon sits on the tailnet and next to every homelab service, so fetches refuse any address that isn't public:
 loopback, private, link-local, CGNAT (100.64.0.0/10, which includes Tailscale), multicast, reserved, and cloud
@@ -37,6 +39,7 @@ from collections.abc import Callable
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
+import regex
 
 from .config import WebConfig
 from . import taint
@@ -120,15 +123,44 @@ async def _resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
+# The patterns that clean a whole page run on the `regex` engine with `concurrent=True`: `re` holds the interpreter lock
+# for a whole scan, which on a page at the size limit holds up the event loop from a worker thread too (#1239).
+# `\s` is written out as re's own, because the two engines' may differ.
+_SPACE = r"\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+_BLANK_LINES = regex.compile(r"\n{3,}")
+_IMAGE_DATA = regex.compile(r"data:image/[^;]{1,40};base64,[A-Za-z0-9+/=]+")
+# `](data:image/...;base64,...)`, everything of a Markdown image after its alt text
+_IMAGE_TAIL = regex.compile(rf"\]\([{_SPACE}]*+data:image/[^;]{{1,40}};base64,[A-Za-z0-9+/={_SPACE}]++\)")
+_LAST_BRACKET = regex.compile(r"(?r)\]|!\[")  # searches backwards
+
+
 def strip_base64_images(text: str) -> str:
     """Replace inline base64 images with [IMAGE] markers, in time linear in the text.
 
-    The media type is at most 40 characters and alt text stops at the next `![`. The alt-text repeat is possessive,
-    so a long alt text keeps no backtracking state per character.
+    The media type is at most 40 characters.
     """
-    text = re.sub(r"!\[((?:[^\]!]|!(?!\[))*+)\]\(\s*data:image/[^;]{1,40};base64,[A-Za-z0-9+/=\s]+\)",
-                  lambda m: f"[IMAGE: {m.group(1).strip()}]" if m.group(1).strip() else "[IMAGE]", text)
-    return re.sub(r"data:image/[^;]{1,40};base64,[A-Za-z0-9+/=]+", "[IMAGE]", text)
+    return _IMAGE_DATA.sub("[IMAGE]", _strip_markdown_images(text), concurrent=True)
+
+
+def _strip_markdown_images(text: str) -> str:
+    """Replace each `![alt](data:image/...;base64,...)` with [IMAGE: alt], or [IMAGE] without an alt text.
+
+    Alt text holds neither `]` nor `![`, so an image is a tail whose nearest `]` or `![` before it is a `![`. Looking
+    from the tail keeps no state for a long alt text. No search back passes the previous tail's `]`, so the whole is
+    linear.
+    """
+    out: list[str] = []
+    copied = start = 0  # text[:copied] is in `out`; no image that is still to be found begins before `start`
+    while tail := _IMAGE_TAIL.search(text, start, concurrent=True):
+        opener = _LAST_BRACKET.search(text, start, tail.start(), concurrent=True)
+        if opener is None or opener.group() == "]":
+            start = tail.start() + 1  # not an image, but one may begin inside this tail's media type
+            continue
+        alt = text[opener.end():tail.start()].strip()
+        out += (text[copied:opener.start()], f"[IMAGE: {alt}]" if alt else "[IMAGE]")
+        copied = start = tail.end()
+    out.append(text[copied:])
+    return "".join(out)
 
 
 def html_to_text(html: str, url: str) -> tuple[str, str]:
@@ -284,7 +316,7 @@ def github_text(info: dict, bodies: dict[str, bytes]) -> tuple[str, str]:
         content = readme.get("content") or ""
         if readme.get("encoding") == "base64":
             content = base64.b64decode(content).decode("utf-8", errors="replace")
-        lines += ["", f"## {readme.get('path') or 'README'}", "", content]
+        lines += ["", f"## {readme.get('path') or 'README'}", "", strip_base64_images(content)]
     return info["repo"], "\n".join(lines)
 
 
@@ -367,7 +399,7 @@ def _page_text(ctype: str, body: bytes, url: str, final: str) -> tuple[str, str]
     time in proportion to the page, so _page runs it in a worker thread (#1235)."""
     convert, args = _extract_text(ctype, body, final)
     title, text = convert(*args)
-    text = strip_base64_images(re.sub(r"\n{3,}", "\n\n", text)).strip()
+    text = strip_base64_images(_BLANK_LINES.sub("\n\n", text, concurrent=True)).strip()
     return title, f"(final URL: {final})\n\n{text}" if final != url else text
 
 
