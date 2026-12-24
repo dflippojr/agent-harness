@@ -53,9 +53,21 @@ def _r_tool_call(at: str, d: dict, last_content: str) -> list[str]:
 def _r_approval_requested(at: str, d: dict, last_content: str) -> list[str]:
     lines = [f"#### {at} · Approval requested `{d['id']}`: {d['tool']} ({d['reason']})", "",
              _block(json.dumps(d["args"], indent=1), 2000), ""]
+    if d.get("destinations"):
+        lines += [f"- destinations: `{', '.join(d['destinations'])}`", ""]
     if d.get("detail"):
         lines += [_block(d["detail"], 4000), ""]
     return lines
+
+
+def _r_network_connections(at: str, d: dict, last_content: str) -> list[str]:
+    if not d.get("recorded"):
+        return [f"- network: connections not recorded ({d.get('error') or 'unknown reason'})", ""]
+    reached = [f"{c['host']}:{c['port'] if c['port'] is not None else '-'} {c['outcome']}"
+               + (f" ({c['detail']})" if c["outcome"] != "allowed" and c.get("detail") else "")
+               + (f" x{c['count']}" if c.get("count", 1) > 1 else "") for c in d.get("connections") or []]
+    more = ", and more" if d.get("truncated") else ""
+    return [f"- network: `{'; '.join(reached) or 'no connections'}{more}`", ""]
 
 
 def _r_approval_decided(at: str, d: dict, last_content: str) -> list[str]:
@@ -232,6 +244,7 @@ def _r_forked(at: str, d: dict, last_content: str) -> list[str]:
 _RENDERERS = {
     "user_message": _r_user_message, "assistant": _r_assistant, "tool_call": _r_tool_call,
     "approval_requested": _r_approval_requested, "approval_decided": _r_approval_decided,
+    "network_connections": _r_network_connections,
     "approval_auto_approved": _r_approval_auto_approved, "smart_review": _r_smart_review,
     "tool_result": _r_tool_result, "snippet_started": _r_snippet_started, "snippet_result": _r_snippet_result,
     "compaction": _r_compaction, "error": _r_error, "llm_retry": _r_llm_retry, "stuck": _r_stuck,

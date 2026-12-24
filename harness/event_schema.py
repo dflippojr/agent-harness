@@ -213,19 +213,24 @@ class QuotesEventData(TypedDict):
 
 @with_config(STRICT)
 class ToolCallEventData(TypedDict):
-    """The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why."""
+    """The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:
+    for a shell command with network access, its expected destinations (best effort, `harness.network_destinations`):
+    they assume the container's programs, Python environment and configuration are as built, which an earlier command,
+    or an earlier part of the same command line, can change; `network_connections` is the authoritative record of the
+    hosts it actually reached."""
     id: str
     name: str
     args: AnyObject
     decision: str
     reason: str
+    destinations: NotRequired[list[str]]
 
 
 @with_config(STRICT)
 class ToolResultEventData(TypedDict):
     """A tool's result. `output` keeps the middle of a long result out (`output_chars` is the full length);
     `artifact_id` names the stored full result when there is one. `tainted` marks a result from untrusted content;
-    `verify` is the project's verify checks' report, after an edit."""
+    `verify` is the project's verify checks' report, after an edit. `destinations`: as in `tool_call`."""
     id: str
     name: str
     ok: bool
@@ -235,11 +240,18 @@ class ToolResultEventData(TypedDict):
     artifact_id: NotRequired[str | None]
     tainted: NotRequired[bool]
     verify: NotRequired[AnyObject]
+    destinations: NotRequired[list[str]]
 
 
 @with_config(STRICT)
 class ApprovalRequestedEventData(TypedDict):
-    """A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran."""
+    """A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.
+    `destinations`: for a shell command with network access, its expected destinations (best effort): the host
+    names and addresses read from the command text, with `unknown` whenever the parser could not read the command in
+    full under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,
+    Python environment and configuration are as built, which an earlier command, or an earlier part of the same
+    command line, can change; the command's
+    `network_connections` event is the authoritative record of the hosts it reached."""
     id: str
     tool_call_id: str
     tool: str
@@ -247,15 +259,18 @@ class ApprovalRequestedEventData(TypedDict):
     reason: str
     detail: str
     smart: NotRequired[AnyObject]
+    destinations: NotRequired[list[str]]
 
 
 @with_config(STRICT)
 class ApprovalDecidedEventData(TypedDict):
-    """An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long."""
+    """An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.
+    `destinations`: the approval's, when it has them."""
     id: str
     status: str
     note: str
     expired: NotRequired[bool]
+    destinations: NotRequired[list[str]]
 
 
 @with_config(OPEN)
@@ -440,6 +455,35 @@ class SandboxSetupEventData(TypedDict):
 
 
 @with_config(STRICT)
+class NetworkConnection(TypedDict):
+    """One kind of request the sandbox egress proxy got from a network command: `outcome` is `allowed` (`detail` is
+    the address it connected to), `refused` or `failed` (`detail` says why); `count` how many such requests. `host`
+    is `-` for a request without a valid host, and `port` null then."""
+    host: str
+    port: int | None
+    outcome: str
+    detail: str
+    count: int
+
+
+@with_config(STRICT)
+class NetworkConnectionsEventData(TypedDict):
+    """What one shell command with network access reached through the sandbox egress proxy, at its end.
+    This is the authoritative record of the hosts it reached; `destinations` are the expected destinations (best
+    effort) its approval showed. `recorded` is true only when the proxy's log was read up to a line the proxy writes
+    after every request it accepted before the command ended. Otherwise `error` says why: `partial` when the log was
+    read but that line was not seen, so `connections` may lack the command's last requests. `truncated` when there
+    were more kinds of request than the event keeps."""
+    tool_call_id: str
+    destinations: list[str]
+    recorded: bool
+    partial: bool
+    connections: list[NetworkConnection]
+    truncated: bool
+    error: NotRequired[str]
+
+
+@with_config(STRICT)
 class SandboxDiskLimitEventData(TypedDict):
     """The sandbox hit a disk limit; `stopped` when the run was stopped for it."""
     reason: str
@@ -600,6 +644,7 @@ EVENTS: dict[str, tuple[type, bool]] = {
     "branch_saved": (BranchSavedEventData, False),
     "review": (ReviewEventData, False),
     "sandbox_setup": (SandboxSetupEventData, False),
+    "network_connections": (NetworkConnectionsEventData, False),
     "sandbox_disk_limit": (SandboxDiskLimitEventData, False),
     "target_waiting": (TargetWaitingEventData, False),
     "target_online": (TargetOnlineEventData, False),

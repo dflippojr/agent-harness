@@ -1371,8 +1371,15 @@
       },
       "ApprovalDecidedEventData": {
         "additionalProperties": false,
-        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.",
+        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.\n`destinations`: the approval's, when it has them.",
         "properties": {
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
           "expired": {
             "title": "Expired",
             "type": "boolean"
@@ -1442,12 +1449,19 @@
       },
       "ApprovalRequestedEventData": {
         "additionalProperties": false,
-        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.",
+        "description": "A tool call waits for the owner's decision. `smart` is the smart reviewer's advice, when it ran.\n`destinations`: for a shell command with network access, its expected destinations (best effort): the host\nnames and addresses read from the command text, with `unknown` whenever the parser could not read the command in\nfull under its grammar (never an empty list); plain text to show as text. It assumes the container's programs,\nPython environment and configuration are as built, which an earlier command, or an earlier part of the same\ncommand line, can change; the command's\n`network_connections` event is the authoritative record of the hosts it reached.",
         "properties": {
           "args": {
             "additionalProperties": true,
             "title": "Args",
             "type": "object"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "detail": {
             "title": "Detail",
@@ -1493,6 +1507,21 @@
             "additionalProperties": true,
             "title": "Args",
             "type": "object"
+          },
+          "destinations": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Expected destinations (best effort) of a shell command with network access, as its approval_requested event showed them: the hosts read from the command text, with `unknown` whenever the parser could not read the command in full under its grammar. It assumes the container's programs, Python environment and configuration are as built, which an earlier command, or an earlier part of the same command line, can change. The network_connections event's record of the hosts actually reached is the authoritative one. Absent for other calls.",
+            "title": "Destinations"
           },
           "detail": {
             "default": "",
@@ -6155,6 +6184,140 @@
         "title": "ModelWakingEventData",
         "type": "object"
       },
+      "NetworkConnection": {
+        "additionalProperties": false,
+        "description": "One kind of request the sandbox egress proxy got from a network command: `outcome` is `allowed` (`detail` is\nthe address it connected to), `refused` or `failed` (`detail` says why); `count` how many such requests. `host`\nis `-` for a request without a valid host, and `port` null then.",
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "host": {
+            "title": "Host",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "port": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Port"
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "outcome",
+          "detail",
+          "count"
+        ],
+        "title": "NetworkConnection",
+        "type": "object"
+      },
+      "NetworkConnectionsEvent": {
+        "additionalProperties": false,
+        "description": "A `network_connections` event. `seq` is its place in the session's stored events (null on the session-list streams); `ts` is when it happened, in epoch seconds.",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/NetworkConnectionsEventData"
+          },
+          "seq": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seq"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "ts": {
+            "title": "Ts",
+            "type": "number"
+          },
+          "type": {
+            "const": "network_connections",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "session_id",
+          "ts",
+          "type",
+          "data"
+        ],
+        "title": "NetworkConnectionsEvent",
+        "type": "object"
+      },
+      "NetworkConnectionsEventData": {
+        "additionalProperties": false,
+        "description": "What one shell command with network access reached through the sandbox egress proxy, at its end.\nThis is the authoritative record of the hosts it reached; `destinations` are the expected destinations (best\neffort) its approval showed. `recorded` is true only when the proxy's log was read up to a line the proxy writes\nafter every request it accepted before the command ended. Otherwise `error` says why: `partial` when the log was\nread but that line was not seen, so `connections` may lack the command's last requests. `truncated` when there\nwere more kinds of request than the event keeps.",
+        "properties": {
+          "connections": {
+            "items": {
+              "$ref": "#/components/schemas/NetworkConnection"
+            },
+            "title": "Connections",
+            "type": "array"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
+          "error": {
+            "title": "Error",
+            "type": "string"
+          },
+          "partial": {
+            "title": "Partial",
+            "type": "boolean"
+          },
+          "recorded": {
+            "title": "Recorded",
+            "type": "boolean"
+          },
+          "tool_call_id": {
+            "title": "Tool Call Id",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tool_call_id",
+          "destinations",
+          "recorded",
+          "partial",
+          "connections",
+          "truncated"
+        ],
+        "title": "NetworkConnectionsEventData",
+        "type": "object"
+      },
       "NotesEvent": {
         "additionalProperties": false,
         "description": "A `notes` event. `seq` is its place in the session's stored events (null on the session-list streams); `ts` is when it happened, in epoch seconds.",
@@ -8291,6 +8454,7 @@
             "memory_recovered": "#/components/schemas/MemoryRecoveredEvent",
             "model_ready": "#/components/schemas/ModelReadyEvent",
             "model_waking": "#/components/schemas/ModelWakingEvent",
+            "network_connections": "#/components/schemas/NetworkConnectionsEvent",
             "notes": "#/components/schemas/NotesEvent",
             "prompt_progress": "#/components/schemas/PromptProgressEvent",
             "queue": "#/components/schemas/QueueEvent",
@@ -8443,6 +8607,9 @@
           },
           {
             "$ref": "#/components/schemas/SandboxSetupEvent"
+          },
+          {
+            "$ref": "#/components/schemas/NetworkConnectionsEvent"
           },
           {
             "$ref": "#/components/schemas/SandboxDiskLimitEvent"
@@ -10434,7 +10601,7 @@
       },
       "ToolCallEventData": {
         "additionalProperties": false,
-        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why.",
+        "description": "The model called a tool; `decision` is the policy's (`allow`, `ask`, `deny`) and `reason` why. `destinations`:\nfor a shell command with network access, its expected destinations (best effort, `harness.network_destinations`):\nthey assume the container's programs, Python environment and configuration are as built, which an earlier command,\nor an earlier part of the same command line, can change; `network_connections` is the authoritative record of the\nhosts it actually reached.",
         "properties": {
           "args": {
             "additionalProperties": true,
@@ -10444,6 +10611,13 @@
           "decision": {
             "title": "Decision",
             "type": "string"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "id": {
             "title": "Id",
@@ -10530,7 +10704,7 @@
       },
       "ToolResultEventData": {
         "additionalProperties": false,
-        "description": "A tool's result. `output` keeps the middle of a long result out (`output_chars` is the full length);\n`artifact_id` names the stored full result when there is one. `tainted` marks a result from untrusted content;\n`verify` is the project's verify checks' report, after an edit.",
+        "description": "A tool's result. `output` keeps the middle of a long result out (`output_chars` is the full length);\n`artifact_id` names the stored full result when there is one. `tainted` marks a result from untrusted content;\n`verify` is the project's verify checks' report, after an edit. `destinations`: as in `tool_call`.",
         "properties": {
           "artifact_id": {
             "anyOf": [
@@ -10542,6 +10716,13 @@
               }
             ],
             "title": "Artifact Id"
+          },
+          "destinations": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Destinations",
+            "type": "array"
           },
           "id": {
             "title": "Id",

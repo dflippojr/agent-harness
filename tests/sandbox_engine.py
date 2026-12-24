@@ -11,6 +11,8 @@ commands the sandbox, the maintenance sweep and the network migration send, the 
   answers each exec (default exit 0, "ok"). `version` is the server version, "" for an unreachable daemon.
 - Each container shows the workspace bind mount it was created with; one added with `add_container` shows the
   workspace `make()` mounts unless given another.
+- `clock()` is the engine's own clock in nanoseconds (default the host's); a network shows when it was created by it,
+  as Docker does (`Created`, RFC 3339 with nanoseconds).
 
 Use `install(monkeypatch)` to put it in place of `harness.sandbox.run_cmd` with a real install's networks."""
 
@@ -20,6 +22,7 @@ import asyncio
 import hashlib
 import itertools
 import json
+import time
 from pathlib import Path
 
 from harness import sandbox
@@ -49,6 +52,7 @@ class FakeEngine:
         self.hook = None
         self.exec_result = None                 # args -> (code, out, err), or None for (0, "ok", "")
         self.busy: set[str] = set()             # container IDs with a command running (`.ExecIDs` not null)
+        self.clock = time.time_ns               # the engine's clock, which need not be the host's
         self._serial = itertools.count(1)
 
     # -- building state --------------------------------------------------------------------------------------------
@@ -60,7 +64,7 @@ class FakeEngine:
         if gateway is None:
             gateway = "" if options.get(ISOLATED_KEY) == "isolated" else "172.30.0.1"
         self.networks[nid] = {"name": name, "internal": internal, "options": options, "labels": dict(labels or {}),
-                              "driver": driver, "gateway": gateway}
+                              "driver": driver, "gateway": gateway, "created": self.clock()}
         return nid
 
     def add_container(self, name: str, network: str, *, state: str = "running", labels: dict | None = None,
@@ -287,7 +291,9 @@ class FakeEngine:
 
     def network_json(self, nid: str) -> dict:
         n = self.networks[nid]
-        return {"Name": n["name"], "Id": nid, "Driver": n["driver"], "Internal": n["internal"],
+        seconds, nanos = divmod(n["created"], 10**9)
+        created = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanos:09d}Z"
+        return {"Name": n["name"], "Id": nid, "Created": created, "Driver": n["driver"], "Internal": n["internal"],
                 "Options": dict(n["options"]), "Labels": dict(n["labels"]),
                 "IPAM": {"Config": [{"Subnet": "172.30.0.0/16", **({"Gateway": n["gateway"]} if n["gateway"] else {})}]},
                 "Containers": {cid: {"Name": self.containers[cid]["name"]} for cid in sorted(self.members(nid))}}

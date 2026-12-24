@@ -2182,7 +2182,8 @@ class Manager:
         def decide() -> None:
             if not self.db.sessions.decide_approval(approval_id, status, note):
                 raise HarnessError(409, f"approval is already {self.db.sessions.get_approval(approval_id)['status']}")
-            self.bus.emit(sid, "approval_decided", {"id": approval_id, "status": status, "note": note})
+            hosts = {} if approval.get("destinations") is None else {"destinations": approval["destinations"]}
+            self.bus.emit(sid, "approval_decided", {"id": approval_id, "status": status, "note": note, **hosts})
             namespace_audit.record(self.db, self.db.sessions.get_session(sid), context, "approval.decide",
                                    target=approval_id, kind="approval", metadata={"decision": status})
         with operation_audit.operation(self.db, context, approval_id, "approval.decide",

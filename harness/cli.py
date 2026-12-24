@@ -346,6 +346,8 @@ def _print_event(t: str, d: dict, args) -> None:
 def _print_approval_request(d: dict) -> None:
     print(f"\n{YELLOW}{BOLD}approval needed [{d['id']}]{RESET}{YELLOW}: {d['tool']} — {d['reason']}{RESET}")
     print(indent(json.dumps(d["args"], indent=2), 40))
+    if d.get("destinations"):
+        print(f"destinations: {', '.join(d['destinations'])}")
     if d.get("detail"):
         print(indent(d["detail"], 80, literal_lines=True))
 
