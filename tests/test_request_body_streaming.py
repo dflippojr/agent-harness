@@ -146,11 +146,11 @@ def _runner_result(total: int) -> bytes:
 
 
 def test_a_runner_result_without_a_length_is_read_only_to_its_limit(runners):
-    """The result's limit applies to the stream itself, whatever the request carries."""
+    """The runner's own token does not lift the limit on the stream."""
     client, app = runners
     status, body, pulled = send_body(client, app, "/runners/mac/results", _runner_result(RUNNER_LIMIT + 4 * MIB),
                                      declared=False, chunk=MIB,
-                                     headers=((b"authorization", b"Bearer not-the-runner-token"),))
+                                     headers=((b"authorization", b"Bearer already-paired"),))
     assert_too_large(status, body, RUNNER_LIMIT)
     assert pulled <= RUNNER_LIMIT + MIB, f"the Server read {pulled} bytes, past the limit"
 
@@ -180,8 +180,8 @@ def test_a_runner_result_at_its_limit_reaches_the_handler(runners, declared):
     client, app = runners
     status, body, pulled = send_body(client, app, "/runners/mac/results", _runner_result(RUNNER_LIMIT),
                                      declared=declared, chunk=MIB,
-                                     headers=((b"authorization", b"Bearer not-the-runner-token"),))
-    assert status == 401, body[:300]  # the handler ran: the token is not the runner's
+                                     headers=((b"authorization", b"Bearer already-paired"),))
+    assert status == 200 and json.loads(body) == {"accepted": False}, body[:300]  # the handler ran: no such request
     assert pulled == RUNNER_LIMIT
 
 
