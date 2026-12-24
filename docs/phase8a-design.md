@@ -326,6 +326,9 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   (`_meta["claudecode/toolUseId"]`) or Codex's mcpToolCall item id (`_meta.callId`). Memory-library approvals carry
   the diff as for native calls. Successful MCP results taint the session like the native tools (#262). Each run is
   wrapped in an `mcp_tool_call` span.
+- **Batches:** the CLIs send one message in each POST. A JSON-RPC batch is answered up to 32 messages; a longer one
+  gets one `-32600` error (400) and none of its messages runs. The whole answer to a batch is at most 4 MiB. A reply
+  that does not fit is replaced by a `-32000` error, and the messages after it are not run and get that error too.
 - **Transcript:** the calls and results are the CLI's own records (Claude's `tool_use`/`tool_result`, Codex's
   `mcpToolCall` items), so they show as ordinary tool events named `mcp__harness__<tool>`.
 - **Off switch:** `backends.claude.mcp: false` and `backends.codex.mcp: false` (both default `true`). With it off,

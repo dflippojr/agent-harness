@@ -64,6 +64,27 @@ def runner_auth(request: Request, name: str):
     return m
 
 
+def result_auth(request: Request, name: str):
+    """The manager, if the bearer is this runner's token. Every other caller gets one answer and one log line, whether
+    or not a runner has that name, so a refusal does not tell which names exist."""
+    m = mgr(request)
+    authorized = m.hub.authorized(name, request.headers.get("authorization"))
+    runner = m.hub.state.get(name)
+    if runner is None or not authorized:
+        # As in runner_auth: the configured name, never the URL's copy of it.
+        log.warning("refused a result for %s from %s", f"runner {runner.name}" if runner else "an unknown runner",
+                    log_safe(request.client.host if request.client else "?"))
+        raise HarnessError(404, "unknown runner")
+    return m
+
+
+def runner_result_limit(request: Request) -> int:
+    """The results route's body limit, given only to the runner itself: any other caller is refused here, before a
+    byte of the body is read."""
+    result_auth(request, request.path_params["name"])
+    return RUNNER_BODY_LIMIT
+
+
 @owner_routes.get("/runners", responses=documented(list[response_docs.RunnerResponse]))
 async def runners(request: Request):
     """List each runner's presence, compatibility, pending requests, and whether remote update is supported."""
@@ -78,10 +99,10 @@ async def runner_poll(name: str, body: RunnerPoll, request: Request):
 
 
 @owner_routes.post("/runners/{name}/results")
-@body_limit(RUNNER_BODY_LIMIT)  # counted while the result streams in, before it is parsed
+@body_limit(runner_result_limit)  # checks the token first; then counted while the result streams in
 async def runner_result(name: str, body: RunnerResult, request: Request):
     """Report one request's result; accepted is false if it is no longer pending, and 413 for results over 16 MiB."""
-    m = runner_auth(request, name)
+    m = result_auth(request, name)  # again: the token may have changed while the body arrived
     return {"accepted": m.hub.result(name, body.id, body.ok, body.value, body.error, body.kind)}
 
 
