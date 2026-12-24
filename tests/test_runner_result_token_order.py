@@ -9,6 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+import threading
+import urllib.error
+from email.message import Message
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,9 +21,13 @@ from fastapi.testclient import TestClient
 from harness import body_limit
 from harness.api import create_app
 from harness.fileops import OUTPUT_CAP, cap_command_output
+from harness_modules.runners import service
 from harness_modules.runners.routes import RUNNER_BODY_LIMIT
 from test_module_runners import runner_manager
 from test_request_body_streaming import MIB, _owner, send_body
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "macrunner"))
+import harness_runner  # noqa: E402
 
 RIGHT = b"Bearer already-paired"  # the token runner_manager sets up for `mac`
 NAMES = ("mac", "missing")        # a configured runner and an unknown one
@@ -116,3 +125,73 @@ def test_the_largest_command_output_still_posts(runners):
     assert status == 200 and json.loads(body) == {"accepted": True}, body[:300]
     assert pulled == len(sent) and decoded == [len(sent)]
     assert client.portal.call(result, task) == value
+
+
+def test_an_unreadable_token_file_answers_like_an_unknown_name(runners, tmp_path):
+    """A token file that is not UTF-8 text holds no token: nobody gets in, and the answer stays the same."""
+    client, app, decoded = runners
+    (tmp_path / "runner.token").write_bytes(b"\xff\xfe\x00not text")
+    known = post(client, app, "mac", RIGHT, b'{"id": "no-request", "ok": true}')
+    assert known == post(client, app, "missing", RIGHT, b'{"id": "no-request", "ok": true}')
+    assert known[0] == 404 and decoded == []
+
+
+class LiveClient:
+    """The runner's HTTP client over the app under test: an error status is raised as urllib raises it."""
+
+    def __init__(self, client):
+        self.client, self.statuses = client, []
+
+    def post(self, path, body, timeout):
+        r = self.client.post(f"/runners/mac{path}", json=body, headers={"Authorization": RIGHT.decode()})
+        self.statuses.append((path, r.status_code))
+        if r.status_code >= 400:
+            raise urllib.error.HTTPError(path, r.status_code, r.text, Message(), None)
+        return r.json()
+
+
+def test_a_refused_result_is_answered_from_memory_when_the_request_is_repeated(runners, tmp_path, monkeypatch):
+    """The token fails while a command runs, so its result is refused. Once the token works again the Server repeats
+    the request, and the runner posts the result it kept: the command runs once."""
+    client, app, _ = runners
+    monkeypatch.setattr(service, "POLL_HOLD_SECONDS", 0)
+    monkeypatch.setattr(service, "REDELIVER_SECONDS", -1)
+    token = tmp_path / "runner.token"
+    ran = []
+
+    class Executor:
+        def info(self):
+            return {"protocol": 3}
+
+        def handle(self, rid, op, params):
+            ran.append((op, params))
+            token.write_text("another-token", encoding="utf-8")
+            return {"code": 0, "output": "done"}
+
+    runner = harness_runner.Runner(LiveClient(client), Executor())
+
+    def poll_and_answer():
+        response, _, _ = runner.poll_once(1.0)
+        before = set(threading.enumerate())
+        [request] = response["requests"]
+        runner.dispatch(request)
+        for thread in set(threading.enumerate()) - before:
+            thread.join(10)
+            assert not thread.is_alive()
+
+    async def queue():
+        task = asyncio.create_task(app.state.manager.hub.call("mac", "shell", {"command": "x"}))
+        await asyncio.sleep(0)
+        return task
+
+    async def result(task):
+        return await asyncio.wait_for(task, 10)
+
+    task = client.portal.call(queue)
+    poll_and_answer()
+    assert runner.client.statuses[-1] == ("/results", 404) and not task.done()
+    token.write_text("already-paired", encoding="utf-8")
+    poll_and_answer()
+    assert runner.client.statuses[-1] == ("/results", 200)
+    assert client.portal.call(result, task) == {"code": 0, "output": "done"}
+    assert ran == [("shell", {"command": "x"})]
