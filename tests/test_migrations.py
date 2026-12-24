@@ -708,6 +708,39 @@ def test_approval_link_upgrade_keeps_cleanup_pending_until_every_snapshot_is_cle
     _assert_snapshots_clean(folder, link)
 
 
+def test_a_link_cleanup_cut_short_is_finished_before_the_later_steps_run(tmp_path):
+    """The next start finishes 0067's cleanup, then applies the steps after it. Their snapshot, at version 67, holds the
+    link's digest as the live store does; no file keeps the link itself."""
+    from harness.digests import sha256_hex
+    shipped = _REAL_DISCOVER()
+    path = tmp_path / "harness.sqlite3"
+    link = "SyntheticApprovalLinkBeforeLater1"
+    _store_with_link(path, [step for step in shipped if step[0] <= 65], link)
+    with closing(Database(path, migrations=[step for step in shipped if step[0] <= 66])):
+        pass
+    folder = tmp_path / "pre-migration"
+    (older,) = folder.glob("harness-v65-*.sqlite3")
+    reader = _hold_open(older)
+    try:
+        with pytest.raises(migrations.MigrationError, match="waiting for other database readers"):
+            Database(path, migrations=shipped)
+    finally:
+        reader.close()
+    assert _version(path) == 67 and _cleanup_marker(path) == ("1",)
+
+    with closing(Database(path, migrations=shipped)) as db:
+        assert db.sessions.approval_by_token(link)["id"] == "ap1"
+    assert _version(path) == shipped[-1][0] and _cleanup_marker(path) is None
+    tokens = {}
+    for copy in folder.glob("*.sqlite3"):
+        with closing(sqlite3.connect(str(copy))) as snapshot:
+            tokens[_version(copy)] = dict(snapshot.execute("SELECT id, token FROM approvals"))
+    assert tokens == {65: {"ap1": ""}, 66: {"ap1": ""}, 67: {"ap1": sha256_hex(link)}}
+    for stored_file in tmp_path.rglob("*"):
+        if stored_file.is_file():
+            assert link.encode() not in stored_file.read_bytes(), stored_file
+
+
 @pytest.mark.parametrize("kind", ["file", "directory"])
 def test_approval_link_upgrade_leaves_linked_files_outside_its_folder_alone(tmp_path, kind, caplog):
     """A symbolic link in the snapshot folder is skipped with a warning: the file it points to is not changed."""
