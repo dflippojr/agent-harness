@@ -19,7 +19,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, field_validator
 from starlette.datastructures import MutableHeaders
 
 from . import operation_audit, namespace_audit, access as access_mod
@@ -32,6 +32,7 @@ from . import google_signin
 from . import idempotency
 from . import local_owner
 from . import stables_shell
+from .body_fields import BodyList, ClosedBody
 from .request_body import json_body
 from . import tailscale_peer
 from . import taint
@@ -64,7 +65,7 @@ class CreateSession(BaseModel):
     backend: str = "local"
     model: str | None = None
     title: str | None = None
-    skills: list[str] | None = None
+    skills: BodyList[str] | None = None
     tool_profile: str = "default"  # or "bash-only" on a hosted backend that can restrict its tools (#638)
 
 
@@ -81,7 +82,7 @@ class CompareChoice(BaseModel):
 class CreateCompare(BaseModel):
     prompt: str
     project: str
-    choices: list[CompareChoice]
+    choices: BodyList[CompareChoice]
 
 
 class PickWinner(BaseModel):
@@ -119,7 +120,7 @@ class ReviewComment(BaseModel):
     side: str
     start_line: int
     end_line: int | None = None
-    quoted: list[str]
+    quoted: BodyList[str]
     comment: str
     base: str = ""
     head: str = ""
@@ -133,9 +134,8 @@ class SessionUpdate(BaseModel):
     title: str
 
 
-class RunSnippet(BaseModel):
+class RunSnippet(ClosedBody):
     # Only these fields: no image, flags, arguments, packages, or files.
-    model_config = ConfigDict(extra="forbid")
     language: str
     source: str
     origin: str = "editor"

@@ -30,7 +30,7 @@ from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
-from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool
+from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool, reusable_decision
 from .tools import truncate_middle
 
 if TYPE_CHECKING:
@@ -595,9 +595,10 @@ class HostedRuns:
         # process, and an approval found by one would decide another run's call.
         call_id = str(request.get("tool_use_id") or "") or f"unnamed-{uuid.uuid4().hex}"
         s = self._live(sid)
-        existing = self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
+        existing = (self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
+                    if reusable_decision(name, args) else None)
         if existing is None and recovered and s["status"] == "waiting_approval":
-            existing = self._recovery_approval(sid, name, args)
+            existing = self._recovery_approval(sid, name, args, str(request.get("description") or ""))
         if existing is None:
             existing = await self._ask_cli_policy(s, cli, request_id, request, name, args, call_id)
             if existing is None:
@@ -621,19 +622,24 @@ class HostedRuns:
         """Before a recovered run's CLI starts: the approvals still pending are the ones the restart left unanswered."""
         self._recovery_unanswered[sid] = {approval["id"] for approval in self.db.sessions.pending_approvals(sid)}
 
-    def _recovery_approval(self, sid: str, name: str, args: dict | None) -> dict | None:
+    def _recovery_approval(self, sid: str, name: str, args: dict | None, detail: str = "") -> dict | None:
         """The approval a regenerated CLI request binds to after a restart, or None to ask anew. Claude regenerates
         the interrupted tool request with a new tool_use_id after --resume; it binds to the one durable approval with
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
         request comes back) and binds once, within the run that asked it. The same command asked and decided before
-        the restart is history (#925)."""
+        the restart is history (#925). A network request whose target is not fully known (reusable_decision) never
+        takes a decision already made: it binds only to a still pending approval that names its host and whose
+        card has the same text (`detail`), so the owner decides this live request from the card it would get anyway."""
         unanswered = self._recovery_unanswered.get(sid, set())
         run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
         matches = [approval for approval in self.db.sessions.approvals(sid)
                    if approval["id"] in unanswered and approval["id"] not in self.approval_events
                    and (approval.get("run_id") or "") == run_id
-                   and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)]
+                   and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)
+                   and (reusable_decision(name, approval["args"])
+                        or (approval["status"] == "pending" and approval["args"].get("host")
+                            and approval["detail"] == detail))]
         if len(matches) != 1:
             return None
         unanswered.discard(matches[0]["id"])

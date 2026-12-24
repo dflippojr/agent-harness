@@ -140,7 +140,7 @@ def test_a_long_message_and_context_are_bounded():
 
 def test_many_errors_are_bounded_and_the_rest_are_counted(server):
     client, m = server
-    scopes = 30_000
+    scopes = 1000  # the most the list takes
     body = b'{"name": "x", "code_challenge": "c", "scopes": [' + b",".join([b"0"] * scopes) + b"]}"
     r = client.post(PAIR, content=body, headers=JSON)
     *shown, last = detail_of(r)

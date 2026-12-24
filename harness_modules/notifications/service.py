@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Callable
 
@@ -29,15 +30,41 @@ class DeliveryError(Exception):
 WATCHED = {"approval_requested", "approval_decided", "run_finished", "model_waking", "target_waiting",
            "target_online", "gpu_paused", "gpu_resumed", "waiting_memory", "memory_recovered"}
 
+MAX_HOST = 253  # the longest DNS name, so no valid host is cut
+MAX_LABEL = 20  # a protocol or port
+
 
 def _short(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def describe_call(tool: str, args: dict) -> str:
+def _network_target(args: dict, named_in: str) -> str:
+    """The protocol, host and port of a network request's arguments, or "" when they name no host. A request without a
+    port says that it is unknown. Also "" when `named_in`, the text printed beside it, has the whole target as one
+    unit (https://one.example:443). The host alone is not enough: that text can name it in another role, such as the
+    source of untrusted content."""
+    host = _short(str(args.get("host") or ""), MAX_HOST)
+    if not host:
+        return ""
+    protocol = _short(str(args.get("protocol") or ""), MAX_LABEL)
+    port = _short(str(args.get("port") or "unknown"), MAX_LABEL)
+    target = f"{protocol} {host} port {port}".strip()
+    url = f"{protocol}://{host}:{port}"
+    whole = rf"(?<![^\s\"'(<`])(?:{re.escape(target)}|{re.escape(url)})(?![\w@])"
+    return "" if re.search(whole, named_in, re.IGNORECASE) else target
+
+
+def describe_call(tool: str, args: dict, named_in: str = "") -> str:
+    """One line for a tool call. `named_in` is text the notification prints beside it: a network target it
+    names in full is not repeated."""
     if tool == "run_shell" or tool == "Bash" or tool == "exec_command":
-        return ("🌐 " if args.get("network") else "") + args.get("command", "")
+        command = args.get("command", "")
+        # The target goes first, so that cutting a long command never hides it.
+        target = _network_target(args, named_in)
+        if target:
+            command = f"{target}: {command}" if command else target
+        return ("🌐 " if args.get("network") else "") + command
     if tool in ("write_file", "edit_file"):
         return f"{tool} {args.get('path', '')}"
     if tool == "git_clone":
@@ -176,11 +203,12 @@ class Notifier:
         approval = self.db.sessions.get_approval(d["id"])
         if approval is None or approval["status"] != "pending":
             return None
+        reason = d["reason"] or "needs approval"
         payload = {
             **base,
             "sequence_id": approval["id"],
             "title": f"Approve? {title}",
-            "message": f"{d['reason'] or 'needs approval'}: {_short(describe_call(d['tool'], d['args']), 300)}",
+            "message": f"{reason}: {_short(describe_call(d['tool'], d['args'], named_in=reason), 300)}",
             "priority": 4,
             "tags": ["warning"],
             "click": self.link(f"/#/s/{sid}/approval/{approval['id']}"),

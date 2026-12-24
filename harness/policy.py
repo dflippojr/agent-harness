@@ -117,6 +117,15 @@ def canonical_args(args) -> str:
     return json.dumps(args, sort_keys=True)
 
 
+def reusable_decision(name: str, args: dict) -> bool:
+    """Whether a decision made for these arguments may answer another request with the same ones. Not for a Codex
+    network request (`exec_command`, `network`) that lacks a host, protocol or port: two such requests can have equal
+    arguments and different targets (#1255). The harness's own shell tools name no target and are not affected."""
+    if name != "exec_command" or not args.get("network"):
+        return True
+    return all(args.get(key) for key in ("host", "protocol", "port"))
+
+
 def harness_tool_names(bare: str) -> tuple[str, str]:
     """The names a harness tool's call is asked and recorded under: native, and over MCP (mcp__harness__<tool>)."""
     return bare, MCP_PREFIX + bare

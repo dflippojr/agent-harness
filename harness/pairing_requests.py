@@ -43,6 +43,7 @@ from .manager import HarnessError
 from . import response_docs as docs
 from .response_docs import documented
 from .origins import normalize_origin, request_origin as _request_origin
+from .body_fields import BodyList
 from .body_limit import body_limit
 from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
 
@@ -96,7 +97,7 @@ class CreatePairingRequest(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     kind: str = Field(default="app", description='"app", or "hub" for an exclusive Hub claim (#543); a Hub claim '
                                                  'takes no scopes')
-    scopes: list[str] = Field(default_factory=lambda: ["sessions"])
+    scopes: BodyList[str] = Field(default_factory=lambda: ["sessions"])
     catalog_app_id: str = Field(default="", description="Optional catalog app id (a label, never part of a token)")
     code_challenge: str = Field(description="base64url(sha256(code_verifier)), unpadded (PKCE S256)")
     code_challenge_method: str = "S256"
@@ -118,7 +119,7 @@ class PairingRequestResponse(BaseModel):
 
 class ArmPairingRequest(BaseModel):
     catalog_app_id: str
-    scopes: list[str] = Field(default_factory=lambda: ["sessions"])
+    scopes: BodyList[str] = Field(default_factory=lambda: ["sessions"])
     origin: str = Field(default="", max_length=500, description="The browser App's exact origin; empty for native")
     name: str = Field(default="", max_length=60)
     acknowledge_elevated: bool = False
@@ -128,7 +129,7 @@ class ArmPairingRequest(BaseModel):
 
 
 class PreviewPairingRequest(BaseModel):
-    scopes: list[str] = Field(description="App scopes to disclose before arming; nonempty, never admin")
+    scopes: BodyList[str] = Field(description="App scopes to disclose before arming; nonempty, never admin")
 
 
 class ScopeDisclosure(BaseModel):

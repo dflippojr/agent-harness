@@ -123,16 +123,35 @@ desktopTest('AH-18 desktop split panes', async ({ signedIn: page }) => {
   });
   await base.step('Agents: a list that cannot load says so, and Retry restores it', async () => {
     const down = (url: URL) => url.pathname.endsWith('/v1/sessions');
-    await page.route(down, route => route.request().method() === 'GET'
-      ? route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'bad gateway' }) }) : route.fallback());
+    // The list keeps failing until a click on Retry has itself started a load (#1249). The page can't be asked while it
+    // reloads, and nothing was clicked then.
+    const retried = () => page.evaluate(() => document.documentElement.dataset.retried === 'yes').catch(() => false);
+    await page.route(down, async route => route.request().method() !== 'GET' || await retried() ? route.fallback()
+      : route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'bad gateway' }) }));
     await page.goto('/#/agents');
     await page.reload();
     await expect(pane.locator('.note.bad')).toBeVisible();
     await expect(pane.locator('a.agent-row')).toHaveCount(0);
-    await page.unroute(down);
-    await pane.getByRole('button', { name: 'Retry', exact: true }).click();
+    const retry = pane.getByRole('button', { name: 'Retry', exact: true });
+    // Retry's own handler empties the pane at once, so a button still in place here did nothing and lifts nothing. No other
+    // refresh can take its place either: the pane starts no second load while this one runs.
+    await page.evaluate(() => document.addEventListener('click', event => {
+      const button = (event.target as Element).closest('button');
+      if (button?.textContent === 'Retry' && !button.isConnected) document.documentElement.dataset.retried = 'yes';
+    }));
+    // The event stream going live again makes the pane load the list by itself, which replaces the note and its button.
+    await retry.evaluate(el => { (el as HTMLElement).dataset.marker = 'old'; });
+    await page.context().setOffline(true);
+    await expect(page.locator('#conn')).toHaveAttribute('data-state', 'offline');
+    await page.context().setOffline(false);
+    await expect(pane.locator('button[data-marker=old]')).toHaveCount(0);
+    // That load failed too and drew the note again. A refresh may still replace the button between a mouse press and its
+    // release, which would lose the click, so the trial does the checks of a real click and the click itself is one event.
+    await retry.click({ trial: true });
+    await retry.dispatchEvent('click');
     await expect(pane.locator('a.agent-row').first()).toBeVisible();
     await expect(pane.locator('.note.bad')).toHaveCount(0);
+    await page.unroute(down);
   });
   await base.step('Jobs: an unsaved name survives narrowing and widening', async () => {
     await page.goto('/#/jobs');
