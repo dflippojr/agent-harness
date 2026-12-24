@@ -6,10 +6,12 @@ from harness_modules.images.store import ImageStore
 
 import asyncio
 import io
+import threading
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from harness.fileops import ToolError
 from harness_modules.images import upscale as upscale_mod
@@ -64,8 +66,16 @@ def test_tiled_scale_matches_full_nearest_and_alpha_helper():
     assert out.size == (16, 12)
     assert out.mode == "RGBA"
     assert out.getchannel("A").getextrema()[0] > 0
-    unchanged = upscale_mod.preserve_alpha(rgb_png(8, 6), rgb)
-    assert Image.open(io.BytesIO(unchanged)).mode in ("RGB", "RGBA")
+    assert upscale_mod.preserve_alpha(rgb_png(8, 6), rgb) == rgb
+
+
+@pytest.mark.parametrize("source,result", [
+    (rgba_png(8, 6), b"not a png"),
+    (rgb_png(8, 6), b"not a png"),
+    (b"not a png", rgb_png(16, 12)),
+])
+def test_an_invalid_png_passes_through_the_alpha_merge(source, result):
+    assert upscale_mod.preserve_alpha(source, result) == result
 
 
 def test_dimension_cap_refuses_before_allocation():
@@ -134,6 +144,107 @@ def test_gallery_upscale_preserves_source_and_dimensions(tmp_path):
         assert any(n.get("class_type") == "ImageUpscaleWithModel" for g in state["graphs"] for n in g.values())
         again = m.images.submit_upscale(parent["id"], "2x")
         assert again["id"] == child["id"]
+        await m.stop()
+    asyncio.run(body())
+
+
+async def finished_parent(m, content: bytes) -> dict:
+    """A finished gallery image holding these bytes (the fake ComfyUI's own is not a real PNG)."""
+    parent = await m.images.wait(m.images.submit("a lighthouse")["id"])
+    m.images.path(parent).write_bytes(content)
+    width, height = Image.open(io.BytesIO(content)).size
+    ImageStore(m.db).update_image(parent["id"], width=width, height=height)
+    return ImageStore(m.db).get_image(parent["id"])
+
+
+class HeldMerge:
+    """Stands in for preserve_alpha: holds its caller's thread until the test lets it go."""
+
+    def __init__(self, monkeypatch):
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.released: bool | None = None  # False: nothing else ran while the merge was held
+        monkeypatch.setattr(upscale_mod, "preserve_alpha", self)
+
+    def __call__(self, source: bytes, result: bytes) -> bytes:
+        self.entered.set()
+        self.released = self.release.wait(scaled(5))
+        return result
+
+    async def wait_entered(self) -> None:
+        while not self.entered.is_set():
+            await asyncio.sleep(0.01)
+
+
+def test_an_upscale_of_an_opaque_source_keeps_comfyuis_bytes(tmp_path):
+    """#1170: no alpha to put back, so the PNG is stored as it came, metadata included."""
+    info = PngImagePlugin.PngInfo()
+    info.add_text("workflow", "from ComfyUI")
+    buf = io.BytesIO()
+    Image.new("RGB", (96, 64), (20, 40, 60)).save(buf, format="PNG", pnginfo=info, compress_level=1)
+    upscaled = buf.getvalue()
+
+    async def body():
+        m, _, _ = image_manager(tmp_path, weights=True)
+        fake = m.images.transport.handler
+        m.images.transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, content=upscaled)
+            if request.url.params.get("filename") == "up.png" else fake(request))
+        await m.start(maintenance=False)
+        parent = await finished_parent(m, rgb_png(48, 32))
+        child = await m.images.wait(m.images.submit_upscale(parent["id"], "2x")["id"])
+        assert (child["status"], child["width"], child["height"]) == ("done", 96, 64)
+        stored = m.images.path(child).read_bytes()
+        assert stored == upscaled
+        assert Image.open(io.BytesIO(stored)).text == {"workflow": "from ComfyUI"}
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_the_alpha_merge_leaves_the_event_loop_free(tmp_path, monkeypatch):
+    async def body():
+        m, _, _ = image_manager(tmp_path, weights=True)
+        await m.start(maintenance=False)
+        parent = await finished_parent(m, rgba_png(48, 32))
+        held = HeldMerge(monkeypatch)
+        child = m.images.submit_upscale(parent["id"], "2x")
+        await held.wait_entered()
+        held.release.set()  # this coroutine runs while the merge is held
+        assert (await m.images.wait(child["id"]))["status"] == "done"
+        assert held.released is True
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_an_upscale_cancelled_during_the_alpha_merge_ends_cancelled(tmp_path, monkeypatch):
+    async def body():
+        m, _, _ = image_manager(tmp_path, weights=True)
+        await m.start(maintenance=False)
+        parent = await finished_parent(m, rgba_png(48, 32))
+        held = HeldMerge(monkeypatch)
+        child = m.images.submit_upscale(parent["id"], "2x")
+        await held.wait_entered()
+        cancelling = asyncio.create_task(m.images.cancel(child["id"]))
+        await asyncio.sleep(0)
+        held.release.set()
+        ended = await cancelling
+        assert (ended["status"], ended["error"]) == ("failed", "cancelled")
+        assert not m.images.path(ended).exists()
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_an_upscale_that_changed_its_original_is_refused(tmp_path, monkeypatch):
+    async def body():
+        m, _, _ = image_manager(tmp_path, weights=True)
+        await m.start(maintenance=False)
+        parent = await finished_parent(m, rgba_png(48, 32))
+
+        def overwrite(source, result):
+            m.images.path(parent).write_bytes(result)
+            return result
+        monkeypatch.setattr(upscale_mod, "preserve_alpha", overwrite)
+        child = await m.images.wait(m.images.submit_upscale(parent["id"], "2x")["id"])
+        assert (child["status"], child["error"]) == ("failed", "upscale refused to modify the original PNG")
         await m.stop()
     asyncio.run(body())
 
