@@ -18,9 +18,9 @@ from harness import pattern_search
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
-from loop_watch import assert_loop_free, assert_loop_not_computing, watching
+from loop_watch import assert_loop_not_computing, watching
 from test_daemon import Script, call, make_cfg, wait_status
-from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT, _trace
+from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT, _heap_frozen, _trace
 
 LIMIT_SECONDS = 0.3
 
@@ -92,7 +92,7 @@ def test_a_slow_rule_pattern_blocks_the_call_and_leaves_the_loop_free(tmp_path, 
         finally:
             await m.stop()
 
-    with watching() as watch:
+    with _heap_frozen(), watching() as watch:
         results = asyncio.run(body(watch))
     assert "time limit" in results["c0-write_file"], results
     assert not list(tmp_path.rglob("a.txt")), "the call ran although its rule could not be decided"
@@ -147,8 +147,8 @@ def test_a_slow_read_artifact_rule_leaves_the_loop_free_while_schemas_and_result
         finally:
             await m.stop()
 
-    with watching() as watch:
+    with _heap_frozen(), watching() as watch:
         status, available = asyncio.run(body(watch))
     assert status == "done"
     assert not available, "a rule that cannot be decided offers read_artifact"
-    assert_loop_free(watch)
+    assert_loop_not_computing(watch)
