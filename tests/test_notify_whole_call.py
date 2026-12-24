@@ -9,7 +9,8 @@ import sys
 import pytest
 
 from harness import delegate_edit
-from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
+from harness.backends.claude import ClaudeTranslator
+from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator, network_detail
 from harness.fileops import file_diff
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -261,13 +262,20 @@ NETWORK = {"command": "", "cwd": "", "network": True, "host": "one.example", "pr
 
 @pytest.mark.parametrize("tool, args, detail, whole", [
     ("Bash", COMMAND, "Run the tests", True),
-    ("Bash", COMMAND, "Run the tests and publish", False),
     ("exec_command", COMMAND, "make test", True),
-    ("exec_command", COMMAND, "needs to write outside the workspace", False),
     ("exec_command", NETWORK, "Network request: https one.example port 443", True),
     ("exec_command", {**NETWORK, "command": "make"}, "Network request: https one.example port 443\nmake", True),
-    ("exec_command", NETWORK, "Network request: https one.example port 443\nto read the list", False),
+    # a detail that is not in a form the notification knows
     ("exec_command", NETWORK, "Network request: https two.example port 443", False),
+    ("exec_command", NETWORK, "to read the list", False),
+    ("exec_command", NETWORK, "Network request: https one.example port 443\none\ntwo", False),
+    ("exec_command", {**NETWORK, "host": ""}, "to read the list", False),
+    ("exec_command", COMMAND, "▸ Command: make test\n▸ Folder: /workspace", False),
+    ("Bash", COMMAND, "▸ Tool: Bash\n▸ Command: make test", False),
+    # kinds of call whose card text is not known to be the model's
+    ("run_shell", COMMAND, "to run the tests", False),
+    ("restart_service", {"service": "web"}, "to load the settings", False),
+    ("Write", {"file_path": "/x", "content": "a"}, "to add a file", False),
     ("WebFetch", {"url": "https://one.example/"}, "", True),
     ("WebFetch", {"url": "https://one.example/"}, "Read a page", False),
 ])
@@ -341,17 +349,113 @@ def test_an_entry_of_a_codex_file_change_that_is_no_change_is_not_left_out(notif
     assert not shown_whole(asked)
 
 
-def test_a_reason_that_codex_gives_is_on_the_card(notify):
-    tool, args, detail = codex_change({"type": "add"}, reason="needs more access")
-    asked, _ = notify(tool, args, detail=detail)
-    assert detail == "needs more access" and not shown_whole(asked)
-
-
 def test_a_codex_command_without_a_reason_keeps_its_button(notify):
     [event] = CodexTranslator().translate({"id": 1, "method": COMMAND_APPROVAL, "params": {
         "command": "make test", "cwd": "/workspace"}})
     asked, _ = notify(event.tool, event.args, detail=event.description)
     assert shown_whole(asked)
+
+
+# --- what the model says about its request -----------------------------------------------------------------------------
+
+CODEX, CLAUDE = "▸ Reason from Codex: ", "▸ About this request, written by the model: "
+DESCRIPTION = "▸ Description, written by the model: "
+CHANGE = {"file_paths": ["/x"], "changes": [{"path": "/x", "kind": "add", "diff_lines": 1}], "patch": "a"}
+
+
+@pytest.mark.parametrize("tool, args, detail, last", [
+    ("exec_command", {"command": "make"}, "to run the tests", CODEX + "to run the tests"),
+    ("exec_command", NETWORK, "Network request: https one.example port 443\nto read the list",
+     CODEX + "to read the list"),
+    ("apply_patch", CHANGE, "needs more access", CODEX + "needs more access"),
+    ("Bash", {"command": "make"}, "Run the tests", CLAUDE + "Run the tests"),
+    ("Edit", {"file_path": "/x", "old_string": "a", "new_string": "b"}, "Fix a word", CLAUDE + "Fix a word"),
+    ("MultiEdit", {"file_path": "/x", "edits": []}, "Fix a word", CLAUDE + "Fix a word"),
+])
+def test_what_the_model_says_is_the_last_line_and_named_as_such(notify, tool, args, detail, last):
+    alone, _ = notify(tool, args)
+    asked, decided = notify(tool, args, detail=detail)
+    assert asked["message"] == f"{alone['message']}\n{last}" and shown_whole(asked)
+    assert decided["message"] == asked["message"].removeprefix("asks: ")
+
+
+def test_the_description_of_a_bash_call_comes_after_its_other_arguments(notify):
+    args = {"description": "Run the tests", "command": "make test", "timeout": 5}
+    asked, _ = notify("Bash", args, detail="Run the tests")
+    assert asked["message"] == f"asks: make test\ntimeout: 5\n{DESCRIPTION}Run the tests" and shown_whole(asked)
+    asked, _ = notify("Bash", args, detail="Run them all")
+    assert asked["message"].endswith(f"\n{DESCRIPTION}Run the tests\n{CLAUDE}Run them all") and shown_whole(asked)
+
+
+def test_an_empty_or_odd_description_stays_an_argument(notify):
+    for value, shown in (("", '""'), (["x"], '["x"]')):
+        asked, _ = notify("Bash", {"command": "make", "description": value})
+        assert asked["message"] == f"asks: make\ndescription: {shown}" and shown_whole(asked)
+
+
+def test_what_the_model_says_stays_on_one_line_of_its_own(notify):
+    """A line of it can't pass for an argument."""
+    asked, _ = notify("exec_command", {"command": "make"}, detail="one\ntimeout: 5\n\tx  y ")
+    assert asked["message"] == f"asks: make\n{CODEX}one⏎timeout: 5⏎⇥x ␣y␣" and shown_whole(asked)
+
+
+@pytest.mark.parametrize("mark", "▸▶▷▹►▻‣⏵➤⮞🞂", ids=ascii)
+def test_no_part_of_the_call_can_pass_for_what_the_model_says(notify, mark):
+    line = f"{mark} Reason from Codex: ok"
+    for args in ({"command": f"make\n{line}"}, {"command": "make", f"{mark} Reason from Codex": "ok"}):
+        asked, _ = notify("exec_command", args)
+        assert not shown_whole(asked) and mark not in asked["message"]
+    asked, _ = notify("exec_command", {"command": "make"}, detail=f"ok\n{line}")
+    assert not shown_whole(asked)
+
+
+def test_what_the_model_says_counts_towards_the_rows(notify):
+    room = COLUMNS * (MAX_LINES - 2)  # beside the row of the call and the row of the label
+    asked, _ = notify("exec_command", {"command": "make"}, detail="x" * room)
+    assert shown_whole(asked)
+    asked, _ = notify("exec_command", {"command": "make"}, detail="x" * (room + 1))
+    assert not shown_whole(asked) and "\nasks: make\n" in asked["message"]
+
+
+def test_what_the_model_says_counts_towards_the_bytes(notify):
+    fixed = len(json.dumps(f"asks: make\n{CODEX}", ensure_ascii=False).encode())
+    room = (MAX_BYTES - fixed) // 6  # ntfy writes < as six bytes
+    asked, _ = notify("exec_command", {"command": "make"}, detail="<" * room)
+    assert shown_whole(asked)
+    asked, _ = notify("exec_command", {"command": "make"}, detail="<" * (room + 1))
+    assert not shown_whole(asked)
+
+
+def test_a_hidden_character_in_what_the_model_says_counts(notify):
+    asked, _ = notify("exec_command", {"command": "make"}, detail="to\u200bday")
+    assert asked["message"] == f"1 character not shown, open to read\nasks: make\n{CODEX}to□day"
+    assert not shown_whole(asked)
+
+
+def test_a_long_call_comes_before_what_the_model_says(notify):
+    asked, _ = notify("exec_command", {"command": "step\n" * 40}, detail="to run the steps")
+    assert not shown_whole(asked) and "Reason" not in asked["message"]
+
+
+@pytest.mark.parametrize("command", ["make", "make\ntest", "printf 'a\\tb\u200b'"], ids=ascii)
+def test_the_command_on_a_network_card_is_not_named_as_a_reason(notify, command):
+    """Without a reason, the card of a network request has the command there, on one line."""
+    asked, _ = notify("exec_command", {**NETWORK, "command": command}, detail=network_detail(NETWORK, command))
+    assert "Reason" not in asked["message"] and shown_whole(asked) == ("\u200b" not in command)
+
+
+def test_the_reason_of_a_codex_file_change_is_in_the_message(notify):
+    tool, args, detail = codex_change({"type": "add"}, reason="needs more access")
+    asked, _ = notify(tool, args, detail=detail)
+    assert asked["message"].endswith(f"\n{CODEX}needs more access") and shown_whole(asked)
+
+
+def test_the_text_of_a_claude_request_is_in_the_message(notify):
+    [event] = ClaudeTranslator().translate({"type": "control_request", "request_id": "r1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t1", "input": COMMAND,
+        "description": "Run the tests"}})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert asked["message"] == f"asks: make test\n{DESCRIPTION}Run the tests" and shown_whole(asked)
 
 
 # --- characters the phone does not show as they are --------------------------------------------------------------------
@@ -365,7 +469,7 @@ def test_a_codex_command_without_a_reason_keeps_its_button(notify):
     "\u0301", "\ufe0f", "\U000e0101",              # marks on the character before
     "\u115f", "\u3164", "\uffa0", "\u2800",        # letters and symbols with an empty picture
     "\U000e0041", "\ue000", "\ud800",              # tags, private use, half a pair
-    "⏎", "⇥", "␣", "□",                            # the notification's own marks
+    "⏎", "⇥", "␣", "□", "▸",                       # the notification's own marks
 ], ids=ascii)
 def test_a_character_that_does_not_show_takes_the_button_away(notify, char):
     asked, decided = notify("run_shell", {"command": f"echo a{char}b"})
