@@ -761,9 +761,9 @@ class SkillStore:
         removed = self.staging_dir / f"{UNINSTALLED_PREFIX}{slug}-{uuid.uuid4().hex[:8]}"
         try:
             folder.rename(removed)
-        except FileNotFoundError:
-            return
         except OSError as e:
+            if isinstance(e, FileNotFoundError) and not folder.exists():
+                return  # it had no files
             log.warning("skill %s is uninstalled, but its files could not be moved away: %s", slug, e)
             return
 
@@ -870,9 +870,17 @@ class SkillStore:
 
     def reconcile(self) -> None:
         """Drop partial install dirs left by a crash, and what an uninstall could not delete; never treat them as
-        current."""
+        current. Put back the folder of an uninstall that a crash stopped before its commit."""
         for left in self.staging_dir.glob(f"{UNINSTALLED_PREFIX}*"):
-            shutil.rmtree(left, ignore_errors=True)
+            slug = left.name.removeprefix(UNINSTALLED_PREFIX).rpartition("-")[0]
+            folder = self.installed_dir / slug
+            if slug and not folder.exists() and self.db.skill_installed(slug) is not None:
+                try:
+                    left.rename(folder)
+                except OSError as e:
+                    log.warning("the files of skill %s could not be put back: %s", slug, e)
+            else:
+                shutil.rmtree(left, ignore_errors=True)
         if not self.installed_dir.is_dir():
             return
         for slug_dir in self.installed_dir.iterdir():
