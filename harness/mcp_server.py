@@ -139,7 +139,10 @@ def _wants_reply(message) -> bool:
 def _batch_refusal(message, reason: str) -> str:
     """The encoded error for a message of a batch whose answer is full, at most _REFUSAL_BYTES long."""
     id_ = message.get("id") if isinstance(message, dict) else None
-    if isinstance(id_, (list, dict)) or len(_encode(id_).encode("utf-8")) > _REFUSAL_ID_BYTES:
+    try:
+        if isinstance(id_, (list, dict)) or len(_encode(id_).encode("utf-8")) > _REFUSAL_ID_BYTES:
+            id_ = None
+    except UnicodeEncodeError:   # a lone surrogate: loads_body refuses one, and this error must not depend on that
         id_ = None
     return _encode(_error(id_, -32000, reason))
 
