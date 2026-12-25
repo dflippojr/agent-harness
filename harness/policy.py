@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
-from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, TOO_LONG, CallPaths, folded
+from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, OUTSIDE, TOO_LONG, CallPaths, folded
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -221,6 +221,15 @@ def _path_settles(rule: dict, paths: CallPaths) -> bool:
     return True
 
 
+def _no_match(paths: CallPaths) -> bool:
+    """An ask or deny rule on paths matched none that is known: False, unless one of the call's paths isn't known."""
+    if any(path.unknown for path in paths.all):
+        raise _Unusable(NOT_FOLLOWED)
+    if any(path.outside for path in paths.all):
+        raise _Outside
+    return False
+
+
 def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
     """A `path` rule on a call: an allow rule needs every path of it to land on a match, any other rule one path that
     matches in any of its forms (harness/policy_paths.py). _Unusable when such a rule can't tell."""
@@ -235,9 +244,7 @@ def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
                 and _path_settles(rule, paths))
     if any(matches(path.globbed()) or (path.folds and matches(path.globbed(), fold=True)) for path in paths.all):
         return True
-    if any(path.unknown for path in paths.all):
-        raise _Unusable(NOT_FOLLOWED)
-    return False
+    return _no_match(paths)
 
 
 def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: Callable[[str], bool]) -> bool:
@@ -245,6 +252,8 @@ def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: C
     does, each path of a list by itself. An ask or deny rule still matches the argument as it was spelled, too."""
     value = paths.args.get(paths.key, "")
     if rule["action"] == ALLOW:
+        if value in (None, "") and not _path_settles(rule, paths):
+            return False  # the call leaves the path out: the rule names less than the call does
         landings = [path.written(path.lands, pattern) if path.lands else None for path in paths.all]
         if not landings or None in landings:
             return not paths.all and search(str(value))  # no path in the call: only the argument itself is there
@@ -252,9 +261,7 @@ def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: C
     found = [str(value), *(form for path in paths.all for form in path.argument_forms(pattern))]
     if any(search(text) for text in dict.fromkeys(found)):
         return True
-    if any(path.unknown for path in paths.all):
-        raise _Unusable(NOT_FOLLOWED)
-    return False
+    return _no_match(paths)
 
 
 def _workspace_paths_match(rule: dict, paths: CallPaths) -> bool:
@@ -275,6 +282,10 @@ WORKSPACE_CONDITIONS = ("workspace_read",)
 
 class _Unusable(Exception):
     """A rule's pattern was not prepared when its policy was loaded: the rule denies (with this reason)."""
+
+
+class _Outside(Exception):
+    """A rule on paths can't tell for a hosted CLI's path outside the workspace: no later rule may allow the call."""
 
 
 def _matches(rule: dict, name: str, paths: CallPaths,
@@ -1107,6 +1118,8 @@ class Policy:
             if (name in HOSTED_PATHS and (decision is None or decision.action == ALLOW)
                     and any(path.unknown for path in paths.all)):
                 return Decision(ASK, NOT_FOLLOWED)  # it may land in .claude/, or outside the workspace
+            if decision is None and any(path.outside for path in paths.all):
+                return Decision(ASK, OUTSIDE)
         if decision is not None:
             return decision
         if name in ALWAYS_ASK:
@@ -1119,18 +1132,27 @@ class Policy:
         budget = budget or Budget()
         paths = paths or CallPaths(name, args, self.workspace_root, self.remote)
         prepared = prepared if prepared is not None else self.load()
+        outside = False  # an ask or deny rule on paths couldn't tell, so the owner decides, or a later deny does
         for rule in self.rules if rules is None else rules:
             try:
                 matched = (_matches(rule, name, paths, shell, budget, prepared)
                            or bool(alias and _matches(rule, alias, paths, shell, budget, prepared)))
             except _Unusable as e:
                 return Decision(DENY, UNDECIDED + str(e), undecided=True)
+            except _Outside:
+                outside = True
+                continue
             if matched:
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
+                if outside and rule["action"] != DENY:
+                    return Decision(ASK, rule.get("reason", "") if rule["action"] == ASK else OUTSIDE)
+                if (rule["action"] == ALLOW and name in _FILE_CHANGES and paths.key not in (rule.get("args") or {})
+                        and any(path.outside for path in paths.all)):
+                    return Decision(ASK, OUTSIDE)  # a rule that doesn't name the place; it may be .claude/
                 return Decision(rule["action"], rule.get("reason", ""),
                                 smart_eligible=bool(rule.get("smart_eligible")))
-        return None
+        return Decision(ASK, OUTSIDE) if outside else None
 
     def needs_direct_path(self, name: str, args: dict) -> bool:
         """Whether a runner must refuse a link on this call's path: a rule decides calls of `name` by the path they

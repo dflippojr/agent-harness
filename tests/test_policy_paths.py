@@ -6,6 +6,7 @@ the hosted CLIs' own. A path whose file can't be worked out is refused, never pa
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 from pathlib import Path
 
@@ -490,18 +491,84 @@ def test_an_allow_rule_on_a_path_does_not_cover_a_glob_pattern_that_leaves_the_w
         assert policy.decide("Glob", args).action == ALLOW, args
 
 
+OUTSIDE = ("/tmp/a", "/proc/self/cwd/protected/a")
+
+
 @pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
-def test_a_hosted_path_outside_the_workspace_may_lead_back_into_it(tmp_path, seen):
+@pytest.mark.parametrize("action", [ASK, DENY])
+@pytest.mark.parametrize("condition", [{"path": GLOB}, {"args": {"file_path": "^protected/"}}], ids=["path", "args"])
+def test_a_hosted_path_outside_the_workspace_is_asked_whatever_a_later_rule_allows(tmp_path, condition, action, seen):
+    """It may lead back into the workspace, as /proc/self/cwd does, and only the container knows. The owner decides."""
     root = _workspace(tmp_path) if seen else None
-    rules = [{"tool": ["Read", "Write", "Grep"], "path": GLOB, "action": DENY}]
-    for later in ([], [{"tool": "*", "action": ALLOW}]):
-        policy = Policy([*rules, *later], workspace_root=root)
-        for tool in ("Read", "Write", "Grep"):
-            assert policy.decide(tool, {HOSTED[tool]: "/proc/self/cwd/protected/a"}).action == DENY, tool
-    for tool in ("Read", "Write", "Grep"):  # with no rule on paths it is asked, as before
-        assert Policy(workspace_root=root).decide(tool, {HOSTED[tool]: "/tmp/a"}).action == ASK
-    named = Policy([{"tool": "Read", "args": {"file_path": "^/opt/docs/"}, "action": ALLOW}, *rules], workspace_root=root)
-    assert named.decide("Read", {"file_path": "/opt/docs/a"}).action == ALLOW  # an earlier rule names it
+    rule = {"tool": ["Read", "Write"], **condition, "action": action, "reason": "sensitive"}
+    named = {"tool": "*", "args": {"file_path": "^/(tmp|proc)/"}, "action": ALLOW}
+    for later in ([], [{"tool": "*", "action": ALLOW}], [named],
+                  [{"tool": "*", "action": ASK, "smart_eligible": True}]):
+        policy = Policy([rule, *later], workspace_root=root)
+        for tool, path in itertools.product(("Read", "Write"), OUTSIDE):
+            decision = policy.decide(tool, {"file_path": path})
+            assert (decision.action, decision.undecided, decision.smart_eligible) == (ASK, False, False), (tool, path)
+    stricter = Policy([rule, {"tool": "*", "action": DENY, "reason": "the rest"}], workspace_root=root)
+    assert stricter.decide("Read", {"file_path": "/tmp/a"}).reason == "the rest"
+    for path in ("~/a", "/workspace/b\\c/a", *(["/workspace/x/../a"] if root is None else [])):  # not known at all
+        assert Policy([rule], workspace_root=root).decide("Write", {"file_path": path}).action == DENY, path
+
+
+@needs_pinned_dirs  # so not on Windows, where this link can't be made
+def test_a_link_out_of_the_workspace_is_asked_under_a_rule_on_paths(tmp_path):
+    root = _workspace(tmp_path)
+    os.symlink("/usr/bin/env", root / "env")
+    policy = Policy([{"tool": "*", "path": GLOB, "action": DENY}], workspace_root=root)
+    for tool in ("Read", "Write"):
+        assert policy.decide(tool, {"file_path": "/workspace/env"}).action == ASK, tool
+    paths = ["/workspace/env", "/workspace/protected/a"]
+    assert policy.decide("apply_patch", {"file_paths": paths}).action == DENY
+    assert policy.decide("apply_patch", {"file_paths": ["/workspace/env", "~/a"]}).action == DENY
+
+
+@pytest.mark.parametrize("tool", ["Read", "Write", "apply_patch"])
+def test_an_allow_rule_that_names_a_place_outside_the_workspace_and_comes_first_holds(tmp_path, tool):
+    key = "file_paths" if tool in LISTS else "file_path"
+    allow = {"tool": tool, "args": {key: "^/tmp/"}, "action": ALLOW}
+
+    def decide(rules: list, *paths: str) -> str:
+        return Policy(rules, workspace_root=_workspace(tmp_path / str(len(list(tmp_path.iterdir()))))).decide(
+            tool, {key: list(paths) if tool in LISTS else paths[0]}).action
+    for rules in ([allow], [allow, {"tool": "*", "path": GLOB, "action": DENY}]):
+        assert decide(rules, "/tmp/a") == ALLOW
+        assert decide(rules, "/opt/a") == ASK
+    if tool in LISTS:
+        assert decide([allow], "/tmp/a", "/opt/a") == ASK
+    if tool != "Read":  # a rule that doesn't name the place says nothing about a change there
+        assert decide([{"tool": tool, "action": ALLOW}], "/proc/self/cwd/.claude/settings.json") == ASK
+
+
+@pytest.mark.parametrize("action", [ASK, DENY])
+@pytest.mark.parametrize(("tool", "key"), [("Write", "file_path"), ("write_file", "path")])
+def test_a_rule_for_everything_but_one_folder_leaves_that_folder_alone(tmp_path, tool, key, action):
+    root = _workspace(tmp_path)
+    policy = Policy([{"tool": tool, "args": {key: "^(?!/workspace/docs/)"}, "action": action}], workspace_root=root)
+    assert policy.decide(tool, {key: "/workspace/docs/a"}).action == ALLOW
+    for path in ("/workspace/src/a", "/workspace/docs/../src/a"):
+        assert policy.decide(tool, {key: path}).action == action, path
+    short = Policy([{"tool": tool, "args": {key: "^protected/"}, "action": action}], workspace_root=root)
+    assert short.decide(tool, {key: "/workspace/protected/a"}).action == action
+    assert short.decide(tool, {key: "/workspace/docs/a"}).action == ALLOW
+
+
+def test_an_allow_rule_on_a_path_argument_that_the_call_leaves_out_settles_no_more_than_the_path(tmp_path):
+    root = _workspace(tmp_path)
+    glob = Policy([{"tool": "Glob", "args": {"path": "^/workspace"}, "action": ALLOW}], workspace_root=root)
+    for args in ({"pattern": "/home/agent/.claude/**"}, {"pattern": "../../etc/*"}, {"path": "", "pattern": "/etc/*"}):
+        assert glob.decide("Glob", args).action == ASK, args
+    assert glob.decide("Glob", {"pattern": "*.py"}).action == ALLOW
+    url = {"url": "https://example.invalid/x/r"}
+    clone = Policy([{"tool": "git_clone", "args": {"dest": "^r"}, "action": ALLOW}], workspace_root=root)
+    assert clone.decide("git_clone", url).action == ASK
+    assert clone.decide("git_clone", {**url, "dest": "r"}).action == ALLOW  # the call gives what the rule names
+    both = Policy([{"tool": "git_clone", "args": {"dest": "^r", "url": r"^https://example\.invalid/"}, "action": ALLOW}],
+                  workspace_root=root)
+    assert both.decide("git_clone", url).action == ALLOW
 
 
 @pytest.mark.parametrize("action", [ASK, DENY])

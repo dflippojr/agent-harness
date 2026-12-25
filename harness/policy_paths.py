@@ -41,6 +41,7 @@ CHANGES = {"write_file", "edit_file", "git_clone", "generate_image", "memory_edi
            "MultiEdit", "NotebookEdit", "apply_patch"}
 MAX_LINKS = 40
 MAX_PATH = 4096  # characters; Linux takes no longer path
+OUTSIDE = "the path is outside the workspace, where it can't be followed from here: it may lead back into the workspace"
 TOO_LONG = f"a path is longer than {MAX_PATH} characters"
 NOT_FOLLOWED = ("the path can't be followed from here to the file it names; use the file's direct path in the "
                 "workspace, without '..', '~', a backslash or a link")
@@ -143,13 +144,16 @@ class CallPath:
     @cached_property
     def unknown(self) -> bool:
         """Whether the call may use a file that none of `forms` names: the location isn't known, and the tool would not
-        refuse the path itself (as the harness's file tools do on this host). A hosted CLI's path outside the workspace
-        is unknown too: the rest of its container isn't visible here, and /proc/self/cwd, say, leads back in."""
-        if self.hosted and self.lands is not None:
-            return relative(self.lands) is None
+        refuse the path itself (as the harness's file tools do on this host)."""
         if self.lands is not None or (self.root is not None and not self.hosted and isinstance(self.value, str)):
             return False
         return self.hosted or not isinstance(self.value, str) or ".." in self.full.split("/")
+
+    @property
+    def outside(self) -> bool:
+        """Whether a hosted CLI's path leaves the workspace. The rest of its container isn't visible here, and
+        /proc/self/cwd, say, leads back in: a rule on paths can't tell, so the owner decides."""
+        return self.hosted and self.lands is not None and relative(self.lands) is None
 
     @cached_property
     def forms(self) -> list[str]:
@@ -197,9 +201,11 @@ class CallPath:
 
     def argument_forms(self, pattern: str) -> list[str]:
         """What an argument rule that asks or denies is matched against: the path as spelled, and each form in full
-        and relative to the workspace."""
+        and relative to the workspace. An absolute path stays absolute for a pattern that names /workspace itself:
+        `^(?!/workspace/docs/)` would match every relative form."""
         found = [str(self.value), *(self.written(form, pattern) for form in self.forms)]
-        found += [r for form in self.forms if (r := relative(form)) is not None]
+        if not self.absolute or self.elsewhere or WORKSPACE not in pattern:
+            found += [r for form in self.forms if (r := relative(form)) is not None]
         return list(dict.fromkeys(found))
 
     def inside(self) -> bool:
