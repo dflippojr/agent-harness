@@ -84,19 +84,27 @@ def changes_of(item: dict) -> list:
     return changes if isinstance(changes, list) else []
 
 
+def _workspace_path(raw: str) -> str:
+    path = raw.replace("\\", "/")
+    return path if path.startswith("/") else "/workspace/" + path
+
+
 def file_args(item: dict) -> dict:
-    """A fileChange item as apply_patch arguments: the paths under /workspace and the diffs."""
-    paths, patches = [], []
+    """A fileChange item as apply_patch arguments: the paths under /workspace, what it does to each file, and the
+    diffs. The paths are what the policy decides on, so a moved file's new path is one of them. The diff of an added
+    and of a deleted file are both the file's text. `diff_lines` says how many lines of `patch` belong to a change."""
+    paths, patches, kinds = [], [], []
     for change in changes_of(item):
         if not isinstance(change, dict):
-            continue
-        raw = str(change.get("path") or "").replace("\\", "/")
-        path = raw if raw.startswith("/") else "/workspace/" + raw.lstrip("/")
-        if raw:
-            paths.append(path)
-        if change.get("diff"):
-            patches.append(str(change["diff"]))
-    return {"file_paths": paths, "patch": "\n".join(patches)}
+            change = {}  # named without a kind, not left out
+        diff, kind = str(change.get("diff") or ""), obj(change, "kind")
+        paths += [_workspace_path(str(raw)) for raw in (change.get("path"), kind.get("move_path")) if raw]
+        if diff:
+            patches.append(diff)
+        moved = {"move_path": str(kind["move_path"])} if kind.get("move_path") else {}
+        kinds.append({"path": str(change.get("path") or ""), "kind": str(kind.get("type") or ""), **moved,
+                      "diff_lines": len(diff.split("\n")) if diff else 0})
+    return {"file_paths": paths, "changes": kinds, "patch": "\n".join(patches)}
 
 
 def mcp_tool(item: dict) -> tuple[str, dict]:
@@ -250,11 +258,15 @@ class CodexTranslator:
                     detail = network_detail(target, detail or args["command"])
         else:
             name, args = "apply_patch", file_args(item)
-            if params.get("grantRoot") and not args["file_paths"]:
-                args["file_paths"] = [str(params["grantRoot"])]
-            if not args["file_paths"]:
+            root = str(params.get("grantRoot") or "")
+            if root:  # it asks to write anywhere below this folder, for longer than this one change
+                args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
+            # A move that does not name the moved file: its new path alone does not say what the change does.
+            unnamed = any(change.get("move_path") and not change["path"] for change in args["changes"])
+            if unnamed or not args["file_paths"]:
                 return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
-        return PermissionRequest(record.get("id"), name, args, item_id, detail)
+        return PermissionRequest(record.get("id"), name, args, item_id, detail,
+                                 always_asks=bool(args.get("grant_root")))
 
     def _elicitation(self, record: dict, params: dict) -> PermissionRequest:
         """Codex asks before every harness MCP call (default_tools_approval_mode "prompt") with an MCP elicitation
