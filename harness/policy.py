@@ -67,8 +67,8 @@ DEFAULT_RULES: list[dict] = [
     {"tool": "Read", "workspace_read": "file_path", "action": ALLOW},
     {"tool": ["Glob", "Grep", "LS"], "workspace_read": "path", "action": ALLOW},
     {"tool": ["Read", "Glob", "Grep", "LS"], "action": ASK, "reason": "reads a file outside /workspace"},
-    {"tool": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
-     "workspace_path": "file_path", "action": ALLOW},
+    *({"tool": tool, "workspace_path": HOSTED_PATHS[tool], "action": ALLOW}  # the argument the tool writes to
+      for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit")),
     {"tool": ["Edit", "Write", "MultiEdit", "NotebookEdit"], "action": ASK,
      "reason": "changes a file outside /workspace or uses an unrecognized path"},
     {"tool": ["WebFetch", "WebSearch"], "action": ASK, "reason": "uses Claude Code web access"},

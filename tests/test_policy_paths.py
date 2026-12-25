@@ -106,7 +106,55 @@ def test_a_link_does_not_hide_the_file_it_lands_on(tmp_path, action, tool):
                         workspace_root=root)
     assert policy.decide(tool, _args(tool, "src/far/../protected/a")).action == action
     other = policy.decide(tool, _args(tool, "/workspace/src/plain/a"))
-    assert not other.undecided and other.action == (ASK if tool in ("NotebookEdit", "apply_patch") else ALLOW)
+    assert not other.undecided and other.action == (ASK if tool == "apply_patch" else ALLOW)
+
+
+# Claude Code's tools that write one file. `file_path` and `notebook_path` are the arguments one of them writes to.
+WRITERS = ["Edit", "MultiEdit", "NotebookEdit", "Write"]
+OTHER_ARGUMENT = {"file_path": "notebook_path", "notebook_path": "file_path"}
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_hosted_edit_is_decided_by_the_argument_the_tool_writes_to(tmp_path, tool, seen):
+    """An edit in the workspace needs no card, a notebook's included; the other tools' argument says nothing."""
+    policy = Policy(workspace_root=_workspace(tmp_path) if seen else None)
+    key, inside, outside = HOSTED[tool], "/workspace/src/a.ipynb", "/tmp/a.ipynb"
+    other = OTHER_ARGUMENT[key]
+    assert policy.decide(tool, {key: inside}).action == ALLOW
+    assert policy.decide(tool, {key: inside, other: outside}).action == ALLOW
+    assert policy.decide(tool, {key: outside}).action == ASK
+    assert policy.decide(tool, {key: outside, other: inside}).action == ASK
+    for path in ("/workspace/.claude/a.ipynb", "/workspace/src/../.claude/a.ipynb"):
+        assert policy.decide(tool, {key: path}).action == ASK
+        assert policy.decide(tool, {key: path, other: inside}).action == ASK
+
+
+@pytest.mark.parametrize("value", [None, "", " ", 7, True, ["/workspace/src/a.ipynb"], {"path": "/workspace/src/a"}],
+                         ids=["null", "empty", "blank", "number", "boolean", "list", "object"])
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_hosted_edit_without_a_path_in_text_is_asked(tmp_path, tool, value):
+    policy = Policy(workspace_root=_workspace(tmp_path))
+    key = HOSTED[tool]
+    other = {OTHER_ARGUMENT[key]: "/workspace/src/a.ipynb"}
+    assert policy.decide(tool, {key: value}).action == ASK
+    assert policy.decide(tool, {key: value, **other}).action == ASK
+    assert policy.decide(tool, other).action == ASK
+
+
+def test_a_notebook_edit_through_a_link_out_of_the_workspace_is_asked(tmp_path):
+    root = _workspace(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    _link_dir(root / "out", tmp_path / "elsewhere")
+    decision = Policy(workspace_root=root).decide("NotebookEdit", {"notebook_path": "/workspace/out/a.ipynb"})
+    assert decision.action == ASK
+
+
+@pytest.mark.parametrize("action", [ASK, DENY])
+def test_a_projects_own_rule_still_comes_before_the_one_for_edits_in_the_workspace(action):
+    policy = Policy([{"tool": "NotebookEdit", "action": action, "reason": "notebooks"}])
+    decision = policy.decide("NotebookEdit", {"notebook_path": "/workspace/src/a.ipynb"})
+    assert (decision.action, decision.reason) == (action, "notebooks")
 
 
 @pytest.mark.parametrize("tool", sorted(TOOLS))
