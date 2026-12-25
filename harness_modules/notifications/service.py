@@ -51,7 +51,7 @@ _MODEL_SAYS = "▸"  # starts a line that the model wrote about its request, so 
 # The marks and the characters known to look like one of them, and the letters known to look like a space. Neither set
 # is complete: what a character looks like depends on the phone's fonts.
 _OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂🔲🔳",
-              *"ᐅᐆᐇᐈᐉᐒᐓᐔᐕᐖᐳᐴᐵᐶᐷᑀᑁᑂᑃᗆᗇᗈᗌᗍᗎ"}  # syllabics with a triangle or an arrowhead that points right
+              *"ᐅᐆᐇᐈᐉᐒᐓᐔᐕᐖᐳᐴᐵᐶᐷᑀᑁᑂᑃᗆᗇᗈᗌᗍᗎᗒ"}  # syllabics with a triangle or an arrowhead that points right
 _EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\U00013441\U00013442")
 # The symbols that count as shown. Phones have had them for years, and none of them looks like a mark above. Any other
 # symbol may be an empty box, or nothing, on the phone that shows it.
@@ -342,10 +342,11 @@ def _files_changed(tool: str, args: dict, detail: str) -> list[str]:
 
 
 def _is_secret_file(path: str, patterns: list[str]) -> bool:
-    """Whether a pattern matches the path, with or without its leading "/": patterns are relative or start with "*/"."""
+    """Whether a pattern matches the path, with or without its leading "/": patterns are relative or start with "*/".
+    A pattern that YAML did not read as text, such as a bare 5, counts as its text."""
     absolute = "/" + path.replace("\\", "/").lstrip("/").lower()
     spellings = {spelled for form in (absolute, posixpath.normpath(absolute)) for spelled in (form, form[1:])}
-    return any(fnmatch.fnmatchcase(spelled, pattern.lower()) for spelled in spellings for pattern in patterns)
+    return any(fnmatch.fnmatchcase(spelled, str(pattern).lower()) for spelled in spellings for pattern in patterns)
 
 
 def _without_contents(approval: dict, secret_files: list[str]) -> list[str]:
