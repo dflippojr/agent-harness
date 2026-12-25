@@ -33,7 +33,7 @@ from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBack
 from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER, canonical_args
 from ..policy_paths import relative
-from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, quoted, statement, tool_card
+from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
                      ToolResult, obj, text_of)
 
@@ -88,6 +88,10 @@ CHANGE_TEXTS = {"add": "Content", "delete": "Content", "update": "Diff"}
 PLAIN_HOST = re.compile(r"[A-Za-z0-9._:-]+")  # a name or an address: nothing that reads like more than a host
 # They reorder the text around them, so what is read is not what runs. A command is also shown outside its card.
 DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+# What Codex 0.154.0 writes where the command of an item leaves something out (`redact_secrets`, its only mark, in
+# codex-rs/secrets/src/sanitizer.rs). An item's command is a text to read; a request's own command is the exact one. An
+# item's folder, file changes and MCP arguments are not changed.
+LEFT_OUT = "[REDACTED_SECRET]"
 DELTAS = {"item/agentMessage/delta": "content", "item/reasoning/summaryTextDelta": "reasoning",
           "item/reasoning/textDelta": "reasoning"}
 # The item id of a network request, a format internal to Codex (`approval_id_for_key` in its network_approval.rs, then
@@ -241,6 +245,8 @@ def _undecidable_command(params: dict, item: dict) -> str:
     command = _command_of(params, item)
     if not command.strip() and not params.get("networkApprovalContext"):
         return "the request names no command, and neither does its item"
+    if params.get("command") is None and LEFT_OUT in command:
+        return "the request names no command, and its item shows only a part of it"
     if DIRECTION.search(command):
         return "the command holds characters that change the direction it is read in"
     return ""
@@ -280,8 +286,8 @@ def call_card(tool: str, args: dict) -> str:
     """A call as its approval card shows it, from its arguments alone: everything the card says about the call is
     compared, and a stored approval's card can be made again."""
     if tool == "exec_command":
-        return _command_card(args)
-    return _file_card(args) if tool == "apply_patch" else tool_card(tool, args)
+        return with_direction(_command_card(args))
+    return with_direction(_file_card(args) if tool == "apply_patch" else tool_card(tool, args))
 
 
 def _command_card(args: dict) -> str:
@@ -517,7 +523,7 @@ class CodexTranslator:
         why = _unshown_field(params, ELICITATION_FIELDS) or _unshown_field(meta, META_FIELDS)
         if params.get("mode") not in (None, "form"):
             why = f"an MCP request of the kind {repr(params['mode'])[:80]} cannot be approved here"
-        elif item.get("arguments") and not isinstance(item["arguments"], dict):
+        elif not isinstance(item.get("arguments"), (dict, type(None))):
             why = "the call's arguments cannot be shown"
         if why:
             return _declined(record, name, args, why)

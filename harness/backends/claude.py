@@ -27,7 +27,7 @@ from ..cli_backends import (EMPTY_MCP_CONFIG, HARDENING, WORKSPACE, CliBackendEr
                             provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, mcp_config
 from ..workspace_guidance import GUIDANCE_LIMIT, cap, read_workspace_file
-from .card_text import as_json, field, quoted, statement, tool_card
+from .card_text import as_json, field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Event, PermissionRequest, RateLimits, Session, ToolCall, ToolResult, obj,
                      result_of, text_of)
 
@@ -73,6 +73,10 @@ CARD_PATHS = {"Read": "file_path", "Glob": "path", "Grep": "path", "LS": "path",
 def call_card(tool: str, args: dict) -> str:
     """A tool call as its approval card shows it: the tool and every argument. A Bash call's own description is text the
     model wrote about the command, so it goes last and says so."""
+    return with_direction(_call_fields(tool, args))
+
+
+def _call_fields(tool: str, args: dict) -> str:
     if tool not in CARD_FIELDS:
         return tool_card(tool, args)
     card, rest = [field("Tool", tool)], dict(args)

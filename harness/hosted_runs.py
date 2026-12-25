@@ -17,11 +17,12 @@ import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from . import claude_token, credential_sources, member_keys, taint, telemetry, tool_profiles
 from .backend_state import billing_warning
-from .backends.card_text import shows, with_remark
+from .backends.card_text import in_former_form, shows, with_remark
+from .backends.cards import about_call
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -618,7 +619,9 @@ class HostedRuns:
         if existing is None and recovered and s["status"] == "waiting_approval":
             existing = self._recovery_approval(sid, name, args, card)
         if existing is None:
-            existing = await self._ask_cli_policy(s, cli, request_id, request, name, args, call_id)
+            earlier = self._earlier_cards(sid, call_id, name, args, card)
+            existing = (self._still_denied(earlier, call_id, name, args)
+                        or await self._ask_cli_policy(s, cli, request_id, request, name, args, call_id, earlier))
             if existing is None:
                 return
         if existing["status"] == "pending":
@@ -660,7 +663,8 @@ class HostedRuns:
         request comes back) and binds once, within the run that asked it. The same command asked and decided before
         the restart is history (#925). `card`: only an approval that showed the same (`_reads`). A network request whose
         target is not fully known (reusable_decision) never takes a decision already made: it binds only to a still
-        pending approval that names its host, so the owner decides this live request from the card it would get anyway."""
+        pending approval that names its host, so the owner decides this live request from the card it would get anyway.
+        So does every network request here: each has an item id of its own, and only the same id is the same request."""
         unanswered = self._recovery_unanswered.get(sid, set())
         run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
         matches = [approval for approval in self.db.sessions.approvals(sid)
@@ -668,12 +672,50 @@ class HostedRuns:
                    and (approval.get("run_id") or "") == run_id
                    and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)
                    and self._reads(approval, card)
-                   and (reusable_decision(name, approval["args"])
+                   and (not self._names_a_network(approval)
                         or (approval["status"] == "pending" and approval["args"].get("host") and card is not None))]
         if len(matches) != 1:
             return None
         unanswered.discard(matches[0]["id"])
         return matches[0]
+
+    def _earlier_cards(self, sid: str, call_id: str, name: str, args: dict, card: str | None) -> list[dict]:
+        """The run's approvals about this call that do not answer the request: of the same call id, or left unanswered by
+        the restart. A denial among them still holds (`_still_denied`), and beside any other only a person decides the
+        request (`_ask_cli_policy`). One of them in the former form is used up by this request."""
+        if card is None:  # a harness tool: its card is its own, and its arguments are all that is compared
+            return []
+        unanswered = self._recovery_unanswered.get(sid, set())
+        run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
+        found = [approval for approval in self.db.sessions.approvals(sid)
+                 if (approval["id"] in unanswered or (run_id and approval["tool_call_id"] == call_id))
+                 and approval["id"] not in self.approval_events and approval["used_at"] is None
+                 and (approval.get("run_id") or "") == run_id and about_call(approval, name, args)]
+        denied = self._still_denied(found, call_id, name, args)
+        former = next((approval for approval in found if in_former_form(approval["detail"])), None)
+        if used := denied or former:
+            unanswered.discard(used["id"])
+        return found
+
+    @staticmethod
+    def _names_a_network(approval: dict) -> bool:
+        return approval["tool"] == "exec_command" and bool(approval["args"].get("network"))
+
+    @staticmethod
+    def _still_denied(earlier: Sequence[dict], call_id: str, name: str, args: dict) -> dict | None:
+        """The approval among these that denies the call. A network request has an item id of its own, so a denial of
+        another one, or of a target that is not fully known (reusable_decision), does not answer it."""
+        return next((approval for approval in earlier if approval["status"] == "denied"
+                     and (not HostedRuns._names_a_network(approval)
+                          or (approval["tool_call_id"] == call_id and reusable_decision(name, args)))), None)
+
+    def _close_replaced(self, sid: str, earlier: Sequence[dict], note: str) -> bool:
+        """Inside a write: close the open cards among these that no request can match any more. Whether there was one."""
+        closed = [approval for approval in earlier if in_former_form(approval["detail"])
+                  and self.db.sessions.decide_approval(approval["id"], "cancelled", note)]
+        for approval in closed:
+            self.bus.emit(sid, "approval_decided", {"id": approval["id"], "status": "cancelled", "note": note})
+        return bool(closed)
 
     def _hosted_status(self, sid: str) -> str:
         """A hosted session's status while it runs: parked on an approval or an App's reply while any is pending (its
@@ -683,8 +725,18 @@ class HostedRuns:
         return "waiting_app" if self._app_waits.get(sid) else "running"
 
     async def _ask_cli_policy(self, s: dict, cli, request_id, request: dict, name: str, args: dict,
-                              call_id: str) -> dict | None:
-        """Apply the policy to a new CLI tool request: answer it now (None) or persist an approval to wait on."""
+                              call_id: str, earlier: Sequence[dict] = ()) -> dict | None:
+        """Apply the policy to a new CLI tool request: answer it now (None) or persist an approval to wait on. With
+        `earlier` cards for the call (`_earlier_cards`) a person decides it, on the new card that replaces them."""
+        existing = await self._new_cli_approval(s, cli, request_id, request, name, args, call_id, earlier)
+        sid = s["id"]
+        if existing is None and earlier and await self.db.for_session(sid).awrite(
+                self._close_replaced, sid, earlier, "Asked again and refused, with no new card."):
+            await self.aset_status(sid, self._hosted_status(sid))
+        return existing
+
+    async def _new_cli_approval(self, s: dict, cli, request_id, request: dict, name: str, args: dict, call_id: str,
+                                earlier: Sequence[dict]) -> dict | None:
         sid = s["id"]
         bare = mcp_harness_tool(name)  # a harness tool over MCP is taint-checked and previewed as the native tool
         policy = self.policy(s)
@@ -695,6 +747,8 @@ class HostedRuns:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
         if decision.action == ALLOW and request.get("always_asks"):
             decision = Decision(ASK, "asks for more than this one change")
+        if decision.action == ALLOW and earlier:
+            decision = Decision(ASK, "asked before the restart, on another card")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
                                          "decision": decision.action, "reason": decision.reason})
         if decision.action == ALLOW:
@@ -724,8 +778,19 @@ class HostedRuns:
             reason = f"{reason or 'needs approval'}: {request['target']}"
         existing = {"id": "a-" + uuid.uuid4().hex[:8], "session_id": sid, "tool_call_id": call_id,
                     "tool": name, "args": args, "reason": reason, "detail": detail, "binding": binding}
-        extra = await self._review_ask(s, name, args, decision)
-        return self._persist_ask(sid, existing, extra)
+        if not earlier:
+            return self._persist_ask(sid, existing, await self._review_ask(s, name, args, decision))
+
+        def replace() -> dict:
+            """One write: a denial that landed meanwhile stands, or the new card takes the place of the open ones."""
+            now = [approval for old in earlier if (approval := self.db.sessions.get_approval(old["id"])) is not None]
+            denied = self._still_denied(now, call_id, name, args)
+            if denied is not None:
+                return denied
+            new = self._persist_ask(sid, existing, {"status": "pending", "smart": {}})
+            self._close_replaced(sid, now, "Asked again on a new card.")
+            return new
+        return await self.db.for_session(sid).awrite(replace)
 
     async def _allow_cli(self, sid: str, cli, request_id, name: str, args: dict, call_id: str,
                          approval_call_id: str = "", approval_id: str | None = None) -> None:

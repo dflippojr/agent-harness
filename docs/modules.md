@@ -444,10 +444,10 @@ Two kinds of approval leave the contents on the card and say "contents not shown
 
 **Approve** is there only when the text is the whole call and the card has nothing more. Otherwise there is only
 **Deny**, and a tap opens the card. The card has more when the text is cut or holds a character that a phone may not
-show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, and
-when the smart reviewer does not recommend to approve, has a risk flag or wants a person to decide. The sets of
-characters that a phone may not show, or that look like one of the notification's marks, are not complete: that depends
-on the phone's fonts.
+show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, for a
+Codex command that only the item of its request names, and when the smart reviewer does not recommend to approve, has a
+risk flag or wants a person to decide. The sets of characters that a phone may not show, or that look like one of the
+notification's marks, are not complete: that depends on the phone's fonts.
 
 ## Memory library clone health
 

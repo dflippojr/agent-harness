@@ -529,14 +529,29 @@ outranks any login and never refreshes. A session on the token has **no login vo
 **What a card shows.** The card is made from the call: the tool and every argument for Claude Code; the command, folder,
 environment and network target, or each file with its diff and the folder it asks to write to, for Codex. What the model
 wrote about the request comes last, under a label that says so ("About this request, written by the model", "Reason from
-Codex"). Each field starts with a mark that no value can hold, and a hidden character in a value is written out by its
-number (`harness/backends/card_text.py`). An approval answers only a request with equal arguments and the same card; an
-approval in another form answers none, and the call is asked again.
+Codex"). Each field starts with a mark that no value can hold, and a hidden character in a value, or one that looks like
+a mark, is written out by its number (`harness/backends/card_text.py`). A tab is shown as `⇥` and a line break at the very
+end of a value as `⏎`. A card with letters that are read from right to left says so in its first line, since the parts of
+such a line can appear in another order.
+
+**When the CLI asks again after a restart.** An approval answers only a request with equal arguments and the same card. A
+decision about a network request answers only the request with the same item id. Otherwise the call is asked again on a new
+card, and a person decides it: neither the policy nor the smart reviewer allows it. A call that was denied stays denied. An
+open approval in the former form is closed when the new card is made, with the status `cancelled` and the note "Asked again
+on a new card.". One that a later request of the run can still match stays open.
+
+**What Codex names only in the item.** A command request can leave its command to its item, whose text is for reading:
+Codex can write `[REDACTED_SECRET]` for a part of it
+([secrets/src/sanitizer.rs](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/secrets/src/sanitizer.rs)). A
+request whose command comes from the item with that mark is declined. Any other command or folder from the item is named as
+such on the card, and its notification has no **Approve**. Codex changes neither the folder, the file changes nor the MCP
+arguments of an item.
 
 **Codex's extra permissions are off** in every session, whatever name a config file uses: "Codex 0.154.0 verification",
 (d), above. When the Codex pin moves, recheck also that the fields of the approval requests
 (`codex app-server generate-json-schema`) are still the ones in `COMMAND_FIELDS`, `FILE_FIELDS`, `ELICITATION_FIELDS` and
-`META_FIELDS` (`harness/backends/codex.py`): a new field is declined until somebody adds it.
+`META_FIELDS` (`harness/backends/codex.py`): a new field is declined until somebody adds it. Recheck the mark in
+`LEFT_OUT` there too.
 
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
 `apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument
