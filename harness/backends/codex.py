@@ -85,15 +85,15 @@ def changes_of(item: dict) -> list:
 
 
 def file_args(item: dict) -> dict:
-    """A fileChange item as apply_patch arguments: the paths under /workspace and the diffs."""
+    """A fileChange item as apply_patch arguments: the paths under /workspace, a moved file's new path too, and the
+    diffs. The policy decides on these paths, so they stay as Codex wrote them: a backslash is part of a name."""
     paths, patches = [], []
     for change in changes_of(item):
         if not isinstance(change, dict):
             continue
-        raw = str(change.get("path") or "").replace("\\", "/")
-        path = raw if raw.startswith("/") else "/workspace/" + raw.lstrip("/")
-        if raw:
-            paths.append(path)
+        for raw in (change.get("path"), obj(change, "kind").get("move_path")):
+            if raw:
+                paths.append(str(raw) if str(raw).startswith("/") else f"/workspace/{raw}")
         if change.get("diff"):
             patches.append(str(change["diff"]))
     return {"file_paths": paths, "patch": "\n".join(patches)}

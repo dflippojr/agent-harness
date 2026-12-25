@@ -299,9 +299,8 @@ class Executor:
             raise OpError("url must be an https://... URL (local: repositories are only on the tower)", "tool")
         ws = self.workspace(p["session"], create=True)
         files = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE))
-        dest = p.get("dest") or url.rstrip("/").rsplit("/", 1)[-1]
-        if dest.endswith(".git"):
-            dest = dest[:-4]
+        # Only the repository's name loses its `.git`: a given `dest` is what the Server's policy decided on.
+        dest = p.get("dest") or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
         if p.get("direct"):
             files.direct(dest, DIRECT)
         target = files.resolve(dest)

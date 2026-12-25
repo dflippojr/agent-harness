@@ -40,8 +40,10 @@ _DEFAULT_HERE = _FOLDER_TOOLS - {"git_clone"}  # no path means the workspace roo
 CHANGES = {"write_file", "edit_file", "git_clone", "generate_image", "memory_edit", "memory_write", "Edit", "Write",
            "MultiEdit", "NotebookEdit", "apply_patch"}
 MAX_LINKS = 40
-NOT_FOLLOWED = ("the path can't be followed from here to the file it names; use the file's direct path, without '..', "
-                "'~' or a link")
+MAX_PATH = 4096  # characters; Linux takes no longer path
+TOO_LONG = f"a path is longer than {MAX_PATH} characters"
+NOT_FOLLOWED = ("the path can't be followed from here to the file it names; use the file's direct path in the "
+                "workspace, without '..', '~', a backslash or a link")
 
 
 def path_argument(name: str) -> str:
@@ -71,7 +73,7 @@ def _link_target(link: Path, root: Path) -> str | None:
         for base in (root, resolve_path(root)):
             if host.is_relative_to(base):
                 return posixpath.join(WORKSPACE, host.relative_to(base).as_posix())
-    return target.replace("\\", "/")
+    return target.replace("\\", "/") if os.name == "nt" else target
 
 
 def follow(root: Path, path: str) -> str | None:
@@ -123,7 +125,9 @@ class CallPath:
     @cached_property
     def lands(self) -> str | None:
         """The absolute path of the file or folder the call uses; None when it is not known, or the tool refuses it."""
-        if not isinstance(self.value, str) or "\0" in self.value or (self.hosted and self.text[:1] in ("~", "$")):
+        if not isinstance(self.value, str) or "\0" in self.value:
+            return None
+        if self.hosted and (self.text[:1] in ("~", "$") or "\\" in self.value):  # a backslash is part of a name there
             return None
         if self.root is None:
             unplaced = self.remote and self.absolute and relative(self.text) is None  # the runner's own path
@@ -139,7 +143,10 @@ class CallPath:
     @cached_property
     def unknown(self) -> bool:
         """Whether the call may use a file that none of `forms` names: the location isn't known, and the tool would not
-        refuse the path itself (as the harness's file tools do on this host)."""
+        refuse the path itself (as the harness's file tools do on this host). A hosted CLI's path outside the workspace
+        is unknown too: the rest of its container isn't visible here, and /proc/self/cwd, say, leads back in."""
+        if self.hosted and self.lands is not None:
+            return relative(self.lands) is None
         if self.lands is not None or (self.root is not None and not self.hosted and isinstance(self.value, str)):
             return False
         return self.hosted or not isinstance(self.value, str) or ".." in self.full.split("/")
@@ -189,10 +196,10 @@ class CallPath:
                 and self.name not in NATIVE_PATHS and self.name not in HOSTED_PATHS)
 
     def argument_forms(self, pattern: str) -> list[str]:
-        """What an argument rule that asks or denies is matched against, besides the argument itself."""
-        found = [self.written(form, pattern) for form in self.forms]
-        if not self.absolute or self.elsewhere:
-            found += [r for form in self.forms if (r := relative(form)) is not None]
+        """What an argument rule that asks or denies is matched against: the path as spelled, and each form in full
+        and relative to the workspace."""
+        found = [str(self.value), *(self.written(form, pattern) for form in self.forms)]
+        found += [r for form in self.forms if (r := relative(form)) is not None]
         return list(dict.fromkeys(found))
 
     def inside(self) -> bool:
@@ -224,6 +231,12 @@ class CallPaths:
             else:
                 value = "."
         return [self.at(item) for item in (value if isinstance(value, list) else [value])]
+
+    def too_long(self) -> bool:
+        """Whether a path given to a file tool is longer than any path can be."""
+        value = self.args.get(self.key) if self.name in NATIVE_PATHS or self.name in HOSTED_PATHS else None
+        return any(isinstance(item, str) and len(item) > MAX_PATH
+                   for item in (value if isinstance(value, list) else [value]))
 
     def into(self, folder: str) -> bool:
         """Whether a path is in the workspace folder `folder` (or is it), by its name or where it lands. The host may

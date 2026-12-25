@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
-from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, CallPaths, folded
+from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, TOO_LONG, CallPaths, folded
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -152,9 +152,10 @@ _GLOB_CHARS = re.compile(r"[*?\[{]")
 def _workspace_parts(value: str) -> list[str] | None:
     """The components under /workspace of a Claude Code read path (relative paths start at its cwd, /workspace),
     or None when the path leaves /workspace or uses a form the CLI may expand differently (~, $VAR). Any `..` is
-    refused: normalizing it away would hide a link before it (`link/../x` opens x beside the link's target)."""
-    raw = value.strip().replace("\\", "/")
-    if raw.startswith(("~", "$")) or "\0" in raw or ".." in raw.split("/"):
+    refused: normalizing it away would hide a link before it (`link/../x` opens x beside the link's target). So is a
+    backslash, which is part of a name in the CLI's container (and an escape in a Glob pattern)."""
+    raw = value.strip()
+    if raw.startswith(("~", "$")) or "\0" in raw or "\\" in raw or ".." in raw.split("/"):
         return None
     normalized = posixpath.normpath(raw if raw.startswith("/") else "/workspace/" + raw)
     if normalized == "/workspace":
@@ -209,6 +210,17 @@ def _workspace_read_matches(rule: dict, name: str, args: dict, root: Path | None
     return root is None or not _crosses_link(root, parts, glob=pattern is not None)
 
 
+def _path_settles(rule: dict, paths: CallPaths) -> bool:
+    """Whether an allow rule on the path says enough about the call. Where a clone comes from is another question, for
+    a rule on its `url`; and a Glob pattern can leave the folder that the path names."""
+    if paths.name == "git_clone":
+        return "url" in (rule.get("args") or {})
+    if paths.name == "Glob":
+        return _workspace_read_matches({"workspace_read": "path"}, "Glob",
+                                       {**paths.args, "path": paths.all[0].lands}, paths.root)
+    return True
+
+
 def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
     """A `path` rule on a call: an allow rule needs every path of it to land on a match, any other rule one path that
     matches in any of its forms (harness/policy_paths.py). _Unusable when such a rule can't tell."""
@@ -219,7 +231,8 @@ def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
             return any(fnmatch.fnmatchcase(t, g) for t in folded(texts) for g in folded(globs))
         return any(fnmatch.fnmatch(t, g) for t in texts for g in globs)
     if rule["action"] == ALLOW:
-        return bool(paths.all) and all(matches(path.globbed_landing()) for path in paths.all)
+        return (bool(paths.all) and all(matches(path.globbed_landing()) for path in paths.all)
+                and _path_settles(rule, paths))
     if any(matches(path.globbed()) or (path.folds and matches(path.globbed(), fold=True)) for path in paths.all):
         return True
     if any(path.unknown for path in paths.all):
@@ -229,21 +242,14 @@ def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
 
 def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: Callable[[str], bool]) -> bool:
     """An `args` rule on the argument that holds the call's path (or its list of paths), compared as _path_rule_matches
-    does. An ask or deny rule still matches the argument as it was spelled, too."""
+    does, each path of a list by itself. An ask or deny rule still matches the argument as it was spelled, too."""
     value = paths.args.get(paths.key, "")
-    listed = isinstance(value, list)
     if rule["action"] == ALLOW:
         landings = [path.written(path.lands, pattern) if path.lands else None for path in paths.all]
         if not landings or None in landings:
             return not paths.all and search(str(value))  # no path in the call: only the argument itself is there
-        return search(str(landings) if listed else str(landings[0]))
-    if search(str(value)):
-        return True
-    if listed:
-        found = [str([path.written(form(path), pattern) for path in paths.all])
-                 for form in (lambda path: path.collapsed, lambda path: path.lands or path.collapsed)]
-    else:
-        found = [form for path in paths.all for form in path.argument_forms(pattern)]
+        return all(search(str(landing)) for landing in landings)
+    found = [str(value), *(form for path in paths.all for form in path.argument_forms(pattern))]
     if any(search(text) for text in dict.fromkeys(found)):
         return True
     if any(path.unknown for path in paths.all):
@@ -1079,6 +1085,8 @@ class Policy:
             shell = _ShellAnalysis()
             _analyze_shell(str(args.get("command", "")), shell)
         paths = CallPaths(name, args, self.workspace_root, self.remote)
+        if paths.too_long():
+            return Decision(DENY, TOO_LONG)
         decision = self._rule_decision(name, args, alias, shell, budget=budget, prepared=prepared, paths=paths)
         if shell is not None and (decision is None or decision.action != DENY):
             # Decision 1: syntax outside the closed grammar cannot inherit a

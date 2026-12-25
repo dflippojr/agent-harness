@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 from harness import delegate_edit
+from harness.backends.codex import FILE_APPROVAL, CodexTranslator
+from harness.backends.events import PermissionRequest
 from harness.fileops import FileOps, ToolError, bound_writes_supported
 from harness.llm import Completion
 from harness.manager import Manager
@@ -98,12 +100,13 @@ def test_an_allow_rule_covers_only_the_file_the_call_uses(tmp_path, tool):
     root = _workspace(tmp_path)
     (root / "docs").mkdir()
     _link_dir(root / "docs" / "alias", root / "protected")
-    policy = Policy([{"tool": tool, "path": "docs/**", "action": ALLOW},
+    source = {"args": {"url": "^https://github.com/a/b$"}} if tool == "git_clone" else {}  # a clone needs this too
+    policy = Policy([{"tool": tool, "path": "docs/**", **source, "action": ALLOW},
                      {"tool": "*", "action": DENY, "reason": "the rest"}], workspace_root=root)
     listed = tool in LISTS
 
     def decide(path: str) -> str:
-        return policy.decide(tool, {TOOLS[tool]: [path]} if listed else {TOOLS[tool]: path}).action
+        return policy.decide(tool, {TOOLS[tool]: [path]} if listed else _args(tool, path)).action
     assert decide("docs/a") == ALLOW
     assert decide("x/../docs/a") == ALLOW
     for path in ("docs/../protected/a", "docs/alias/a", "docs/alias/../protected/a", "../docs/a"):
@@ -312,13 +315,17 @@ class _Cli:
         self.answers.append((behavior, message))
 
 
+def _hosted_session(m: Manager, workspace: Path, backend: str) -> None:
+    m.db.sessions.insert_session({"id": "s1", "title": "t", "project": "p", "target": "tower", "model": "m",
+                                  "backend": backend, "status": "running", "workspace": str(workspace),
+                                  "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {"run_id": "r"}})
+
+
 @pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"])
 def test_a_hosted_change_with_a_control_character_in_its_path_is_refused(tmp_path, tool):
     m = Manager(make_cfg(tmp_path))
     try:
-        m.db.sessions.insert_session({"id": "s1", "title": "t", "project": "p", "target": "tower", "model": "m",
-                                      "backend": "claude", "status": "running", "workspace": str(tmp_path),
-                                      "created_at": 1.0, "updated_at": 1.0, "context": [], "run": {"run_id": "r"}})
+        _hosted_session(m, tmp_path, "claude")
         m.runner.policy = lambda s: Policy([{"tool": tool, "action": ASK}])
         cli = _Cli()
         request = {"tool_name": tool, "tool_use_id": "t1", "input": _args(tool, "/workspace/a\u202etxt")}
@@ -374,3 +381,159 @@ def test_a_delegated_edit_is_decided_on_the_files_it_changes(tmp_path):
                                          '"new_text": "new"}]}', "stop", texts)
     assert Policy([{"tool": "edit_file", "path": GLOB, "action": ASK}], workspace_root=root).decide(
         "edit_file", {"path": edits[0]["path"]}).action == ASK
+
+
+# A moved file: Codex names the new path beside the old one, in the change's kind.
+def _codex_change(path: str, move_path: str | None = None):
+    translator = CodexTranslator()
+    kind = {"type": "update", "move_path": move_path}
+    translator.translate({"method": "item/started", "params": {"item": {
+        "id": "i1", "type": "fileChange", "changes": [{"path": path, "kind": kind, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]}}})
+    [event] = translator.translate({"id": 1, "method": FILE_APPROVAL, "params": {"itemId": "i1"}})
+    assert isinstance(event, PermissionRequest)
+    return event
+
+
+@pytest.mark.parametrize("moved", ["/workspace/protected/a", "protected/a", "/workspace/x/../protected/a"])
+@pytest.mark.parametrize("action", [ASK, DENY])
+def test_a_moved_file_is_decided_on_its_new_path_too(tmp_path, action, moved):
+    policy = Policy([{"tool": "apply_patch", "path": GLOB, "action": action}], workspace_root=_workspace(tmp_path))
+    event = _codex_change("/workspace/src/a", moved)
+    assert policy.decide(event.tool, event.args).action == action
+    plain = _codex_change("/workspace/src/a")
+    assert policy.decide(plain.tool, plain.args).action == ALLOW
+
+
+@pytest.mark.parametrize("moved", ["/workspace/.claude/settings.json", "/etc/x"])
+def test_a_move_out_of_the_workspace_or_into_dot_claude_is_asked_and_the_card_names_it(tmp_path, moved):
+    m = Manager(make_cfg(tmp_path))
+    try:
+        root = _workspace(tmp_path)
+        _hosted_session(m, root, "codex")
+        m.runner.policy = lambda s: Policy(workspace_root=root)
+        event, cli = _codex_change("/workspace/src/a", moved), _Cli()
+        request = {"tool_name": event.tool, "tool_use_id": "t1", "input": event.args}
+
+        async def body():
+            task = asyncio.create_task(m.runner._authorize_cli("s1", cli, "r1", request))
+            for _ in range(500):
+                if task.done() or m.db.sessions.pending_approvals("s1"):
+                    break
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        asyncio.run(body())
+        assert cli.answers == [], "the move was allowed without a card"
+        [card] = m.db.sessions.pending_approvals("s1")
+        assert card["args"]["file_paths"] == ["/workspace/src/a", moved]
+    finally:
+        m.db.close()
+
+
+def test_a_clone_on_a_runner_goes_where_it_was_decided(tmp_path):
+    """Only a repository's name loses its `.git`; a destination that was given is used as it is."""
+    runner, root = _runner(tmp_path), _workspace(tmp_path)
+    runner.workspace = lambda _sid, create=False: root
+    ran = []
+    runner.run_sandboxed = lambda _rid, _sid, _ws, command, *_a, **_k: ran.append(command) or {"code": 0, "output": ""}
+    policy = Policy([{"tool": "git_clone", "path": "new/**", "action": DENY}], remote=True)
+    url = "https://github.com/a/new.git"
+    assert policy.decide("git_clone", {"url": url}).action == DENY
+    assert policy.decide("git_clone", {"url": url, "dest": "new.git"}).action == ALLOW
+    assert runner.op_git_clone("r-1", {"session": "s-1", "url": url, "dest": "new.git"}).endswith("into new.git")
+    assert runner.op_git_clone("r-2", {"session": "s-1", "url": url}).endswith("into new")
+    assert [command.split()[-1].strip("'") for command in ran] == ["new.git", "new"]
+
+
+@needs_pinned_dirs  # so not on Windows, where a name can't hold a backslash
+def test_a_backslash_in_a_hosted_path_is_part_of_a_name(tmp_path):
+    """The CLIs run on Linux, where `b\\c` is one name, here of a link."""
+    root = _workspace(tmp_path)
+    os.symlink("protected", root / "b\\c")
+    os.symlink("/etc", root / "e\\f")
+    os.symlink("b\\c", root / "alias")
+    policy = Policy([{"tool": ["Write", "Read", "apply_patch"], "path": GLOB, "action": DENY}], workspace_root=root)
+    for path in ("/workspace/b\\c/a", "b\\c/a", "/workspace/alias/a"):
+        assert policy.decide("Write", {"file_path": path}).action == DENY, path
+        assert policy.decide("Read", {"file_path": path}).action == DENY, path
+        event = _codex_change(path)
+        assert policy.decide(event.tool, event.args).action == DENY, path
+    for tool, key in HOSTED.items():
+        assert Policy(workspace_root=root).decide(tool, {key: "/workspace/e\\f/passwd"}).action == ASK, tool
+    assert Policy(workspace_root=root).decide("Glob", {"pattern": "e\\f/*"}).action == ASK
+    event = _codex_change("e\\f/passwd")
+    assert event.args["file_paths"] == ["/workspace/e\\f/passwd"]
+    assert Policy(workspace_root=root).decide(event.tool, event.args).action == ASK
+
+
+def test_an_allow_rule_on_a_path_does_not_settle_where_a_clone_comes_from(tmp_path):
+    root = _workspace(tmp_path)
+    policy = Policy([{"tool": "*", "path": "docs/**", "action": ALLOW}], workspace_root=root)
+    assert policy.decide("git_clone", {"url": "https://example.invalid/a/r", "dest": "docs/r"}).action == ASK
+    assert policy.decide("git_clone", {"url": "https://github.com/a/r", "dest": "docs/r"}).action == ALLOW
+    assert policy.decide("write_file", {"path": "docs/r"}).action == ALLOW
+    named = Policy([{"tool": "git_clone", "path": "docs/**", "args": {"url": r"^https://example\.invalid/"},
+                     "action": ALLOW}], workspace_root=root)
+    assert named.decide("git_clone", {"url": "https://example.invalid/a/r", "dest": "docs/r"}).action == ALLOW
+    assert named.decide("git_clone", {"url": "https://example.invalid/a/r", "dest": "src/r"}).action == ASK
+
+
+def test_an_allow_rule_on_a_path_does_not_cover_a_glob_pattern_that_leaves_the_workspace(tmp_path):
+    root = _workspace(tmp_path)
+    (tmp_path / "outside").mkdir()
+    _link_dir(root / "x" / "out", tmp_path / "outside")
+    policy = Policy([{"tool": "*", "path": "**", "action": ALLOW}], workspace_root=root)
+    for args in ({"pattern": "/etc/*"}, {"pattern": "../../etc/*"}, {"path": "x", "pattern": "../../etc/*"},
+                 {"path": "/workspace/x", "pattern": "/etc/*"}, {"path": "x", "pattern": "out/*"}):
+        assert policy.decide("Glob", args).action == ASK, args
+    for args in ({"pattern": "**/*.py"}, {"path": "x", "pattern": "*.md"}, {"pattern": "/workspace/x/*"}):
+        assert policy.decide("Glob", args).action == ALLOW, args
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
+def test_a_hosted_path_outside_the_workspace_may_lead_back_into_it(tmp_path, seen):
+    root = _workspace(tmp_path) if seen else None
+    rules = [{"tool": ["Read", "Write", "Grep"], "path": GLOB, "action": DENY}]
+    for later in ([], [{"tool": "*", "action": ALLOW}]):
+        policy = Policy([*rules, *later], workspace_root=root)
+        for tool in ("Read", "Write", "Grep"):
+            assert policy.decide(tool, {HOSTED[tool]: "/proc/self/cwd/protected/a"}).action == DENY, tool
+    for tool in ("Read", "Write", "Grep"):  # with no rule on paths it is asked, as before
+        assert Policy(workspace_root=root).decide(tool, {HOSTED[tool]: "/tmp/a"}).action == ASK
+    named = Policy([{"tool": "Read", "args": {"file_path": "^/opt/docs/"}, "action": ALLOW}, *rules], workspace_root=root)
+    assert named.decide("Read", {"file_path": "/opt/docs/a"}).action == ALLOW  # an earlier rule names it
+
+
+@pytest.mark.parametrize("action", [ASK, DENY])
+@pytest.mark.parametrize("pattern", [r"^protected/", r"^/workspace/protected/", r"^protected/a$"])
+@pytest.mark.parametrize("tool", sorted({**HOSTED, **LISTS}))
+def test_a_rule_on_a_path_argument_is_tried_on_each_path_and_in_both_forms(tmp_path, tool, pattern, action):
+    args = {**HOSTED, **LISTS}
+    policy = Policy([{"tool": tool, "args": {args[tool]: pattern}, "action": action, "reason": "sensitive"}],
+                    workspace_root=_workspace(tmp_path))
+    for path in ("/workspace/protected/a", "protected/a", "/workspace/x/../protected/a"):
+        value = ["/workspace/src/ok.py", path] if tool in LISTS else path
+        assert policy.decide(tool, {args[tool]: value}).reason == "sensitive", path
+    value = ["/workspace/src/protected/a"] if tool in LISTS else "/workspace/src/protected/a"
+    assert policy.decide(tool, {args[tool]: value}).reason != "sensitive"
+
+
+def test_an_allow_rule_on_a_list_of_paths_needs_each_of_them(tmp_path):
+    policy = Policy([{"tool": "apply_patch", "args": {"file_paths": "^/workspace/docs/"}, "action": ALLOW},
+                     {"tool": "apply_patch", "action": DENY}], workspace_root=_workspace(tmp_path))
+    assert policy.decide("apply_patch", {"file_paths": ["/workspace/docs/a", "/workspace/docs/b"]}).action == ALLOW
+    assert policy.decide("apply_patch", {"file_paths": ["/workspace/docs/a", "/workspace/src/b"]}).action == DENY
+    loose = Policy([{"tool": "apply_patch", "args": {"file_paths": "/docs/"}, "action": ALLOW},
+                    {"tool": "apply_patch", "action": DENY}], workspace_root=_workspace(tmp_path))
+    assert loose.decide("apply_patch", {"file_paths": ["/workspace/docs/a", "/workspace/src/b"]}).action == DENY
+
+
+@pytest.mark.parametrize("remote", [True, False])
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_a_path_longer_than_a_path_can_be_is_refused(tmp_path, tool, remote):
+    policy = Policy([{"tool": tool, "path": GLOB, "action": ASK}], workspace_root=None if remote else tmp_path,
+                    remote=remote)
+    for path in ("/a" * 2100, "a/" * 2100):
+        decision = policy.decide(tool, _args(tool, path))
+        assert decision.action == DENY and "4096" in decision.reason
+    assert "4096" not in policy.decide(tool, _args(tool, "a" * 4096)).reason
