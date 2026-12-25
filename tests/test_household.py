@@ -576,10 +576,12 @@ def test_filesystem_isolation_duplicate_slugs_and_containment(tmp_path):
         assert contained(cafe_nfc, ar)
         cafe_nfd = ar / unicodedata.normalize("NFD", "café")
         assert contained(cafe_nfd, ar) or not cafe_nfd.exists()
-        escaped_case = Path(str(ar).swapcase()) if os.name == "nt" else ar.parent / (ar.name.upper() + "-x")
-        if escaped_case != ar.resolve() and escaped_case.exists():
+        sibling = ar.parent / (ar.name + "-x")  # a folder beside the root whose name begins with the root's
+        sibling.mkdir()
+        assert not contained(sibling, ar) and not contained(sibling / "notes", ar)
+        for path in (sibling, sibling / "notes"):
             with pytest.raises(ContainmentError):
-                require_contained(escaped_case, ar)
+                require_contained(path, ar)
         assert not contained(ar / ".." / ".." / "scratch", ar)
 
         link = ar / "escape"

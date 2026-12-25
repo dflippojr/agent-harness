@@ -17,6 +17,7 @@ from harness import cli_domains, credential_sources, member_keys
 from harness.cli_backends import ClaudeSession, CliBackendError
 from harness.config import BackendConfig
 from harness.admin import PREFIX
+from harness.app_stores import WEB_APP_ID
 from harness.manager import HarnessError
 from harness.member_keys import MemberKeys
 from test_household import ALICE, BOB, OWNER, H, create_member, household
@@ -87,13 +88,18 @@ def test_a_canary_key_never_reaches_responses_logs_events_or_the_database_in_cle
         assert claude["configured"] and claude["last4"] == CANARY[-4:]
         assert "may incur provider API charges" in body["billing_warning"]
         assert CANARY not in caplog.text
-        for table in ("sessions", "events", "audit", "usage"):
-            try:
-                rows = sqlite3.connect(m.cfg.db_path).execute(f"SELECT * FROM {table}").fetchall()
-            except sqlite3.OperationalError:
-                continue
-            assert CANARY not in repr(rows), table
-        assert CANARY.encode() not in m.cfg.db_path.read_bytes()
+        # The main store has the accounts and their audit; the owner's and members' sessions are in Web's.
+        web = m.db.store_path(WEB_APP_ID)
+        found = {}
+        for store in (m.cfg.db_path, web):
+            for table in ("sessions", "events", "account_audit", "usage"):
+                with contextlib.closing(sqlite3.connect(store)) as conn:
+                    found[store, table] = conn.execute(f"SELECT * FROM {table}").fetchall()
+                assert CANARY not in repr(found[store, table]), (store, table)
+            for file in (store, store.with_name(store.name + "-wal")):
+                assert not file.exists() or CANARY.encode() not in file.read_bytes(), file
+        # Rows were there to read, in the store that holds each.
+        assert found[m.cfg.db_path, "account_audit"] and s["id"] in repr(found[web, "sessions"])
 
 
 def test_the_key_endpoints_are_for_the_signed_in_member_alone(tmp_path, monkeypatch):

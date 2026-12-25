@@ -106,7 +106,121 @@ def test_a_link_does_not_hide_the_file_it_lands_on(tmp_path, action, tool):
                         workspace_root=root)
     assert policy.decide(tool, _args(tool, "src/far/../protected/a")).action == action
     other = policy.decide(tool, _args(tool, "/workspace/src/plain/a"))
-    assert not other.undecided and other.action == (ASK if tool in ("NotebookEdit", "apply_patch") else ALLOW)
+    assert not other.undecided and other.action == (ASK if tool == "apply_patch" else ALLOW)
+
+
+# Claude Code's tools that write one file. `file_path` and `notebook_path` are the arguments one of them writes to.
+WRITERS = ["Edit", "MultiEdit", "NotebookEdit", "Write"]
+OTHER_ARGUMENT = {"file_path": "notebook_path", "notebook_path": "file_path"}
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_hosted_edit_is_decided_by_the_argument_the_tool_writes_to(tmp_path, tool, seen):
+    """An edit in the workspace needs no card, a notebook's included; the other tools' argument says nothing."""
+    policy = Policy(workspace_root=_workspace(tmp_path) if seen else None)
+    key, inside, outside = HOSTED[tool], "/workspace/src/a.ipynb", "/tmp/a.ipynb"
+    other = OTHER_ARGUMENT[key]
+    assert policy.decide(tool, {key: inside}).action == ALLOW
+    assert policy.decide(tool, {key: inside, other: outside}).action == ALLOW
+    assert policy.decide(tool, {key: outside}).action == ASK
+    assert policy.decide(tool, {key: outside, other: inside}).action == ASK
+    for path in ("/workspace/.claude/a.ipynb", "/workspace/src/../.claude/a.ipynb"):
+        assert policy.decide(tool, {key: path}).action == ASK
+        assert policy.decide(tool, {key: path, other: inside}).action == ASK
+
+
+@pytest.mark.parametrize("value", [None, "", " ", 7, True, ["/workspace/src/a.ipynb"], {"path": "/workspace/src/a"}],
+                         ids=["null", "empty", "blank", "number", "boolean", "list", "object"])
+@pytest.mark.parametrize("tool", WRITERS)
+def test_a_hosted_edit_without_a_path_in_text_is_asked(tmp_path, tool, value):
+    policy = Policy(workspace_root=_workspace(tmp_path))
+    key = HOSTED[tool]
+    other = {OTHER_ARGUMENT[key]: "/workspace/src/a.ipynb"}
+    assert policy.decide(tool, {key: value}).action == ASK
+    assert policy.decide(tool, {key: value, **other}).action == ASK
+    assert policy.decide(tool, other).action == ASK
+
+
+# Hosted paths that are not the same without the white space around them. The CLI takes the argument as it is.
+PADDED = [" /workspace/src/a", "\n/workspace/src/a", "\u00a0/workspace/src/a", "/workspace/src/a ", "/workspace/end ",
+          "\t/workspace/src/a\t", " src/a", " ", " /workspace/src/\0a"]
+
+
+def _padded_workspace(tmp_path: Path) -> Path:
+    """A workspace whose links are named with the white space of PADDED, where the host can have such names."""
+    root = _workspace(tmp_path)
+    if os.name != "nt":
+        (tmp_path / "elsewhere").mkdir()
+        for name in (" ", "\n", "\u00a0", "\t", "end "):
+            _link_dir(root / name, tmp_path / "elsewhere")
+        _link_dir(root / "kept ", root / "protected")
+    return root
+
+
+@pytest.mark.parametrize("allowed", [[], [{"action": ALLOW}], [{"path": "**", "action": ALLOW}]],
+                         ids=["defaults", "allow-rule", "allow-path-rule"])
+@pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
+@pytest.mark.parametrize("path", PADDED, ids=ascii)
+@pytest.mark.parametrize("tool", sorted([*HOSTED, "apply_patch"]))
+def test_a_hosted_path_with_spaces_around_it_is_asked(tmp_path, tool, path, seen, allowed):
+    root = _padded_workspace(tmp_path) if seen else None
+    policy = Policy([{"tool": tool, **rule} for rule in allowed], workspace_root=root)
+    assert policy.decide(tool, _args(tool, path)).action == ASK
+
+
+@pytest.mark.parametrize("tool", sorted([*HOSTED, "apply_patch"]))
+def test_a_deny_rule_covers_a_hosted_path_with_spaces_around_it(tmp_path, tool):
+    """By the path as it is, and by the path without the spaces."""
+    root = _padded_workspace(tmp_path)
+    whole = {"tool": tool, "action": DENY}
+    by_path = {"tool": tool, "path": GLOB, "action": DENY}
+    by_argument = {"tool": tool, "args": {TOOLS[tool]: "^/workspace/protected/"}, "action": DENY}
+    allow_first = {"tool": tool, "path": "**", "action": ALLOW}
+    for path in (" /workspace/protected/a", "/workspace/protected/a\n", "\u00a0/workspace/x/../protected/a "):
+        for rules in ([whole], [by_path], [by_argument], [allow_first, by_path]):
+            assert Policy(rules, workspace_root=root).decide(tool, _args(tool, path)).action == DENY
+    named = {"tool": tool, "path": "src/b ", "action": DENY}  # the file's name ends in a space
+    for path in ("/workspace/src/b ", "//workspace/src/b ", "src/b ", "/workspace/src/./b "):
+        for seen in (root, None):
+            assert Policy([named], workspace_root=seen).decide(tool, _args(tool, path)).action == DENY
+    # The name with its space: here a link to protected/. A Windows host can't look it up, so the call is refused.
+    folder = {"tool": tool, "path": ["protected", GLOB], "action": DENY}
+    assert Policy([folder], workspace_root=root).decide(tool, _args(tool, "/workspace/kept ")).action == DENY
+
+
+@pytest.mark.parametrize("tool", sorted(HOSTED))
+def test_a_hosted_path_with_spaces_inside_it_stays_as_it_is(tmp_path, tool):
+    root = _workspace(tmp_path)
+    policy = Policy(workspace_root=root)
+    for path in ("/workspace/src/a b", "/workspace/my docs/a b.txt"):
+        assert policy.decide(tool, _args(tool, path)).action == ALLOW
+        rule = {"tool": tool, "path": "src/**", "action": DENY}
+        assert Policy([rule], workspace_root=root).decide(tool, _args(tool, path)).action == (
+            DENY if "/src/" in path else ALLOW)
+
+
+@pytest.mark.parametrize("tool", sorted(NATIVE))
+def test_the_harness_s_own_tools_still_take_a_path_without_the_spaces_around_it(tmp_path, tool):
+    """They drop the spaces themselves, so the file is the one that the rule sees."""
+    policy = Policy([{"tool": tool, "path": GLOB, "action": DENY}], workspace_root=_workspace(tmp_path))
+    assert policy.decide(tool, _args(tool, " protected/a ")).action == DENY
+    assert policy.decide(tool, _args(tool, " src/a ")).action == ALLOW
+
+
+def test_a_notebook_edit_through_a_link_out_of_the_workspace_is_asked(tmp_path):
+    root = _workspace(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    _link_dir(root / "out", tmp_path / "elsewhere")
+    decision = Policy(workspace_root=root).decide("NotebookEdit", {"notebook_path": "/workspace/out/a.ipynb"})
+    assert decision.action == ASK
+
+
+@pytest.mark.parametrize("action", [ASK, DENY])
+def test_a_projects_own_rule_still_comes_before_the_one_for_edits_in_the_workspace(action):
+    policy = Policy([{"tool": "NotebookEdit", "action": action, "reason": "notebooks"}])
+    decision = policy.decide("NotebookEdit", {"notebook_path": "/workspace/src/a.ipynb"})
+    assert (decision.action, decision.reason) == (action, "notebooks")
 
 
 @pytest.mark.parametrize("tool", sorted(TOOLS))
@@ -589,6 +703,36 @@ def test_a_hosted_change_with_a_control_character_in_its_path_is_refused(tmp_pat
         asyncio.run(asyncio.wait_for(m.runner._authorize_cli("s1", cli, "r1", request), 10))
         assert [a[0] for a in cli.answers] == ["deny"] and "control character" in cli.answers[0][1]
         assert m.db.sessions.approvals("s1") == []
+    finally:
+        m.db.close()
+
+
+def test_a_hosted_notebook_edit_waits_for_the_owner_unless_the_notebook_is_in_the_workspace(tmp_path):
+    m = Manager(make_cfg(tmp_path))
+
+    async def answer(call_id: str, args: dict, approve: bool | None) -> str:
+        """What the CLI is told; `approve` is the owner's answer to the card, None where there must be none."""
+        cli = _Cli()
+        request = {"tool_name": "NotebookEdit", "tool_use_id": call_id, "input": {**args, "new_source": "x"}}
+        asked = asyncio.create_task(m.runner._authorize_cli("s1", cli, call_id, request))
+        while approve is not None and not (cards := m.db.sessions.pending_approvals("s1")):
+            assert not asked.done(), cli.answers
+            await asyncio.sleep(0.01)
+        if approve is not None:
+            assert cards[0]["args"]["notebook_path"] == args["notebook_path"]
+            m.decide("s1", cards[0]["id"], approve=approve)
+        await asked
+        return cli.answers[0][0]
+
+    async def body():
+        inside, outside = "/workspace/a.ipynb", "/tmp/a.ipynb"
+        assert await answer("t1", {"notebook_path": inside}, None) == "allow"
+        assert m.db.sessions.approvals("s1") == []
+        assert await answer("t2", {"notebook_path": outside, "file_path": inside}, False) == "deny"
+        assert await answer("t3", {"notebook_path": outside}, True) == "allow"
+    try:
+        _hosted_session(m, tmp_path, "claude")
+        asyncio.run(asyncio.wait_for(body(), 20))
     finally:
         m.db.close()
 

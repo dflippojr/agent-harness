@@ -479,17 +479,20 @@ outranks any login and never refreshes. A session on the token has **no login vo
 
 | Backend | Bridge |
 | --- | --- |
-| Claude | `can_use_tool` control request → harness policy first (project rules, defaults; e.g. Read/Grep/Glob/LS inside the workspace allow, Edit/Write inside the workspace allow, Bash asks unless it matches the allow patterns, WebFetch asks) → `ALLOW` answers at once, `ASK` creates a normal approval (card, `approval_requested` event, ntfy), `DENY` answers with the reason. The decision note goes back as the deny message. Reads outside `/workspace`, or through a symlink or junction in the host workspace, ask ("reads a file outside /workspace", never smart-approved): the state at `/home/agent/.claude` holds the domain's other sessions' history and the shared login is mounted next to it (#370, #371). |
+| Claude | `can_use_tool` control request → harness policy first (project rules, defaults; e.g. Read/Grep/Glob/LS inside the workspace allow, Edit/Write/NotebookEdit inside the workspace allow, Bash asks unless it matches the allow patterns, WebFetch asks) → `ALLOW` answers at once, `ASK` creates a normal approval (card, `approval_requested` event, ntfy), `DENY` answers with the reason. The decision note goes back as the deny message. Reads outside `/workspace`, or through a symlink or junction in the host workspace, ask ("reads a file outside /workspace", never smart-approved): the state at `/home/agent/.claude` holds the domain's other sessions' history and the shared login is mounted next to it (#370, #371). |
 | Codex | app-server approval requests (command, file change, and MCP tool calls as `mcpServer/elicitation/request`) → the same path. A network request's `networkApprovalContext` becomes the arguments `host`, `protocol` and `port`; 0.154.0 sends no port, and a decision about a target with an unknown part is never reused (#1255). Fallback if app-server proves unstable: `codex exec --sandbox workspace-write` with approvals off, contained by the Docker sandbox plus branch review. |
 | Cursor | No host approvals exist. **Decided:** `--force` inside the Docker sandbox (egress allowlist: Cursor's domains only), with changes landing only through branch review. |
 
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
 `apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument
 that holds a path, sees the file that the call uses, however the path is spelled and through links as the CLI's
-container follows them (`harness/policy_paths.py`). A file that Codex moves is decided on its new path too. The built-in
-rule that lets a hosted CLI write inside the workspace follows links too: a write that lands outside asks. The first
-matching rule decides, whatever its action: a path can match one rule as it is spelled and another where it lands, so a
-deny belongs before an ask or allow that could match the same call.
+container follows them (`harness/policy_paths.py`). A rule with `args` covers only the tools that have that argument
+(`NotebookEdit` has `notebook_path`, not `file_path`), so use `path` to cover every tool. A path with spaces around it
+is asked, never allowed, because the CLI takes them as part of the name; a deny rule covers it with and without them. A
+file that Codex moves is decided on its new path too. The built-in rule that lets a hosted CLI write inside the
+workspace follows links too: a write that lands outside asks. The first matching rule decides, whatever its action: a
+path can match one rule as it is spelled and another where it lands, so a deny belongs before an ask or allow that could
+match the same call.
 
 ### Usage, limits and billing (requirement 5)
 
