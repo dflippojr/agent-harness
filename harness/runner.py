@@ -40,6 +40,7 @@ from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpToken
 from .principal import OWNER_USER_ID, session_user_id
 from .pattern_search import Budget, SearchTimeLimit
 from .policy_checks import PolicyChecks
+from .policy_paths import unshown_change
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
                      ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
@@ -700,7 +701,8 @@ class Runner(HostedRuns):
                    and s.get("target", "tower") == "tower" and module_effective(self.cfg, "mcp_client") else [])
         rules = (project.rules if project else []) + [r for server in servers for r in server.get("rules", [])]
         return Policy(rules, repo=bool(project and project.repo), mcp_servers=[server["name"] for server in servers],
-                      workspace_root=Path(s["workspace"]) if s.get("workspace") else None)
+                      workspace_root=Path(s["workspace"]) if s.get("workspace") else None,
+                      remote=s.get("target", "tower") != "tower")
 
     def quota_mb(self, s: dict) -> int:
         project = self.project_for(s)
@@ -984,7 +986,10 @@ class Runner(HostedRuns):
             await self._acquire(sid)
 
     async def _remote_call(self, sid: str, ws: RemoteWorkspace, name: str, args: dict) -> str:
-        return await self._remote_await(sid, ws, name, ws.call(name, args))
+        s = self.db.sessions.get_session(sid)
+        policy = self.policy(s) if s is not None else None
+        direct = {"direct": True} if isinstance(policy, Policy) and policy.needs_direct_path(name, args) else {}
+        return await self._remote_await(sid, ws, name, ws.call(name, args, **direct))
 
     async def _remote_await(self, sid: str, ws: RemoteWorkspace, name: str, coro) -> str:
         """A runner call that may outlive the runner's connection (the lid closed mid-command): once the runner
@@ -2045,6 +2050,9 @@ class Runner(HostedRuns):
                         reason: str) -> tuple[str, str, str | None, dict]:
         """_ask_details and the approval's binding: the state of each file its card was made from (file_state), from
         the same read as the card. A file change is applied only while that state still holds."""
+        unshown = unshown_change(name, args)
+        if unshown is not None:
+            return "", reason, f"Error: {unshown}", {}
         if name in ("write_file", "edit_file"):
             empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
                      "the file can't be read, or nothing changes), so it was not asked and nothing was written.")

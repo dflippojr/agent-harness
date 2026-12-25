@@ -102,3 +102,15 @@ def test_literal_backslash_and_escaped_cr_remain_distinguishable(approval, capsy
     data = approval("one\\r\n", "\\r", "\r")
     output = render(data, capsys)
     assert "    -one\\\\r\n    +one\\r\n" in output
+
+
+@pytest.mark.parametrize("char, shown", [("\u202e", "\\u202e"), ("\u2066", "\\u2066"), ("\u200b", "\\u200b"),
+                                         ("\x1b", "\\x1b"), ("\ufeff", "\\ufeff"), ("\U000e0041", "\\U000e0041")])
+def test_a_character_that_does_not_show_is_written_out_everywhere_on_the_request(capsys, char, shown):
+    cli._print_approval_request({"id": "a-1", "tool": f"to{char}ol", "reason": f"rea{char}son",
+                                 "args": {"content": f"x{char}y"}, "detail": f"--- a/f\n+++ b/f\n+x{char}y"})
+    output = capsys.readouterr().out
+    for color in (cli.RESET, cli.YELLOW, cli.BOLD):
+        output = output.replace(color, "")
+    assert char not in output
+    assert output.count(shown) >= 3

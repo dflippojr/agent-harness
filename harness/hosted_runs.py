@@ -31,6 +31,7 @@ from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool, reusable_decision
+from .policy_paths import unshown_change
 from .tools import truncate_middle
 
 if TYPE_CHECKING:
@@ -672,6 +673,10 @@ class HostedRuns:
             reason = decision.reason or "not allowed"
             await cli.respond_permission(request_id, "deny", args,
                                          f"Blocked by harness policy: {reason}. Don't retry this.")
+            return None
+        unshown = unshown_change(name, args)
+        if unshown is not None:
+            await cli.respond_permission(request_id, "deny", args, f"Error: {unshown}")
             return None
         detail, reason, binding = str(request.get("description") or ""), decision.reason, {}
         if bare is not None:

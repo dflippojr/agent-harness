@@ -176,6 +176,11 @@ def utf8_text(text: str) -> str:
     return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
+def clone_dest(url: str) -> str:
+    """Where git_clone puts a repository when it is given no `dest`: the repository's name."""
+    return url.strip().removeprefix("local:").rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+
+
 class Workspace:
     """Tools for a tower session: file tools run host-side on the bind-mounted workspace, commands in Docker."""
 
@@ -230,7 +235,7 @@ class Workspace:
                 url = public_https_url(url)
             except CloneRefused as e:
                 raise ToolError(str(e)) from e
-            return url, None, url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            return url, None, clone_dest(url)
         if url.startswith("local:"):
             name = url[len("local:"):]
             if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
@@ -239,9 +244,9 @@ class Workspace:
             if source is None:
                 available = sorted(p.name for p in self.repos_dir.iterdir()) if self.repos_dir.is_dir() else []
                 raise ToolError(f"no local repository {name!r}; available: {', '.join(available) or 'none'}")
-            return url, source, name.removesuffix(".git")
+            return url, source, clone_dest(url)
         if re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?/[^\s'\"`$\\]+", url):
-            return url, None, url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            return url, None, clone_dest(url)
         raise ToolError("url must be https://... or local:<name>")
 
     async def _clone_public(self, url: str, target: Path, branch_args: list[str]) -> None:

@@ -238,6 +238,13 @@ def server_version() -> dict:
         raise RuntimeError(f"daemon not reachable at {BASE}: {exc}") from exc
 
 
+def _written_out(text: str) -> str:
+    """Approval text with every character that doesn't show as itself (control, bidirectional, zero-width and other
+    unprintable ones) written as an escape, so none can hide or reorder what the terminal shows."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape", "surrogatepass").decode("ascii")
+                   for c in text.translate(_APPROVAL_TEXT_ESCAPES))
+
+
 def indent(text: str, max_lines: int | None, *, literal_lines: bool = False) -> str:
     """Indent output; approval details keep LF rows and visibly escape literal control characters.
 
@@ -247,7 +254,7 @@ def indent(text: str, max_lines: int | None, *, literal_lines: bool = False) -> 
     if max_lines is not None and len(lines) > max_lines:
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
     if literal_lines:
-        lines = [line.translate(_APPROVAL_TEXT_ESCAPES) for line in lines]
+        lines = [_written_out(line) for line in lines]
     return "\n".join("    " + line for line in lines)
 
 
@@ -344,7 +351,8 @@ def _print_event(t: str, d: dict, args) -> None:
 
 
 def _print_approval_request(d: dict) -> None:
-    print(f"\n{YELLOW}{BOLD}approval needed [{d['id']}]{RESET}{YELLOW}: {d['tool']} — {d['reason']}{RESET}")
+    print(f"\n{YELLOW}{BOLD}approval needed [{d['id']}]{RESET}{YELLOW}: "
+          f"{_written_out(d['tool'])} — {_written_out(d['reason'])}{RESET}")
     print(indent(json.dumps(d["args"], indent=2), 40))
     if d.get("detail"):
         print(indent(d["detail"], 80, literal_lines=True))

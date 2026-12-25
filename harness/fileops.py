@@ -13,7 +13,6 @@ import functools
 import hashlib
 import json
 import os
-import posixpath
 import re
 import shutil
 import signal
@@ -21,6 +20,7 @@ import stat
 import subprocess
 import sys
 import threading
+import unicodedata
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -618,6 +618,18 @@ def normalize_path(path: str | None, prefixes: tuple[str, ...] = ("/workspace",)
     return path.lstrip("/") or "."
 
 
+_UNSHOWN = {"Cc", "Cf", "Cs", "Zl", "Zp"}  # control, format (bidirectional and zero-width too), surrogate, line breaks
+
+
+def unshown(path: str) -> str | None:
+    """Why `path` can't be named on an approval card: it has a character that would not show as itself, or would start a
+    line of its own there. None when it can."""
+    if not any(unicodedata.category(c) in _UNSHOWN for c in path):
+        return None
+    return (f"the path {ascii(path)[:300]} has a control character, or another that doesn't show, so an approval can't "
+            "name the file exactly. It was not asked and nothing was written: use a path without it.")
+
+
 def dir_size(path: Path) -> int:
     total = 0
     stack = [str(path)]
@@ -1109,19 +1121,25 @@ class FileOps:
         """The file an approved change writes, resolved once: the workspace root joined with the path's own
         components. ToolError when that file, or any directory between it and the root, is a link (or a junction):
         a link could point the name on the card at another file with the same contents."""
-        shown = str(path)
-        rel = posixpath.normpath(normalize_path(path, self.prefixes))
-        if rel == ".." or rel.startswith("../"):
-            raise ToolError(f"path escapes the workspace: {shown}")
-        parts = [part for part in rel.split("/") if part not in ("", ".")]
-        if not parts:
-            raise ToolError(f"not a file: {shown}")
+        p = self.direct(path, "an approved change is made only to the file it names")
+        if p == self.root:
+            raise ToolError(f"not a file: {path}")
+        return p
+
+    def direct(self, path: str | None, why: str) -> Path:
+        """The file or folder `path` names with no link on the way, so its name says where it is. `..` is taken one
+        name at a time: a link before it is found too, not collapsed away. ToolError, with `why`, for a link."""
         p = self.root
-        for part in parts:
-            p = p / part
-            if _is_reparse_point(str(p)):
-                raise ToolError(f"{shown} is a link or is inside a linked directory. Nothing was written: an "
-                                "approved change is made only to the file it names, so use the real path.")
+        for part in normalize_path(path, self.prefixes).split("/"):
+            if part == "..":
+                if p == self.root:
+                    raise ToolError(f"path escapes the workspace: {path}")
+                p = p.parent
+            elif part not in ("", "."):
+                p = p / part
+                if _is_reparse_point(str(p)):
+                    raise ToolError(f"{path} is a link or is inside a linked directory. Nothing was written: {why}, "
+                                    "so use the real path.")
         return p
 
     def contains(self, p: Path) -> bool:
@@ -1307,7 +1325,7 @@ class FileOps:
         shown = str(args.get("path"))
         data, state = self.read_state(self.target(args.get("path")), shown)
         old = "" if data is None else data.decode("utf-8").replace("\r\n", "\n")
-        return self._diff_of(name, args, old), {state["path"]: state}
+        return self._diff_of(name, args, old, state["path"]), {state["path"]: state}
 
     def approval_state(self, name: str, args: dict) -> dict:
         """The binding approval_card returns, alone."""
@@ -1474,18 +1492,17 @@ class FileOps:
             old = self.read_checked(p, str(args.get("path"))) if p.is_file() else ""
         except (ToolError, UnicodeError):  # a card can't show a file that isn't UTF-8 text exactly
             return ""
-        return self._diff_of(name, args, old)
+        return self._diff_of(name, args, old, self.rel(p))
 
-    def _diff_of(self, name: str, args: dict, old: str) -> str:
-        """The approval diff of a write_file or edit_file against the normalized text `old`; "" when it can't be
-        worked out."""
+    def _diff_of(self, name: str, args: dict, old: str, rel: str) -> str:
+        """The approval diff of a write_file or edit_file of the file `rel` against its normalized text `old`; "" when
+        it can't be worked out."""
         if name == "write_file":
             new = args.get("content", "").replace("\r\n", "\n")
         elif name == "edit_file" and old.count(args.get("old_text", "")) == 1:
             new = old.replace(args["old_text"], args.get("new_text", ""))
         else:
             return ""
-        rel = normalize_path(args.get("path"), self.prefixes)
         return "\n".join(file_diff(old, new, f"a/{rel}", f"b/{rel}"))
 
 

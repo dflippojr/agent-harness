@@ -12,11 +12,13 @@ from pathlib import Path
 import pytest
 
 from harness import delegate_edit
-from harness.fileops import FileOps, ToolError
+from harness.fileops import FileOps, ToolError, bound_writes_supported
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, ASK, DENY, Policy
+from harness.policy_paths import path_argument, unshown_change
 from harness.tools import Workspace
+from owed_handoff_mac import harness_runner
 from test_claude_reads import _link_dir
 from test_daemon import Script, call, events, make_cfg, needs_pinned_dirs, wait_status
 
@@ -36,7 +38,8 @@ TOOLS = {**NATIVE, **OVER_MCP, **HOSTED, **LISTS}
 
 
 def _args(tool: str, path: str) -> dict:
-    return {TOOLS[tool]: ["src/ok.py", path] if tool in LISTS else path}
+    clone = {"url": "https://github.com/a/b"} if tool == "git_clone" else {}
+    return {TOOLS[tool]: ["src/ok.py", path] if tool in LISTS else path, **clone}
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -147,6 +150,61 @@ def test_a_runner_session_is_decided_on_the_runners_own_spellings():
     assert local.decide("write_file", {"path": "Docs/a"}).action == DENY  # only an ask or a deny is read broadly
 
 
+def test_a_runner_checks_the_links_that_only_it_can_see(tmp_path):
+    """The Server tells the runner when a call was decided by its path; the runner then follows no link."""
+    policy = Policy([{"tool": "write_file", "path": GLOB, "action": ASK}], remote=True)
+    assert policy.needs_direct_path("write_file", {"path": "src/a"})
+    assert not policy.needs_direct_path("read_file", {"path": "src/a"})
+    assert policy.needs_direct_path("read_file", {"path": "x/../a"})  # `..` was collapsed without seeing links
+    assert Policy(remote=True).decide("write_file", {"path": "x/../a"}).action == ALLOW
+    runner = _runner(tmp_path)
+    root = _workspace(tmp_path)
+    runner.workspace = lambda _sid, create=False: root
+    _link_dir(root / "alias", root / "protected")
+    for path in ("alias/a", "alias/../protected/a"):
+        for name, extra in (("read_file", {}), ("write_file", {"content": "new"})):
+            with pytest.raises(ToolError, match="linked directory"):
+                runner.op_file({"session": "s-1", "name": name, "args": {"path": path, **extra}, "direct": True})
+        with pytest.raises(ToolError, match="linked directory"):
+            runner.op_git_clone("r-1", {"session": "s-1", "url": "https://github.com/a/b", "dest": path, "direct": True})
+    assert (root / "protected" / "a").read_text(encoding="utf-8") == "old\n"
+    assert "old" in runner.op_file({"session": "s-1", "name": "read_file", "args": {"path": "alias/a"}})
+    assert "old" in runner.op_file({"session": "s-1", "name": "read_file", "args": {"path": "./protected/a"},
+                                    "direct": True})
+
+
+def _runner(tmp_path):
+    return harness_runner.Executor(workspaces=tmp_path / "runner", repo_roots=[tmp_path], profile=None, home=tmp_path)
+
+
+@pytest.mark.parametrize("target, expected", [("tower", False), ("macbook", True)])
+def test_a_session_policy_knows_whether_its_workspace_is_on_a_runner(tmp_path, target, expected):
+    m = Manager(make_cfg(tmp_path))
+    try:
+        policy = m.runner.policy({"id": "s1", "kind": "agent", "project": "", "workspace": str(tmp_path),
+                                  "target": target})
+        assert isinstance(policy, Policy) and policy.remote is expected
+        assert policy.workspace_root == (None if expected else tmp_path)
+    finally:
+        m.db.close()
+
+
+def test_a_tool_with_a_folder_of_its_own_keeps_its_absolute_paths():
+    policy = Policy([{"tool": "mcp__docs__read", "args": {"path": "^/srv/docs/"}, "action": ALLOW},
+                     {"tool": "mcp__docs__read", "args": {"path": "^/etc/"}, "action": DENY}], mcp_servers=["docs"])
+    assert policy.decide("mcp__docs__read", {"path": "/srv/docs/a"}).action == ALLOW
+    assert policy.decide("mcp__docs__read", {"path": "/srv//docs/./a"}).action == ALLOW
+    assert policy.decide("mcp__docs__read", {"path": "/./etc/a"}).action == DENY
+    assert policy.decide("mcp__docs__read", {"path": "/srv/docs/../../etc/a"}).action == DENY
+
+
+def test_a_clone_without_a_destination_is_decided_on_the_one_it_gets():
+    policy = Policy([{"tool": "git_clone", "path": GLOB, "action": DENY}])
+    for url in ("https://github.com/a/protected.git", "https://github.com/a/protected/", "local:protected"):
+        assert policy.decide("git_clone", {"url": url}).action == DENY, url
+    assert policy.decide("git_clone", {"url": "local:other"}).action == ALLOW
+
+
 # The built-in rules for the hosted CLIs' own writes, and for .claude/.
 def test_a_hosted_write_that_leaves_the_workspace_through_a_link_is_asked(tmp_path):
     root = _workspace(tmp_path)
@@ -229,6 +287,21 @@ def test_an_asked_change_with_a_control_character_in_its_path_is_refused(tmp_pat
         assert not any(ord(c) < 32 or c in "\u202e\u2066\u200b\u2028" for c in error)  # and is itself plain text
     finally:
         m.db.close()
+
+
+def test_every_other_file_change_is_checked_for_such_a_path_too(tmp_path):
+    path = "categories/a\n+++ b/x.md"
+    for name in ("memory_write", "mcp__harness__memory_edit", "generate_image", "git_clone"):
+        assert "control character" in (unshown_change(name, {path_argument(name.removeprefix("mcp__harness__")): path}) or "")
+    assert unshown_change("read_file", {"path": path}) is None
+    assert unshown_change("write_file", {"path": "caf\u00e9/\u65e5\u672c \U0001f600.md"}) is None
+    root = _workspace(tmp_path)
+    (root / "a\u202eb").write_text("old", encoding="utf-8")
+    _, proposal = delegate_edit.new_proposal({"a\u202eb": "old"}, [{"path": "a\u202eb", "old_text": "old",
+                                                                    "new_text": "new"}], "k", "s")
+    if bound_writes_supported():
+        with pytest.raises(ToolError, match="control character"):
+            delegate_edit.preview_bound(FileOps(root, 8000), proposal)
 
 
 class _Cli:

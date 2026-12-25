@@ -31,10 +31,12 @@ import shlex
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
+from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, CallPaths, folded
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -99,8 +101,7 @@ ALWAYS_ASK: dict[str, str] = {
 # Edits under the workspace's .claude/ folder are asked even when a project rule would allow them (#531): hosted
 # Claude Code ignores project settings, but a file there could still change a later Claude session on that folder.
 CLAUDE_DIR_REASON = "changes Claude Code settings under .claude/"
-_WRITE_PATH_KEYS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
-                    "write_file": "path", "edit_file": "path"}
+_FILE_CHANGES = {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "write_file", "edit_file"}
 
 
 # Hosted Claude Code sees the daemon's own tools through the harness MCP server as mcp__harness__<tool> (#300). They are
@@ -143,12 +144,6 @@ class Decision:
     reason: str = ""
     smart_eligible: bool = False
     undecided: bool = False  # a DENY because a rule could not be decided (time limit, refused pattern, busy)
-
-
-def _in_workspace(value) -> bool:
-    raw = str(value).strip().replace("\\", "/")
-    normalized = posixpath.normpath(raw)
-    return normalized == "/workspace" or normalized.startswith("/workspace/")
 
 
 _GLOB_CHARS = re.compile(r"[*?\[{]")
@@ -214,19 +209,51 @@ def _workspace_read_matches(rule: dict, name: str, args: dict, root: Path | None
     return root is None or not _crosses_link(root, parts, glob=pattern is not None)
 
 
-def _path_rule_matches(rule: dict, args: dict) -> bool:
-    if "path" not in args:
-        return False
+def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
+    """A `path` rule on a call: an allow rule needs every path of it to land on a match, any other rule one path that
+    matches in any of its forms (harness/policy_paths.py). _Unusable when such a rule can't tell."""
     globs = [rule["path"]] if isinstance(rule["path"], str) else rule["path"]
-    path = normalize_path(args["path"])
-    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+    def matches(texts: list[str], fold: bool = False) -> bool:
+        if fold:
+            return any(fnmatch.fnmatchcase(t, g) for t in folded(texts) for g in folded(globs))
+        return any(fnmatch.fnmatch(t, g) for t in texts for g in globs)
+    if rule["action"] == ALLOW:
+        return bool(paths.all) and all(matches(path.globbed_landing()) for path in paths.all)
+    if any(matches(path.globbed()) or (path.folds and matches(path.globbed(), fold=True)) for path in paths.all):
+        return True
+    if any(path.unknown for path in paths.all):
+        raise _Unusable(NOT_FOLLOWED)
+    return False
 
 
-def _workspace_paths_match(rule: dict, args: dict) -> bool:
-    values = args.get(rule["workspace_paths"])
-    if not isinstance(values, list) or not values:
-        return False
-    return all(_in_workspace(value) for value in values)
+def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: Callable[[str], bool]) -> bool:
+    """An `args` rule on the argument that holds the call's path (or its list of paths), compared as _path_rule_matches
+    does. An ask or deny rule still matches the argument as it was spelled, too."""
+    value = paths.args.get(paths.key, "")
+    listed = isinstance(value, list)
+    if rule["action"] == ALLOW:
+        landings = [path.written(path.lands, pattern) if path.lands else None for path in paths.all]
+        if not landings or None in landings:
+            return not paths.all and search(str(value))  # no path in the call: only the argument itself is there
+        return search(str(landings) if listed else str(landings[0]))
+    if search(str(value)):
+        return True
+    if listed:
+        found = [str([path.written(form(path), pattern) for path in paths.all])
+                 for form in (lambda path: path.collapsed, lambda path: path.lands or path.collapsed)]
+    else:
+        found = [form for path in paths.all for form in path.argument_forms(pattern)]
+    if any(search(text) for text in dict.fromkeys(found)):
+        return True
+    if any(path.unknown for path in paths.all):
+        raise _Unusable(NOT_FOLLOWED)
+    return False
+
+
+def _workspace_paths_match(rule: dict, paths: CallPaths) -> bool:
+    values = paths.args.get(rule["workspace_paths"])
+    return isinstance(values, list) and bool(values) and all(paths.at(value).inside() for value in values)
 
 
 def _tool_matches(rule: dict, name: str) -> bool:
@@ -244,9 +271,10 @@ class _Unusable(Exception):
     """A rule's pattern was not prepared when its policy was loaded: the rule denies (with this reason)."""
 
 
-def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
+def _matches(rule: dict, name: str, paths: CallPaths,
              shell: _ShellAnalysis | None = None, budget: Budget | None = None,
              prepared: Prepared | None = None) -> bool:
+    args = paths.args
     if not _tool_matches(rule, name):
         return False
     if "network" in rule and bool(args.get("network", False)) != bool(rule["network"]):
@@ -260,15 +288,19 @@ def _matches(rule: dict, name: str, args: dict, root: Path | None = None,
         if compiled is None:  # refused, or not prepared within the load limit: this rule fails closed
             raise _Unusable(prepared.failed.get(pattern, "the pattern was not prepared") if prepared else
                             "the pattern was not prepared")
-        if budget.search(compiled.line, str(args.get(key, ""))) is None:
+
+        def search(text: str, matcher=compiled.line, left: Budget = budget) -> bool:
+            return left.search(matcher, text) is not None
+        if not (_path_argument_matches(rule, pattern, paths, search) if key == paths.key
+                else search(str(args.get(key, "")))):
             return False
-    if "path" in rule and not _path_rule_matches(rule, args):
+    if "path" in rule and not _path_rule_matches(rule, paths):
         return False
-    if "workspace_path" in rule and not _in_workspace(args.get(rule["workspace_path"], "")):
+    if "workspace_path" in rule and not paths.at(args.get(rule["workspace_path"], "")).inside():
         return False
-    if "workspace_paths" in rule and not _workspace_paths_match(rule, args):
+    if "workspace_paths" in rule and not _workspace_paths_match(rule, paths):
         return False
-    if "workspace_read" in rule and not _workspace_read_matches(rule, name, args, root):
+    if "workspace_read" in rule and not _workspace_read_matches(rule, name, args, paths.root):
         return False
     return True
 
@@ -888,21 +920,6 @@ def _target_outside_scratch(target: str) -> bool:
     return not any(fnmatch.fnmatch(path, g) for g in SCRATCH_GLOBS)
 
 
-def _under_claude_dir(value: str, root: Path | None) -> bool:
-    """A write path inside the workspace's .claude/ folder. The host folder is often case-insensitive, so the name is
-    compared without case; with the host `root`, a link elsewhere in the workspace that lands there counts too."""
-    raw = value.strip().replace("\\", "/")
-    normalized = posixpath.normpath(raw if raw.startswith("/") else "/workspace/" + raw)
-    if normalized.lower() == "/workspace/.claude" or normalized.lower().startswith("/workspace/.claude/"):
-        return True
-    if root is None or not normalized.startswith("/workspace/"):
-        return False
-    target = os.path.realpath(root / normalized[len("/workspace/"):])
-    claude_dir = os.path.normcase(os.path.realpath(root / ".claude"))
-    target = os.path.normcase(target)
-    return target == claude_dir or target.startswith(claude_dir + os.sep)
-
-
 class Prepared:
     """The argument patterns of one rule set, prepared at load: `patterns` maps each prepared one to its Compiled
     form, `failed` each one that was refused or not prepared within LOAD_SECONDS to the reason. `retry` holds those
@@ -965,10 +982,12 @@ def _prepare_all(patterns: list[str]) -> Prepared:
 
 class Policy:
     def __init__(self, project_rules: list[dict] | None = None, repo: bool = False,
-                 workspace_root: Path | None = None, mcp_servers=()):
-        """`workspace_root` is the host folder bind-mounted at /workspace; with it, Claude Code reads that pass
-        through a symlink or junction there are asked, not allowed. Without it only the lexical check applies."""
-        self.workspace_root = Path(workspace_root) if workspace_root else None
+                 workspace_root: Path | None = None, mcp_servers=(), remote: bool = False):
+        """`workspace_root` is the host folder bind-mounted at /workspace; with it, a path is decided on the file it
+        lands on, and Claude Code reads that pass through a symlink or junction there are asked, not allowed. Without
+        it only the lexical check applies. `remote`: the workspace is on a runner, so it can't be looked at here."""
+        self.workspace_root = Path(workspace_root) if workspace_root and not remote else None
+        self.remote = remote
         self.mcp_servers = frozenset(mcp_servers)
         self.repo = repo
         cleaned = []
@@ -1059,7 +1078,8 @@ class Policy:
         if name in ("run_shell", "Bash", "exec_command"):
             shell = _ShellAnalysis()
             _analyze_shell(str(args.get("command", "")), shell)
-        decision = self._rule_decision(name, args, alias, shell, budget=budget, prepared=prepared)
+        paths = CallPaths(name, args, self.workspace_root, self.remote)
+        decision = self._rule_decision(name, args, alias, shell, budget=budget, prepared=prepared, paths=paths)
         if shell is not None and (decision is None or decision.action != DENY):
             # Decision 1: syntax outside the closed grammar cannot inherit a
             # project allow or the smart-eligible Bash catchall. Known push
@@ -1071,10 +1091,14 @@ class Policy:
                 # explanation. Reuse default rule priority, including network,
                 # publication and deletion, even if a project rule allowed it.
                 hazard = self._rule_decision(name, args, alias, shell, rules=DEFAULT_RULES, budget=budget,
-                                             prepared=prepared)
+                                             prepared=prepared, paths=paths)
                 return Decision(ASK, hazard.reason if hazard else "cannot determine what the shell command does")
-        if (decision is None or decision.action != DENY) and self._writes_claude_dir(name, args):
-            return Decision(ASK, CLAUDE_DIR_REASON)
+        if (decision is None or decision.action != DENY) and name in _FILE_CHANGES:
+            if paths.into(".claude"):
+                return Decision(ASK, CLAUDE_DIR_REASON)
+            if (name in HOSTED_PATHS and (decision is None or decision.action == ALLOW)
+                    and any(path.unknown for path in paths.all)):
+                return Decision(ASK, NOT_FOLLOWED)  # it may land in .claude/, or outside the workspace
         if decision is not None:
             return decision
         if name in ALWAYS_ASK:
@@ -1083,14 +1107,14 @@ class Policy:
 
     def _rule_decision(self, name: str, args: dict, alias: str, shell: _ShellAnalysis | None = None, *,
                        rules: list[dict] | None = None, budget: Budget | None = None,
-                       prepared: Prepared | None = None) -> Decision | None:
+                       prepared: Prepared | None = None, paths: CallPaths | None = None) -> Decision | None:
         budget = budget or Budget()
+        paths = paths or CallPaths(name, args, self.workspace_root, self.remote)
         prepared = prepared if prepared is not None else self.load()
         for rule in self.rules if rules is None else rules:
-            root = self.workspace_root
             try:
-                matched = (_matches(rule, name, args, root, shell, budget, prepared)
-                           or bool(alias and _matches(rule, alias, args, root, shell, budget, prepared)))
+                matched = (_matches(rule, name, paths, shell, budget, prepared)
+                           or bool(alias and _matches(rule, alias, paths, shell, budget, prepared)))
             except _Unusable as e:
                 return Decision(DENY, UNDECIDED + str(e), undecided=True)
             if matched:
@@ -1100,21 +1124,18 @@ class Policy:
                                 smart_eligible=bool(rule.get("smart_eligible")))
         return None
 
-    def _writes_claude_dir(self, name: str, args: dict) -> bool:
-        """True when a file-changing call may land under /workspace/.claude/."""
-        if name == "apply_patch":
-            values = args.get("file_paths")
-            values = values if isinstance(values, list) else []
-        elif name in _WRITE_PATH_KEYS:
-            values = [args.get(_WRITE_PATH_KEYS[name])]
-        else:
-            return False
-        return any(isinstance(v, str) and _under_claude_dir(v, self.workspace_root) for v in values)
+    def needs_direct_path(self, name: str, args: dict) -> bool:
+        """Whether a runner must refuse a link on this call's path: a rule decides calls of `name` by the path they
+        name, or `..` in it was collapsed, and only the runner can see its links."""
+        paths = CallPaths(name, args, remote=True)
+        key = paths.key
+        return any(path.unknown for path in paths.all) or any(_tool_matches(rule, name) and ("path" in rule or key in (rule.get("args") or {}))
+                   for rule in self.rules)
 
     def depends_on_workspace(self, name: str) -> bool:
-        """Whether deciding `name` may look at the host workspace (WORKSPACE_CONDITIONS, or the .claude/ write
-        check): such an answer holds for this workspace at this moment only, never for the rules alone."""
-        if name in _WRITE_PATH_KEYS or name == "apply_patch":
+        """Whether deciding `name` may look at the host workspace (WORKSPACE_CONDITIONS, or where the paths of a tool
+        that names one land): such an answer holds for this workspace at this moment only, never for the rules alone."""
+        if name in NATIVE_PATHS or name in HOSTED_PATHS:
             return True
         names = [name] + ([bare] if (bare := mcp_harness_tool(name)) else [])
         return any(_tool_matches(rule, n) and any(k in rule for k in WORKSPACE_CONDITIONS)

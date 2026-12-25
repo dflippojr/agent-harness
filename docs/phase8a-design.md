@@ -484,7 +484,10 @@ outranks any login and never refreshes. A session on the token has **no login vo
 | Cursor | No host approvals exist. **Decided:** `--force` inside the Docker sandbox (egress allowlist: Cursor's domains only), with changes landing only through branch review. |
 
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
-`apply_patch`), so the existing project rules format keeps working.
+`apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument
+that holds a path, sees the file that the call uses, however the path is spelled and through links as the CLI's
+container follows them (`harness/policy_paths.py`). The built-in rule that lets a hosted CLI write inside the workspace
+follows links too: a write that lands outside asks.
 
 ### Usage, limits and billing (requirement 5)
 
