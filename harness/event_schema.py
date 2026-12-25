@@ -252,7 +252,8 @@ class ApprovalRequestedEventData(TypedDict):
 @with_config(STRICT)
 class ApprovalDecidedEventData(TypedDict):
     """An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.
-    `cancelled`: nobody decided it, and it was closed because its call was asked again; `note` says so."""
+    `cancelled`: nobody decided it, and it was closed because its call was asked again or the hosted CLI's turn is over;
+    `note` says which."""
     id: str
     status: str
     note: str

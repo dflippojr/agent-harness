@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from typing import Callable
 
 FIELD = "\u25b8 "  # a small triangle
 INDENT = "    "  # the page shows a text as a diff, and hides some of its lines, when one starts with "@@ "
 TAB, LINE_END = "\u21e5   ", "\u23ce"  # a tab is a mark and three spaces: the mark alone hides the nesting
+SPACE = "\u27e8U+0020\u27e9"  # a space at either end of a path (`path_field`)
 # Characters that look like one of the marks or like nothing. Most are known by their Unicode name (`misread`); these are
 # the others. No list is complete: what a character looks like depends on the font.
 _MARKS = {ord(TAB[0]), ord(LINE_END), 0x21B5, 0x2B90,  # the bent arrows of a return key
@@ -72,10 +74,31 @@ def statement(text: str) -> str:
 def field(label: str, value: str) -> str:
     """One field of a card. A value of several lines goes below its label, whose line count says how far it reads. A tab
     and a line break at its very end are marked: both can decide what a command does."""
+    return _field(label, value, _shown)
+
+
+def path_field(label: str, value: str) -> str:
+    """The same for a path. A space at either end is part of the name and shows as nothing, so it is written out by its
+    number, as a hidden character is."""
+    return _field(label, value, _shown_path)
+
+
+def _shown(text: str) -> str:
+    return "\n".join(TAB.join(map(plain, line.split("\t"))) for line in text.split("\n"))
+
+
+def _shown_path(text: str) -> str:
+    end = len(text.rstrip())
+    start = min(len(text) - len(text.lstrip()), end)
+    before, after = (SPACE.join(map(_shown, part.split(" "))) for part in (text[:start], text[end:]))
+    return before + _shown(text[start:end]) + after
+
+
+def _field(label: str, value: str, write: Callable[[str], str]) -> str:
     if not value:
         return statement(f"{label} is empty")
     body, end = (value[:-1], LINE_END) if value.endswith("\n") else (value, "")
-    lines = [TAB.join(map(plain, line.split("\t"))) for line in body.split("\n")]
+    lines = write(body).split("\n")
     lines[-1] += end
     if len(lines) == 1:
         return f"{FIELD}{label}: {lines[0]}"
