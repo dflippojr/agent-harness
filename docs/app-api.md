@@ -842,7 +842,9 @@ Calls waiting for your app. Use it after a reconnect instead of relying on event
 
 `ok: false` reports an error to the agent. Output up to 200,000 characters. A second answer gets 409. An app that
 answers within 3 s keeps the session on the GPU; slower answers let other sessions run meanwhile (`waiting_app`). A
-call not answered within its `timeout_seconds` fails with an error the agent sees.
+call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
+of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
+answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
@@ -1012,10 +1014,12 @@ list your sessions' approvals (#330), so an App whose sessions can ask for appro
 An approval is for one call of one run: the same tool, with the same arguments and the same call id, in the run of the
 session that asked. It is used once. It is marked used as its call starts, whatever comes of the call: the same call
 again, with the same id and arguments in the same run, gets a card of its own. That includes a file change refused
-because the file had changed. If the Server restarts before the mark, the approved call still runs, once. If it restarts
-after the mark, the call is not run again: the agent is told that it was interrupted. For a hosted CLI the mark is set
-just before the CLI is told to go on, so a restart at that moment can ask twice for a call that never ran. A denial is
-not used up: the same call again in that run is refused without another card.
+because the file had changed. In a session of the harness's own loop, if the Server restarts before the mark, the
+approved call still runs, once. If it restarts after the mark, the call is not run again: the agent is told that it was
+interrupted. A hosted CLI makes an interrupted request again after a restart. With the same call id it runs on the
+approval if that is not marked yet; with a new id, a call whose approval was given before the restart is asked again.
+The mark is set just before the CLI is told to go on, so a restart at that moment can ask twice for a call that never
+ran. A denial is not used up: the same call again in that run is refused without another card.
 
 #### What an approved file change is checked against
 

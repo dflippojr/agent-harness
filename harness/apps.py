@@ -22,6 +22,7 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -35,7 +36,7 @@ from .fileops import ToolError
 from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
-from .policy import TOOLS_ONLY
+from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
 from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
@@ -331,10 +332,18 @@ class AppToolBroker:
     def names(self, s: dict) -> set[str]:
         return {t["name"] for t in (s.get("app_tools") or [])}
 
+    def _same_call(self, row: dict, name: str, args: dict) -> bool:
+        """Whether a call of this id is the one the App has in `row`: cut off while it waited, and made again."""
+        return (row["status"] == "pending" and row["name"] == name and canonical_args(row["args"]) == canonical_args(args)
+                and f"{row['session_id']}:{row['call_id']}" not in self._events)  # nobody else waits for its answer
+
     async def call(self, s: dict, call_id: str, name: str, args: dict, on_wait=None, on_resume=None) -> str:
         sid = s["id"]
         tool = next(t for t in s["app_tools"] if t["name"] == name)
         row = self.db.sessions.get_app_tool_call(sid, call_id)
+        if row is not None and not self._same_call(row, name, args):
+            call_id = f"{call_id}-{uuid.uuid4().hex[:12]}"  # model output can repeat an id: the App gets each call
+            row = None
         if row is None:
             self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
             self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,

@@ -19,7 +19,7 @@ import logging
 import math
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -139,8 +139,14 @@ def unresolved_calls(context: list[dict]) -> list[dict]:
         i -= 1
     if i < 0 or context[i]["role"] != "assistant" or not context[i].get("tool_calls"):
         return []
-    done = {m.get("tool_call_id") for m in context[i + 1:]}
-    return [c for c in context[i]["tool_calls"] if c["id"] not in done]
+    done = Counter(m.get("tool_call_id") for m in context[i + 1:])  # a reply can repeat an id: a result answers one call
+    left = []
+    for c in context[i]["tool_calls"]:
+        if done[c["id"]] > 0:
+            done[c["id"]] -= 1
+        else:
+            left.append(c)
+    return left
 
 
 def holds_place(s: dict) -> bool:
@@ -565,12 +571,14 @@ class Runner(HostedRuns):
                    approval_id: str | None = None) -> None:
         """Record that the policy allowed this mcp__harness__ call, so the MCP endpoint runs it exactly once. A call
         Claude regenerated after --resume keeps the call id its approval was recorded under (the memory library
-        looks the approval up by it). `approval_id`: the approval it runs on, as in `_write_approval`."""
+        looks the approval up by it). `approval_id`: the approval it runs on, as in `_write_approval`. It replaces an
+        earlier grant of the same call that was never taken."""
         bare = mcp_harness_tool(name)
         if bare is not None:
-            self._mcp_grants.setdefault(sid, []).append(
-                {"tool": bare, "args": canonical_args(args), "call_id": call_id,
-                 "approval_call_id": approval_call_id or call_id, "approval_id": approval_id})
+            grant = {"tool": bare, "args": canonical_args(args), "call_id": call_id}
+            kept = [g for g in self._mcp_grants.get(sid) or [] if {key: g[key] for key in grant} != grant]
+            self._mcp_grants[sid] = [*kept, {**grant, "approval_call_id": approval_call_id or call_id,
+                                             "approval_id": approval_id}]
 
     def _take_mcp_grant(self, sid: str, name: str, args: dict, tool_use_id: str) -> dict | None:
         grants = self._mcp_grants.get(sid) or []
@@ -1593,7 +1601,7 @@ class Runner(HostedRuns):
         """Run the unresolved tool calls of the last assistant message. Returns True if `finish` was called."""
         sid = s["id"]
         await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
-        executing = s["run"].get("executing") or {}
+        executing = dict(s["run"].get("executing") or {})
         model = self.cfg.models[s["model"]]
         # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
         budget = int(0.35 * model.context_tokens * s["run"].get("chars_per_token", 3.0))
@@ -1673,6 +1681,7 @@ class Runner(HostedRuns):
         if mutating:
             await self._join_checkpoint(sid)    # the last turn's snapshot must read the files before this changes them
         if executing.get("id") == call["id"]:
+            executing.clear()                                     # a later call with this id did not start
             if mutating:                                          # it may have changed files before it was cut off
                 mutated.append(name)
             await self._record_result(sid, call, name, INTERRUPTED, ok=False)
@@ -2886,7 +2895,9 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         executing = (s["run"].get("executing") or {}).get("id")
         for call in unresolved_calls(s["context"]):
-            text = while_running if while_running and call["id"] == executing else not_run
+            text = not_run
+            if while_running and call["id"] == executing:
+                text, executing = while_running, None  # a later call with this id did not start
             await self._record_result(sid, call, call["function"].get("name", ""), text, ok=False)
 
     async def _record_cancel(self, sid: str) -> None:
