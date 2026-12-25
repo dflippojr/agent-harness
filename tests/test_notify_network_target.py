@@ -97,9 +97,15 @@ def test_an_unknown_port_is_said_even_when_the_reason_names_the_host(tmp_path):
 @pytest.mark.parametrize("args, text", [
     ({"command": "make test"}, "make test"),
     ({"command": "make fetch", "network": True}, "🌐 make fetch"),
-    ({"command": "", "network": True, "protocol": "https", "port": 443}, "🌐\nprotocol: https\nport: 443"),
     ({"command": "ls", "host": ""}, "ls"),
 ])
 def test_a_shell_call_without_a_host_reads_as_before(tmp_path, tool, args, text):
     assert notifications(tmp_path, args, tool=tool) == {
         "asked": f"network access: {text}", "approved": text, "denied": text}
+
+
+@pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
+def test_a_network_request_without_a_host_or_a_command_says_that_its_details_are_missing(tmp_path, tool):
+    missing, text = "details not shown, open to read\n", "🌐\nprotocol: https\nport: 443"
+    assert notifications(tmp_path, {"command": "", "network": True, "protocol": "https", "port": 443}, tool=tool) == {
+        "asked": f"{missing}network access: {text}", "approved": missing + text, "denied": missing + text}

@@ -84,19 +84,21 @@ def changes_of(item: dict) -> list:
     return changes if isinstance(changes, list) else []
 
 
+def _workspace_path(raw: str) -> str:
+    path = raw.replace("\\", "/")
+    return path if path.startswith("/") else "/workspace/" + path
+
+
 def file_args(item: dict) -> dict:
     """A fileChange item as apply_patch arguments: the paths under /workspace, what it does to each file, and the
-    diffs. The diff of an added and of a deleted file are both the file's text. `diff_lines` says how many lines of
-    `patch` belong to a change."""
+    diffs. The paths are what the policy decides on, so a moved file's new path is one of them. The diff of an added
+    and of a deleted file are both the file's text. `diff_lines` says how many lines of `patch` belong to a change."""
     paths, patches, kinds = [], [], []
     for change in changes_of(item):
         if not isinstance(change, dict):
             change = {}  # named without a kind, not left out
-        raw = str(change.get("path") or "").replace("\\", "/")
-        path = raw if raw.startswith("/") else "/workspace/" + raw.lstrip("/")
-        if raw:
-            paths.append(path)
         diff, kind = str(change.get("diff") or ""), obj(change, "kind")
+        paths += [_workspace_path(str(raw)) for raw in (change.get("path"), kind.get("move_path")) if raw]
         if diff:
             patches.append(diff)
         moved = {"move_path": str(kind["move_path"])} if kind.get("move_path") else {}
@@ -256,12 +258,13 @@ class CodexTranslator:
                     detail = network_detail(target, detail or args["command"])
         else:
             name, args = "apply_patch", file_args(item)
-            if params.get("grantRoot"):
-                args["grant_root"] = str(params["grantRoot"])
-                args["file_paths"] = args["file_paths"] or [args["grant_root"]]
+            root = str(params.get("grantRoot") or "")
+            if root:  # it asks to write anywhere below this folder, for longer than this one change
+                args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
             if not args["file_paths"]:
                 return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
-        return PermissionRequest(record.get("id"), name, args, item_id, detail)
+        return PermissionRequest(record.get("id"), name, args, item_id, detail,
+                                 always_asks=bool(args.get("grant_root")))
 
     def _elicitation(self, record: dict, params: dict) -> PermissionRequest:
         """Codex asks before every harness MCP call (default_tools_approval_mode "prompt") with an MCP elicitation

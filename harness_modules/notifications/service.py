@@ -4,7 +4,8 @@ Tapping a notification opens the session in the web app; long-pressing it shows 
 the ntfy iOS app sends straight to the daemon from the phone (so the phone must be on the tailnet). Those
 buttons carry a per-approval secret instead of a login. Approve is there only when the notification's text is the
 whole call, with its line ends marked, and the card shows nothing more. Otherwise the text says how much is missing,
-and the secret only denies.
+and the secret only denies. The new contents of a secret file, and of a memory change that the memory library marks as
+sensitive, stay on the card (docs/modules.md, "What a phone notification contains").
 
 The iOS app doesn't dismiss a notification after an action button (ntfy issue #1728), so once an approval is
 decided the notification is replaced, using the approval id as ntfy's sequence id.
@@ -13,8 +14,10 @@ decided the notification is replaced, using the approval id as ntfy's sequence i
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
+import posixpath
 import re
 import unicodedata
 from collections import Counter
@@ -45,8 +48,19 @@ PREVIEW_CHARS = 400  # how much of a longer text is shown
 
 _LINE_END, _TAB, _SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
 _MODEL_SAYS = "▸"  # starts a line that the model wrote about its request, so nothing in a call may show it or its like
-_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂"}
-_EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\u2800")  # letters and a symbol that look like a space
+_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂🔲🔳"}
+_EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0")  # letters that look like a space
+# The symbols that count as shown. Phones have had them for years, and none of them looks like a mark above. Any other
+# symbol may be an empty box, or nothing, on the phone that shows it.
+_SYMBOLS = frozenset((
+    *"$+<=>^`|~",                                     # ASCII
+    *"¢£¤¥", *map(chr, range(0x20A0, 0x20C0)),        # currency
+    *"←↑→↓↔↕↖↗↘↙⇐⇑⇒⇓⇔",                               # plain arrows, not the bent ones that keys carry
+    *"¬±×÷∀∂∃∅∆∇∈∉∋∏∑√∝∞∧∨∩∪∫≈≠≡≤≥⊂⊃⊆⊇⊕⊗",         # maths, without the signs that look like ASCII ones
+    *map(chr, range(0x2500, 0x2580)),                 # box drawing
+    *"©®°™⚠⚡⚙♻⏰⏳✅✓✔✗✘❌❓❗✨❤⭐",                 # common in the output and messages of programs
+))
+_EMOJI = ((0x1F300, 0x1F64F), (0x1F680, 0x1F6FF), (0x1F900, 0x1F9FF))  # the blocks every phone has; see _is_emoji
 _SHELL_TOOLS = ("run_shell", "Bash", "exec_command")
 # Its arguments only name a stored proposal: the change itself is in the approval's detail.
 _CHANGE_IN_DETAIL = "apply_delegated_edit"
@@ -57,6 +71,11 @@ _ARGUMENTS_ARE_ALL = frozenset((
     "read_file", "list_files", "search", "web_search", "web_fetch",
     "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit"))
 _CODEX_CHANGES = ("add", "delete", "update")
+_TEXT_IN_ARGUMENTS = ("Edit", "MultiEdit")  # the ones of _ARGUMENTS_ARE_ALL that hold a file's text
+# How the memory library marks a change in the approval's reason (its preview_bound).
+_MARKED_SENSITIVE = "⚠ added lines may mention "
+_PATH_ARGUMENTS = ("path", "file_path", "notebook_path", "grant_root")
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 # Hosted commands and file changes whose detail is what the model says about the request, and the card's words for it.
 _ABOUT_REQUEST = {**dict.fromkeys(("exec_command", "apply_patch"), "Reason from Codex"),
                   **dict.fromkeys(("Bash", "Edit", "MultiEdit"), "About this request, written by the model")}
@@ -68,14 +87,23 @@ def _short(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _is_emoji(char: str) -> bool:
+    """A picture of the common emoji blocks. The wide symbols there are the ones drawn as emoji by default; the skin
+    tones, which only change the picture before them, have another category."""
+    return (any(first <= ord(char) <= last for first, last in _EMOJI)
+            and unicodedata.category(char) == "So" and unicodedata.east_asian_width(char) == "W")
+
+
 def _shows(char: str) -> bool:
-    """Whether a phone shows this character as itself: a letter, digit, punctuation mark, symbol or plain space. Not a
-    control or format character, another kind of space, a mark on the character before, a letter or digit that turns
-    the direction of the text, or one of the notification's own marks."""
-    if char == " ":
+    """Whether a phone shows this character as itself: a letter, digit, punctuation mark, plain space or one of the
+    named symbols. Not another symbol, a control or format character, another kind of space, a mark on the character
+    before, a letter or digit that turns the direction of the text, or one of the notification's own marks."""
+    if char in _OWN_MARKS or char in _EMPTY_PICTURES:
+        return False
+    if char == " " or char in _SYMBOLS or _is_emoji(char):
         return True
-    return (unicodedata.category(char)[0] in "LNPS" and unicodedata.bidirectional(char) not in ("R", "AL", "AN")
-            and char not in _EMPTY_PICTURES and char not in _OWN_MARKS)
+    return (unicodedata.category(char)[0] in "LNP"
+            and unicodedata.bidirectional(char) not in ("R", "AL", "AN"))
 
 
 def _visible(text: str) -> tuple[str, int]:
@@ -254,17 +282,92 @@ def _only_on_card(tool: str, args: dict, detail: str) -> str:
                 return _count(removed.total(), "removed line")
     elif name == "apply_patch":
         changes = args.get("changes")
-        whole = (isinstance(changes, list) and bool(changes) and detail_shown
-                 and all(isinstance(change, dict) and change.get("kind") in _CODEX_CHANGES for change in changes))
+        whole = isinstance(changes, list) and bool(changes) and detail_shown and all(map(_names_its_change, changes))
+    elif tool in _SHELL_TOOLS:
+        whole = detail_shown and bool(str(args.get("command") or "").strip() or args.get("host"))
     elif name in _ARGUMENTS_ARE_ALL:
         whole = detail_shown
     return "" if whole else "details"
 
 
-def call_message(approval: dict, reason: str = "") -> tuple[str, bool]:
+def _names_its_change(change: object) -> bool:
+    """Whether an entry of a Codex file change says which file it changes and how. An added or deleted file can be
+    empty, but an update has a diff or a new path."""
+    if not isinstance(change, dict) or change.get("kind") not in _CODEX_CHANGES:
+        return False
+    if not str(change.get("path") or "").strip():
+        return False
+    return change["kind"] != "update" or bool(change.get("diff_lines") or change.get("move_path"))
+
+
+def _reviewer_agrees(smart: object) -> bool:
+    """Whether the card has nothing from the smart reviewer that speaks against the call: there was no review, or it
+    recommends to approve, without a risk flag or a reason to ask a person."""
+    if not smart:
+        return True
+    return (isinstance(smart, dict) and smart.get("recommendation") == "approve" and smart.get("risk_flags") == []
+            and not smart.get("escalate_reason"))
+
+
+def _files_of_diff(diff: str) -> list[str]:
+    """The files that a diff of several files (fileops.file_diff) changes. Lines inside a hunk are a file's text, also
+    when they read like a header."""
+    files, old, new = [], 0, 0
+    for line in diff.split("\n"):
+        if old > 0 or new > 0:
+            old -= line.startswith((" ", "-"))
+            new -= line.startswith((" ", "+"))
+        elif hunk := _HUNK.match(line):
+            old, new = (int(count or 1) for count in hunk.groups())
+        elif line.startswith("+++ b/"):
+            files.append(line.removeprefix("+++ b/"))
+    return files
+
+
+def _files_changed(tool: str, args: dict, detail: str) -> list[str]:
+    """The files a call may write to, as far as its arguments or its card name them. None for a call that only reads,
+    or whose arguments hold no file's text."""
+    name = tool.removeprefix("mcp__harness__")
+    if name in _ARGUMENTS_ARE_ALL and name not in _TEXT_IN_ARGUMENTS:
+        return []
+    if name == _CHANGE_IN_DETAIL:
+        return _files_of_diff(detail)
+    several, changes = args.get("file_paths"), args.get("changes")
+    values = [args.get(key) for key in _PATH_ARGUMENTS] + (several if isinstance(several, list) else [])
+    for change in changes if isinstance(changes, list) else []:
+        if isinstance(change, dict):
+            values += [change.get("path"), change.get("move_path")]
+    return list(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
+
+def _is_secret_file(path: str, patterns: list[str]) -> bool:
+    absolute = "/" + path.replace("\\", "/").lstrip("/").lower()
+    return any(fnmatch.fnmatchcase(spelled, pattern.lower())
+               for spelled in (absolute, posixpath.normpath(absolute)) for pattern in patterns)
+
+
+def _without_contents(approval: dict, secret_files: list[str]) -> list[str]:
+    """The lines for a call whose contents stay on the card, or [] when they may be sent: the files it changes, and a
+    memory change's summary."""
+    tool, args = approval["tool"], approval["args"]
+    memory = tool.removeprefix("mcp__harness__") in ("memory_edit", "memory_write")
+    files = _files_changed(tool, args, approval.get("detail") or "")
+    if not (memory and _MARKED_SENSITIVE in (approval.get("reason") or "")
+            or any(_is_secret_file(path, secret_files) for path in files)):
+        return []
+    if memory:
+        return describe_call(tool.removeprefix("mcp__harness__"),
+                             {key: args.get(key, "") for key in ("summary", "path")})
+    return [f"{tool} {files[0]}", *files[1:]]
+
+
+def call_message(approval: dict, reason: str = "", secret_files: list[str] | None = None) -> tuple[str, bool]:
     """The text about an approval's call, after `reason` when there is one, and whether it leaves nothing to the card.
     The breaks between its own lines carry no mark, so a line end inside the call can't pass for one. What the model
-    says about its request comes last, each text on one line behind a mark that the call can't show."""
+    says about its request comes last, each text on one line behind a mark that the call can't show. The contents of a
+    file that `secret_files` matches, and of a memory change marked as sensitive, are left out."""
+    if lines := _without_contents(approval, secret_files or []):
+        return _fit("\n".join(_visible(line)[0] for line in lines), 0, "contents")
     tool, args, detail = approval["tool"], approval["args"], approval.get("detail") or ""
     lines = describe_call(tool, args, reason, detail)
     if reason:
@@ -274,7 +377,7 @@ def call_message(approval: dict, reason: str = "") -> tuple[str, bool]:
         text, unseen = _visible(says)
         parts.append((f"{_MODEL_SAYS} {label}: {text.replace(chr(10), '')}", unseen))
     return _fit("\n".join(text for text, _ in parts), sum(unseen for _, unseen in parts),
-                _only_on_card(tool, args, detail))
+                _only_on_card(tool, args, detail) or ("" if _reviewer_agrees(approval.get("smart")) else "details"))
 
 
 class Notifier:
@@ -402,7 +505,7 @@ class Notifier:
         approval = self.db.sessions.get_approval(d["id"])
         if approval is None or approval["status"] != "pending":
             return None
-        message, whole = call_message(approval, approval["reason"] or "needs approval")
+        message, whole = call_message(approval, approval["reason"] or "needs approval", self.cfg.homelab.deny)
         payload = {
             **base,
             "sequence_id": approval["id"],
@@ -476,7 +579,7 @@ class Notifier:
             return None
         mark = "✅ Approved" if d["status"] == "approved" else "🚫 Denied"
         return {**base, "sequence_id": approval["id"], "title": f"{mark}: {title}",
-                "message": call_message(approval)[0],
+                "message": call_message(approval, secret_files=self.cfg.homelab.deny)[0],
                 "priority": 2, "click": self.link(f"/#/s/{sid}")}
 
     def _run_finished(self, sid: str, title: str, d: dict, base: dict, session: dict) -> dict | None:

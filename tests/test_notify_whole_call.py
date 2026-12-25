@@ -320,9 +320,9 @@ def test_a_codex_file_change_names_the_new_path_of_a_moved_file(notify):
 
 
 def test_a_codex_file_change_names_the_folder_it_asks_for(notify):
-    tool, args, detail = codex_change({"type": "add"}, grantRoot="/data")
+    tool, args, detail = codex_change({"type": "add"}, grantRoot="/srv/app")
     asked, _ = notify(tool, args, detail=detail)
-    assert "\ngrant_root: /data" in asked["message"] and shown_whole(asked)
+    assert "\ngrant_root: /srv/app" in asked["message"] and shown_whole(asked)
 
 
 @pytest.mark.parametrize("kind", [None, "delete", {}, {"type": ""}, {"type": "link"}, {"type": ["add"]}])
@@ -601,7 +601,7 @@ def test_reading_a_secret_file_shows_the_whole_call(notify):
     "\U000e0041", "\ue000", "\ud800",              # tags, private use, half a pair
     "⏎", "⇥", "␣", "□", "▸",                       # the notification's own marks
     "⯈", "↵", "⊳",                                 # and symbols that look like one of them
-    "\U0001d159", "\u2800", "●", "★", "🂠", "\U0001f3fb",  # symbols outside the named ranges
+    "\U0001d159", "\u2800", "●", "★", "🂠", "\U0001f3fb", "🪄", "🔲",  # symbols outside the named ranges
 ], ids=ascii)
 def test_a_character_that_does_not_show_takes_the_button_away(notify, char):
     asked, decided = notify("run_shell", {"command": f"echo a{char}b"})
@@ -646,7 +646,7 @@ def test_characters_that_do_not_show_are_counted_in_one_pass(notify):
 
 
 def test_common_symbols_keep_the_button(notify):
-    symbols = "$+<=>^`|~ ¢£€₿ ©®°±×÷ ←→⇒ ≤≠∑∞ ─│└╬ 🎉🚀🤖🪄 ⚠⚡✅✓✔✗✘❌✨❤⭐♻™"
+    symbols = "$+<=>^`|~ ¢£€₿ ©®°±×÷ ←→⇒ ≤≠∑∞ ─│└╬ 🎉🚀🤖 ⚠⚡✅✓✔✗✘❌✨❤⭐♻™"
     asked, _ = notify("run_shell", {"command": f"echo {symbols}"})
     assert asked["message"] == f"asks: echo {symbols}" and shown_whole(asked)
 

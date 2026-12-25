@@ -420,6 +420,30 @@ Toolkits may expose `mutating_tools`, a collection of full tool names evaluated 
 The host combines it with `ToolGate.mutating` for native checkpoints and workspace quota enforcement.
 MCP client toolkits conservatively mark every tool on a server with a `rw` workspace grant as mutating.
 
+## What a phone notification contains
+
+With notifications on, the Server sends this text to the ntfy server in `notify.server`. That server stores it for its
+cache time, and the phone shows it, also on the lock screen unless its settings hide it.
+
+| Notification | Text |
+| --- | --- |
+| An approval is asked | The task's title, why the policy asks, the tool and all its arguments (a command, a path, the new text of a file), and what the model wrote about the request. A long call is cut, and the text says how much is missing. |
+| An approval is decided | The title, the decision and the same call, without the reasons. |
+| A run or a scheduled job ends | The title and the start of the answer, or the reason it stopped. |
+| The model, a target or memory is waited for | The title and what it waits for. |
+
+Two kinds of approval send only the paths, and a memory change's summary, with "contents not shown, open to read":
+
+- a memory change that the memory library marks as sensitive ("added lines may mention ... details");
+- a change to a file whose path matches `homelab.deny`, the list of files that are never read out (`*.env`, `*.pem`,
+  `*/secrets/*` and so on). The list applies whether or not the homelab module is on. It covers the tools that write
+  files; a shell command is sent as it is, whatever file it writes.
+
+**Approve** is there only when the text is the whole call and the card has nothing more. Otherwise there is only
+**Deny**, and a tap opens the card. The card has more when the text is cut or holds a character that a phone may not
+show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, and
+when the smart reviewer does not recommend to approve, has a risk flag or wants a person to decide.
+
 ## Memory library clone health
 
 The memory library keeps its own git clone (`memory_library.clone_dir`). Agents and people must change it only through
