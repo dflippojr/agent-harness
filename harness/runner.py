@@ -689,7 +689,7 @@ class Runner(HostedRuns):
                 await self._resume_from_app(sid)
             # Parked on the App's reply: its time does not count toward the run's budget (#524).
             try:
-                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume, resumes=True)
+                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume)
             finally:
                 if parked["waiting"]:  # cancelled while it waited (a provider limit, a deadline): no reply to resume
                     self._drop_app_wait(sid)
