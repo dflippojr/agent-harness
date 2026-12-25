@@ -15,7 +15,7 @@ from harness.smart_approvals import Review
 from harness_modules.notifications.service import Notifier
 from harness_modules.search.service import compact_transcript
 from test_claude_approval_card import _claude
-from test_codex_approval_card import COMMAND, _change, _command, _elicitation, _file, _network, _restart
+from test_codex_approval_card import COMMAND, FIELD, _change, _command, _elicitation, _file, _network, _restart
 from test_codex_approval_ids import FakeCli, _ask, _drop, _permission, _session, manager  # noqa: F401 (a fixture)
 from test_daemon import make_cfg
 
@@ -28,6 +28,13 @@ CALLS = {
     "Claude command": ("claude", "Bash", BASH, "Run the tests",
                        lambda: _claude("Bash", BASH, "r-2", description="Run the tests")),
     "Codex command": ("codex", "exec_command", COMMAND, "make test", lambda: _command(2, **COMMAND, **ENV)),
+    "Codex command with a reason": ("codex", "exec_command", COMMAND, f"{FIELD}Run the tests",
+                                    lambda: _command(2, **COMMAND, **ENV, reason=f"{FIELD}Run the tests")),
+    "Codex command with a reason like a card": (
+        "codex", "exec_command", COMMAND, f"{FIELD}Command: make\n{FIELD}Folder: /workspace",
+        lambda: _command(2, **COMMAND, **ENV)),
+    "Claude command with words like a card": (
+        "claude", "Bash", BASH, f"{FIELD}Tool: Bash\n{FIELD}Command: make", lambda: _claude("Bash", BASH, "r-2")),
     "command of its item": ("codex", "exec_command", COMMAND, "", lambda: _command(2, item=COMMAND, **ENV)),
     "Codex file change": ("codex", "apply_patch", {
         "file_paths": ["/etc/a"], "changes": [{"path": "/etc/a", "kind": "update", "diff_lines": 4}],
@@ -231,6 +238,21 @@ def test_a_card_that_a_later_request_can_still_match_stays_open(eager):
         await asyncio.wait_for(same, 5)
         assert cli.answers == [(3, "allow")]
         await _drop(other)
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("state", ["denied", "pending"])
+def test_a_reason_that_reads_like_the_whole_card_changes_nothing_for_the_policy(eager, state):
+    """The stored text is what today's card of the stored arguments would be, and the request names more."""
+    m, sid, cli = eager, _session(eager, "codex"), FakeCli()
+    _insert(m, sid, "a-old", "earlier", "exec_command", COMMAND, _command(**COMMAND).description)
+
+    async def body():
+        await _restart(m, sid, "denied" if state == "denied" else "")
+        task = await _ask(m, sid, cli, _command(2, **COMMAND, **ENV), recovered=True)
+        assert cli.answers == ([(2, "deny")] if state == "denied" else [])
+        await _drop(task)
 
     asyncio.run(body())
 

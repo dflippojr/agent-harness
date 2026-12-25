@@ -237,7 +237,7 @@ def test_a_card_in_another_form_answers_no_request(asking, detail, state, call_i
     m.db.sessions.insert_approval({"id": "a-old", "session_id": sid, "tool_call_id": "toolu-1", "tool": "Bash",
                                    "args": BASH, "reason": "", "detail": detail})
     asyncio.run(_asked_anew(m, sid, _claude("Bash", BASH, "r-2", call_id, description="Run the tests"), state,
-                            replaced=not detail.startswith(FIELD)))
+                            replaced=True))
 
 
 # --- the text of a request is not the card's --------------------------------------------------------------------
