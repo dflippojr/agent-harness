@@ -33,9 +33,10 @@
 #            "/workspace/a", a link that lands there), for the file tools, git_clone's dest and the hosted CLIs' own
 #            file tools. An allow rule covers a call only when every file of it lands on a match. It does not settle
 #            where a clone comes from (add `args: {url: ...}` for that), nor a Glob pattern that leaves the workspace.
-#            A path that can't be followed to its file (".." on a runner, or one outside /workspace in a hosted CLI's
-#            container, say) is refused where an ask or deny rule on paths covers the tool, unless an earlier rule
-#            matched. A search or listing is matched by the folder it starts in; a shell command by none
+#            A path that can't be followed to its file (".." on a runner, say) is refused where an ask or deny rule on
+#            paths covers the tool, unless an earlier rule matched. A hosted CLI's path outside /workspace is asked
+#            there, whatever a later rule allows. A search or listing is matched by the folder it starts in; a shell
+#            command by none
 #   network: true to match only run_shell calls that ask for network access
 #   action:  allow | ask | deny
 #   reason:  shown in the approval request
