@@ -1474,15 +1474,18 @@ def without_login(text: str, repo: str) -> str:
     and without any other in a URL. Host, owner and repository stay. Pass the address as both to show the address.
 
     Git leaves a login out of most of its messages, not of all: it names the user it wants a password for, which is
-    where a token often is. Call this before cutting a text, which could split an address. An address like
-    `git@host:owner/repo` can't hold a password and stays as it is.
+    where a token often is. Call this before cutting a text, which could split an address. The name `git` by itself
+    holds no secret and stays, as in `git@host:owner/repo` and `ssh://git@host/owner/repo`.
     """
     login, host = _login_and_host(repo)
     if login:
+        name = re.sub(r":\d*$", "", host)  # ssh names the host without the port, and an IPv6 one without its brackets
         user = login[:-1].partition(":")[0] + "@"
-        for known in (login, unquote(login), user, unquote(user)):
-            text = text.replace(known + host, host)
-    return _SHOWN_LOGIN.sub("", text)
+        for known in (login, unquote(login), user, unquote(user)):  # the whole login first: `user:user@` ends in `user@`
+            for shown in (name, name.strip("[]")):
+                if known != "git@":
+                    text = text.replace(known + shown, shown)
+    return _SHOWN_LOGIN.sub(lambda m: m[0] if m[0] == "git@" else "", text)
 
 
 def branch_name(sid: str) -> str:

@@ -30,7 +30,7 @@ from pathlib import Path
 
 from harness.modules import (MemoryLibraryConfig, SearchBudget, ToolError, card_diff, compile_pattern, file_diff, file_state,
                              harness_tool_names, matching_lines, replace_file_spans, require_bound_writes, run_cmd,
-                             split_file_lines, write_bound_within, write_text_within)
+                             split_file_lines, without_login, write_bound_within, write_text_within)
 
 log = logging.getLogger("harness.memory_library")
 
@@ -195,7 +195,7 @@ class MemoryLibrary:
         else:
             state, paths, code, out, err = await self._pull_checked()
         self._refreshed = time.monotonic()
-        self.refresh_error = "" if code == 0 else (err or out).strip()[:300]
+        self.refresh_error = "" if code == 0 else self._git_text(err or out)
         self._record(state, paths)
         if code != 0:
             log.warning("memory library refresh failed: %s", self.refresh_error)
@@ -252,6 +252,10 @@ class MemoryLibrary:
 
     async def _git(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
         return await run_cmd(["git", "-C", str(self.root), *args], timeout=timeout, env=GIT_ENV)
+
+    def _git_text(self, text: str) -> str:
+        """Git's output as errors, logs and answers show it: without a login, then cut."""
+        return without_login(text, self.cfg.repo).strip()[:300]
 
     # access control
     @property
@@ -447,7 +451,7 @@ class MemoryLibrary:
                 code, out, err = await self._git(*step)
                 if code != 0:
                     await self._reset()
-                    raise ToolError(f"git {step[0]} failed: {(err or out).strip()[:300]}")
+                    raise ToolError(f"git {step[0]} failed: {self._git_text(err or out)}")
             pushed, detail = await self._push()
             code, head, _ = await self._git("rev-parse", "--short", "HEAD")
             self.last_commit = {"head": head.strip(), "path": rel, "summary": summary, "at": time.time(),
@@ -485,11 +489,11 @@ class MemoryLibrary:
         if code2 != 0:
             await self._git("rebase", "--abort")
             await self._reset()
-            return False, (err2 or out2 or err or out).strip()[:300]
+            return False, self._git_text(err2 or out2 or err or out)
         code, out, err = await self._git("push", "-q", timeout=180)
         if code != 0:
             await self._reset()
-            return False, (err or out).strip()[:300]
+            return False, self._git_text(err or out)
         return True, ""
 
     # profile (7c)
@@ -517,7 +521,7 @@ class MemoryLibrary:
                 code, out, err = await self._git(*step)
                 if code != 0:
                     await self._reset()
-                    raise ToolError(f"git {step[0]} failed: {(err or out).strip()[:300]}")
+                    raise ToolError(f"git {step[0]} failed: {self._git_text(err or out)}")
             pushed, detail = await self._push()
             code, head, _ = await self._git("rev-parse", "--short", "HEAD")
             self.last_commit = {"head": head.strip(), "path": rel, "summary": " ".join(summary.split())[:150],

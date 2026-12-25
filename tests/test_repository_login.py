@@ -12,17 +12,21 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
-from harness import projects
+from harness import local_owner, projects
+from harness.api import create_app
 from harness.config import Project, RunnerConfig
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.runner_contract import RunnerError
+from harness.tools import ToolError
+from harness_modules.memory_library import service as memory_service
 from harness_modules.runners.service import RunnerHub
 
 from host_git import needs_host_git
-from test_daemon import Script, events, make_cfg, wait_status
+from test_daemon import Script, events, make_cfg, needs_pinned_dirs, wait_status
 from test_phase3 import make_repo, sh
 
 TOKEN = "madeup-t0ken"  # a login made up for these tests
@@ -147,6 +151,34 @@ def test_fetch_and_push_do_not_show_the_login(tmp_path, host):
     assert sh(tmp_path / "www" / "o" / "r.git", "rev-parse", branch) == projects.head(workspace)
 
 
+def ends_inside_the_login(address: str, kept: int) -> str:
+    """Output whose last `kept` characters begin in the middle of the login of `address`."""
+    rest = address[address.index(TOKEN) + 3:]
+    return "x" * kept + address + "y" * (kept - len(rest))
+
+
+@needs_host_git
+def test_long_output_is_cut_after_the_login_is_gone(tmp_path, host, monkeypatch):
+    project = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
+    workspace = tmp_path / "ws"
+    branch = projects.prepare(project, workspace, "login02")["branch"]
+    real = projects.git
+
+    def git(repo, *args, **kwargs):
+        for command, kept in (("clone", 1500), ("fetch", 500), ("push", 1500)):
+            if command in args:
+                return projects.GitResult(128, "", ends_inside_the_login(project.repo, kept))
+        return real(repo, *args, **kwargs)
+
+    monkeypatch.setattr(projects, "git", git)
+    with pytest.raises(projects.GitError, match="could not clone") as clone:
+        projects.prepare(project, tmp_path / "ws2", "login03")
+    with pytest.raises(projects.GitError, match="push failed") as push:
+        projects.push(project, workspace, branch)
+    for text in (str(clone.value), str(push.value), projects.refresh_origin(project, workspace)):
+        assert TOKEN[3:] not in text and text.endswith("yyy")
+
+
 @pytest.mark.parametrize("address, shown", [
     ("https://alice:pw@example.com/o/r.git", "https://example.com/o/r.git"),
     ("https://t0ken@example.com:8443/o/r", "https://example.com:8443/o/r"),
@@ -157,7 +189,12 @@ def test_fetch_and_push_do_not_show_the_login(tmp_path, host):
     ("https://alice:p#w?x@example.com/o/r", "https://example.com/o/r"),
     ("https://alice:p w@example.com/o/r", "https://example.com/o/r"),
     ("ssh://alice@example.com/o/r", "ssh://example.com/o/r"),
-    # no login: unchanged
+    ("ssh://alice@[::1]:2222/o/r", "ssh://[::1]:2222/o/r"),
+    ("https://git:pw@example.com/o/r", "https://example.com/o/r"),
+    ("https://alice:alice@example.com/o/r", "https://example.com/o/r"),
+    ("https://git@pw@example.com/o/r", "https://example.com/o/r"),
+    # no login, or only the name `git`, which holds no secret: unchanged
+    ("ssh://git@example.com:2222/o/r", "ssh://git@example.com:2222/o/r"),
     ("https://example.com/o/r.git", "https://example.com/o/r.git"),
     ("https://example.com:8443/@scope/r", "https://example.com:8443/@scope/r"),
     ("https://example.com/o/r@v1", "https://example.com/o/r@v1"),
@@ -181,6 +218,11 @@ def test_an_address_is_shown_with_its_host_owner_and_repository(address, shown):
     ("https://a:p/w@example.com/o/r", "unable to access 'https://a:p/w@example.com/o/r/': Bad port",
      "unable to access 'https://example.com/o/r/': Bad port"),
     ("ssh://t0ken@example.com/o/r", "t0ken@example.com: Permission denied", "example.com: Permission denied"),
+    # ssh leaves out the port, and the brackets of an IPv6 address
+    ("ssh://t0ken@example.com:2222/o/r", "t0ken@example.com: Permission denied", "example.com: Permission denied"),
+    ("ssh://t0ken@[2001:db8::1]:2222/o/r", "t0ken@2001:db8::1: Permission denied", "2001:db8::1: Permission denied"),
+    ("ssh://t0ken@[2001:db8::1]/o/r", "t0ken@[2001:db8::1]: Permission denied", "[2001:db8::1]: Permission denied"),
+    ("ssh://git@example.com/o/r", "git@example.com: Permission denied", "git@example.com: Permission denied"),
     # an address that git's own settings put in place of the project's
     ("https://example.com/o/r", "could not read Password for 'https://t0ken@example.com': no", None),
     ("/srv/r", "fatal: mail a@b.example, see https://example.com/x@y",
@@ -188,6 +230,78 @@ def test_an_address_is_shown_with_its_host_owner_and_repository(address, shown):
 ])
 def test_git_output_is_shown_without_the_login(address, text, shown):
     assert projects.without_login(text, address) == (shown or "could not read Password for 'https://example.com': no")
+
+
+def library_manager(tmp_path: Path, monkeypatch, repo: str) -> tuple[Manager, list[dict]]:
+    """A Server whose memory library is at `repo`, and the phone notifications it sends."""
+    cfg = make_cfg(tmp_path)
+    library = cfg.memory_library
+    library.enabled, library.writes, library.repo = True, True, repo
+    library.clone_dir, library.profile_path = str(tmp_path / "library"), "profile.md"
+    sent: list[dict] = []
+    monkeypatch.setattr(Manager, "notifier", SimpleNamespace(enabled=True, send=sent.append))
+    return Manager(cfg, chat=Script([Completion(content="done")])), sent
+
+
+def test_a_memory_library_that_can_not_be_cloned_does_not_show_the_login(tmp_path, host, caplog, monkeypatch):
+    caplog.set_level("DEBUG")
+    m, sent = library_manager(tmp_path, monkeypatch, f"http://wrong-t0ken@{host}/o/r.git")
+    library = m.memory_library
+
+    async def body():
+        errors = []
+        for _ in range(3):  # the third failure in a row sends the notification
+            with pytest.raises(ToolError, match="couldn't be cloned") as e:
+                await library.refresh(force=True)
+            errors.append(str(e.value))
+        app = create_app(m)
+        app.state.manager = m
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=f"http://127.0.0.1:{m.cfg.port}",
+                                     headers={local_owner.HEADER: m.local_owner_token}) as client:
+            answer = await client.get("/api/admin/v1/memory")
+        assert answer.status_code == 200
+        return [*errors, answer.json()["refresh_error"]]
+
+    texts = asyncio.run(body())
+    texts += [library.memory_index(), sent[0]["message"]]
+    m.db.close()
+    for text in texts:
+        assert host in text and "wrong-t0ken" not in text
+    assert "memory library refresh failed" in caplog.text and "wrong-t0ken" not in caplog.text
+
+
+@needs_pinned_dirs
+def test_a_memory_library_that_can_not_be_pushed_does_not_show_the_login(tmp_path, host, monkeypatch):
+    m, _ = library_manager(tmp_path, monkeypatch, f"http://alice:{TOKEN}@{host}/o/r.git")
+    library = m.memory_library
+
+    async def body():
+        await library.refresh(force=True)
+        for key, value in (("user.name", "t"), ("user.email", "t@t"),
+                           ("remote.origin.url", f"http://wrong-t0ken@{host}/o/r.git")):
+            sh(library.root, "config", key, value)
+        with pytest.raises(ToolError, match="couldn't be pushed") as e:
+            await library.owner_write("profile.md", "new\n", "a note")
+        return str(e.value)
+
+    text = asyncio.run(body())
+    m.db.close()
+    assert host in text and "wrong-t0ken" not in text
+
+
+def test_a_memory_library_error_is_cut_after_the_login_is_gone(tmp_path, monkeypatch):
+    address = f"http://alice:{TOKEN}@example.com/o/r.git"
+    m, _ = library_manager(tmp_path, monkeypatch, address)
+
+    async def run_cmd(*_args, **_kwargs):
+        return 128, "", "x" * (300 - address.index("@") + 3) + address  # the cut keeps the login but for its end
+
+    monkeypatch.setattr(memory_service, "run_cmd", run_cmd)
+    with pytest.raises(ToolError, match="couldn't be cloned"):
+        asyncio.run(m.memory_library.refresh(force=True))
+    m.db.close()
+    assert "xxxhttp://" in m.memory_library.refresh_error
+    assert "alice" not in m.memory_library.refresh_error and TOKEN[:4] not in m.memory_library.refresh_error
 
 
 def test_the_mask_stays_fast_on_long_output():
