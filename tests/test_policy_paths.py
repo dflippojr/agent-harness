@@ -237,6 +237,7 @@ def _windows_host(monkeypatch, errors: dict[str, int] | None = None, reparse: tu
     windows = SimpleNamespace(**{**vars(os), "name": "nt"})
     monkeypatch.setattr(storage, "os", windows)
     monkeypatch.setattr(policy_paths, "os", windows)
+    monkeypatch.setattr(policy_module, "os", windows)
 
 
 def test_a_missing_file_is_no_link(tmp_path):
@@ -283,6 +284,77 @@ def test_a_name_that_windows_reads_as_another_cannot_be_followed_there(tmp_path,
     assert (decision.action, decision.undecided) == (DENY, True)
     for other in ("auxiliary.py", "console/a", ".env", "a.b.c", "x y"):
         assert Policy(workspace_root=root).decide("Write", {"file_path": f"/workspace/{other}"}).action == ALLOW, other
+
+
+def test_a_link_kept_as_a_plain_file_cannot_be_followed(tmp_path, monkeypatch):
+    """Some shared disks show a Windows host the container's link as a file that starts with XSym and a newline. The
+    container follows it, and it follows no path through any other file."""
+    root = _workspace(tmp_path)
+    (root / "alias").write_bytes(b"XSym\n0009\n0123456789abcdef0123456789abcdef\nprotected\n")
+    (root / "plain").write_bytes(b"XSymbols are listed here\n")
+    (root / "empty").write_bytes(b"")
+    (root / "locked").write_bytes(b"x")
+    _windows_host(monkeypatch)
+    opened = Path.open
+
+    def open_file(self, *args, **kwargs):
+        if self.name == "locked":
+            raise PermissionError(13, "in use")
+        return opened(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", open_file)
+    ruled = Policy([{"tool": "Write", "path": GLOB, "action": ASK}], workspace_root=root)
+    for path in ("alias", "alias/a", "alias/", "x/../alias/a", "plain/a", "locked"):
+        args = {"file_path": f"/workspace/{path}"}
+        assert Policy(workspace_root=root).decide("Write", args).action == ASK, path
+        decision = ruled.decide("Write", args)
+        assert (decision.action, decision.undecided) == (DENY, True), path
+    for path in ("plain", "empty", "src", "src/new", "new/dir/a"):
+        assert ruled.decide("Write", {"file_path": f"/workspace/{path}"}).action == ALLOW, path
+
+
+CASELESS = {"Write": "file_path", "NotebookEdit": "notebook_path", "write_file": "path", "mcp__harness__write_file": "path",
+            "git_clone": "dest", "generate_image": "filename", "mcp__docs__read": "path", **LISTS}
+
+
+@pytest.mark.parametrize("action", [ASK, DENY])
+@pytest.mark.parametrize("tool", sorted(CASELESS))
+def test_an_ask_or_deny_pattern_on_a_path_ignores_case_on_a_windows_host(tmp_path, monkeypatch, tool, action):
+    """The disk ignores it, so PROTECTED/new is in the folder protected, as it is for a rule on `path`."""
+    _windows_host(monkeypatch)
+    key = CASELESS[tool]
+    clone = {"url": "https://github.com/a/b"} if tool == "git_clone" else {}
+    for pattern in ("^(/workspace/)?protected/", "^(/workspace/)?Protected/", "(?s)^(/workspace/)?protected/.*"):
+        policy = Policy([{"tool": tool, "args": {key: pattern}, "action": action, "reason": "sensitive"}],
+                        workspace_root=_workspace(tmp_path), mcp_servers=["docs"])
+        for path in ("PROTECTED/new", "protected/new"):
+            assert policy.decide(tool, {key: ["src/a", path] if tool in LISTS else path, **clone}).reason == "sensitive"
+        assert policy.decide(tool, {key: ["src/a"] if tool in LISTS else "src/a", **clone}).reason != "sensitive"
+
+
+def test_other_patterns_keep_their_case_on_a_windows_host(tmp_path, monkeypatch):
+    root = _workspace(tmp_path)
+    if os.name != "nt":  # where the disk tells the two apart
+        policy = Policy([{"tool": "Write", "args": {"file_path": "/protected/"}, "action": DENY}], workspace_root=root)
+        assert policy.decide("Write", {"file_path": "/workspace/PROTECTED/new"}).action == ALLOW
+    _windows_host(monkeypatch)
+    allow = Policy([{"tool": "Write", "args": {"file_path": "^/workspace/docs/"}, "action": ALLOW},
+                    {"tool": "Write", "action": DENY}], workspace_root=root)
+    assert allow.decide("Write", {"file_path": "/workspace/docs/a"}).action == ALLOW
+    assert allow.decide("Write", {"file_path": "/workspace/Docs/a"}).action == DENY
+    command = Policy([{"tool": "run_shell", "args": {"command": "^make deploy"}, "action": DENY}])
+    assert command.decide("run_shell", {"command": "make deploy"}).action == DENY
+    assert command.decide("run_shell", {"command": "make DEPLOY"}).action == ALLOW
+
+
+def test_a_path_pattern_that_cannot_ignore_case_is_not_passed_over(tmp_path, monkeypatch):
+    """A back-reference has no form that ignores case, so on a Windows host such a rule settles what it matches as it is
+    written, and refuses the rest."""
+    _windows_host(monkeypatch)
+    policy = Policy([{"tool": "Write", "args": {"file_path": r"/(x+)-\1/"}, "action": ASK, "reason": "sensitive"}],
+                    workspace_root=_workspace(tmp_path))
+    assert policy.decide("Write", {"file_path": "/workspace/xx-xx/a"}).reason == "sensitive"
+    decision = policy.decide("Write", {"file_path": "/workspace/src/a"})
+    assert (decision.action, decision.undecided) == (DENY, True)
 
 
 def test_a_link_to_a_drive_leaves_the_workspace(tmp_path, monkeypatch):
