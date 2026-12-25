@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from . import claude_token, credential_sources, member_keys, taint, telemetry, tool_profiles
 from .backend_state import billing_warning
-from .backends.card_text import in_former_form, shows, with_remark
-from .backends.cards import about_call
+from .backends.card_text import shows, with_remark
+from .backends.cards import about_call, in_former_form
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -692,7 +692,7 @@ class HostedRuns:
                  and approval["id"] not in self.approval_events and approval["used_at"] is None
                  and (approval.get("run_id") or "") == run_id and about_call(approval, name, args)]
         denied = self._still_denied(found, call_id, name, args)
-        former = next((approval for approval in found if in_former_form(approval["detail"])), None)
+        former = next((approval for approval in found if in_former_form(approval)), None)
         if used := denied or former:
             unanswered.discard(used["id"])
         return found
@@ -711,7 +711,7 @@ class HostedRuns:
 
     def _close_replaced(self, sid: str, earlier: Sequence[dict], note: str) -> bool:
         """Inside a write: close the open cards among these that no request can match any more. Whether there was one."""
-        closed = [approval for approval in earlier if in_former_form(approval["detail"])
+        closed = [approval for approval in earlier if in_former_form(approval)
                   and self.db.sessions.decide_approval(approval["id"], "cancelled", note)]
         for approval in closed:
             self.bus.emit(sid, "approval_decided", {"id": approval["id"], "status": "cancelled", "note": note})

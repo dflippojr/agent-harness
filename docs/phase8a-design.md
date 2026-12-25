@@ -535,10 +535,10 @@ end of a value as `⏎`. A card with letters that are read from right to left sa
 such a line can appear in another order.
 
 **When the CLI asks again after a restart.** An approval answers only a request with equal arguments and the same card. A
-decision about a network request answers only the request with the same item id. Otherwise the call is asked again on a new
-card, and a person decides it: neither the policy nor the smart reviewer allows it. A call that was denied stays denied. An
+decision about a network request answers only the request with the same item id. The same call on another card is asked
+again, and a person decides it: neither the policy nor the smart reviewer allows it. A call that was denied stays denied. An
 open approval in the former form is closed when the new card is made, with the status `cancelled` and the note "Asked again
-on a new card.". One that a later request of the run can still match stays open.
+on a new card.". One that a later request of the run can still match stays open. Another call is a new request.
 
 **What Codex names only in the item.** A command request can leave its command to its item, whose text is for reading:
 Codex can write `[REDACTED_SECRET]` for a part of it

@@ -139,11 +139,6 @@ def _unmarked(text: str) -> str:
     return text.replace(TAB, "\t").replace(LINE_END, "\n")
 
 
-def in_former_form(detail: str) -> bool:
-    """Whether a stored approval's text was not written by this module: it can be the card of no request."""
-    return not detail.startswith(FIELD)
-
-
 def quoted(value: str) -> str:
     """A value inside a sentence, such as an approval's reason: in quotes, and with its middle left out when it is very
     long."""
