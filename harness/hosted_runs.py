@@ -147,7 +147,8 @@ class HostedRuns:
         def split_mode(self, s: dict) -> bool: ...
         def split_workspace(self, s: dict) -> Any: ...
         def mcp_tool_schemas(self, sid: str) -> list[dict]: ...
-        def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "") -> None: ...
+        def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "",
+                       approval_id: str | None = None) -> None: ...
         def policy(self, s: dict) -> Policy | ChatPolicy | AppToolsPolicy: ...
         def _taint_layer(self, s: dict, name: str, args: dict, decision) -> Any: ...
         def _add_taint(self, sid: str, kind: str, origin: str) -> None: ...
@@ -598,6 +599,8 @@ class HostedRuns:
         s = self._live(sid)
         existing = (self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
                     if reusable_decision(name, args) else None)
+        if existing is not None and existing["used_at"] is not None:
+            existing = None  # it already let this call run: this request is another one
         if existing is None and recovered and s["status"] == "waiting_approval":
             existing = self._recovery_approval(sid, name, args, str(request.get("description") or ""))
         if existing is None:
@@ -614,7 +617,13 @@ class HostedRuns:
                 existing = await self._wait_approval(existing["id"])
         await self.aset_status(sid, self._hosted_status(sid))
         if existing["status"] == "approved":
-            await self._allow_cli(sid, cli, request_id, name, args, call_id, existing.get("tool_call_id") or "")
+            # Used from here on, before the CLI hears of it: after a restart in between, it is asked again.
+            if not await self.db.for_session(sid).awrite(self.db.sessions.use_approval, sid, existing["id"]):
+                # Another request for this call waited on the same card and took it: this one needs its own.
+                await self._authorize_cli(sid, cli, request_id, request, recovered)
+                return
+            await self._allow_cli(sid, cli, request_id, name, args, call_id, existing.get("tool_call_id") or "",
+                                  existing["id"])
             return
         note = f" User note: {existing['note']}" if existing.get("note") else ""
         await cli.respond_permission(request_id, "deny", args, f"The user denied this {name} call.{note}")
@@ -667,7 +676,7 @@ class HostedRuns:
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
                                          "decision": decision.action, "reason": decision.reason})
         if decision.action == ALLOW:
-            await self._allow_cli(sid, cli, request_id, name, args, call_id)
+            await self._allow_cli(sid, cli, request_id, name, args, call_id, approval_id="")
             return None
         if decision.action != ASK:
             reason = decision.reason or "not allowed"
@@ -693,9 +702,10 @@ class HostedRuns:
         return self._persist_ask(sid, existing, extra)
 
     async def _allow_cli(self, sid: str, cli, request_id, name: str, args: dict, call_id: str,
-                         approval_call_id: str = "") -> None:
+                         approval_call_id: str = "", approval_id: str | None = None) -> None:
+        """Tell the CLI to go on with a call. `approval_id`: the approval it runs on, "" when the policy allowed it."""
         self._taint_allowed_cli_request(sid, name, args)
-        self._grant_mcp(sid, name, args, call_id, approval_call_id)
+        self._grant_mcp(sid, name, args, call_id, approval_call_id, approval_id)
         await cli.respond_permission(request_id, "allow", args)
 
     def _taint_allowed_cli_request(self, sid: str, name: str, args: dict) -> None:

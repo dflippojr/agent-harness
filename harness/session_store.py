@@ -589,13 +589,21 @@ class SessionStore(CoreStore):
         with self.lock:
             return _row(self.conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone())
 
+    @_writes
+    def use_approval(self, sid: str, aid: str) -> bool:
+        """Mark `sid`'s approval as used by the call about to run on it: True for one caller only, once approved."""
+        with self.lock:
+            return self.conn.execute(
+                "UPDATE approvals SET used_at = ? WHERE id = ? AND session_id = ? AND status = 'approved' "
+                "AND used_at IS NULL", (time.time(), aid, sid)).rowcount == 1
+
     @_reads
     def approval_for_exact_call(self, sid: str, call_id: str, tool: str | tuple[str, ...], args: dict) -> dict | None:
-        """The newest approval recorded for this exact call: the same tool call id, tool and arguments (#1063), asked
-        in the session's current run. A backend whose call ids come from model output can reuse an id; a reused id
-        with another tool or other arguments is a different call, and the same call in a later run is another
-        call too, so it finds nothing here and is asked anew. An approval recorded with no run matches nothing.
-        `tool` may name each form the same tool is recorded under (a harness tool asked natively or over MCP)."""
+        """The newest approval recorded for this exact call, used (`use_approval`) or not: the same tool call id, tool
+        and arguments (#1063), asked in the session's current run. A backend whose call ids come from model output can
+        reuse an id; a reused id with another tool or other arguments is a different call, and the same call in a later
+        run is another call too, so it finds nothing here and is asked anew. An approval recorded with no run matches
+        nothing. `tool` may name each form the same tool is recorded under (a harness tool asked natively or over MCP)."""
         tools = (tool,) if isinstance(tool, str) else tuple(tool)
         wanted = canonical_args(args)
         with self.lock:
@@ -603,8 +611,7 @@ class SessionStore(CoreStore):
                 f"SELECT * FROM approvals WHERE session_id = ? AND tool_call_id = ? "
                 f"AND tool IN ({', '.join('?' * len(tools))}) AND run_id != '' AND run_id = {_CURRENT_RUN} "
                 "ORDER BY created_at DESC, rowid DESC",
-                (sid, call_id, *tools, sid),
-            ).fetchall())
+                (sid, call_id, *tools, sid)).fetchall())
         return next((row for row in rows if canonical_args(row["args"]) == wanted), None)
 
     @_reads
@@ -656,18 +663,15 @@ class SessionStore(CoreStore):
     def _cancel_pending_approvals(self, sid: str) -> int:
         """Cancel every approval of `sid` still pending (its run ended); how many were."""
         with self.lock:
-            cur = self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
-                                    "WHERE session_id = ? AND status = 'pending'", (time.time(), sid))
-        return cur.rowcount
+            return self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
+                                     "WHERE session_id = ? AND status = 'pending'", (time.time(), sid)).rowcount
 
     @_writes
     def decide_approval(self, aid: str, status: str, note: str = "") -> bool:
         with self.lock:
-            cur = self.conn.execute(
+            return self.conn.execute(
                 "UPDATE approvals SET status = ?, note = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-                (status, note, time.time(), aid),
-            )
-        return cur.rowcount == 1
+                (status, note, time.time(), aid)).rowcount == 1
 
     @_writes
     def insert_smart_review(self, rid: str, sid: str, approval_id: str, record: dict) -> None:

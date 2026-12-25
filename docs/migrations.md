@@ -155,3 +155,11 @@ client's new name (#334 stage (d)). It changes only that default display name; t
 session in it, stay as they were. There is no down-migration: an older harness refuses a version-63 database
 (`SchemaTooNewError`), so rolling back restores the pre-0063 snapshot as [above](#backups-and-rollback), which brings
 back the old name. Keys, settings and sessions written since the upgrade are lost with it.
+
+Step 0069 (`approval_used`) adds `approvals.used_at`, when an approval let its call run
+([What an approval lets run](app-api.md#what-an-approval-lets-run)). Approvals given before the step count as used,
+because the store does not say which of them already let their call run: a call that was approved but had not started is
+asked again. A card nobody has answered yet stays, and can still be approved. There is no down-migration: an older
+harness refuses the database (`SchemaTooNewError`), so rolling back restores the pre-0069 snapshots as
+[above](#backups-and-rollback), one for every store: the main store and each store under `<data dir>/apps/`, Stables'
+included, each from its own `pre-migration/` folder.

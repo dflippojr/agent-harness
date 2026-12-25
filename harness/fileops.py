@@ -998,8 +998,11 @@ class _Staged:
         self.tmp, self.tmp_fd, self.staged = _copy_beside(self.dfd, self.path.name, data, self._mode())
 
     def _mode(self) -> int | None:
-        """The permission bits a file put in the target's place keeps: those the target had when read."""
-        return stat.S_IMODE(self.st.st_mode) if self.st is not None and _KEEP_MODE else None
+        """The permission bits a file put in the target's place keeps: those the target had when read, without setuid
+        and setgid. Those vouched for the old contents, and the kernel clears them as the new ones are written."""
+        if self.st is None or not _KEEP_MODE:
+            return None
+        return stat.S_IMODE(self.st.st_mode) & ~(stat.S_ISUID | stat.S_ISGID)
 
     def unchanged(self) -> bool:
         """Whether the target is still the file that was read, as it was read (or is still missing), in a directory
@@ -1316,16 +1319,20 @@ class FileOps:
 
     def approval_card(self, name: str, args: dict) -> tuple[str, dict]:
         """(diff, binding) for asking about a write_file or edit_file: both from one read of the file it writes, so
-        the card shows exactly the bytes its binding (file_state) approves writing over. The diff is "" when the
-        change can't be worked out. ToolError when the file can't be shown exactly (not UTF-8 text, a link, not a
-        regular file) or approved changes can't be made safely here."""
+        the card shows exactly the bytes its binding (file_state) approves writing over. A new empty file has no
+        diff, so a sentence says it is created. The diff is "" when the change can't be worked out or changes
+        nothing. ToolError when the file can't be shown exactly (not UTF-8 text, a link, not a regular file) or
+        approved changes can't be made safely here."""
         if name not in ("write_file", "edit_file"):
             raise ToolError(f"not a file change: {name}")
         require_bound_writes()
         shown = str(args.get("path"))
         data, state = self.read_state(self.target(args.get("path")), shown)
         old = "" if data is None else data.decode("utf-8").replace("\r\n", "\n")
-        return self._diff_of(name, args, old, state["path"]), {state["path"]: state}
+        diff = self._diff_of(name, args, old, state["path"])
+        if not diff and data is None and name == "write_file":
+            diff = f"Creates the empty file {state['path']}."
+        return diff, {state["path"]: state}
 
     def approval_state(self, name: str, args: dict) -> dict:
         """The binding approval_card returns, alone."""
