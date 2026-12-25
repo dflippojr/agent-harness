@@ -13,6 +13,7 @@ import pytest
 
 from harness import migrations
 from harness.app_stores import SessionStores
+from harness.apps import AppTool
 from harness.config import BackendConfig
 from harness.db import Database
 from harness.llm import Completion
@@ -462,20 +463,114 @@ def test_two_app_calls_with_one_id_at_the_same_time_are_two_calls(hosted, args):
     asyncio.run(body())
 
 
-def test_an_app_call_cut_off_while_it_waits_is_still_the_same_call(hosted):
-    """The App may be working on it already, so the call it knows is waited on again, not made a second time."""
-    m, s = hosted, {"id": "s1", "app_tools": [PAY]}
+async def _hosted_app_call(m: Manager, call_id: str = "c1") -> asyncio.Task:
+    """A hosted CLI's call of the App's tool, as the MCP endpoint makes it; returns once it waits for the App."""
+    s = {**m.db.sessions.get_session("s1"), "app_tools": [PAY]}
+    task = asyncio.create_task(m.runner._dispatch_mcp(s, call_id, "pay", {"n": 1}))
+    async with asyncio.timeout(scaled(10)):
+        while not task.done() and not any(key.startswith("s1:") for key in m.app_tools._events):
+            await asyncio.sleep(0.01)
+    return task
+
+
+async def _cut_off(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def _calls(m: Manager, sid: str = "s1") -> list[tuple[str, str]]:
+    return [(c["call_id"], c["status"]) for c in m.db.sessions.app_tool_calls(sid)]
+
+
+@pytest.mark.parametrize("answered", ["while it waits again", "before it is made again"])
+def test_a_hosted_app_call_cut_off_in_its_run_is_still_the_same_call(hosted, answered):
+    """A CLI that goes on after a restart makes its request again. The App may be working on it already, or have
+    answered it meanwhile, so it is not made a second time."""
+    async def body():
+        await _cut_off(await _hosted_app_call(hosted))
+        if answered == "before it is made again":
+            assert hosted.app_tools.submit("s1", "c1", "paid", True)
+            again = await _hosted_app_call(hosted)
+        else:
+            again = await _hosted_app_call(hosted)
+            assert hosted.app_tools.submit("s1", "c1", "paid", True)
+        assert await asyncio.wait_for(again, scaled(10)) == "paid"
+        assert _calls(hosted) == [("c1", "done")]
+        third = await _hosted_app_call(hosted)  # that answer was given: this is another call
+        assert len(_calls(hosted)) == 2 and not third.done()
+        await _cut_off(third)
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize(("why", "answered"), [("a later run", False), ("a later run", True), ("past its timeout", False)],
+                         ids=["open in an earlier run", "answered after an earlier run", "past its timeout"])
+def test_an_app_call_left_by_an_earlier_run_does_not_swallow_a_new_one(hosted, why, answered):
+    m = hosted
 
     async def body():
-        task = asyncio.create_task(m.app_tools.call(s, "c1", "pay", {"n": 1}))
-        await _app_call(m, set())
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        again = asyncio.create_task(m.app_tools.call(s, "c1", "pay", {"n": 1}))
-        await asyncio.sleep(0)
-        assert m.app_tools.submit("s1", "c1", "paid", True)
-        assert await asyncio.wait_for(again, scaled(10)) == "paid"
-        assert len(m.db.sessions.app_tool_calls("s1")) == 1
+        await _cut_off(await _hosted_app_call(m))
+        if answered:
+            assert m.app_tools.submit("s1", "c1", "the old answer", True)
+        now = time.time()
+        if why == "a later run":
+            m.db.sessions.update_session("s1", run={"run_id": "r2", "started_at": now + 0.001})
+        else:
+            made = now - PAY["timeout_seconds"] - 1
+            assert m.db.web.write(lambda: m.db.web.conn.execute("UPDATE app_tool_calls SET created_at = ?",
+                                                                 (made,)).rowcount) == 1
+        task = await _hosted_app_call(m)
+        [(old, status), (new, waiting)] = _calls(m)
+        assert (old, status, waiting) == ("c1", "done" if answered else "expired", "pending") and new != "c1"
+        assert not m.app_tools.submit("s1", "c1", "late", True)  # the App can't answer the old one any more
+        assert m.app_tools.submit("s1", new, "paid", True)
+        assert await asyncio.wait_for(task, scaled(10)) == "paid"
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("cut", ["cancelled", "restarted"])
+def test_an_app_gets_a_call_that_was_approved_after_an_earlier_one_was_cut_off(tmp_path, cut):
+    """The harness's own loop tells the agent that the first call was cut off and never goes back into it. The same call
+    again, with the same id and arguments, has an approval of its own, so it is a call of its own for the App."""
+    pay = call("pay", 0, n=1)
+    cfg = make_cfg(tmp_path, rules=[{"tool": "pay", "action": "ask", "reason": "test"}])
+
+    async def waiting(m: Manager, sid: str, seen: set[str]) -> str:
+        m.decide(sid, (await _next_card(m, sid, seen))["id"], approve=True)
+        async with asyncio.timeout(scaled(20)):
+            while True:
+                live = [c for c, status in _calls(m, sid) if status == "pending" and f"{sid}:{c}" in m.app_tools._events]
+                if live:
+                    return live[0]
+                assert m.db.sessions.get_session(sid)["status"] not in ("done", "failed"), "the App never got the call"
+                await asyncio.sleep(0.01)
+
+    async def body():
+        seen: set[str] = set()
+        m = Manager(cfg, chat=Script([Completion(tool_calls=[pay]), Completion(tool_calls=[pay]),
+                                      Completion(content="done")]))
+        await m.start()
+        try:
+            sid = m.create("pay", project="guarded", app_tools=[AppTool(**PAY)])["id"]
+            first = await waiting(m, sid, seen)
+            if cut == "cancelled":
+                await m.cancel(sid)
+                await wait_status(m, sid, "cancelled")
+                await m.send(sid, "again")
+            else:
+                await m.stop()
+                m.db.close()
+                m = Manager(cfg, chat=Script([Completion(content="unused"), Completion(tool_calls=[pay]),
+                                              Completion(content="done")]))
+                await m.start()
+            second = await waiting(m, sid, seen)
+            assert first == pay["id"] and second != first
+            assert _calls(m, sid) == [(first, "expired"), (second, "pending")]
+            assert m.app_tools.submit(sid, second, "paid", True)
+            await wait_status(m, sid, "done")
+            assert events(m, sid, "tool_result")[-1]["output"] == "paid"
+            assert len(m.db.sessions.approvals(sid)) == 2
+        finally:
+            await m.stop()
     asyncio.run(body())
 
 
