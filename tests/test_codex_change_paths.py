@@ -18,9 +18,17 @@ DENIED = [{"tool": "apply_patch", "action": "deny", "reason": "read only"}]
 
 
 def change(path: str = "/workspace/a", move_path: str | None = None, **params) -> PermissionRequest:
+    return request([entry(path=path, move_path=move_path)], **params)
+
+
+def entry(move_path: str | None = None, **path) -> dict:
+    return {**path, "kind": {"type": "update", "move_path": move_path}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}
+
+
+def request(changes: list[dict], **params) -> PermissionRequest:
     translator = CodexTranslator()
-    translator.translate({"method": "item/started", "params": {"item": {"id": "i1", "type": "fileChange", "changes": [
-        {"path": path, "kind": {"type": "update", "move_path": move_path}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]}}})
+    translator.translate({"method": "item/started", "params": {
+        "item": {"id": "i1", "type": "fileChange", "changes": changes}}})
     [event] = translator.translate({"id": 1, "method": FILE_APPROVAL, "params": {"itemId": "i1", **params}})
     assert isinstance(event, PermissionRequest)
     return event
@@ -104,3 +112,15 @@ def test_a_change_without_one_is_still_allowed(tmp_path):
 
 def test_asking_for_a_folder_does_not_undo_a_deny(tmp_path):
     assert outcome(tmp_path, DENIED, change(grantRoot="/workspace")) == "deny"
+
+
+@pytest.mark.parametrize("rules", [[], ALLOWED], ids=["default", "allowed"])
+@pytest.mark.parametrize("changes, params", [
+    ([entry("b", path="")], {}),
+    ([entry("b", path=None)], {}),
+    ([entry("b")], {}),
+    ([entry(path="/workspace/a"), entry("b", path="")], {}),
+    ([entry("b", path="")], {"grantRoot": "/workspace"}),
+], ids=["empty", "null", "missing", "beside another", "with a folder"])
+def test_a_move_that_does_not_name_the_moved_file_is_declined(tmp_path, rules, changes, params):
+    assert outcome(tmp_path, rules, request(changes, **params)) == "deny"

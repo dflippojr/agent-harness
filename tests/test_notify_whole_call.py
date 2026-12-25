@@ -2,7 +2,6 @@
 Otherwise it says how much is missing, keeps Deny, and opens the card when tapped."""
 from __future__ import annotations
 
-import asyncio
 import itertools
 import json
 import sys
@@ -12,14 +11,12 @@ import pytest
 from harness import delegate_edit
 from harness.backends.claude import ClaudeTranslator
 from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator, network_detail
-from harness.config import MemoryLibraryConfig
 from harness.fileops import file_diff
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
-from harness_modules.memory_library.service import MemoryLibrary
 from harness_modules.notifications.service import Notifier
 from test_api import PUBLIC as SERVER, make_client, wait_for
-from test_daemon import call, make_cfg, needs_pinned_dirs
+from test_daemon import call, make_cfg
 
 SID = "s-whole-1"
 PUBLIC = "https://harness.example"
@@ -104,8 +101,6 @@ def test_every_argument_is_in_the_text(notify, tool, args, text):
      card("a\nx\n", "a\ny\n")),
     ("edit_file", {"path": "a.txt", "old_text": "x", "new_text": ""}, 'edit_file a.txt\nold_text: x\nnew_text: ""',
      card("a\nx\n", "a\n\n")),
-    ("memory_write", {"path": "n.md", "content": "c", "summary": "add n"}, "add n (n.md)\ncontent: c",
-     "add n\n\n" + card("", "c")),
 ])
 def test_every_argument_of_a_file_change_is_in_the_text(notify, tool, args, text, detail):
     asked, decided = notify(tool, args, detail=detail)
@@ -212,14 +207,10 @@ def test_a_long_change_that_only_the_card_holds_has_no_approve_button(notify):
 # --- what only the card has -------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("prefix", ["", "mcp__harness__"])
-@pytest.mark.parametrize("tool, args, summary", [
-    ("write_file", {"path": "a.txt", "content": "x\n"}, ""),
-    ("memory_write", {"path": "a.txt", "content": "x\n", "summary": "s"}, "s\n\n"),
-])
 @pytest.mark.parametrize("old, missing", [
     ("one\ntwo\nthree\n", "3 removed lines"), ("x\none\n", "1 removed line"), ("x\nx\n", "1 removed line")])
-def test_a_write_that_removes_lines_is_decided_on_the_card(notify, prefix, tool, args, summary, old, missing):
-    asked, decided = notify(prefix + tool, args, detail=summary + card(old, "x\n"))
+def test_a_write_that_removes_lines_is_decided_on_the_card(notify, prefix, old, missing):
+    asked, decided = notify(prefix + "write_file", {"path": "a.txt", "content": "x\n"}, detail=card(old, "x\n"))
     assert asked["message"].startswith(f"{missing} not shown, open to read\nasks: ")
     assert decided["message"].startswith(f"{missing} not shown, open to read\n")
     assert not shown_whole(asked)
@@ -236,12 +227,11 @@ def test_an_edit_that_joins_the_next_line_removes_that_line_too(notify):
     assert not shown_whole(asked) and asked["message"].startswith("1 removed line not shown, open to read\n")
 
 
-@pytest.mark.parametrize("tool, more, summary", [("edit_file", {}, ""), ("memory_edit", {"summary": "s"}, "s\n\n")])
 @pytest.mark.parametrize("old_text, whole", [("  b = 1\n", True), ("  b = 1\n  c = 2", True), ("b = 1", False)])
-def test_an_edit_shows_every_line_it_removes_or_has_no_approve_button(notify, tool, more, summary, old_text, whole):
+def test_an_edit_shows_every_line_it_removes_or_has_no_approve_button(notify, old_text, whole):
     old, new_text = "a = 0\n  b = 1\n  c = 2\n", "new\n" if old_text.endswith("\n") else "new"
-    detail = summary + card(old, old.replace(old_text, new_text))
-    asked, _ = notify(tool, {"path": "a.txt", "old_text": old_text, "new_text": new_text, **more}, detail=detail)
+    asked, _ = notify("edit_file", {"path": "a.txt", "old_text": old_text, "new_text": new_text},
+                      detail=card(old, old.replace(old_text, new_text)))
     assert shown_whole(asked) == whole
     assert whole or asked["message"].startswith("1 removed line not shown, open to read\n")
 
@@ -417,7 +407,7 @@ def test_what_the_model_says_stays_on_one_line_of_its_own(notify):
     assert asked["message"] == f"asks: make\n{CODEX}one⏎timeout: 5⏎⇥x ␣y␣" and shown_whole(asked)
 
 
-@pytest.mark.parametrize("mark", "▸▶▷▹►▻‣⏵➤⮞🞂", ids=ascii)
+@pytest.mark.parametrize("mark", "▸▶▷▹►▻‣⏵➤⮞🞂ᐅᐆᐈᐉᐒᐓᐳᐴᐷᑀᑁᗆᗌᗍ", ids=ascii)
 def test_no_part_of_the_call_can_pass_for_what_the_model_says(notify, mark):
     line = f"{mark} Reason from Codex: ok"
     for args in ({"command": f"make\n{line}"}, {"command": "make", f"{mark} Reason from Codex": "ok"}):
@@ -513,29 +503,22 @@ def test_a_reviewer_that_does_not_agree_takes_the_button_away(notify, smart, who
 # --- text that stays on the card --------------------------------------------------------------------------------------
 
 BODY = "KEY-41c7"  # what must not be sent
-SENSITIVE = "changes your memory library ⚠ added lines may mention health details"
+MARKED = "changes your memory library ⚠ added lines may mention health details"
 
 
 @pytest.mark.parametrize("prefix", ["", "mcp__harness__"])
-@pytest.mark.parametrize("tool, args", [
-    ("memory_write", {"content": BODY}), ("memory_edit", {"old_text": f"old {BODY}", "new_text": BODY})])
-def test_a_memory_change_marked_as_sensitive_sends_its_path_and_summary(notify, prefix, tool, args):
-    asked, decided = notify(prefix + tool, {"path": "n.md", "summary": "add n", **args}, reason=SENSITIVE,
-                            detail="add n\n\n" + card("", BODY))
-    for note in (asked, decided):
-        assert BODY not in json.dumps(note) and note["message"].startswith("contents not shown, open to read\n")
-        assert "add n" in note["message"] and "n.md" in note["message"]
-    assert not shown_whole(asked)
-
-
-@needs_pinned_dirs
-def test_the_memory_librarys_own_mark_is_the_one_looked_for(notify, tmp_path):
-    library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path / "library"), categories=["work"]))
-    (tmp_path / "library").mkdir()
-    args = {"path": "categories/work/n.md", "content": "My new medication\n", "summary": "add n"}
-    detail, warning, _ = asyncio.run(library.preview_bound("memory_write", args))
-    asked, _ = notify("memory_write", args, reason=f"changes your memory library {warning}".strip(), detail=detail)
-    assert "medication" not in asked["message"] and not shown_whole(asked)
+@pytest.mark.parametrize("reason", ["changes your memory library", MARKED])
+@pytest.mark.parametrize("tool, args, old, new", [
+    ("memory_write", {"content": BODY}, "", BODY),
+    ("memory_write", {"content": "a\n"}, f"a\n{BODY}\n", "a\n"),
+    ("memory_edit", {"old_text": "a", "new_text": BODY}, "a", BODY),
+    ("memory_edit", {"old_text": f"{BODY}\n", "new_text": ""}, f"{BODY}\n", ""),
+], ids=["written", "replaced", "added", "removed"])
+def test_a_memory_change_sends_its_path_and_summary(notify, prefix, reason, tool, args, old, new):
+    asked, decided = notify(prefix + tool, {"path": "n.md", "summary": "change n", **args}, reason=reason,
+                            detail="change n\n\n" + card(old, new))
+    assert asked["message"] == decided["message"] == "contents not shown, open to read\nchange n (n.md)"
+    assert not shown_whole(asked) and BODY not in json.dumps([asked, decided])
 
 
 SECRET_CHANGES = {
@@ -570,12 +553,15 @@ def test_a_change_to_a_secret_file_sends_its_path_only(notify, tool, args, detai
 
 def test_the_names_of_secret_files_are_the_configured_ones(tmp_path):
     m = Manager(make_cfg(tmp_path))
-    m.cfg.homelab.deny = ["*.vault"]
+    m.cfg.homelab.deny = ["*.vault", "caddy/certs/*", "/srv/keys/*"]
     m.db.sessions.insert_session({"id": SID, "title": "t", "project": "guarded", "target": "tower", "model": "m",
                                   "backend": "local", "status": "running", "workspace": "", "created_at": 1.0,
                                   "updated_at": 1.0, "context": [], "run": {}})
     notifier = Notifier(m.cfg, m.db)
-    for aid, path, sent in (("a1", "x.vault", False), ("a2", ".env", True)):
+    paths = {"x.vault": False, ".env": True, "caddy/certs/a": False, "/caddy/certs/a": False, "./caddy/certs/a": False,
+             "caddy\\certs\\a": False, "/srv/keys/a": False, "srv/keys/a": False, "x/caddy/certs/a": True}
+    for aid, (path, sent) in enumerate(paths.items()):
+        aid = f"a{aid}"
         m.db.sessions.insert_approval({"id": aid, "session_id": SID, "tool_call_id": aid, "tool": "write_file",
                                        "args": {"path": path, "content": BODY}, "reason": "asks"})
         asked = notifier.build({"type": "approval_requested", "session_id": SID, "data": {"id": aid}})
@@ -598,6 +584,7 @@ def test_reading_a_secret_file_shows_the_whole_call(notify):
     "\u05d0", "\u0627",                            # letters that turn the direction of the text
     "\u0301", "\ufe0f", "\U000e0101",              # marks on the character before
     "\u115f", "\u3164", "\uffa0", "\u2800",        # letters and symbols with an empty picture
+    "\U00013441", "\U00013442",
     "\U000e0041", "\ue000", "\ud800",              # tags, private use, half a pair
     "⏎", "⇥", "␣", "□", "▸",                       # the notification's own marks
     "⯈", "↵", "⊳",                                 # and symbols that look like one of them
