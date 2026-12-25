@@ -845,6 +845,9 @@ answers within 3 s keeps the session on the GPU; slower answers let other sessio
 call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
 of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
 answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
+When the agent makes the same call again after the first was cut off (its run was cancelled, say), you get a new call and
+the old one is no longer pending: answering it gets 409. A hosted CLI that goes on with its run after a restart asks for
+the same call again under the same id. That is still the call you have, or have answered, so you don't get it twice.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
