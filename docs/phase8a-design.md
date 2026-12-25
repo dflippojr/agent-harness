@@ -523,15 +523,15 @@ outranks any login and never refreshes. A session on the token has **no login vo
 | Backend | Bridge |
 | --- | --- |
 | Claude | `can_use_tool` control request → harness policy first (project rules, defaults; e.g. Read/Grep/Glob/LS inside the workspace allow, Edit/Write inside the workspace allow, Bash asks unless it matches the allow patterns, WebFetch asks) → `ALLOW` answers at once, `ASK` creates a normal approval (card, `approval_requested` event, ntfy), `DENY` answers with the reason. The decision note goes back as the deny message. Reads outside `/workspace`, or through a symlink or junction in the host workspace, ask ("reads a file outside /workspace", never smart-approved): the state at `/home/agent/.claude` holds the domain's other sessions' history and the shared login is mounted next to it (#370, #371). |
-| Codex | app-server approval requests (command, file change, and MCP tool calls as `mcpServer/elicitation/request`) → the same path. A network request's `networkApprovalContext` becomes the arguments `host`, `protocol` and `port`; 0.154.0 leaves the port out of it, so it is read from the request's item id, and a decision about a target with an unknown part is never reused (#1255). A request with something a card cannot show is declined, and the reason is recorded: extra permissions (`additionalPermissions`, `item/permissions/requestApproval`), input to a running terminal (`kind: writeStdin`), a field that is not in the adapter's tables, a file change that names no file. Fallback if app-server proves unstable: `codex exec --sandbox workspace-write` with approvals off, contained by the Docker sandbox plus branch review. |
+| Codex | app-server approval requests (command, file change, and MCP tool calls as `mcpServer/elicitation/request`) → the same path. A network request's `networkApprovalContext` becomes the arguments `host`, `protocol` and `port`; 0.154.0 leaves the port out of it, so it is read from the request's item id, and a decision about a target with an unknown part is never reused (#1255). A request with something a card cannot show is declined, and the reason is recorded: extra permissions (`additionalPermissions`, `item/permissions/requestApproval`), input to a running terminal (`kind: writeStdin`), a field that is not in the adapter's tables, a file change that names no file. The refusal is recorded under the id that the request names, unless that call was asked about before. Fallback if app-server proves unstable: `codex exec --sandbox workspace-write` with approvals off, contained by the Docker sandbox plus branch review. |
 | Cursor | No host approvals exist. **Decided:** `--force` inside the Docker sandbox (egress allowlist: Cursor's domains only), with changes landing only through branch review. |
 
 **What a card shows.** The card is made from the call: the tool and every argument for Claude Code; the command, folder,
 environment and network target, or each file with its diff and the folder it asks to write to, for Codex. What the model
 wrote about the request comes last, under a label that says so ("About this request, written by the model", "Reason from
 Codex"). Each field starts with a mark that no value can hold, and a hidden character in a value, or one that looks like
-a mark, is written out by its number (`harness/backends/card_text.py`). A tab is shown as `⇥` and a line break at the very
-end of a value as `⏎`. A card with letters that are read from right to left says so in its first line, since the parts of
+a mark, is written out by its number (`harness/backends/card_text.py`). A tab is shown as `⇥` and three spaces, and a line
+break at the very end of a value as `⏎`. A card with letters that are read from right to left says so in its first line, since the parts of
 such a line can appear in another order.
 
 **When the CLI asks again after a restart.** An approval answers only a request with equal arguments and the same card. A
@@ -545,7 +545,8 @@ Codex can write `[REDACTED_SECRET]` for a part of it
 ([secrets/src/sanitizer.rs](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/secrets/src/sanitizer.rs)). A
 request whose command comes from the item with that mark is declined. Any other command or folder from the item is named as
 such on the card, and its notification has no **Approve**. Codex changes neither the folder, the file changes nor the MCP
-arguments of an item.
+arguments of an item. A network request usually names no command at all. Its card says that the command is unknown, and its
+notification has no **Approve** either.
 
 **Codex's extra permissions are off** in every session, whatever name a config file uses: "Codex 0.154.0 verification",
 (d), above. When the Codex pin moves, recheck also that the fields of the approval requests

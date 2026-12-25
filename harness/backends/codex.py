@@ -292,7 +292,7 @@ def call_card(tool: str, args: dict) -> str:
 
 def _command_card(args: dict) -> str:
     fields, network, from_item = [], args.get("network"), args.get("from_item") or []
-    if network:  # Codex may send no command here
+    if network:
         fields.append(field("Network access to", _target_text(args)))
     for key, label in (("command", "Command"), ("cwd", "Folder")):
         origin = " (from its item, the request names none)" if key in from_item else ""
@@ -300,6 +300,8 @@ def _command_card(args: dict) -> str:
             fields.append(field(label + origin, args[key]))
         elif not network:
             fields.append(statement(f"No {label.lower()} is named"))
+        elif key == "command":  # Codex knows it and leaves it out
+            fields.append(statement("The command is unknown: Codex does not say which one asks for this"))
     if "environment" in args:
         fields.append(field("Environment", args["environment"]))
     return "\n".join(fields)
@@ -332,8 +334,9 @@ def _outside(changes: list[dict]) -> str:
     return f"writes outside the workspace: {', '.join(map(quoted, paths[:3]))}{more}"
 
 
-def _declined(record: dict, name: str, args: dict, why: str) -> PermissionRequest:
-    return PermissionRequest(record.get("id"), name, args, "", why, decidable=False)
+def _declined(record: dict, name: str, args: dict, call_id: str, why: str) -> PermissionRequest:
+    """`call_id`: the call that the refusal is recorded under. No approval is looked up or stored for it."""
+    return PermissionRequest(record.get("id"), name, args, call_id, why, decidable=False)
 
 
 class CodexTranslator:
@@ -378,7 +381,7 @@ class CodexTranslator:
             return [self._elicitation(record, params)]
         if method == PERMISSIONS_APPROVAL:
             args = {"cwd": str(params.get("cwd") or ""), "permissions": obj(params, "permissions")}
-            return [_declined(record, "request_permissions", args, EXTRA_PERMISSIONS)]
+            return [_declined(record, "request_permissions", args, self._new_id(params), EXTRA_PERMISSIONS)]
         if method == "turn/completed":
             return [self._result(obj(params, "turn"))]
         if method == "error":
@@ -442,20 +445,20 @@ class CodexTranslator:
         JSON-RPC id starts again with each app-server process, so it is never used as one (the runner gives such a
         request an id of its own). One item can ask several times: a callback's own `approvalId` is its call id, and
         any further request under an id already asked about names no call, since what sets it apart may not be in its
-        arguments (a port Codex does not give). A request that a card cannot show in full is declined: not as its item's
-        own request, so not under its id."""
+        arguments (a port Codex does not give). A request that a card cannot show in full is declined, and recorded under
+        the same id, which it does not use up: the page then shows the refusal with the call it is about."""
         item = self.items.get(str(params.get("itemId") or ""), {})
         if method == COMMAND_APPROVAL:
             item = item if item.get("type") == "commandExecution" else {}
             why = _undecidable_command(params, item)
             if why:  # never with its item's command filled in
                 args = {"command": str(params.get("command") or ""), "cwd": str(params.get("cwd") or "")}
-                return _declined(record, "exec_command", args, why)
+                return _declined(record, "exec_command", args, self._new_id(params), why)
             return self._command(record, params, item, self._call_id(params))
         why = _undecidable_change(params, item)
         args = file_args(item)
         if why:
-            return _declined(record, "apply_patch", args, why)
+            return _declined(record, "apply_patch", args, self._new_id(params), why)
         target, root = _outside(args["changes"]), params.get("grantRoot")
         if root:  # it asks to write anywhere below this folder, for longer than this one change
             args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
@@ -465,10 +468,14 @@ class CodexTranslator:
                                  "\n".join([call_card("apply_patch", args), *_reason_field(params)]), target=target,
                                  shown=True, always_asks=bool(root))
 
+    def _new_id(self, params: dict) -> str:
+        """The id that a request names, or "" for none and for one already asked about."""
+        call_id = params.get("approvalId") or params.get("itemId")
+        return call_id if isinstance(call_id, str) and call_id not in self.asked else ""
+
     def _call_id(self, params: dict) -> str:
-        call_id = str(params.get("approvalId") or params.get("itemId") or "")
-        if call_id in self.asked:
-            return ""
+        """The same for a request that is asked: its id is used up."""
+        call_id = self._new_id(params)
         if call_id:
             self.asked.add(call_id)
         return call_id
@@ -526,7 +533,7 @@ class CodexTranslator:
         elif not isinstance(item.get("arguments"), (dict, type(None))):
             why = "the call's arguments cannot be shown"
         if why:
-            return _declined(record, name, args, why)
+            return _declined(record, name, args, str(item.get("id") or ""), why)
         card = [call_card(name, args)]
         if params.get("message"):
             card.append(field(CODEX_MESSAGE, params["message"]))

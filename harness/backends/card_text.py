@@ -18,10 +18,10 @@ import unicodedata
 
 FIELD = "\u25b8 "  # a small triangle
 INDENT = "    "  # the page shows a text as a diff, and hides some of its lines, when one starts with "@@ "
-TAB, LINE_END = "\u21e5", "\u23ce"
+TAB, LINE_END = "\u21e5   ", "\u23ce"  # a tab is a mark and three spaces: the mark alone hides the nesting
 # Characters that look like one of the marks or like nothing. Most are known by their Unicode name (`misread`); these are
 # the others. No list is complete: what a character looks like depends on the font.
-_MARKS = {ord(TAB), ord(LINE_END), 0x21B5, 0x2B90,  # the bent arrows of a return key
+_MARKS = {ord(TAB[0]), ord(LINE_END), 0x21B5, 0x2B90,  # the bent arrows of a return key
           *range(0x25A0, 0x2600), 0x2023, 0x1F896,  # geometric shapes, FIELD's mark among them
           # Canadian syllabics with a triangle or an arrowhead that points right.
           *range(0x1405, 0x140A), *range(0x1412, 0x1417), *range(0x1433, 0x1438), *range(0x1440, 0x1444),

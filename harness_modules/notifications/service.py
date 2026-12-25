@@ -295,8 +295,8 @@ def _only_on_card(tool: str, args: dict, detail: str) -> str:
     elif tool in _SHELL_TOOLS:
         # Codex gives the exact command and folder in the request itself. What only its item names is a text to read
         # (codex-rs/app-server-protocol/src/protocol/item_builders.rs), so it never counts as whole here.
-        whole = (detail_shown and not args.get("from_item")
-                 and bool(str(args.get("command") or "").strip() or args.get("host")))
+        # Neither does a network request that names no command.
+        whole = detail_shown and not args.get("from_item") and bool(str(args.get("command") or "").strip())
     elif name in _ARGUMENTS_ARE_ALL:
         whole = detail_shown
     return "" if whole else "details"
