@@ -52,6 +52,15 @@ def append(path, row):
     tmp.write_text(json.dumps(row), encoding="utf-8")
     os.replace(tmp, d / (name + ".json"))
 
+def crashed(kind, error, trace):
+    # The daemon rightly keeps no child output, so a crash of this fake looks like a sign-in GitHub refused: leave
+    # the traceback where the test can show it (#1283).
+    import traceback
+    append(HERE / "crashes", {"argv": sys.argv[1:], "trace": "".join(traceback.format_exception(kind, error, trace))})
+    sys.__excepthook__(kind, error, trace)
+
+sys.excepthook = crashed
+
 def replay(path):
     # The store and the issued tokens are records too (#684): a file rewritten in place can't be replaced on
     # Windows while any other process (another fake, the test, a scanner) has it open, and a failed save
@@ -127,24 +136,46 @@ proc = subprocess.Popen([helper, "device", "--code", code, "--url", "https://git
 safe = ns.replace("/", "_")
 approve = HERE / "approvals" / safe
 deny = HERE / "denials" / safe
+locked_reads = [int(mode.get("approval_locked_reads", 0))]
+
+def read_approval():
+    # The approval, or "" while there is none. Windows shows a renamed file before the process that renamed it has
+    # let go of it, and refuses to open it until then: not approved yet, so the next poll looks again (#1283).
+    try:
+        if locked_reads[0]:
+            locked_reads[0] -= 1
+            raise PermissionError(13, "simulated sharing violation")
+        return approve.read_text(encoding="utf-8").strip()
+    except (FileNotFoundError, PermissionError):
+        return ""
+
+def kill_helper():
+    # Windows refuses to end a process that is already ending, as the helper is after taskkill (#1283).
+    try:
+        proc.kill()
+        if mode.get("kill_denied"):
+            raise PermissionError(13, "simulated access denied")
+    except PermissionError:
+        pass
+
 end = time.time() + float(mode.get("gcm_timeout", 60))
 while time.time() < end:
-    login = approve.read_text(encoding="utf-8").strip() if approve.exists() else ""
+    login = read_approval()
     if login:
         token = "gho_" + secrets.token_hex(18)
         append(ISSUED, {"token": token, "login": login})
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        proc.kill()
+        kill_helper()
         sys.stdout.write(f"protocol=https\nhost={host}\nusername={login}\npassword={token}\n")
         sys.exit(0)
     if deny.exists():
-        proc.kill()
+        kill_helper()
         sys.stderr.write("fatal: access_denied: The user has denied your request.\n"); sys.exit(1)
     if proc.poll() is not None:
         sys.stderr.write("fatal: User canceled device code authentication\n"); sys.exit(1)
     time.sleep(0.05)
-proc.kill()
+kill_helper()
 sys.stderr.write("fatal: device code expired\n"); sys.exit(1)
 '''
 
@@ -358,6 +389,10 @@ class FakeGitHub:
 
     def gcm_calls(self) -> list[dict]:
         return _lines(self.gcm_dir / "calls.jsonl")
+
+    def crashes(self) -> list[dict]:
+        """Tracebacks of fake GCM processes that died of an error of their own."""
+        return _lines(self.gcm_dir / "crashes")
 
     def git_calls(self) -> list[dict]:
         return _lines(self.git_dir / "calls.jsonl")
