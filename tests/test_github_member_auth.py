@@ -17,11 +17,15 @@ import pytest
 from harness import github_auth as ga
 from harness.admin import PREFIX
 from harness.github_auth import GitHubAuthError, canonical_github_url
+from harness.manager import Manager
 
 from github_fakes import FakeGitHub, wait_for
 from waits import scaled
 from test_household import ALICE, BOB, OWNER, H, create_member, household
 from host_git import needs_host_git
+
+# an exception that ends a background thread fails the test it happens in
+pytestmark = pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
 
 CODE = "WDJB-MJHT"
 ME = "/api/v1/me/github-connection"
@@ -29,8 +33,27 @@ ALLOWED_STATUS_KEYS = {"status", "deadline", "seconds_left", "last_used_at", "er
                        "scopes_note", "prompt"}
 
 
+def _still_running(before: set, end: float, *others: str) -> list[str]:
+    """The threads started since `before` that have not ended by `end`, but for those named in `others`.
+    tailscale_peer's executor is not counted: the whole process shares it."""
+    others = ("tailscale-peer", *others)
+    started = [t for t in threading.enumerate() if t not in before and not t.name.startswith(others)]
+    for t in started:
+        t.join(max(0.0, end - time.monotonic()))
+    return [t.name for t in started if t.is_alive()]
+
+
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
+    """The fakes, in an environment of their own. The test's threads end before that environment goes: a sign-in or
+    disconnect that ran on would find another store, or none (#1283)."""
+    before, managers, real_init = set(threading.enumerate()), [], Manager.__init__
+
+    def init(self, *args, **kwargs):
+        managers.append(self)
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Manager, "__init__", init)
     if ga.platform_key() == "linux":
         monkeypatch.setenv("DISPLAY", ":99")
         monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
@@ -41,7 +64,14 @@ def fake(tmp_path, monkeypatch):
                        "GIT_CONFIG_VALUE_0": "https://github.com/", "GCM_NAMESPACE": "git",
                        "GCM_TRACE": "1"}.items():
         monkeypatch.setenv(key, value)
-    return FakeGitHub(tmp_path / "fakes")
+    yield FakeGitHub(tmp_path / "fakes")
+    end = time.monotonic() + scaled(20)
+    for m in managers:
+        m.runner.policy_checks.close()
+    left = _still_running(before, end, "harness-db-writer")
+    for m in managers:  # last: the threads above write to it
+        m.db.close()
+    assert not left + _still_running(before, end), "background threads outlived the test"
 
 
 def setup(tmp_path, fake, *, enable=True, members=(ALICE, BOB)):
@@ -58,6 +88,15 @@ def setup(tmp_path, fake, *, enable=True, members=(ALICE, BOB)):
     return client, m, ids
 
 
+def _connected(client, fake, login) -> None:
+    """The sign-in ends as connected; the failure says why it did not."""
+    wait_for(lambda: client.get(ME, headers=H(login)).json()["status"] != "connecting")
+    ended = client.get(ME, headers=H(login)).json()  # read again: a status read as the attempt ends can be stale
+    assert ended["status"] == "connected", (
+        f"the sign-in ended as {ended['status']}, error {ended['error']!r}: {ended['message']}\n"
+        + "\n".join(f"the fake GCM crashed in {c['argv']}:\n{c['trace']}" for c in fake.crashes()))
+
+
 def connect(client, fake, login, uid, approve=True) -> dict:
     r = client.post(f"{ME}/connect", headers=H(login))
     assert r.status_code == 200, r.text
@@ -66,8 +105,7 @@ def connect(client, fake, login, uid, approve=True) -> dict:
     assert body["prompt"] == {"verification_uri": "https://github.com/login/device", "user_code": CODE}
     if approve:
         fake.approve(uid, login.split("@")[0])
-        done = wait_for(lambda: client.get(ME, headers=H(login)).json()["status"] == "connected")
-        assert done, client.get(ME, headers=H(login)).json()
+        _connected(client, fake, login)
     return body
 
 
@@ -338,6 +376,41 @@ def test_connect_routes_device_code_only_to_requesting_member(tmp_path, fake):
         assert others and all(c["env"]["GCM_INTERACTIVE"] == "never" and "GCM_GITHUB_HELPER" not in c["env"]
                               for c in others)
         assert all("GH_TOKEN" not in c["env"] and "GITHUB_TOKEN" not in c["env"] for c in fake.gcm_calls())
+    finally:
+        close(client)
+
+
+@pytest.mark.parametrize("mode", [{"approval_locked_reads": 3}, {"kill_denied": True}],
+                         ids=["the approval is locked for a moment", "the helper is already ending"])
+def test_an_approved_sign_in_connects_although_windows_refuses_the_fake_a_moment(tmp_path, fake, mode):
+    """#1283: two errors Windows can give the fake GCM right after the approval. The fake must not die of them: the
+    daemon rightly takes a GCM that fails as a sign-in that was not authorized."""
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        fake.mode(**mode)
+        connect(client, fake, ALICE, ids[ALICE])
+        assert fake.namespaces() == {f"agent-harness/v1/{ids[ALICE]}"}
+    finally:
+        close(client)
+
+
+def test_a_failed_connect_says_why_the_sign_in_ended(tmp_path, fake, monkeypatch):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        monkeypatch.setattr(fake, "approve", lambda uid, login: fake.deny(uid))
+        with pytest.raises(AssertionError, match="authorization_failed"):
+            connect(client, fake, ALICE, ids[ALICE])
+    finally:
+        close(client)
+
+
+def test_a_failed_connect_shows_the_crash_of_the_fake(tmp_path, fake):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        fake.mode(gcm_timeout="not a number")
+        with pytest.raises(AssertionError, match="(?s)authorization_failed.*could not convert string to float"):
+            client.post(f"{ME}/connect", headers=H(ALICE))
+            _connected(client, fake, ALICE)
     finally:
         close(client)
 
@@ -631,13 +704,16 @@ def test_racing_disconnect_stops_inflight_git(tmp_path, fake):
         t.start()
         assert wait_for(marker.exists, 20, describe=state), "sleeper never started: " + state()
         began = time.monotonic()
-        threading.Thread(target=lambda: m.github_auth.disconnect(a), daemon=True).start()
+        disconnect = threading.Thread(target=lambda: m.github_auth.disconnect(a), daemon=True)
+        disconnect.start()
         t.join(scaled(30))
         elapsed = time.monotonic() - began
         assert result.get("code") == "cancelled" and elapsed < scaled(25), f"{state()} elapsed={elapsed:.1f}"
         assert not (repos_dir(m.cfg, a) / "slow").exists()
         assert wait_for(lambda: fake.namespaces() == set())
-        assert wait_for(lambda: m.db.accounts.get_github_connection(a)["status"] == "disconnected")
+        disconnect.join(scaled(20))  # it still checks that the credential is gone
+        assert not disconnect.is_alive()
+        assert m.db.accounts.get_github_connection(a)["status"] == "disconnected"
     finally:
         close(client)
 
