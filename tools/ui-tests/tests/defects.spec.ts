@@ -336,21 +336,33 @@ test('#631 Phone landscape keeps Deny and Approve on screen with transcript abov
       return sheetTop - Math.max(bar.bottom, chrome.bottom);
     });
     if (viewport.width > viewport.height) expect(band).toBeGreaterThanOrEqual(80);
-    // The height cap must leave that band even when the sheet fills it and sits on a shown tab bar (phone session pages
-    // hide the bar today, so show it here).
-    const cappedBand = await page.evaluate(() => {
+    // The same with the sheet at its height cap on a shown tab bar (phone session pages hide the bar today, so show it
+    // here). The cap leaves that band, except that a sheet may always be 260px high: the request's first line comes
+    // before the band on a very low screen (dflippojr/stables#131).
+    const capped = await page.evaluate(() => {
       const tabBar = document.getElementById('tab-bar')!;
       const wasHidden = tabBar.hidden, hadTabs = document.body.classList.contains('has-tabs');
       tabBar.hidden = false;
       document.body.classList.add('has-tabs');
       const sheet = document.querySelector('.approval-sheet')!;
-      const band = sheet.getBoundingClientRect().bottom - parseFloat(getComputedStyle(sheet).maxHeight)
-        - document.getElementById('bar')!.getBoundingClientRect().bottom;
+      const cap = parseFloat(getComputedStyle(sheet).maxHeight);
+      const band = sheet.getBoundingClientRect().bottom - cap - document.getElementById('bar')!.getBoundingClientRect().bottom;
+      // The first line of the request, and where the pinned buttons start.
+      const line = document.createRange();
+      line.setStart(sheet.querySelector('pre')!.firstChild!, 0);
+      line.setEnd(sheet.querySelector('pre')!.firstChild!, 1);
+      const { top, bottom } = line.getBoundingClientRect();
+      const buttons = sheet.querySelector('.approval-actions')!.getBoundingClientRect().top;
+      const inView = top >= sheet.getBoundingClientRect().top && bottom <= buttons;
       tabBar.hidden = wasHidden;
       document.body.classList.toggle('has-tabs', hadTabs);
-      return band;
+      return { cap, band, inView };
     });
-    if (viewport.width > viewport.height) expect(cappedBand).toBeGreaterThanOrEqual(80);
+    if (viewport.width > viewport.height) {
+      expect(capped.band).toBeGreaterThanOrEqual(Math.min(80, capped.band + capped.cap - 260));
+      expect(capped.band).toBeGreaterThanOrEqual(48);
+    }
+    expect(capped.inView, `first line of the request at ${viewport.width}x${viewport.height}`).toBe(true);
   }
 });
 
