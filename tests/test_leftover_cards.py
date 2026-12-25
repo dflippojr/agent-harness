@@ -6,6 +6,7 @@ A denial holds until it has answered a request, through any number of restarts."
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 
 import pytest
 
@@ -307,6 +308,56 @@ def test_a_denial_that_the_cli_never_heard_is_kept(eager):
         cli = FakeCli()
         await _drop(await _ask(m, sid, cli, _bash("Run the tests", "r-3"), recovered=True))
         assert cli.answers == [("r-3", "deny")]
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("tool", ["Bash", "mcp__harness__web_search"])
+def test_a_denial_of_a_new_card_that_the_cli_never_heard_is_kept(eager, monkeypatch, tool):
+    """The card was asked in this run of the server, which stops after the denial and before its answer: that can take
+    long, since the run waits for its backend slot first."""
+    m, sid = eager, _session(eager, "claude")
+    monkeypatch.setattr(m.runner, "mcp_tool_schemas", lambda _sid: [{"function": {"name": "web_search"}}])
+    review = m.runner._review_ask
+
+    async def by_a_person(*_args):
+        return {"status": "pending", "smart": {}}
+
+    class Gone(FakeCli):
+        async def respond_permission(self, *_args):
+            raise ConnectionError("gone")
+
+    def asked(request_id: str) -> PermissionRequest:
+        args = BASH if tool == "Bash" else {"query": "q"}
+        return dataclasses.replace(_claude(tool, args, request_id, f"toolu-{request_id}"), always_asks=True)
+
+    async def body():
+        monkeypatch.setattr(m.runner, "_review_ask", by_a_person)  # the first request waits on a person
+        task = await _ask(m, sid, Gone(), asked("r-1"))
+        m.decide(sid, None, approve=False)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(task, 5)
+        monkeypatch.setattr(m.runner, "_review_ask", review)
+        await _restart(m, sid)
+        cli = FakeCli()
+        await _drop(await _ask(m, sid, cli, asked("r-2"), recovered=True))
+        assert cli.answers == [("r-2", "deny")] and _statuses(m, sid) == ["denied"]
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_a_card_that_was_answered_is_kept_for_no_restart(eager, approve):
+    m, sid, cli = eager, _session(eager, "claude"), FakeCli()
+    _open(m, sid, "a-old", _bash("Run the tests"))
+
+    async def body():
+        await _restart(m, sid)
+        task = await _ask(m, sid, cli, _bash("Run the tests"), recovered=True)
+        assert m.db.sessions.get_session(sid)["run"]["unanswered_approvals"] == ["a-old"]
+        m.decide(sid, "a-old", approve=approve)
+        await asyncio.wait_for(task, 5)
+        assert m.db.sessions.get_session(sid)["run"]["unanswered_approvals"] == []
 
     asyncio.run(body())
 
