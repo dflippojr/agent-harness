@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
+from collections import OrderedDict
 
 import pytest
 
 from harness import event_schema  # noqa: F401 - imported before any window opens: the capture hook in conftest.py
 # builds it on a process's first event (a pydantic schema, about 0.1 s), which is set-up, not the policy's decision
 from harness import pattern_search
+from harness import policy as policy_module
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
@@ -54,6 +57,23 @@ def test_a_rule_pattern_decides_as_re_search_does(pattern):
         expected = DENY if re.search(pattern, value) else ALLOW
         decision = policy._rule_decision("run_shell", {"command": value}, "")
         assert decision is not None and decision.action == expected, (pattern, value)
+
+
+def test_the_decisions_as_re_search_do_not_depend_on_the_machines_speed(request, monkeypatch):
+    """A machine on which every limit is over before a pattern is prepared (#1282)."""
+    real_prepare = pattern_search._prepare
+
+    def prepare(*args):
+        time.sleep(0.02)
+        return real_prepare(*args)
+
+    pattern_search.clear_compiled()
+    monkeypatch.setattr(policy_module, "_LOADED", OrderedDict())
+    monkeypatch.setattr(pattern_search, "_prepare", prepare)
+    monkeypatch.setattr(policy_module, "LOAD_SECONDS", 0.01)
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 1e-9)
+    for pattern in RULE_PATTERNS:
+        test_a_rule_pattern_decides_as_re_search_does(pattern)
 
 
 def test_a_loop_thread_that_waits_without_cpu_is_not_matching_on_the_loop():
