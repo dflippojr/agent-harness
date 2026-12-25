@@ -29,7 +29,7 @@ from typing import Callable
 from harness.modules import (
     RunnerConfig, ToolOutputConfig, runner_compatibility, PROTOCOLS,
     FILE_TOOLS, MAX_PUT_BYTES, ToolError, shell_result, tool_schemas, ToolOutput, run_verify,
-    RunnerError, RunnerOffline, RemoteWorkspaceContract,
+    RunnerError, RunnerOffline, RemoteWorkspaceContract, without_login,
 )
 
 log = logging.getLogger("harness.remote")
@@ -194,10 +194,21 @@ class RunnerHub:
         if req is None or req.future.done():
             return False
         if ok:
-            req.future.set_result(value)
+            req.future.set_result(self._shown(value, req))
         else:
-            req.future.set_exception(RunnerError(error or "runner error", kind=kind))
+            req.future.set_exception(RunnerError(self._shown(error, req) or "runner error", kind=kind))
         return True
+
+    @staticmethod
+    def _shown(value, req: Request):
+        """A git answer's text without the login of the repository's address: a runner that isn't updated yet still
+        sends it, and the text goes into events and errors."""
+        repo = req.params.get("repo") or ""
+        if not repo:
+            return value
+        if isinstance(value, dict) and isinstance(value.get("message"), str):
+            return {**value, "message": without_login(value["message"], repo)}
+        return without_login(value, repo) if isinstance(value, str) else value
 
     # daemon side
     async def call(self, name: str, op: str, params: dict, timeout: float = TOOL_TIMEOUT_SECONDS,

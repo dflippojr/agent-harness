@@ -64,6 +64,7 @@ _PUBLIC = {
     "ManagedConfigError": ("harness.managed_config", "ManagedConfigError"),
     "parse_envelope": ("harness.managed_config", "parse_envelope"),
     'RunnerConfig': ('harness.config', 'RunnerConfig'),
+    'without_login': ('harness.projects', 'without_login'),
     'ToolOutputConfig': ('harness.config', 'ToolOutputConfig'),
     'runner_compatibility': ('harness.compat', 'runner_compatibility'),
     'PROTOCOLS': ('harness.compat', 'PROTOCOLS'),
