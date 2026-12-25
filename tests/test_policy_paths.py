@@ -532,7 +532,7 @@ def test_an_allow_rule_that_names_a_place_outside_the_workspace_and_comes_first_
     allow = {"tool": tool, "args": {key: "^/tmp/"}, "action": ALLOW}
 
     def decide(rules: list, *paths: str) -> str:
-        return Policy(rules, workspace_root=_workspace(tmp_path / str(len(list(tmp_path.iterdir()))))).decide(
+        return Policy(rules, workspace_root=_workspace(tmp_path)).decide(
             tool, {key: list(paths) if tool in LISTS else paths[0]}).action
     for rules in ([allow], [allow, {"tool": "*", "path": GLOB, "action": DENY}]):
         assert decide(rules, "/tmp/a") == ALLOW
@@ -558,10 +558,10 @@ def test_a_rule_for_everything_but_one_folder_leaves_that_folder_alone(tmp_path,
 
 def test_an_allow_rule_on_a_path_argument_that_the_call_leaves_out_settles_no_more_than_the_path(tmp_path):
     root = _workspace(tmp_path)
-    glob = Policy([{"tool": "Glob", "args": {"path": "^/workspace"}, "action": ALLOW}], workspace_root=root)
+    search = Policy([{"tool": "Glob", "args": {"path": "^/workspace"}, "action": ALLOW}], workspace_root=root)
     for args in ({"pattern": "/home/agent/.claude/**"}, {"pattern": "../../etc/*"}, {"path": "", "pattern": "/etc/*"}):
-        assert glob.decide("Glob", args).action == ASK, args
-    assert glob.decide("Glob", {"pattern": "*.py"}).action == ALLOW
+        assert search.decide("Glob", args).action == ASK, args
+    assert search.decide("Glob", {"pattern": "*.py"}).action == ALLOW
     url = {"url": "https://example.invalid/x/r"}
     clone = Policy([{"tool": "git_clone", "args": {"dest": "^r"}, "action": ALLOW}], workspace_root=root)
     assert clone.decide("git_clone", url).action == ASK
