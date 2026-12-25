@@ -614,7 +614,9 @@
                 "enum": [
                   "sessions:all",
                   "approvals",
-                  "remote_control"
+                  "remote_control",
+                  "memory_library",
+                  "homelab"
                 ]
               }
             },

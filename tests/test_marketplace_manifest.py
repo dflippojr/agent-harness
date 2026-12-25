@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
 from harness.apps import SCOPES
 from harness.config import MODULE_NAMES
+from harness.pairing_requests import ELEVATED as ELEVATED_SCOPES
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
@@ -111,6 +112,19 @@ def test_elevated_scope_requires_elevated_tier(validator):
     for item in document["app"]["scopes"]:
         if item["scope"] == "sessions:all":
             item["risk_tier"] = "standard"
+    with pytest.raises(ValidationError, match="'elevated' was expected"):
+        validator.validate(document)
+
+
+@pytest.mark.parametrize("scope", sorted(ELEVATED_SCOPES))
+def test_the_schema_and_pairing_name_the_same_elevated_scopes(validator, scope):
+    """Every scope that needs the owner's separate acknowledgement at pairing is elevated in a manifest too."""
+    document = load_json(ELEVATED)
+    item = document["app"]["scopes"][0]
+    item.update(scope=scope, risk_tier="elevated")
+    document["app"]["scopes"] = [item]
+    validator.validate(document)
+    item["risk_tier"] = "standard"
     with pytest.raises(ValidationError, match="'elevated' was expected"):
         validator.validate(document)
 

@@ -22,8 +22,10 @@ import sys
 import tarfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -1280,36 +1282,54 @@ class StoppableUnit:
         return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
-def test_a_stop_lets_a_cleanup_longer_than_the_wrappers_30_seconds_finish_and_leaves_nothing_behind(tmp_path):
-    # Both trees stop at once, so the 30-second limit is shown beside the fix in about 35 seconds rather than 70.
-    without = StoppableUnit(tmp_path / "without", 33)
-    stopped_by_script = StoppableUnit(tmp_path / "with", 33, "-p", f"ExecStop={STOP_SCRIPT}")
-    threads = [threading.Thread(target=unit.stop) for unit in (without, stopped_by_script)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=160)
-
-    # The control: the wrapper's kill ends the cleanup. If this fails, the stand-ins stopped modelling the wrapper.
-    assert "cleanup-started" in without.log()
-    assert "cleanup-finished" not in without.log()
-    assert stopped_by_script.log() == [
-        "listener-cancelling", "cleanup-started", "cleanup-finished", "listener-exiting",
-    ]
-    assert stopped_by_script.running() == []
-    assert without.running() == []
+class Stopped(NamedTuple):
+    """What a unit's own stop left, looked at as soon as that stop returned."""
+    seconds: float
+    log: list[str]
+    running: list[str]
 
 
-def test_a_listener_that_outlasts_the_grace_period_is_still_taken_down(tmp_path):
-    # The script gives up after its grace period, and the wrapper's path and KillMode=mixed finish the stop.
-    unit = StoppableUnit(
-        tmp_path / "stuck", 300, "-p", f"ExecStop={STOP_SCRIPT}", "--setenv=RUNNER_STOP_GRACE_SECONDS=2",
-    )
+def _stop(unit: StoppableUnit) -> Stopped:
     started = time.monotonic()
     unit.stop()
-    assert time.monotonic() - started < 60
-    assert "cleanup-finished" not in unit.log()
-    assert unit.running() == []
+    return Stopped(time.monotonic() - started, unit.log(), unit.running())
+
+
+@pytest.fixture(scope="module")
+def stops(tmp_path_factory) -> dict[str, Future[Stopped]]:
+    """The stops of the two tests below, all at once: each waits out the wrapper's real 30 seconds, so together they
+    take about 35 seconds rather than 70. `result()` raises what that stop raised, in the test that asks for it."""
+    directory = tmp_path_factory.mktemp("stops")
+    units = {
+        "without": StoppableUnit(directory / "without", 33),
+        "with": StoppableUnit(directory / "with", 33, "-p", f"ExecStop={STOP_SCRIPT}"),
+        "stuck": StoppableUnit(
+            directory / "stuck", 300, "-p", f"ExecStop={STOP_SCRIPT}", "--setenv=RUNNER_STOP_GRACE_SECONDS=2",
+        ),
+    }
+    with ThreadPoolExecutor(len(units)) as pool:
+        return {name: pool.submit(_stop, unit) for name, unit in units.items()}
+
+
+def test_a_stop_lets_a_cleanup_longer_than_the_wrappers_30_seconds_finish_and_leaves_nothing_behind(stops):
+    without, stopped_by_script = stops["without"].result(), stops["with"].result()
+
+    # The control: the wrapper's kill ends the cleanup. If this fails, the stand-ins stopped modelling the wrapper.
+    assert "cleanup-started" in without.log
+    assert "cleanup-finished" not in without.log
+    assert stopped_by_script.log == [
+        "listener-cancelling", "cleanup-started", "cleanup-finished", "listener-exiting",
+    ]
+    assert stopped_by_script.running == []
+    assert without.running == []
+
+
+def test_a_listener_that_outlasts_the_grace_period_is_still_taken_down(stops):
+    # The script gives up after its grace period, and the wrapper's path and KillMode=mixed finish the stop.
+    stuck = stops["stuck"].result()
+    assert stuck.seconds < 60
+    assert "cleanup-finished" not in stuck.log
+    assert stuck.running == []
 
 
 def run_stop_script(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:

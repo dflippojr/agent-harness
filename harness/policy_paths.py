@@ -50,6 +50,7 @@ _WINDOWS_READS_OTHERWISE = re.compile(
 _LINK_FILE = b"XSym\n"  # how a file starts that holds a container's link on some shared disks of a Windows host
 MAX_PATH = 4096  # characters; Linux takes no longer path
 OUTSIDE = "the path is outside the workspace, where it can't be followed from here: it may lead back into the workspace"
+PADDED = "the path has spaces or line breaks around it, which are part of the name for the tool"
 TOO_LONG = f"a path is longer than {MAX_PATH} characters"
 NOT_FOLLOWED = ("the path can't be followed from here to the file it names; use the file's direct path in the "
                 "workspace, without '..', '~', a backslash or a link")
@@ -57,6 +58,10 @@ NOT_FOLLOWED = ("the path can't be followed from here to the file it names; use 
 
 def path_argument(name: str) -> str:
     return NATIVE_PATHS.get(name) or HOSTED_PATHS.get(name) or "path"
+
+
+def _collapse(path: str) -> str:
+    return "/" + posixpath.normpath(path).lstrip("/")
 
 
 def relative(path: str | None) -> str | None:
@@ -143,17 +148,26 @@ class CallPath:
         self.hosted = name in HOSTED_PATHS
         text = value if isinstance(value, str) else ""
         self.text = text.strip().replace("\\", "/")
+        # A hosted CLI takes white space around a path as part of it, so this path and the one in `text` may be two.
+        self.padded = self.hosted and text != text.strip()
         self.absolute = self.text.startswith("/")
         self.spelled = normalize_path(text)  # workspace-relative, as the file tools read it, `.` and `..` kept
         if self.hosted and self.absolute:
             self.full = self.text
         else:
             self.full = f"{WORKSPACE}/{self.spelled}"
-        self.collapsed = "/" + posixpath.normpath(self.full).lstrip("/")
+        self.collapsed = _collapse(self.full)
+        self.as_given = posixpath.join(WORKSPACE, text)  # with its white space, for a padded path
+
+    @property
+    def lands(self) -> str | None:
+        """The absolute path of the file or folder the call uses; None when it is not known, or the tool refuses it.
+        Never known for a padded path, so that no allow rule covers it."""
+        return None if self.padded else self._landing
 
     @cached_property
-    def lands(self) -> str | None:
-        """The absolute path of the file or folder the call uses; None when it is not known, or the tool refuses it."""
+    def _landing(self) -> str | None:
+        """Where the path without the white space around it lands."""
         if not isinstance(self.value, str) or "\0" in self.value:
             return None
         if self.hosted and (self.text[:1] in ("~", "$") or "\\" in self.value):  # a backslash is part of a name there
@@ -170,9 +184,20 @@ class CallPath:
             return None
 
     @cached_property
+    def _landing_as_given(self) -> str | None:
+        """Where a padded path lands with its white space."""
+        if "\0" in self.as_given:
+            return None
+        if self.root is not None:
+            return follow(self.root, self.as_given)
+        return None if ".." in self.as_given.split("/") else _collapse(self.as_given)
+
+    @cached_property
     def unknown(self) -> bool:
         """Whether the call may use a file that none of `forms` names: the location isn't known, and the tool would not
         refuse the path itself (as the harness's file tools do on this host)."""
+        if self.padded:
+            return self._landing is None or self._landing_as_given is None
         if self.lands is not None or (self.root is not None and not self.hosted and isinstance(self.value, str)):
             return False
         return self.hosted or not isinstance(self.value, str) or ".." in self.full.split("/")
@@ -180,14 +205,17 @@ class CallPath:
     @property
     def outside(self) -> bool:
         """Whether a hosted CLI's path leaves the workspace. The rest of its container isn't visible here, and
-        /proc/self/cwd, say, leads back in: a rule on paths can't tell, so the owner decides."""
-        return self.hosted and self.lands is not None and relative(self.lands) is None
+        /proc/self/cwd, say, leads back in: a rule on paths can't tell, so the owner decides. So does the owner for a
+        padded path."""
+        return self.padded or (self.hosted and self.lands is not None and relative(self.lands) is None)
 
     @cached_property
     def forms(self) -> list[str]:
         """The locations an ask or deny rule is compared with. A runner also takes its workspace's own absolute path,
         which is not known here, so each end of such a path may be the file's."""
-        found = [self.collapsed, *([self.lands] if self.lands else [])]
+        found = [self.collapsed, *([self._landing] if self._landing else [])]
+        if self.padded:
+            found += [_collapse(self.as_given), *([self._landing_as_given] if self._landing_as_given else [])]
         if self.remote and not self.hosted and self.absolute and relative(self.text) is None:
             parts = self.collapsed[len(WORKSPACE) + 1:].split("/")
             found += [f"{WORKSPACE}/{'/'.join(parts[i:])}" for i in range(1, len(parts))]
@@ -265,6 +293,15 @@ class CallPaths:
             else:
                 value = "."
         return [self.at(item) for item in (value if isinstance(value, list) else [value])]
+
+    @property
+    def padded(self) -> bool:
+        return any(path.padded for path in self.all)
+
+    @property
+    def why_asked(self) -> str:
+        """The reason on the card where a rule can't tell because a path is `outside`."""
+        return PADDED if self.padded else OUTSIDE
 
     def too_long(self) -> bool:
         """Whether a path given to a file tool is longer than any path can be."""

@@ -109,6 +109,13 @@ def added_entries(profile: str) -> list[dict]:
     return cli_profile(profile)["syscalls"][len(base()["syscalls"]):]
 
 
+def added_masks(profile: str, syscall: str) -> list[int]:
+    """The namespace flags that each entry `profile` adds for `syscall` refuses, as the shipped file has them."""
+    masks = [check["value"] for rule in added_entries(profile) if rule["names"] == [syscall] for check in rule["args"]]
+    assert masks, (profile, syscall)
+    return masks
+
+
 def masked_allows(mask: int, flags: int) -> bool:
     """Whether an SCMP_CMP_MASKED_EQ argument check with `mask` and datum 0 passes for `flags`."""
     return flags & mask == 0
@@ -180,21 +187,24 @@ def test_clone_allows_only_the_sandbox_namespaces(profile, namespace):
 
 def test_bubblewraps_own_calls_pass_and_others_do_not():
     clone = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | 17   # 17: SIGCHLD
-    assert masked_allows(CLONE_REFUSED, clone)
-    assert masked_allows(CLONE_REFUSED, clone & ~CLONE_NEWNET)
-    assert masked_allows(CLONE_REFUSED, CLONE_NEWNS | 17)   # Cursor's bubblewrap backend
-    assert masked_allows(UNSHARE_REFUSED["cli.json"], CLONE_NEWUSER)
-    assert not masked_allows(CLONE_REFUSED, clone | CLONE_NEWUTS)
-    assert not masked_allows(UNSHARE_REFUSED["cli.json"], CLONE_NEWUSER | CLONE_NEWCGROUP)
+    for mask in added_masks("cli.json", "clone") + added_masks("cursor.json", "clone"):
+        assert masked_allows(mask, clone)
+        assert masked_allows(mask, clone & ~CLONE_NEWNET)
+        assert masked_allows(mask, CLONE_NEWNS | 17)   # Cursor's bubblewrap backend
+        assert not masked_allows(mask, clone | CLONE_NEWUTS)
+    (unshare,) = added_masks("cli.json", "unshare")
+    assert masked_allows(unshare, CLONE_NEWUSER)
+    assert not masked_allows(unshare, CLONE_NEWUSER | CLONE_NEWCGROUP)
 
 
 def test_cursors_sandbox_calls_pass_under_its_profile_only():
     helper = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET
-    assert masked_allows(UNSHARE_REFUSED["cursor.json"], helper)
-    assert masked_allows(UNSHARE_REFUSED["cursor.json"], CLONE_NEWUSER)
-    assert not masked_allows(UNSHARE_REFUSED["cli.json"], helper)
-    assert not masked_allows(UNSHARE_REFUSED["cursor.json"], helper | CLONE_NEWCGROUP)
-    assert not masked_allows(UNSHARE_REFUSED["cursor.json"], helper | CLONE_NEWTIME)
+    (codex_mask,), (cursor_mask,) = added_masks("cli.json", "unshare"), added_masks("cursor.json", "unshare")
+    assert masked_allows(cursor_mask, helper)
+    assert masked_allows(cursor_mask, CLONE_NEWUSER)
+    assert not masked_allows(codex_mask, helper)
+    assert not masked_allows(cursor_mask, helper | CLONE_NEWCGROUP)
+    assert not masked_allows(cursor_mask, helper | CLONE_NEWTIME)
 
 
 @pytest.mark.parametrize("profile", PROFILES)
