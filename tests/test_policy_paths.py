@@ -6,13 +6,18 @@ the hosted CLIs' own. A path whose file can't be worked out is refused, never pa
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import fnmatch
 import itertools
+import ntpath
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from harness import delegate_edit
+from harness import delegate_edit, fileops, policy_paths, storage
+from harness import policy as policy_module
 from harness.backends.codex import FILE_APPROVAL, CodexTranslator
 from harness.backends.events import PermissionRequest
 from harness.fileops import FileOps, ToolError, bound_writes_supported
@@ -43,6 +48,12 @@ TOOLS = {**NATIVE, **OVER_MCP, **HOSTED, **LISTS}
 def _args(tool: str, path: str) -> dict:
     clone = {"url": "https://github.com/a/b"} if tool == "git_clone" else {}
     return {TOOLS[tool]: ["src/ok.py", path] if tool in LISTS else path, **clone}
+
+
+def _dots_first(tool: str) -> bool:
+    """Whether `tool` takes `..` out of a path before it follows a link: this host's file tools do on Windows
+    (test_a_file_tool_uses_the_file_its_path_is_decided_on). A hosted CLI's tools run in a Linux container."""
+    return os.name == "nt" and tool not in HOSTED and tool != "apply_patch"
 
 
 def _workspace(tmp_path: Path) -> Path:
@@ -90,6 +101,9 @@ def test_a_link_does_not_hide_the_file_it_lands_on(tmp_path, action, tool):
                     workspace_root=root)
     assert policy.decide(tool, _args(tool, "alias/a")).action == action
     # Behind the link `..` is deep, so this is deep/protected/a; collapsed as text it reads src/protected/a.
+    if _dots_first(tool):  # and that is the file the tool uses there
+        policy = Policy([{"tool": tool, "path": ["protected/**", "src/protected/**"], "action": action}],
+                        workspace_root=root)
     assert policy.decide(tool, _args(tool, "src/far/../protected/a")).action == action
     other = policy.decide(tool, _args(tool, "/workspace/src/plain/a"))
     assert not other.undecided and other.action == (ASK if tool in ("NotebookEdit", "apply_patch") else ALLOW)
@@ -110,10 +124,175 @@ def test_an_allow_rule_covers_only_the_file_the_call_uses(tmp_path, tool):
         return policy.decide(tool, {TOOLS[tool]: [path]} if listed else _args(tool, path)).action
     assert decide("docs/a") == ALLOW
     assert decide("x/../docs/a") == ALLOW
-    for path in ("docs/../protected/a", "docs/alias/a", "docs/alias/../protected/a", "../docs/a"):
+    for path in ("docs/../protected/a", "docs/alias/a", "../docs/a"):
         assert decide(path) == DENY, path
+    # Behind the link this is protected/a; with `..` taken out of the text first it is docs/protected/a.
+    assert decide("docs/alias/../protected/a") == (ALLOW if _dots_first(tool) else DENY)
     if listed:  # each file must be covered, not one of them
         assert policy.decide(tool, {TOOLS[tool]: ["docs/a", "protected/a"]}).action == DENY
+
+
+class _Sandbox:
+    def __init__(self):
+        self.commands: list[str] = []
+
+    async def exec(self, command, **_kwargs):
+        self.commands.append(command)
+        return 0, ""
+
+
+@pytest.mark.parametrize("resolve", ["host", "windows"])
+def test_a_file_tool_uses_the_file_its_path_is_decided_on(tmp_path, monkeypatch, resolve):
+    """With `..` behind a link too: Linux and macOS follow the link first, Windows takes `..` out of the text first."""
+    if resolve == "windows":  # a stand-in: Windows' own Path.resolve does this
+        monkeypatch.setattr(fileops, "resolve_path", lambda p: Path(os.path.normpath(p)).resolve())
+    root = _workspace(tmp_path)
+    (root / "src" / "protected").mkdir()
+    for folder in ("src", "deep"):
+        (root / folder / "protected" / "a").write_text(f"in {folder}\n", encoding="utf-8")
+    _link_dir(root / "src" / "far", root / "deep" / "dir")
+    used, other = ("src", "deep") if os.name == "nt" or resolve == "windows" else ("deep", "src")
+    path = "src/far/../protected/a"
+    for tool in (*NATIVE, *OVER_MCP, "delegate_edit"):
+        args = _args(tool, path)
+        source = {"args": {"url": "^https://github.com/a/b$"}} if tool == "git_clone" else {}
+        for folder, expected in ((used, ALLOW), (other, DENY)):
+            rules = [{"tool": tool, "path": [f"{folder}/protected/**", "src/ok.py"], **source, "action": ALLOW},
+                     {"tool": tool, "action": DENY}]
+            assert Policy(rules, workspace_root=root).decide(tool, args).action == expected, (tool, folder)
+        rules = [{"tool": tool, "path": f"{used}/protected/**", "action": ASK}]
+        assert Policy(rules, workspace_root=root).decide(tool, args).action == ASK, tool
+
+    sandbox = _Sandbox()
+    ws = Workspace(root, sandbox, tmp_path / "repos", 8000)
+    files = ws.files
+    assert f"in {used}" in files.read_file(path)
+    assert files.search("in", path).startswith(f"{used}/protected/a:")
+    assert files.list_files("src/far/../protected") == f"{used}/protected/a"
+    assert delegate_edit.read_inputs(files, [path], 1000) == {f"{used}/protected/a": f"in {used}\n"}
+    files.edit_file(path, "in", "edited in")
+    assert (root / used / "protected" / "a").read_text(encoding="utf-8") == f"edited in {used}\n"
+    files.write_file(path, "written")
+    assert (root / used / "protected" / "a").read_text(encoding="utf-8") == "written"
+    assert (root / other / "protected" / "a").read_text(encoding="utf-8") == f"in {other}\n"
+    asyncio.run(ws.git_clone("https://github.com/a/b", "src/far/../protected/r"))
+    assert sandbox.commands[-1].split()[-1] == f"{used}/protected/r"
+
+
+def _case_ignoring_fnmatch(monkeypatch) -> None:
+    """A stand-in for fnmatch on a Windows host, which ignores case."""
+    def match(name: str, pattern: str) -> bool:
+        return fnmatch.fnmatchcase(ntpath.normcase(name), ntpath.normcase(pattern))
+    monkeypatch.setattr(policy_module, "fnmatch", SimpleNamespace(fnmatch=match, fnmatchcase=fnmatch.fnmatchcase))
+
+
+def test_an_allow_rule_compares_the_exact_spelling_on_every_host(tmp_path, monkeypatch):
+    """A runner's disk and a hosted CLI's container may hold both Docs and docs, whatever this host's disk does."""
+    _case_ignoring_fnmatch(monkeypatch)
+    root = _workspace(tmp_path)
+    for tool, policy_args in (("write_file", {"remote": True}), ("mcp__docs__read", {"mcp_servers": ["docs"]}),
+                              *((tool, {"workspace_root": root}) for tool in (*HOSTED, "apply_patch"))):
+        key = TOOLS.get(tool, "path")
+        policy = Policy([{"tool": tool, "path": "docs/**", "action": ALLOW}, {"tool": tool, "action": DENY}],
+                        **policy_args)
+        for path, expected in (("docs/a", ALLOW), ("Docs/a", DENY)):
+            value = [path] if tool in LISTS else path
+            assert policy.decide(tool, {key: value}).action == expected, (tool, path)
+    for action in (ASK, DENY):  # an ask or a deny is still read broadly
+        policy = Policy([{"tool": "Write", "path": GLOB, "action": action}], workspace_root=root)
+        assert policy.decide("Write", {"file_path": "/workspace/Protected/new"}).action == action
+
+
+@pytest.mark.parametrize("command", ["rm -rf Build", "rm -rf DIST/x", "rm Scratch/a", "rm a.PYC"])
+def test_deleting_outside_the_scratch_folders_is_asked_on_every_host(monkeypatch, command):
+    """The command runs on Linux or on a runner, where Build need not be build."""
+    _case_ignoring_fnmatch(monkeypatch)
+    assert Policy().decide("run_shell", {"command": command}).action == ASK
+    assert Policy().decide("run_shell", {"command": "rm -rf build dist/x scratch/a a.pyc"}).action == ALLOW
+
+
+# Links on a Windows host. The Windows calls are stand-ins, so that these run everywhere; the tests above that make
+# links or name new files run against the real ones in the Windows jobs.
+FILE_NOT_FOUND, PATH_NOT_FOUND, ACCESS_DENIED = 2, 3, 5
+
+
+def _windows_host(monkeypatch, errors: dict[str, int] | None = None, reparse: tuple[str, ...] = ()) -> None:
+    """GetFileAttributesW as ctypes calls it: a signed int unless the function's restype says otherwise, all bits set
+    when it fails. `errors` and `reparse` name the entries that fail otherwise, or are reparse points."""
+    last = [0]
+
+    class Attributes:
+        argtypes, restype = None, ctypes.c_int
+
+        def __call__(self, path: str) -> int:
+            name = Path(path).name
+            last[0] = (errors or {}).get(name, 0 if os.path.lexists(path) else FILE_NOT_FOUND)
+            raw = 0xFFFFFFFF if last[0] else 0x410 if name in reparse else 0x10
+            return self.restype(raw).value
+    kernel32 = SimpleNamespace(GetFileAttributesW=Attributes())
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last[0], raising=False)
+    windows = SimpleNamespace(**{**vars(os), "name": "nt"})
+    monkeypatch.setattr(storage, "os", windows)
+    monkeypatch.setattr(policy_paths, "os", windows)
+
+
+def test_a_missing_file_is_no_link(tmp_path):
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    _link_dir(tmp_path / "link", tmp_path / "folder")
+    for name in ("missing", "missing/below", "file", "file/below"):
+        assert not storage.is_reparse_point(tmp_path / name), name
+    assert storage.is_reparse_point(tmp_path / "link")
+
+
+def test_only_a_missing_file_is_no_link_when_windows_cannot_tell(tmp_path, monkeypatch):
+    (tmp_path / "junction").mkdir()
+    (tmp_path / "folder").mkdir()
+    _windows_host(monkeypatch, {"gone": PATH_NOT_FOUND, "locked": ACCESS_DENIED, "odd": 123}, ("junction",))
+    assert not storage.is_reparse_point(tmp_path / "missing")
+    assert not storage.is_reparse_point(tmp_path / "gone")
+    assert not storage.is_reparse_point(tmp_path / "folder")
+    assert storage.is_reparse_point(tmp_path / "junction")
+    for name in ("locked", "odd"):
+        assert storage.is_reparse_point(tmp_path / name), name
+    # Windows may report a file as missing only because its path is longer than it takes.
+    assert storage.is_reparse_point(tmp_path / "/".join(["long" * 10] * 7))
+
+
+def test_a_new_file_is_followed_on_a_windows_host(tmp_path, monkeypatch):
+    root = _workspace(tmp_path)
+    _windows_host(monkeypatch)
+    assert Policy(workspace_root=root).decide("Write", {"file_path": "/workspace/new/dir/a"}).action == ALLOW
+    policy = Policy([{"tool": "Write", "path": GLOB, "action": ASK, "reason": "sensitive"}], workspace_root=root)
+    assert policy.decide("Write", {"file_path": "/workspace/src/new"}).action == ALLOW
+    assert policy.decide("Write", {"file_path": "/workspace/x/../protected/new"}).reason == "sensitive"
+
+
+@pytest.mark.parametrize("name", ["C:/a", "b:c", "alias./a", "alias /a", "aux", "NUL.txt", "com1/a", "a?b", "PROTEC~1/a"])
+def test_a_name_that_windows_reads_as_another_cannot_be_followed_there(tmp_path, monkeypatch, name):
+    """The container may have a link of that very name; the host would look at something else."""
+    root = _workspace(tmp_path)
+    _windows_host(monkeypatch)
+    path = f"/workspace/{name}"
+    assert Policy(workspace_root=root).decide("Write", {"file_path": path}).action == ASK
+    decision = Policy([{"tool": "Write", "path": GLOB, "action": ASK}], workspace_root=root).decide(
+        "Write", {"file_path": path})
+    assert (decision.action, decision.undecided) == (DENY, True)
+    for other in ("auxiliary.py", "console/a", ".env", "a.b.c", "x y"):
+        assert Policy(workspace_root=root).decide("Write", {"file_path": f"/workspace/{other}"}).action == ALLOW, other
+
+
+def test_a_link_to_a_drive_leaves_the_workspace(tmp_path, monkeypatch):
+    root = _workspace(tmp_path)
+    if os.name == "nt":
+        (tmp_path / "outside").mkdir()
+        _link_dir(root / "out", tmp_path / "outside")
+    else:
+        os.symlink("C:\\outside", root / "out")
+        _windows_host(monkeypatch)
+    for path in ("/workspace/out/a", "/workspace/out/../a"):
+        assert Policy(workspace_root=root).decide("Write", {"file_path": path}).action == ASK, path
 
 
 def test_what_a_rule_asked_about_before_is_still_asked():
@@ -244,7 +423,10 @@ def test_dot_claude_behind_a_link_and_dots_is_asked(tmp_path):
     policy = Policy(workspace_root=root)
     for tool, path in (("Write", "/workspace/innocent/../settings.json"), ("write_file", "innocent/../settings.json")):
         decision = policy.decide(tool, {TOOLS[tool]: path})
-        assert decision.action == ASK and ".claude/" in decision.reason, tool
+        if _dots_first(tool):  # the file is settings.json at the workspace root there
+            assert decision.action == ALLOW, tool
+        else:
+            assert decision.action == ASK and ".claude/" in decision.reason, tool
 
 
 # What an approved change writes.
