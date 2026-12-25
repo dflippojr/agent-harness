@@ -12,6 +12,7 @@ from harness_modules.notifications.service import Notifier
 from test_daemon import make_cfg
 
 SID = "s-net-1"
+ON_CARD = "details not shown, open to read\n"  # a request that names no command is decided on its card
 CODEX_ARGS = {"command": "", "cwd": "", "network": True, "host": "one.example", "protocol": "https", "port": 443}
 
 
@@ -38,9 +39,9 @@ def notifications(tmp_path, args: dict, reason: str = "network access", tool: st
 
 def test_every_notification_names_the_target_of_a_codex_network_request(tmp_path):
     assert notifications(tmp_path, CODEX_ARGS) == {
-        "asked": "network access: 🌐 https one.example port 443",
-        "approved": "🌐 https one.example port 443",
-        "denied": "🌐 https one.example port 443"}
+        "asked": f"{ON_CARD}network access: 🌐 https one.example port 443",
+        "approved": f"{ON_CARD}🌐 https one.example port 443",
+        "denied": f"{ON_CARD}🌐 https one.example port 443"}
 
 
 @pytest.mark.parametrize("args, text", [
@@ -53,21 +54,22 @@ def test_every_notification_names_the_target_of_a_codex_network_request(tmp_path
     ({"host": "one\n\n example"}, "🌐 https one⏎\n⏎\n example port 443"),
 ])
 def test_the_target_beside_a_command_and_with_odd_values(tmp_path, args, text):
+    first = "" if args.get("command") else ON_CARD
     assert notifications(tmp_path, {**CODEX_ARGS, **args}) == {
-        "asked": f"network access: {text}", "approved": text, "denied": text}
+        "asked": f"{first}network access: {text}", "approved": first + text, "denied": first + text}
 
 
 def test_a_request_without_a_port_key_says_the_port_is_unknown(tmp_path):
     args = {k: v for k, v in CODEX_ARGS.items() if k != "port"}
-    assert notifications(tmp_path, args)["approved"] == "🌐 https one.example port unknown"
+    assert notifications(tmp_path, args)["approved"] == f"{ON_CARD}🌐 https one.example port unknown"
 
 
 @pytest.mark.parametrize("reason", [
     "Allow https one.example port 443?", "Fetch https://one.example:443/x", "Fetch 'HTTPS://ONE.example:443'."])
 def test_the_question_does_not_repeat_a_target_its_reason_names_in_full(tmp_path, reason):
     messages = notifications(tmp_path, CODEX_ARGS, reason)
-    assert messages["asked"] == f"{reason}: 🌐"
-    assert messages["approved"] == messages["denied"] == "🌐 https one.example port 443"
+    assert messages["asked"] == f"{ON_CARD}{reason}: 🌐"
+    assert messages["approved"] == messages["denied"] == f"{ON_CARD}🌐 https one.example port 443"
 
 
 @pytest.mark.parametrize("reason", [
@@ -85,12 +87,12 @@ def test_the_question_does_not_repeat_a_target_its_reason_names_in_full(tmp_path
     "Fetch https://oneXexample:443",
 ])
 def test_the_question_names_the_whole_target_unless_its_reason_does(tmp_path, reason):
-    assert notifications(tmp_path, CODEX_ARGS, reason)["asked"] == f"{reason}: 🌐 https one.example port 443"
+    assert notifications(tmp_path, CODEX_ARGS, reason)["asked"] == f"{ON_CARD}{reason}: 🌐 https one.example port 443"
 
 
 def test_an_unknown_port_is_said_even_when_the_reason_names_the_host(tmp_path):
     asked = notifications(tmp_path, {**CODEX_ARGS, "port": None}, "Fetch https://one.example")["asked"]
-    assert asked == "Fetch https://one.example: 🌐 https one.example port unknown"
+    assert asked == f"{ON_CARD}Fetch https://one.example: 🌐 https one.example port unknown"
 
 
 @pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
@@ -106,6 +108,6 @@ def test_a_shell_call_without_a_host_reads_as_before(tmp_path, tool, args, text)
 
 @pytest.mark.parametrize("tool", ["run_shell", "Bash", "exec_command"])
 def test_a_network_request_without_a_host_or_a_command_says_that_its_details_are_missing(tmp_path, tool):
-    missing, text = "details not shown, open to read\n", "🌐\nprotocol: https\nport: 443"
+    missing, text = ON_CARD, "🌐\nprotocol: https\nport: 443"
     assert notifications(tmp_path, {"command": "", "network": True, "protocol": "https", "port": 443}, tool=tool) == {
         "asked": f"{missing}network access: {text}", "approved": missing + text, "denied": missing + text}

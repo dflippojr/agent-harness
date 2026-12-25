@@ -200,7 +200,8 @@ def _compact_event(t: str, d: dict, lines: list[str], last_content: str) -> str:
     elif t == "tool_result":
         lines.append(_compact_tool_result(d))
     elif t == "approval_decided":
-        lines.append(f"- user {d['status']} an approval" + (f": {d['note']}" if d.get("note") else ""))
+        said = "approval closed" if d["status"] == "cancelled" else f"user {d['status']} an approval"
+        lines.append(f"- {said}" + (f": {d['note']}" if d.get("note") else ""))
     elif t == "review":
         lines += [f"- review: {d.get('action')} ({d.get('detail', '')})", ""]
     elif t == "status" and d.get("status") in ("done", "failed", "cancelled"):

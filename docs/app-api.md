@@ -623,6 +623,7 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
   `done` and `stop_reason` `budget_time`, wherever it is (a model call, a tool); time queued or parked does not count. A pending approval nobody decides
   within `budgets.approval_timeout_seconds` (default 24 hours) is denied with an `approval_decided` event carrying
   `expired: true`, and the run ends with `stop_reason` `approval_expired`. Send a message to continue either one.
+  An approval that nobody decided and that a new one replaces is closed with the status `cancelled`.
 - **Stuck caps (#643).** On the local model, a tool call that fails with the same name and arguments a third time
   gets a note appended to its result saying repeating it will not work; the eighth such failure ends the run with
   `stop_reason` `stuck_repeat`. Five invalid tool calls in a row (bad JSON, an unknown tool, bad arguments) end it

@@ -184,7 +184,9 @@ def test_codex_command_joins_the_relay_namespace_and_only_names_the_token(tmp_pa
     image = command.index(_backend().image)
     assert command[image - 4:image] == ["-e", "OPENAI_API_KEY", "-e", TOKEN_ENV]
     assert command[image + 1:image + 4] == ["codex", "app-server", "--stdio"]
-    assert command[image + 4:] == codex_mcp_overrides()
+    assert command[image + 4:] == ["-c", "features.exec_permission_approvals=false",
+                                   "-c", "features.request_permissions=false",
+                                   "-c", "features.request_permissions_tool=false", *codex_mcp_overrides()]
     assert command[-1] == ('mcp_servers.harness={url="http://127.0.0.1:8790/mcp", '
                            'bearer_token_env_var="HARNESS_MCP_TOKEN", default_tools_approval_mode="prompt", '
                            'startup_timeout_sec=30}')

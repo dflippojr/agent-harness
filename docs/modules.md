@@ -427,7 +427,7 @@ cache time, and the phone shows it, also on the lock screen unless its settings 
 
 | Notification | Text |
 | --- | --- |
-| An approval is asked | The task's title, why the policy asks, the tool and all its arguments (a command, a path, the new text of a file), and what the model wrote about the request. A long call is cut, and the text says how much is missing. |
+| An approval is asked | The task's title, why the policy asks, the tool and all its arguments (a command, a path, the new text of a file), and what the model or its CLI wrote about the request, on a last line that says so. A long call is cut, and the text says how much is missing. |
 | An approval is decided | The title, the decision and the same call, without the reasons. |
 | A run or a scheduled job ends | The title and the start of the answer, or the reason it stopped. |
 | The model, a target or memory is waited for | The title and what it waits for. |
@@ -444,10 +444,11 @@ Two kinds of approval leave the contents on the card and say "contents not shown
 
 **Approve** is there only when the text is the whole call and the card has nothing more. Otherwise there is only
 **Deny**, and a tap opens the card. The card has more when the text is cut or holds a character that a phone may not
-show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, and
-when the smart reviewer does not recommend to approve, has a risk flag or wants a person to decide. The sets of
-characters that a phone may not show, or that look like one of the notification's marks, are not complete: that depends
-on the phone's fonts.
+show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, for a
+Codex command that only the item of its request names, for a Codex network request that names no command, and when the
+smart reviewer does not recommend to approve, has a risk flag or wants a person to decide. The sets of characters that a
+phone may not show, or that look like one of the notification's marks, are not complete: that depends on the phone's
+fonts.
 
 ## Memory library clone health
 

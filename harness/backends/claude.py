@@ -17,6 +17,7 @@ The verified protocol is in docs/phase8a-design.md ("Claude Code"). The records 
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +27,7 @@ from ..cli_backends import (EMPTY_MCP_CONFIG, HARDENING, WORKSPACE, CliBackendEr
                             provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, mcp_config
 from ..workspace_guidance import GUIDANCE_LIMIT, cap, read_workspace_file
+from .card_text import as_json, field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Event, PermissionRequest, RateLimits, Session, ToolCall, ToolResult, obj,
                      result_of, text_of)
 
@@ -41,6 +43,66 @@ CLAUDE_BASH_ONLY_TOOLS = "Bash"
 # the project settings (#531), so the session's system prompt carries them instead.
 PROJECT_MEMORY_FILES = ("CLAUDE.md", ".claude/CLAUDE.md")
 PROJECT_MEMORY_LIMIT = GUIDANCE_LIMIT  # characters: the prompt travels on the docker command line
+
+# What an approval card calls the arguments of the tools somebody has looked at, in the order it shows them. Everything
+# else is shown as JSON: another tool's arguments, an argument that is not listed, and one of another type than expected.
+CARD_FIELDS = {
+    "Bash": {"command": "Command", "timeout": "Timeout in milliseconds", "run_in_background": "Runs in the background",
+             "dangerouslyDisableSandbox": "Turns off Claude Code's own sandbox"},
+    "Read": {"file_path": "File", "offset": "From line", "limit": "Number of lines", "pages": "Pages"},
+    "Glob": {"pattern": "Pattern", "path": "Folder"},
+    "Grep": {"pattern": "Pattern", "path": "Searched in", "glob": "Only files matching"},
+    "LS": {"path": "Folder"},
+    "Edit": {"file_path": "File", "replace_all": "Replaces every match", "old_string": "Old text",
+             "new_string": "New text"},
+    "Write": {"file_path": "File", "content": "Content"},
+    "MultiEdit": {"file_path": "File"},
+    "NotebookEdit": {"notebook_path": "Notebook", "edit_mode": "Edit mode", "cell_id": "Cell", "cell_type": "Cell type",
+                     "new_source": "New source"},
+    "WebFetch": {"url": "Address", "prompt": "Question about the page"},
+    "WebSearch": {"query": "Query"},
+}
+# The arguments above that are a number, or true or false. The others are text.
+CARD_VALUES = ("timeout", "run_in_background", "dangerouslyDisableSandbox", "offset", "limit", "replace_all")
+# The argument that names the file or folder. The approval's reason says it too: a notification shows the reason and only
+# the start of the arguments, which come in the order the model wrote them.
+CARD_PATHS = {"Read": "file_path", "Glob": "path", "Grep": "path", "LS": "path", "Edit": "file_path",
+              "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+
+
+def call_card(tool: str, args: dict) -> str:
+    """A tool call as its approval card shows it: the tool and every argument. A Bash call's own description is text the
+    model wrote about the command, so it goes last and says so."""
+    return with_direction(_call_fields(tool, args))
+
+
+def _call_fields(tool: str, args: dict) -> str:
+    if tool not in CARD_FIELDS:
+        return tool_card(tool, args)
+    card, rest = [field("Tool", tool)], dict(args)
+    for key, label in CARD_FIELDS[tool].items():
+        value = args.get(key)
+        if isinstance(value, (bool, int, float) if key in CARD_VALUES else str):
+            card.append(field(label, value if isinstance(value, str) else json.dumps(value)))
+            del rest[key]
+    says = rest.pop("description") if tool == "Bash" and isinstance(rest.get("description"), str) else None
+    if rest:
+        card.append(as_json("Other arguments", rest))
+    if not args:
+        card.append(statement("No arguments"))
+    if says is not None:
+        card.append(field("Description, written by the model", says))
+    return "\n".join(card)
+
+
+def _reach(tool: str, args: dict) -> str:
+    """The path of a file tool, for the approval's reason. A Glob's pattern can lead out of its folder, so it is named
+    too."""
+    names = [("path", args.get(CARD_PATHS[tool]))] if tool in CARD_PATHS else []
+    if tool == "Glob":
+        names.append(("pattern", args.get("pattern")))
+    said = [(name, quoted(value)) for name, value in names if isinstance(value, str) and value]
+    return ", ".join(f"the {name} {'' if n else 'is '}{value}" for n, (name, value) in enumerate(said))
 
 
 def project_memory(workspace: Path) -> str:
@@ -121,8 +183,11 @@ class ClaudeTranslator:
         tool = str(request.get("tool_name") or "")
         call_id = str(request.get("tool_use_id") or "")
         self.tool_names[call_id or request_id] = tool
-        return [PermissionRequest(request_id, tool, obj(request, "input"), call_id,
-                                  str(request.get("description") or ""))]
+        args, remark = obj(request, "input"), str(request.get("description") or "")
+        if tool == "Bash" and remark == args.get("description"):
+            remark = ""  # the card shows it already
+        return [PermissionRequest(request_id, tool, args, call_id, call_card(tool, args),
+                                  target=_reach(tool, args), shown=True, remark=remark)]
 
 
 class ClaudeSession(JsonlProcess):

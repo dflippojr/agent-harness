@@ -7,6 +7,9 @@ file change Codex does not describe (no item, no paths) is declined rather than 
 from __future__ import annotations
 
 import asyncio
+import itertools
+
+import pytest
 
 from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
 from harness.backends.events import PermissionRequest
@@ -33,6 +36,45 @@ class FakeCli:
 
     async def respond_permission(self, request_id, behavior, _args, _message=""):
         self.answers.append((request_id, behavior))
+
+
+_sessions = itertools.count(1)
+
+
+@pytest.fixture
+def manager(tmp_path):
+    """A server that asks a person about every command and file change."""
+    m = Manager(make_cfg(tmp_path, rules=[{"tool": ["exec_command", "apply_patch"], "action": "ask",
+                                           "reason": "needs a person"}]))
+    yield m
+    m.db.close()
+
+
+def _session(m: Manager, backend: str) -> str:
+    """A running session of a hosted backend. Its run has an id: an approval is only ever found within its run."""
+    sid = f"s-{backend}-{next(_sessions)}"
+    m.db.sessions.insert_session({"id": sid, "title": "t", "project": "guarded", "target": "tower", "model": "m",
+                                  "backend": backend, "status": "running", "workspace": "", "created_at": 1.0,
+                                  "updated_at": 1.0, "context": [], "run": {"run_id": "run-1"}})
+    return sid
+
+
+async def _ask(m: Manager, sid: str, cli, event: PermissionRequest, recovered: bool = False) -> asyncio.Task:
+    """The runner handling one request, once it is answered or waits on a person."""
+    waiting = set(m.runner.approval_events)
+    task = asyncio.create_task(m.runner._permission_request(sid, cli, event, recovered=recovered))
+    for _ in range(500):
+        if task.done() or set(m.runner.approval_events) - waiting:
+            break
+        await asyncio.sleep(0.01)
+    if task.done():
+        task.result()  # a failure of the runner is the test's
+    return task
+
+
+async def _drop(task: asyncio.Task) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tmp_path):
@@ -94,7 +136,8 @@ def test_a_request_naming_its_item_keeps_the_item_id():
         "id": "item-9", "type": "commandExecution", "command": "ls", "cwd": "/workspace"}}})
     event = _permission(translator, _request(COMMAND_APPROVAL, 3, itemId="item-9"))
     assert (event.call_id, event.tool, event.args) == ("item-9", "exec_command",
-                                                        {"command": "ls", "cwd": "/workspace"})
+                                                        {"command": "ls", "cwd": "/workspace",
+                                                         "from_item": ["command", "cwd"]})
 
 
 def test_a_file_change_request_with_no_item_or_paths_is_declined_not_shown_empty():

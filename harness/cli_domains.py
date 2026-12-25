@@ -81,7 +81,7 @@ LAYOUTS = {
                   ("hooks.json", "hooks.json")),
         ro_dirs=("rules", "skills", "prompts"),
         # Managed requirements outrank the workspace's .codex/config.toml: only the harness's MCP server may start,
-        # so a project-scope `[mcp_servers.*]` command never runs (#394).
+        # so a project-scope `[mcp_servers.*]` command never runs (#394), and both permission features stay off.
         managed_files=(("/etc/codex/requirements.toml", "requirements.toml"),)),
     # HOME stays the container's own /home/agent, which goes with the container: ~/.cursor (user-level mcp.json,
     # hooks.json, sandbox.json, rules, skills), ~/.claude and the shell's dotfiles never persist. Only the config
