@@ -257,7 +257,7 @@ NETWORK = {"command": "", "cwd": "", "network": True, "host": "one.example", "pr
 @pytest.mark.parametrize("tool, args, detail, whole", [
     ("Bash", COMMAND, "Run the tests", True),
     ("exec_command", COMMAND, "make test", True),
-    ("exec_command", NETWORK, "Network request: https one.example port 443", True),
+    ("exec_command", NETWORK, "Network request: https one.example port 443", False),  # it does not say for which command
     ("exec_command", {**NETWORK, "command": "make"}, "Network request: https one.example port 443\nmake", True),
     # a detail that is not in a form the notification knows
     ("exec_command", NETWORK, "Network request: https two.example port 443", False),
@@ -374,7 +374,7 @@ CHANGE = {"file_paths": ["/x"], "changes": [{"path": "/x", "kind": "add", "diff_
 
 @pytest.mark.parametrize("tool, args, detail, last", [
     ("exec_command", {"command": "make"}, "to run the tests", CODEX + "to run the tests"),
-    ("exec_command", NETWORK, "Network request: https one.example port 443\nto read the list",
+    ("exec_command", {**NETWORK, "command": "make"}, "Network request: https one.example port 443\nto read the list",
      CODEX + "to read the list"),
     ("apply_patch", CHANGE, "needs more access", CODEX + "needs more access"),
     ("Bash", {"command": "make"}, "Run the tests", CLAUDE + "Run the tests"),
@@ -499,7 +499,7 @@ CARDS = {  # the request, and the last line of its notification
     "command": (codex_command(command="make", cwd="/workspace", reason="to run the tests"), CODEX + "to run the tests"),
     "lines": (codex_command(command="make", cwd="/workspace", reason="one\n\ttwo"), CODEX + "one⏎⇥two"),
     "network": (codex_command(networkApprovalContext={"host": "one.example", "protocol": "https", "port": 443},
-                              reason="to read the list"), CODEX + "to read the list"),
+                              command="make", cwd="/workspace", reason="to read the list"), CODEX + "to read the list"),
     "no reason": (codex_command(command="make", cwd="/workspace"), "cwd: /workspace"),
     "MCP call": (codex_mcp_call(), "▸ Message from Codex: Allow it?"),
     "Bash": (claude_call("Bash", {"command": "make", "timeout": 5}, "Run the tests"), CLAUDE + "Run the tests"),
@@ -534,6 +534,15 @@ def test_a_network_request_with_more_than_a_target_is_decided_on_the_card(notify
         "host": "one.example", "protocol": "https", "port": 443, "mode": "x"})
     asked, _ = notify(event.tool, event.args, detail=event.description)
     assert not shown_whole(asked)
+
+
+@pytest.mark.parametrize("reason", [None, "to read the list"])
+def test_a_network_request_that_names_no_command_is_decided_on_the_card(notify, reason):
+    event = codex_command(reason=reason, networkApprovalContext={
+        "host": "one.example", "protocol": "https", "port": 443})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert event.decidable and not shown_whole(asked)
+    assert asked["message"].startswith("details not shown, open to read\nasks: 🌐 https one.example port 443")
 
 
 @pytest.mark.parametrize("params", [{"networkApprovalContext": {"host": "one.example", "protocol": "https"}},

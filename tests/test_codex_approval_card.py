@@ -47,7 +47,7 @@ def _with_item(item: dict | None) -> CodexTranslator:
 
 def _command(request_id: int = 1, item: dict | None = None, **params) -> PermissionRequest:
     return _permission(_with_item(item and {"type": "commandExecution", **item}),
-                       _request(COMMAND_APPROVAL, request_id, itemId="call_A", **params))
+                       _request(COMMAND_APPROVAL, request_id, **{"itemId": "call_A", **params}))
 
 
 def _file(*changes, request_id: int = 1, **params) -> PermissionRequest:
@@ -408,6 +408,45 @@ def test_mcp_arguments_that_are_no_object_are_declined(manager, arguments):
     assert _fields(_elicitation(calls=(("rm", None),)).description)[1] == "No arguments"
 
 
+UNKNOWN_COMMAND = "The command is unknown: Codex does not say which one asks for this"
+
+
+def test_a_value_never_reads_like_the_line_about_an_unknown_command():
+    texts = [UNKNOWN_COMMAND, UNKNOWN_COMMAND.partition(": ")[2]]
+    for card in (_command(command=text, cwd="/").description for text in texts):
+        assert UNKNOWN_COMMAND not in _fields(card) and _fields(card)[0].startswith("Command: ")
+
+
+CONTEXT = {"networkApprovalContext": {"host": "one.example", "protocol": "https"}}
+
+
+@pytest.mark.parametrize(("event", "call_id"), [
+    (lambda: _command(cwd="/workspace"), "call_A"),
+    (lambda: _file(), "call_A"),
+    (lambda: _elicitation(calls=(("rm", []),)), "mcp_0"),
+    (lambda: _permission(CodexTranslator(), _request(PERMISSIONS_APPROVAL, itemId="call_A", permissions={})), "call_A"),
+    # Its item is the command that runs already.
+    (lambda: _command(item=COMMAND, kind="writeStdin", approvalId="call_B"), "call_B"),
+    (lambda: _command(itemId=None), ""), (lambda: _command(**COMMAND, itemId=["call_A"]), ""),
+], ids=["command", "file change", "MCP call", "permissions", "terminal input", "no item", "an id that is no text"])
+def test_a_declined_request_is_recorded_under_the_call_it_is_about(manager, event, call_id):
+    declined = event()
+    assert (declined.decidable, declined.call_id) == (False, call_id)
+    recorded = _declined(manager, declined)["id"]
+    assert recorded == call_id if call_id else recorded.startswith("unnamed-")
+
+
+def test_a_declined_request_does_not_change_the_record_of_a_call_asked_about_before(manager):
+    """The same item asks once more, for the network. A declined request does not use up the id either."""
+    item = {**COMMAND, "command": "make test token=[REDACTED_SECRET]"}
+    translator = _with_item({"type": "commandExecution", **item})
+    declined = [_permission(translator, _request(COMMAND_APPROVAL, n, itemId="call_A", **CONTEXT)) for n in (1, 2)]
+    assert [(e.decidable, e.call_id) for e in declined] == [(False, "call_A")] * 2
+    assert _permission(translator, _request(COMMAND_APPROVAL, 3, itemId="call_A", **COMMAND)).call_id == "call_A"
+    again = _permission(translator, _request(COMMAND_APPROVAL, 4, itemId="call_A", **CONTEXT))
+    assert (again.decidable, again.call_id) == (False, "")
+
+
 @pytest.mark.parametrize(("context", "said"), [
     ({"host": "one.example", "protocol": "https", "port": 22}, "one.example:22 (https)"),
     ({"host": "one.example", "protocol": "https"}, "one.example, port unknown (https)"),
@@ -421,14 +460,14 @@ def test_mcp_arguments_that_are_no_object_are_declined(manager, arguments):
      '"one.example:443 (https), or":22 (https)')])
 def test_a_network_request_names_its_target_on_the_card(manager, context, said):
     card = _card(manager, _command(networkApprovalContext=context))
-    assert _fields(card["detail"]) == [f"Network access to: {said}"]
+    assert _fields(card["detail"]) == [f"Network access to: {said}", UNKNOWN_COMMAND]
 
 
 @pytest.mark.parametrize("context", [
     {"mode": "x"}, {"host": "one.example", "protocol": "https", "port": 22, "mode": "x"}])
 def test_a_card_shows_what_else_a_network_request_holds(manager, context):
     card = _card(manager, _command(networkApprovalContext=context))
-    assert _fields(card["detail"])[1:] == ["Other details of the network request (3 lines):"]
+    assert _fields(card["detail"])[1:] == [UNKNOWN_COMMAND, "Other details of the network request (3 lines):"]
     assert '"mode": "x"' in card["detail"]
 
 
@@ -578,10 +617,10 @@ def test_an_ordinary_symbol_is_shown_as_it_is(char):
 
 
 @pytest.mark.parametrize(("command", "shown"), [
-    ("cat <<-E\n\tE\necho", "Command (3 lines):\n    cat <<-E\n    \u21e5E\n    echo"),
+    ("cat <<-E\n\tE\necho", "Command (3 lines):\n    cat <<-E\n    \u21e5   E\n    echo"),
     ("cat <<-E\n    E\necho", "Command (3 lines):\n    cat <<-E\n        E\n    echo"),
-    ("cat <<-E\n\tE\n", "Command (2 lines):\n    cat <<-E\n    \u21e5E\u23ce"),
-    ("a\tb", "Command: a\u21e5b"), ("a\n", "Command: a\u23ce"), ("a", "Command: a"),
+    ("cat <<-E\n\tE\n", "Command (2 lines):\n    cat <<-E\n    \u21e5   E\u23ce"),
+    ("a\tb", "Command: a\u21e5   b"), ("a\u21e5   b", "Command: a\u27e8U+21E5\u27e9   b"), ("a\n", "Command: a\u23ce"), ("a", "Command: a"),
     ("a\n\n", "Command (2 lines):\n    a\n    \u23ce")])
 def test_a_tab_and_a_last_line_break_are_shown(command, shown):
     """Both can decide what a command does: where a here-document ends, for one."""

@@ -82,8 +82,8 @@ def test_a_network_request_gives_an_approval_and_notifications_that_name_its_tar
                                       "data": {"id": approval["id"], "status": "approved"}})
             assert asked is not None and decided is not None
             says = "🌐 https one.example port 443\n▸ Reason from Codex: network access"
-            assert asked["message"] == f"command needs network access: {says}"
-            assert decided["message"] == says
+            assert asked["message"] == f"details not shown, open to read\ncommand needs network access: {says}"
+            assert decided["message"] == f"details not shown, open to read\n{says}"
 
     asyncio.run(body())
 
@@ -204,20 +204,23 @@ def test_the_default_policy_still_asks_about_a_network_request():
 
 # --- the approval card ------------------------------------------------------------------------------------------------
 
+UNKNOWN = "\n▸ The command is unknown: Codex does not say which one asks for this"
+
+
 @pytest.mark.parametrize("context, params, detail", [
-    (TARGET, {}, "▸ Network access to: one.example:443 (https)"),
+    (TARGET, {}, "▸ Network access to: one.example:443 (https)" + UNKNOWN),
     (without("port"), {"reason": "one.example is not in the allowed_domains"},
-     "▸ Network access to: one.example, port unknown (https)\n"
+     f"▸ Network access to: one.example, port unknown (https){UNKNOWN}\n"
      "▸ Reason from Codex: one.example is not in the allowed_domains"),
-    (without("protocol"), {}, "▸ Network access to: one.example:443 (protocol unknown)"),
+    (without("protocol"), {}, "▸ Network access to: one.example:443 (protocol unknown)" + UNKNOWN),
     (TARGET, {"command": "make fetch"}, "▸ Network access to: one.example:443 (https)\n▸ Command: make fetch"),
     ({**TARGET, "host": "a" * 5000 + ".example"}, {},
-     "▸ Network access to: " + "a" * 5000 + ".example:443 (https)"),
+     "▸ Network access to: " + "a" * 5000 + ".example:443 (https)" + UNKNOWN),
     ({**TARGET, "host": "one\n\x1b[2K\u202e\u2028\x85\\.example"}, {"reason": "ok\nNetwork request: x"},
      r'▸ Network access to: "one\n\u001b[2K⟨U+202E⟩⟨U+2028⟩⟨U+0085⟩\\.example":443 (https)'
-     "\n▸ Reason from Codex (2 lines):\n    ok\n    Network request: x"),
+     f"{UNKNOWN}\n▸ Reason from Codex (2 lines):\n    ok\n    Network request: x"),
     ({**TARGET, "protocol": "https\r", "host": "<b>one</b>\ud800"}, {},
-     r'▸ Network access to: "<b>one</b>⟨U+D800⟩":443 ("https\r")'),
+     r'▸ Network access to: "<b>one</b>⟨U+D800⟩":443 ("https\r")' + UNKNOWN),
 ])
 def test_the_card_shows_the_whole_target_as_plain_text(manager, context, params, detail):
     m = manager
@@ -252,7 +255,7 @@ def test_only_usable_parts_of_a_context_become_arguments(context, target):
 
 @pytest.mark.parametrize("context", [None, {}])
 @pytest.mark.parametrize("params, detail", [
-    ({"command": "make\ttest", "cwd": "/workspace"}, "▸ Command: make⇥test\n▸ Folder: /workspace"),
+    ({"command": "make\ttest", "cwd": "/workspace"}, "▸ Command: make⇥   test\n▸ Folder: /workspace"),
     ({"command": "make test", "reason": "one\ntwo"},
      "▸ Command: make test\n▸ No folder is named\n▸ Reason from Codex (2 lines):\n    one\n    two"),
 ])
@@ -265,5 +268,5 @@ def test_a_request_without_a_context_is_as_before(context, params, detail):
 @pytest.mark.parametrize("context", [None, {}])
 def test_a_request_without_a_context_or_a_command_is_declined(context):
     assert permission(request(context)) == PermissionRequest(
-        7, "exec_command", {"command": "", "cwd": ""}, "", "the request names no command, and neither does its item",
+        7, "exec_command", {"command": "", "cwd": ""}, "item-1", "the request names no command, and neither does its item",
         decidable=False)
