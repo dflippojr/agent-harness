@@ -25,6 +25,7 @@ from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
 from .db import Database, finish_then_cancel, raise_pending_cancel
+from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
@@ -2154,6 +2155,8 @@ class Manager:
         if approval is None or (session and session.get("app_id")):
             # The link is the owner's credential from an owner notification; an App decides its own approvals (#330).
             raise HarnessError(404, "unknown approval link")
+        if approve and not link_may_approve(token):
+            raise HarnessError(403, "this link can only deny; open the approval to approve it")
         if approval["status"] != "pending":
             return public_approval(approval)  # a repeated button press is harmless
         return self.decide(approval["session_id"], approval["id"], approve, note="",

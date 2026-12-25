@@ -276,7 +276,8 @@ class HomelabConfig:
     docker_root: str = _path_field("D:/Docker", "docker")
     prometheus_url: str = "http://127.0.0.1:9090"
     services: dict[str, HomelabService] = field(default_factory=dict)
-    # Never readable through read_service_config, matched against the path relative to docker_root.
+    # Never readable through read_service_config, matched against the path relative to docker_root. A phone
+    # notification about a change to a file whose path matches leaves out the file's text.
     deny: list[str] = field(default_factory=lambda: [
         "*/secrets", "*/secrets/*", "*/data", "*/data/*", "*/.git", "*/.git/*", "*.env", "*/.env*", "*.token",
         "*.key", "*.pem", "*password*", "*credential*"])

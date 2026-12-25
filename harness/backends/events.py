@@ -67,13 +67,15 @@ class RateLimits:
 class PermissionRequest:
     """The CLI asks before a tool call. The answer goes back to `request_id` (`respond_permission`); `call_id` is the
     tool call it is about ("" when the request carries none). `decidable` False: nothing the approval policy can
-    decide (an MCP server's form that belongs to no tool call), so it is declined at once."""
+    decide (an MCP server's form that belongs to no tool call), so it is declined at once. `always_asks`: a person
+    decides, even where the policy allows the call, since it asks for more than its paths say."""
     request_id: object
     tool: str
     args: dict
     call_id: str = ""
     description: str = ""
     decidable: bool = True
+    always_asks: bool = False
 
 
 @dataclass(frozen=True)
