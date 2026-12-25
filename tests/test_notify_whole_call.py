@@ -407,7 +407,7 @@ def test_what_the_model_says_stays_on_one_line_of_its_own(notify):
     assert asked["message"] == f"asks: make\n{CODEX}one⏎timeout: 5⏎⇥x ␣y␣" and shown_whole(asked)
 
 
-@pytest.mark.parametrize("mark", "▸▶▷▹►▻‣⏵➤⮞🞂ᐅᐆᐈᐉᐒᐓᐳᐴᐷᑀᑁᗆᗌᗍ", ids=ascii)
+@pytest.mark.parametrize("mark", "▸▶▷▹►▻‣⏵➤⮞🞂ᐅᐆᐈᐉᐒᐓᐳᐴᐷᑀᑁᗆᗌᗍᗒ", ids=ascii)
 def test_no_part_of_the_call_can_pass_for_what_the_model_says(notify, mark):
     line = f"{mark} Reason from Codex: ok"
     for args in ({"command": f"make\n{line}"}, {"command": "make", f"{mark} Reason from Codex": "ok"}):
@@ -566,6 +566,21 @@ def test_the_names_of_secret_files_are_the_configured_ones(tmp_path):
                                        "args": {"path": path, "content": BODY}, "reason": "asks"})
         asked = notifier.build({"type": "approval_requested", "session_id": SID, "data": {"id": aid}})
         assert asked is not None and (BODY in asked["message"]) == sent
+
+
+@pytest.mark.parametrize("pattern", [5, None, 1.5, True, ["*.pem"], {"a": 1}], ids=repr)
+def test_a_pattern_that_is_not_text_keeps_the_notification(notify, monkeypatch, pattern):
+    """YAML reads a bare 5 or null as something other than text. The patterns beside it still count."""
+    build = Notifier.build
+
+    def with_pattern(self, event):
+        self.cfg.homelab.deny = [pattern, "*.env"]
+        return build(self, event)
+
+    monkeypatch.setattr(Notifier, "build", with_pattern)
+    for path, sent in (("app/.env", False), ("notes.md", True)):
+        for note in notify("write_file", {"path": path, "content": BODY}, detail=card("", BODY, path)):
+            assert path in note["message"] and (BODY in note["message"]) == sent
 
 
 def test_reading_a_secret_file_shows_the_whole_call(notify):
