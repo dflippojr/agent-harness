@@ -480,8 +480,23 @@ outranks any login and never refreshes. A session on the token has **no login vo
 | Backend | Bridge |
 | --- | --- |
 | Claude | `can_use_tool` control request → harness policy first (project rules, defaults; e.g. Read/Grep/Glob/LS inside the workspace allow, Edit/Write inside the workspace allow, Bash asks unless it matches the allow patterns, WebFetch asks) → `ALLOW` answers at once, `ASK` creates a normal approval (card, `approval_requested` event, ntfy), `DENY` answers with the reason. The decision note goes back as the deny message. Reads outside `/workspace`, or through a symlink or junction in the host workspace, ask ("reads a file outside /workspace", never smart-approved): the state at `/home/agent/.claude` holds the domain's other sessions' history and the shared login is mounted next to it (#370, #371). |
-| Codex | app-server approval requests (command, file change, and MCP tool calls as `mcpServer/elicitation/request`) → the same path. A network request's `networkApprovalContext` becomes the arguments `host`, `protocol` and `port`; 0.154.0 sends no port, and a decision about a target with an unknown part is never reused (#1255). Fallback if app-server proves unstable: `codex exec --sandbox workspace-write` with approvals off, contained by the Docker sandbox plus branch review. |
+| Codex | app-server approval requests (command, file change, and MCP tool calls as `mcpServer/elicitation/request`) → the same path. A network request's `networkApprovalContext` becomes the arguments `host`, `protocol` and `port`; 0.154.0 leaves the port out of it, so it is read from the request's item id, and a decision about a target with an unknown part is never reused (#1255). A request with something a card cannot show is declined, and the reason is recorded: extra permissions (`additionalPermissions`, `item/permissions/requestApproval`), input to a running terminal (`kind: writeStdin`), a field that is not in the adapter's tables, a file change that names no file. Fallback if app-server proves unstable: `codex exec --sandbox workspace-write` with approvals off, contained by the Docker sandbox plus branch review. |
 | Cursor | No host approvals exist. **Decided:** `--force` inside the Docker sandbox (egress allowlist: Cursor's domains only), with changes landing only through branch review. |
+
+**What a card shows.** The card is made from the call: the tool and every argument for Claude Code; the command, folder,
+environment and network target, or each file with its diff and the folder it asks to write to, for Codex. What the model
+wrote about the request comes last, under a label that says so ("About this request, written by the model", "Reason from
+Codex"). Each field starts with a mark that no value can hold, and a hidden character in a value is written out by its
+number (`harness/backends/card_text.py`). An approval answers only a request with equal arguments and the same card; an
+approval in another form answers none, and the call is asked again.
+
+**Codex's extra permissions are off.** Two Codex features let the model ask for more access, for one command
+(`exec_permission_approvals`) or for the turn (`request_permissions_tool`). Both are under development and off by default
+in 0.154.0 ([features/src/lib.rs#L1155](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/features/src/lib.rs#L1155)), and every session starts with
+`-c features.exec_permission_approvals=false -c features.request_permissions_tool=false`. When the Codex pin moves, recheck
+that both names still exist, that no other feature adds permissions to a request, and that the fields of the approval
+requests (`codex app-server generate-json-schema`) are still the ones in `COMMAND_FIELDS`, `FILE_FIELDS`,
+`ELICITATION_FIELDS` and `META_FIELDS` (`harness/backends/codex.py`): a new field is declined until somebody adds it.
 
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
 `apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument

@@ -12,6 +12,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
+from harness.backends.claude import call_card
 from harness.api import create_app
 from harness.cli_backends import ClaudeSession
 from harness.config import BackendConfig
@@ -333,7 +334,8 @@ def test_a_parked_hosted_run_saved_before_places_were_recorded_recovers_parked(t
         _insert(m, "oldpark001", "waiting_approval", app_id=key["id"], holds=False)
         m.db.sessions.update_session("oldpark001", backend="claude")
         m.db.sessions.insert_approval({"id": "a-oldpark1", "session_id": "oldpark001", "tool_call_id": "old-call",
-                              "tool": "Bash", "args": {"command": "python build.py"}, "reason": "test"})
+                              "tool": "Bash", "args": {"command": "python build.py"}, "reason": "test",
+                              "detail": call_card("Bash", {"command": "python build.py"})})
         await m.runner.mark_recovered_place(m.db.sessions.get_session("oldpark001"))  # as the daemon's start does
         m._spawn("oldpark001", recovered=True)
         await _until(lambda: "oldpark001" in m.runner._cli_sessions)

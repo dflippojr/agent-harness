@@ -427,7 +427,7 @@ cache time, and the phone shows it, also on the lock screen unless its settings 
 
 | Notification | Text |
 | --- | --- |
-| An approval is asked | The task's title, why the policy asks, the tool and all its arguments (a command, a path, the new text of a file), and what the model wrote about the request. A long call is cut, and the text says how much is missing. |
+| An approval is asked | The task's title, why the policy asks, the tool and all its arguments (a command, a path, the new text of a file), and what the model or its CLI wrote about the request, on a last line that says so. A long call is cut, and the text says how much is missing. |
 | An approval is decided | The title, the decision and the same call, without the reasons. |
 | A run or a scheduled job ends | The title and the start of the answer, or the reason it stopped. |
 | The model, a target or memory is waited for | The title and what it waits for. |

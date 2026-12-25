@@ -12,7 +12,9 @@ turns into events:
   message;
 - `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` and `mcpServer/elicitation/request`:
   Codex asks before a tool call. An elicitation names no call: it is matched to the newest unasked MCP call in
-  progress with the same server and arguments;
+  progress with the same server and arguments. The card shows every field that changes what is approved, and a request
+  with something a card cannot show is declined (`COMMAND_FIELDS`, `FILE_FIELDS`, `ELICITATION_FIELDS`);
+- `item/permissions/requestApproval`: Codex asks for more access for the turn or the session, which is declined;
 - `thread/tokenUsage/updated` (kept for the result), `account/rateLimits/updated`, `turn/completed`, `error`.
 
 Responses to the harness's own requests carry no method and are the transport's business.
@@ -22,12 +24,16 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
+import re
 
 from .. import cli_domains
 from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBackendError, JsonlProcess,
                             container_limits, provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
-from ..policy import MCP_SERVER
+from ..policy import MCP_SERVER, canonical_args
+from ..policy_paths import relative
+from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, quoted, statement, tool_card
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
                      ToolResult, obj, text_of)
 
@@ -39,9 +45,56 @@ CODEX_TOOLS_ONLY_ITEMS = ("userMessage", "hookPrompt", "agentMessage", "plan", "
 ELICITATION = "mcpServer/elicitation/request"
 COMMAND_APPROVAL = "item/commandExecution/requestApproval"
 FILE_APPROVAL = "item/fileChange/requestApproval"
-APPROVALS = (COMMAND_APPROVAL, FILE_APPROVAL, ELICITATION)
+PERMISSIONS_APPROVAL = "item/permissions/requestApproval"
+APPROVALS = (COMMAND_APPROVAL, FILE_APPROVAL, ELICITATION, PERMISSIONS_APPROVAL)
+# Every field of an approval request in the pinned Codex's schema (`codex app-server generate-json-schema`), and what is
+# done with it. "shown": it changes what is approved, so it is on the card and compared, or it decides whether the
+# request can be asked at all. "declined": a request that sets it is refused, for the reason that follows. "harmless": it changes
+# nothing that is approved, for the reason that follows. A request with a field that is not here is refused too.
+SHOWN = "shown"
+DECLINED = "declined: "
+EXTRA_PERMISSIONS = "extra permissions cannot be approved here"
+_NAMES = "harmless: names the request, its item or its turn"
+_TIME = "harmless: when it was asked"
+_OFFER = "harmless: offers more than this one approval, and the answer is only ever accept or decline"
+_TOOL_TEXT = "harmless: describes the tool, whose name and arguments are shown"
+_OTHER_MODE = "harmless: for a mode that is declined"
+COMMAND_FIELDS = {
+    "command": SHOWN, "cwd": SHOWN, "environmentId": SHOWN, "networkApprovalContext": SHOWN, "kind": SHOWN,
+    "reason": SHOWN, "additionalPermissions": DECLINED + EXTRA_PERMISSIONS,
+    "itemId": _NAMES, "approvalId": _NAMES, "threadId": _NAMES, "turnId": _NAMES, "startedAtMs": _TIME,
+    "commandActions": "harmless: Codex's own reading of the command, which is shown as it is",
+    "availableDecisions": _OFFER, "proposedExecpolicyAmendment": _OFFER, "proposedNetworkPolicyAmendments": _OFFER,
+}
+FILE_FIELDS = {"grantRoot": SHOWN, "reason": SHOWN, "itemId": _NAMES, "threadId": _NAMES, "turnId": _NAMES,
+               "startedAtMs": _TIME}
+ELICITATION_FIELDS = {
+    "serverName": SHOWN, "_meta": SHOWN, "mode": SHOWN, "message": SHOWN, "threadId": _NAMES, "turnId": _NAMES,
+    "requestedSchema": "harmless: a form to fill in, and the answer sends no content",
+    "url": _OTHER_MODE, "elicitationId": _OTHER_MODE, "title": _OTHER_MODE, "description": _OTHER_MODE,
+    "challenge": _OTHER_MODE,
+}
+# The schema leaves an MCP tool call's `_meta` open: its keys are in Codex's protocol/src/mcp_approval_meta.rs.
+META_FIELDS = {
+    "codex_approval_kind": SHOWN, "tool_params": SHOWN, "persist": _OFFER, "tool_params_display": _TOOL_TEXT,
+    "tool_name": _TOOL_TEXT, "tool_title": _TOOL_TEXT, "tool_description": _TOOL_TEXT, "source": _TOOL_TEXT,
+    "connector_id": _TOOL_TEXT, "connector_name": _TOOL_TEXT, "connector_description": _TOOL_TEXT,
+}
+NETWORK_PROTOCOLS = {"http", "https", "socks5Tcp", "socks5Udp"}
+# Fields that are text when they have a value.
+TEXT_FIELDS = ("command", "cwd", "environmentId", "reason", "grantRoot", "itemId", "approvalId", "message")
+# The kinds of file change, and the label of their text on a card.
+CHANGE_TEXTS = {"add": "Content", "delete": "Content", "update": "Diff"}
+PLAIN_HOST = re.compile(r"[A-Za-z0-9._:-]+")  # a name or an address: nothing that reads like more than a host
+# They reorder the text around them, so what is read is not what runs. A command is also shown outside its card.
+DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 DELTAS = {"item/agentMessage/delta": "content", "item/reasoning/summaryTextDelta": "reasoning",
           "item/reasoning/textDelta": "reasoning"}
+# The item id of a network request, a format internal to Codex (`approval_id_for_key` in its network_approval.rs, then
+# a UUID; the same in 0.154.0 and 0.166.0). Only the environment id, matched greedily, can hold a "#".
+NETWORK_ITEM = re.compile(r"network#.*#([^#]+)#([^#]+)#([1-9][0-9]{0,4})#[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                          re.DOTALL)
+NETWORK_ITEM_PROTOCOLS = {"socks5-tcp": "socks5Tcp", "socks5-udp": "socks5Udp"}  # the others are spelled the same
 LIMIT_MARKERS = ("ratelimit", "rate_limit", "usage limit")
 
 
@@ -116,7 +169,7 @@ def mcp_tool(item: dict) -> tuple[str, dict]:
 def network_target(context: object) -> dict:
     """A networkApprovalContext as the arguments `host`, `protocol` and `port`, each only when Codex gave a usable
     one: the values are kept exactly (two targets never become equal), and nothing is guessed. Codex 0.154.0 sends no
-    port, so its targets are incomplete (policy.reusable_decision)."""
+    port here (`_port_of_item`); a target that lacks a part is incomplete (policy.reusable_decision)."""
     context = context if isinstance(context, dict) else {}
     target = {key: context[key] for key in ("host", "protocol") if isinstance(context.get(key), str) and context[key]}
     port = context.get("port")
@@ -125,24 +178,161 @@ def network_target(context: object) -> dict:
     return target
 
 
-def plain(text: str) -> str:
-    """Text on one line with every character that does not print (control, line break, bidi, surrogate) and the
-    backslash written as an escape, so it can neither hide nor imitate another part of an approval card."""
-    return "".join(c if c.isprintable() and c != "\\" else c.encode("unicode_escape", "surrogatepass").decode("ascii")
-                   for c in text)
+def _port_of_item(item_id: str, target: dict) -> int | None:
+    """The port of a network request, read from its item id when its context leaves it out. None when the id is not in
+    that format or is about another host (which it has in lower case) or protocol."""
+    match = NETWORK_ITEM.fullmatch(item_id)
+    if match is None or match[2].lower() != str(target.get("host")).lower():
+        return None
+    port = int(match[3])
+    same = NETWORK_ITEM_PROTOCOLS.get(match[1], match[1]) == target.get("protocol")
+    return port if same and port < 65536 else None
 
 
-def network_detail(target: dict, why: str) -> str:
-    """The card's text for a network request: its whole target first, then Codex's reason or the command. The card
-    shows this text in place of the arguments."""
-    protocol = plain(target.get("protocol", "")) or "protocol unknown,"
-    line = f"Network request: {protocol} {plain(target['host'])} port {target.get('port', 'unknown')}"
-    return f"{line}\n{plain(why)}" if why else line
+def _target_text(args: dict) -> str:
+    """The target of a network request on its card. A host or protocol that could read like more than one is in quotes."""
+    host, protocol, port = args.get("host") or "", args.get("protocol") or "", args.get("port")
+    if not host:
+        name = "host unknown"
+    elif not PLAIN_HOST.fullmatch(host):
+        name = json.dumps(host, ensure_ascii=False)
+    else:
+        name = f"[{host}]" if ":" in host and port else host
+    shown = protocol if protocol in NETWORK_PROTOCOLS else json.dumps(protocol, ensure_ascii=False)
+    port_text = f":{port}" if host and port else f", port {port or 'unknown'}"
+    return f"{name}{port_text} ({shown if protocol else 'protocol unknown'})"
+
+
+def _network_rest(context: object, args: dict) -> object:
+    """What a networkApprovalContext holds beside the target in the arguments, None for nothing."""
+    if not isinstance(context, dict):
+        return context
+    return {key: value for key, value in context.items()
+            if value is not None and not (key in ("host", "protocol", "port") and args.get(key) == value
+                                          and type(args[key]) is type(value))} or None
+
+
+def _unshown_field(params: dict, fields: dict[str, str]) -> str:
+    """Why a request can't be put to a person for one of its fields ("" when it can). A field without a value asks for
+    nothing."""
+    for key, value in params.items():
+        if value is None:
+            continue
+        if key not in fields:
+            return f"unknown field of the request: {repr(key)[:80]}"
+        if fields[key].startswith(DECLINED):
+            return fields[key].removeprefix(DECLINED)
+        if key in TEXT_FIELDS and not isinstance(value, str):
+            return f"the field {key!r} is not text"
+    return ""
+
+
+def _undecidable_command(params: dict, item: dict) -> str:
+    """Why a command approval request can't be put to a person ("" when it can): a card would show it as something
+    else, or not all of it. `kind` is absent from an older Codex, and `command` is the only one a card can show."""
+    kind = params.get("kind")
+    if kind == "writeStdin":
+        return "input to a running terminal cannot be approved here"
+    if kind is not None and kind != "command":
+        return f"unknown kind of command request: {repr(kind)[:80]}"
+    why = _unshown_field(params, COMMAND_FIELDS)
+    if why:
+        return why
+    command = _command_of(params, item)
+    if not command.strip() and not params.get("networkApprovalContext"):
+        return "the request names no command, and neither does its item"
+    if DIRECTION.search(command):
+        return "the command holds characters that change the direction it is read in"
+    return ""
+
+
+def _command_of(params: dict, item: dict) -> str:
+    return str((item if params.get("command") is None else params).get("command") or "")
+
+
+def _undecidable_change(params: dict, item: dict) -> str:
+    """The same for a file change, whose files are in its item. One that names no file says nothing to decide on."""
+    why = _unshown_field(params, FILE_FIELDS)
+    if why:
+        return why
+    if params.get("grantRoot") == "" or not (changes_of(item) or params.get("grantRoot")):
+        return "the file change names no file"
+    if not all(_can_show(change) for change in changes_of(item)):
+        return "the file change holds an entry that cannot be shown"
+    return ""
+
+
+def _can_show(change: object) -> bool:
+    if not isinstance(change, dict) or not set(change) <= {"path", "kind", "diff"}:
+        return False
+    kind = obj(change, "kind")
+    return (isinstance(change.get("path"), str) and change["path"] != "" and isinstance(change.get("diff"), str)
+            and set(kind) <= {"type", "move_path"} and isinstance(kind.get("type"), str) and kind["type"] in CHANGE_TEXTS
+            and isinstance(kind.get("move_path"), (str, type(None))) and kind.get("move_path") != "")
+
+
+def _reason_field(params: dict) -> list[str]:
+    """The reason goes last on a card: it is text the model may have written, of any length."""
+    return [field(CODEX_REASON, params["reason"])] if params.get("reason") else []
+
+
+def call_card(tool: str, args: dict) -> str:
+    """A call as its approval card shows it, from its arguments alone: everything the card says about the call is
+    compared, and a stored approval's card can be made again."""
+    if tool == "exec_command":
+        return _command_card(args)
+    return _file_card(args) if tool == "apply_patch" else tool_card(tool, args)
+
+
+def _command_card(args: dict) -> str:
+    fields, network, from_item = [], args.get("network"), args.get("from_item") or []
+    if network:  # Codex may send no command here
+        fields.append(field("Network access to", _target_text(args)))
+    for key, label in (("command", "Command"), ("cwd", "Folder")):
+        origin = " (from its item, the request names none)" if key in from_item else ""
+        if args.get(key):
+            fields.append(field(label + origin, args[key]))
+        elif not network:
+            fields.append(statement(f"No {label.lower()} is named"))
+    if "environment" in args:
+        fields.append(field("Environment", args["environment"]))
+    return "\n".join(fields)
+
+
+def _file_card(args: dict) -> str:
+    fields = []
+    if args.get("grant_root"):
+        fields.append(field("Allows writes for the rest of the session under", args["grant_root"]))
+    lines = args["patch"].split("\n")
+    for change in args["changes"]:
+        fields.append(field(change["kind"].capitalize(), change["path"]))
+        if change.get("move_path"):
+            fields.append(field("Moved to", change["move_path"]))
+        text, lines = lines[:change["diff_lines"]], lines[change["diff_lines"]:]
+        fields.append(field(CHANGE_TEXTS[change["kind"]], "\n".join(text)))
+    if not args["changes"]:
+        fields.append(statement("No file is named"))
+    return "\n".join(fields)
+
+
+def _outside(changes: list[dict]) -> str:
+    """The paths of a file change that are not in the workspace, for the approval's reason: a notification cuts the call
+    itself short. "" when there are none."""
+    paths = [path for change in changes for path in (change["path"], change.get("move_path"))
+             if path and relative(posixpath.normpath(_workspace_path(path).replace("\\", "/"))) is None]
+    if not paths:
+        return ""
+    more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+    return f"writes outside the workspace: {', '.join(map(quoted, paths[:3]))}{more}"
+
+
+def _declined(record: dict, name: str, args: dict, why: str) -> PermissionRequest:
+    return PermissionRequest(record.get("id"), name, args, "", why, decidable=False)
 
 
 class CodexTranslator:
     """One app-server process's messages as neutral events. It keeps the thread's items by id (an approval request
-    names only the item), which MCP calls were already asked about, the agent's last message and the latest token
+    names only the item), which calls were already asked about, the agent's last message and the latest token
     usage. `mode` is "tools_only" or "split" for a session that starts with no environment: any built-in tool item
     then stops the run."""
 
@@ -180,6 +370,9 @@ class CodexTranslator:
             return [self._approval(record, method, params)]
         if method == ELICITATION:
             return [self._elicitation(record, params)]
+        if method == PERMISSIONS_APPROVAL:
+            args = {"cwd": str(params.get("cwd") or ""), "permissions": obj(params, "permissions")}
+            return [_declined(record, "request_permissions", args, EXTRA_PERMISSIONS)]
         if method == "turn/completed":
             return [self._result(obj(params, "turn"))]
         if method == "error":
@@ -241,52 +434,97 @@ class CodexTranslator:
     def _approval(self, record: dict, method: str, params: dict) -> PermissionRequest:
         """An approval request names its thread item by `itemId`. Without one there is no call id: the request's own
         JSON-RPC id starts again with each app-server process, so it is never used as one (the runner gives such a
-        request an id of its own), and a file change that then names no file is declined rather than asked as an
-        empty change."""
-        item_id = str(params.get("itemId") or "")
-        item = self.items.get(item_id, {}) if item_id else {}
-        detail = str(params.get("reason") or params.get("command") or "")
+        request an id of its own). One item can ask several times: a callback's own `approvalId` is its call id, and
+        any further request under an id already asked about names no call, since what sets it apart may not be in its
+        arguments (a port Codex does not give). A request that a card cannot show in full is declined: not as its item's
+        own request, so not under its id."""
+        item = self.items.get(str(params.get("itemId") or ""), {})
         if method == COMMAND_APPROVAL:
-            name = "exec_command"
-            command = params.get("command") if params.get("command") is not None else item.get("command")
-            args: dict = {"command": str(command or ""), "cwd": str(params.get("cwd") or item.get("cwd") or "")}
-            if params.get("networkApprovalContext"):
-                args["network"] = True
-                target = network_target(params["networkApprovalContext"])
-                args.update(target)
-                if "host" in target:
-                    detail = network_detail(target, detail or args["command"])
-        else:
-            name, args = "apply_patch", file_args(item)
-            root = str(params.get("grantRoot") or "")
-            if root:  # it asks to write anywhere below this folder, for longer than this one change
-                args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
-            # A move that does not name the moved file: its new path alone does not say what the change does.
-            unnamed = any(change.get("move_path") and not change["path"] for change in args["changes"])
-            if unnamed or not args["file_paths"]:
-                return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
-        return PermissionRequest(record.get("id"), name, args, item_id, detail,
-                                 always_asks=bool(args.get("grant_root")))
+            item = item if item.get("type") == "commandExecution" else {}
+            why = _undecidable_command(params, item)
+            if why:  # never with its item's command filled in
+                args = {"command": str(params.get("command") or ""), "cwd": str(params.get("cwd") or "")}
+                return _declined(record, "exec_command", args, why)
+            return self._command(record, params, item, self._call_id(params))
+        why = _undecidable_change(params, item)
+        args = file_args(item)
+        if why:
+            return _declined(record, "apply_patch", args, why)
+        target, root = _outside(args["changes"]), params.get("grantRoot")
+        if root:  # it asks to write anywhere below this folder, for longer than this one change
+            args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
+            under = f"allows writes for the rest of the session under {quoted(root)}"
+            target = f"{under}; {target}" if target else under
+        return PermissionRequest(record.get("id"), "apply_patch", args, self._call_id(params),
+                                 "\n".join([call_card("apply_patch", args), *_reason_field(params)]), target=target,
+                                 shown=True, always_asks=bool(root))
+
+    def _call_id(self, params: dict) -> str:
+        call_id = str(params.get("approvalId") or params.get("itemId") or "")
+        if call_id in self.asked:
+            return ""
+        if call_id:
+            self.asked.add(call_id)
+        return call_id
+
+    def _command(self, record: dict, params: dict, item: dict, call_id: str) -> PermissionRequest:
+        """A command or network request that a card can show. What only its item names is marked as such: a callback
+        may be about another command than the one its item started with."""
+        args: dict = {"command": _command_of(params, item), "cwd": str(params.get("cwd") or item.get("cwd") or "")}
+        from_item = [key for key in ("command", "cwd") if args[key] and not params.get(key)]
+        if from_item:
+            args["from_item"] = from_item
+        if params.get("environmentId") is not None:
+            args["environment"] = params["environmentId"]
+        target, rest = "", None
+        context = params.get("networkApprovalContext")
+        if context:
+            args.update(network=True, **network_target(context))
+            port = _port_of_item(str(params.get("itemId") or ""), args)
+            if port is not None and obj(params, "networkApprovalContext").get("port") is None:
+                args["port"] = port
+            rest = _network_rest(context, args)
+        elif "command" in from_item:
+            target = "the command is its item's, the request names none"
+        card = [call_card("exec_command", args)]
+        if rest is not None:
+            card.append(as_json("Other details of the network request", rest))
+        return PermissionRequest(record.get("id"), "exec_command", args, call_id,
+                                 "\n".join(card + _reason_field(params)), target=target, shown=True)
 
     def _elicitation(self, record: dict, params: dict) -> PermissionRequest:
         """Codex asks before every harness MCP call (default_tools_approval_mode "prompt") with an MCP elicitation
         that follows the call's item/started. It carries no call id, so it belongs to the newest started, unasked
         call to that server with those arguments: Codex asks right after it starts the item, and never twice for one
-        call. Any other elicitation is a server's form, which nobody is there to fill in."""
+        call. Calls to different tools with the same arguments are told apart by the tool the message names. Any other
+        elicitation is a server's form, which nobody is there to fill in."""
         meta = obj(params, "_meta")
-        item = None
+        calls = []
         if meta.get("codex_approval_kind") == "mcp_tool_call":
-            server, wanted = params.get("serverName"), obj(meta, "tool_params")
-            item = next((i for i in reversed(list(self.items.values()))
-                         if i.get("type") == "mcpToolCall" and i.get("server") == server
-                         and i.get("status") == "inProgress" and i.get("id") not in self.asked
-                         and obj(i, "arguments") == wanted), None)
-        if item is None:
+            server, wanted = params.get("serverName"), meta.get("tool_params") or {}
+            calls = [i for i in reversed(list(self.items.values()))
+                     if i.get("type") == "mcpToolCall" and i.get("server") == server
+                     and i.get("status") == "inProgress" and i.get("id") not in self.asked
+                     and canonical_args(i.get("arguments") or {}) == canonical_args(wanted)]
+        if len({str(i.get("tool")) for i in calls}) > 1:
+            named = {str(i.get("tool")) for i in calls if f'"{i.get("tool")}"' in str(params.get("message"))}
+            calls = [i for i in calls if len(named) == 1 and str(i.get("tool")) in named]
+        if not calls:
             return PermissionRequest(record.get("id"), "", {}, decidable=False)
+        item = calls[0]
         self.asked.add(item.get("id"))
         name, args = mcp_tool(item)
-        return PermissionRequest(record.get("id"), name, args, str(item.get("id") or ""),
-                                 str(params.get("message") or ""))
+        why = _unshown_field(params, ELICITATION_FIELDS) or _unshown_field(meta, META_FIELDS)
+        if params.get("mode") not in (None, "form"):
+            why = f"an MCP request of the kind {repr(params['mode'])[:80]} cannot be approved here"
+        elif item.get("arguments") and not isinstance(item["arguments"], dict):
+            why = "the call's arguments cannot be shown"
+        if why:
+            return _declined(record, name, args, why)
+        card = [call_card(name, args)]
+        if params.get("message"):
+            card.append(field(CODEX_MESSAGE, params["message"]))
+        return PermissionRequest(record.get("id"), name, args, str(item.get("id") or ""), "\n".join(card), shown=True)
 
     def _result(self, turn: dict) -> Result:
         status = str(turn.get("status") or "")
@@ -319,6 +557,11 @@ CODEX_TOOLS_ONLY_OVERRIDES = (
 # view_image, apply_patch (edit_file replaces it), Codex's own multi-agent and web_search (web_search comes from the
 # harness server). The thread items such a session may produce are CODEX_TOOLS_ONLY_ITEMS (harness/backends/codex.py).
 CODEX_SPLIT_OVERRIDES = tuple(o for o in CODEX_TOOLS_ONLY_OVERRIDES if o != "tools.update_plan.enabled=false")
+
+
+# The features that let the model ask for more access, for one command or for the turn. Both are off in every session, as
+# they are by default in 0.154.0 (docs/phase8a-design.md "Approvals"). Recheck them when the Codex pin moves.
+CODEX_PERMISSION_OVERRIDES = ("features.exec_permission_approvals=false", "features.request_permissions_tool=false")
 
 
 class CodexSession(JsonlProcess):
@@ -356,6 +599,8 @@ class CodexSession(JsonlProcess):
             *HARDENING,
             self.backend.image, "codex", "app-server", "--stdio",
         ]
+        for override in CODEX_PERMISSION_OVERRIDES:
+            args += ["-c", override]
         if self.mcp:
             args += codex_mcp_overrides()
         if self.tools_only or self.split:
@@ -480,7 +725,10 @@ class CodexSession(JsonlProcess):
         # Claude's: notes remain in the harness transcript, while Codex gets the
         # accept/decline decision.
         accept = behavior == "allow"
-        if self._approval_methods.pop(str(request_id), "") == ELICITATION:
+        method = self._approval_methods.pop(str(request_id), "")
+        if method == PERMISSIONS_APPROVAL:
+            result: dict = {"permissions": {}}  # its answer is what is granted: nothing, whatever was decided
+        elif method == ELICITATION:
             # An MCP tool call approval. A plain accept approves this one call; no "persist" in _meta, so Codex
             # never remembers it for the session and asks again next time.
             result = {"action": "accept" if accept else "decline", "content": None, "_meta": None}

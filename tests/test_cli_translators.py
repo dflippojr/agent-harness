@@ -69,6 +69,27 @@ def test_print_mode_error_record_and_failed_exit_are_errors():
 CLAUDE = FIXTURES / "claude_code_2.1.272"
 
 
+# What the owner reads on the card of each request in the recorded turns.
+BASH_CARD = """\
+▸ Tool: Bash
+▸ Command: python -m pytest -q
+▸ Description, written by the model: Run the test suite"""
+PATCH_CARD = """\
+▸ Update: src/settings.py
+▸ Diff (3 lines):
+    @@ -1 +1 @@
+    -RETRIES = 1
+    +RETRIES = 3
+▸ Reason from Codex: Raise the retry count"""
+SEARCH_CARD = """\
+▸ Tool: mcp__harness__web_search
+▸ Arguments (3 lines):
+    {
+      "query": "pytest 9 changelog"
+    }
+▸ Message from Codex: Allow the harness MCP server to run tool "web_search"?"""
+
+
 def test_claude_replays_a_turn_with_a_permission_request_a_tool_error_and_rate_limits():
     turn = records(CLAUDE / "turn.jsonl")
     sid, bash, read = turn[0]["session_id"], turn[6]["message"]["content"][0], turn[9]["message"]["content"][0]
@@ -80,7 +101,7 @@ def test_claude_replays_a_turn_with_a_permission_request_a_tool_error_and_rate_l
         Delta("content", "I'll run the test suite first."),
         Assistant("I'll run the test suite first."),
         Assistant(tool_calls=(ToolCall(bash["id"], "Bash", bash["input"]),)),
-        PermissionRequest(turn[7]["request_id"], "Bash", bash["input"], bash["id"], "Run the test suite"),
+        PermissionRequest(turn[7]["request_id"], "Bash", bash["input"], bash["id"], BASH_CARD, shown=True),
         ToolResult(bash["id"], "Bash", True, turn[8]["message"]["content"][0]["content"]),
         Assistant(tool_calls=(ToolCall(read["id"], "Read", read["input"]),)),
         ToolResult(read["id"], "Read", False, "<tool_use_error>File does not exist.</tool_use_error>"),
@@ -137,14 +158,14 @@ def test_codex_replays_a_turn_with_each_kind_of_approval_tool_errors_and_rate_li
         # the response to the harness's turn/start, and turn/started, are the transport's: no events
         Delta("reasoning", "Running the tests"),
         Assistant(tool_calls=(ToolCall(cmd["id"], "exec_command", run),)),
-        PermissionRequest(0, "exec_command", run, cmd["id"], "Run the test suite"),
+        PermissionRequest(0, "exec_command", run, cmd["id"], f"▸ Command: {cmd['command']}\n▸ Folder: /workspace\n"
+                          "▸ Reason from Codex: Run the test suite", shown=True),
         ToolResult(cmd["id"], "exec_command", True, "...\n3 passed in 0.42s\n", 1.82),
         Assistant(tool_calls=(ToolCall(patch["id"], "apply_patch", edit),)),
-        PermissionRequest(1, "apply_patch", edit, patch["id"], "Raise the retry count"),
+        PermissionRequest(1, "apply_patch", edit, patch["id"], PATCH_CARD, shown=True),
         ToolResult(patch["id"], "apply_patch", False, edit["patch"]),  # declined
         Assistant(tool_calls=(ToolCall(mcp["id"], "mcp__harness__web_search", search),)),
-        PermissionRequest(2, "mcp__harness__web_search", search, mcp["id"],
-                          'Allow the harness MCP server to run tool "web_search"?'),
+        PermissionRequest(2, "mcp__harness__web_search", search, mcp["id"], SEARCH_CARD, shown=True),
         ToolResult(mcp["id"], "mcp__harness__web_search", False, "search backend unavailable", 0.24),
         RateLimits(limits, limit_reached=False, resets_at=1795046400.0),  # the longest window decides
         Delta("content", "The 3 tests pass."),
@@ -185,7 +206,9 @@ def test_codex_elicitation_binds_once_and_a_form_is_not_decidable():
         "codex_approval_kind": "mcp_tool_call", "tool_params": {"query": "q"}}}}
     translator.translate(started)
     assert translator.translate(ask) == [
-        PermissionRequest(5, "mcp__harness__web_search", {"query": "q"}, "c1", "Allow?")]
+        PermissionRequest(5, "mcp__harness__web_search", {"query": "q"}, "c1", "▸ Tool: mcp__harness__web_search\n"
+                          '▸ Arguments (3 lines):\n    {\n      "query": "q"\n    }\n▸ Message from Codex: Allow?',
+                          shown=True)]
     assert translator.translate({**ask, "id": 6}) == [PermissionRequest(6, "", {}, decidable=False)]  # asked already
     form = {"id": 7, "method": ELICITATION, "params": {"serverName": "harness", "mode": "form", "_meta": {}}}
     assert translator.translate(form) == [PermissionRequest(7, "", {}, decidable=False)]

@@ -26,7 +26,8 @@ from typing import Callable
 
 import httpx
 
-from harness.modules import Config, Database, TOOLS_ONLY, frozen_app_defaults, use_live_app_settings
+from harness.modules import (Config, Database, TOOLS_ONLY, beside_call, frozen_app_defaults,
+                             use_live_app_settings)
 
 log = logging.getLogger("harness.notify")
 
@@ -78,7 +79,8 @@ _TEXT_IN_ARGUMENTS = ("Edit", "MultiEdit")  # the ones of _ARGUMENTS_ARE_ALL tha
 _MEMORY_CHANGES = ("memory_edit", "memory_write")
 _PATH_ARGUMENTS = ("path", "file_path", "notebook_path", "grant_root")
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-# Hosted commands and file changes whose detail is what the model says about the request, and the card's words for it.
+# Hosted commands and file changes whose stored detail can be only what the model says about the request, and the card's
+# words for it. A card made from its call names that text itself (beside_call).
 _ABOUT_REQUEST = {**dict.fromkeys(("exec_command", "apply_patch"), "Reason from Codex"),
                   **dict.fromkeys(("Bash", "Edit", "MultiEdit"), "About this request, written by the model")}
 _DESCRIPTION = "Description, written by the model"  # a Bash call's own
@@ -240,10 +242,21 @@ def _removed_lines(diff: str) -> Counter[str] | None:
     return Counter(line[1:] for line in lines[2:] if line.startswith("-"))
 
 
-def _detail_adds(args: dict, detail: str) -> str | None:
-    """What a card's detail says that the arguments do not, "" for nothing, or None when it has a form that is not
-    known here. A network request's detail opens with its target, then has Codex's reason or else the command, on one
-    line (backends/codex.py network_detail)."""
+def _beside(tool: str, args: dict, detail: str) -> tuple[str, str] | None:
+    """What a card's detail says that the arguments do not, with the card's words for it: ("", "") for nothing, None
+    when it has a form that is not known here."""
+    found = beside_call(tool, args, detail)
+    if found is not None:
+        return found
+    says = _text_alone(args, detail)
+    if not says:
+        return None if says is None else ("", "")
+    return (_ABOUT_REQUEST[tool], says) if tool in _ABOUT_REQUEST else None
+
+
+def _text_alone(args: dict, detail: str) -> str | None:
+    """The same for a stored detail that is only a text, or a network request's target and a text. A network request's
+    detail opens with its target, then has Codex's reason or else the command, on one line."""
     if not detail or detail in [value for value in args.values() if isinstance(value, str)]:
         return ""
     if args.get("network"):
@@ -259,9 +272,8 @@ def _detail_adds(args: dict, detail: str) -> str | None:
 
 def _model_lines(tool: str, args: dict, detail: str) -> list[tuple[str, str]]:
     """What the model wrote about its request, each text with the card's words for it."""
-    about = (_detail_adds(args, detail) or "") if tool in _ABOUT_REQUEST else ""
     return [(label, text) for label, text in ((_DESCRIPTION, _own_description(tool, args)),
-                                              (_ABOUT_REQUEST.get(tool, ""), about)) if text]
+                                              _beside(tool, args, detail) or ("", "")) if text]
 
 
 def _only_on_card(tool: str, args: dict, detail: str) -> str:
@@ -269,8 +281,7 @@ def _only_on_card(tool: str, args: dict, detail: str) -> str:
     has its own reason for "": one that is not named here is decided on the card."""
     name = tool.removeprefix("mcp__harness__")
     whole = False
-    adds = _detail_adds(args, detail)
-    detail_shown = adds == "" or (adds is not None and tool in _ABOUT_REQUEST)  # _model_lines shows it
+    detail_shown = _beside(tool, args, detail) is not None  # _model_lines shows what it says
     if name == _CHANGE_IN_DETAIL:
         whole = bool(detail)  # describe_call shows it
     elif name in ("write_file", "edit_file"):

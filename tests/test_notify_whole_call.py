@@ -10,7 +10,8 @@ import pytest
 
 from harness import delegate_edit
 from harness.backends.claude import ClaudeTranslator
-from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator, network_detail
+from harness.backends.card_text import with_remark
+from harness.backends.codex import COMMAND_APPROVAL, ELICITATION, FILE_APPROVAL, CodexTranslator
 from harness.fileops import file_diff
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -447,9 +448,13 @@ def test_a_long_call_comes_before_what_the_model_says(notify):
 
 @pytest.mark.parametrize("command", ["make", "make\ntest", "printf 'a\\tb\u200b'"], ids=ascii)
 def test_the_command_on_a_network_card_is_not_named_as_a_reason(notify, command):
-    """Without a reason, the card of a network request has the command there, on one line."""
-    asked, _ = notify("exec_command", {**NETWORK, "command": command}, detail=network_detail(NETWORK, command))
-    assert "Reason" not in asked["message"] and shown_whole(asked) == ("\u200b" not in command)
+    """Neither on a card made from its call, nor on a stored one that has the command on one line below the target."""
+    context = {key: NETWORK[key] for key in ("host", "protocol", "port")}
+    event = codex_command(command=command, networkApprovalContext=context)
+    written = command.replace("\\", "\\\\").replace("\n", "\\n").replace("\u200b", "\\u200b")
+    for detail in (event.description, f"Network request: https one.example port 443\n{written}"):
+        asked, _ = notify("exec_command", {**NETWORK, "command": command}, detail=detail)
+        assert "Reason" not in asked["message"] and shown_whole(asked) == ("\u200b" not in command)
 
 
 def test_the_reason_of_a_codex_file_change_is_in_the_message(notify):
@@ -462,8 +467,73 @@ def test_the_text_of_a_claude_request_is_in_the_message(notify):
     [event] = ClaudeTranslator().translate({"type": "control_request", "request_id": "r1", "request": {
         "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "t1", "input": COMMAND,
         "description": "Run the tests"}})
-    asked, _ = notify(event.tool, event.args, detail=event.description)
+    asked, _ = notify(event.tool, event.args, detail=with_remark(event.description, event.remark))
     assert asked["message"] == f"asks: make test\n{DESCRIPTION}Run the tests" and shown_whole(asked)
+
+
+# --- a card that shows its call, and what it says beside it ------------------------------------------------------------
+
+def codex_command(**params):
+    [event] = CodexTranslator().translate({"id": 1, "method": COMMAND_APPROVAL, "params": params})
+    return event
+
+
+def codex_mcp_call():
+    translator = CodexTranslator()
+    translator.translate({"method": "item/started", "params": {"item": {
+        "id": "m1", "type": "mcpToolCall", "server": "harness", "tool": "web_search", "status": "inProgress",
+        "arguments": {"query": "q"}}}})
+    [event] = translator.translate({"id": 1, "method": ELICITATION, "params": {
+        "serverName": "harness", "mode": "form", "message": "Allow it?",
+        "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_params": {"query": "q"}}}})
+    return event
+
+
+def claude_call(tool: str, args: dict, says: str = ""):
+    [event] = ClaudeTranslator().translate({"type": "control_request", "request_id": "r1", "request": {
+        "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "t1", "input": args, "description": says}})
+    return event
+
+
+CARDS = {  # the request, and the last line of its notification
+    "command": (codex_command(command="make", cwd="/workspace", reason="to run the tests"), CODEX + "to run the tests"),
+    "lines": (codex_command(command="make", cwd="/workspace", reason="one\n\ttwo"), CODEX + "one⏎ ␣␣␣two"),
+    "network": (codex_command(networkApprovalContext={"host": "one.example", "protocol": "https", "port": 443},
+                              reason="to read the list"), CODEX + "to read the list"),
+    "no reason": (codex_command(command="make", cwd="/workspace"), "cwd: /workspace"),
+    "MCP call": (codex_mcp_call(), "▸ Message from Codex: Allow it?"),
+    "Bash": (claude_call("Bash", {"command": "make", "timeout": 5}, "Run the tests"), CLAUDE + "Run the tests"),
+    "WebFetch": (claude_call("WebFetch", {"url": "https://one.example/"}, "Read a page"), CLAUDE + "Read a page"),
+    "Read": (claude_call("Read", {"file_path": "/x"}), "file_path: /x"),
+}
+
+
+@pytest.mark.parametrize("name", CARDS)
+def test_a_card_that_shows_its_call_keeps_the_button_and_names_what_it_says(notify, name):
+    event, last = CARDS[name]
+    asked, _ = notify(event.tool, event.args, detail=with_remark(event.description, event.remark))
+    assert shown_whole(asked) and asked["message"].split("\n")[-1] == last
+
+
+@pytest.mark.parametrize("change", [
+    lambda card: card.replace("make", "make deploy"),
+    lambda card: card + "\n▸ Environment: prod",
+    lambda card: card + "\n▸ Reason from Codex: a\n▸ Reason from Codex: b",
+    lambda card: card + "\n▸ Reason from Codex (2 lines):\n    a\nb",
+    lambda card: card + "\nReason from Codex: a",
+    lambda card: card.removesuffix("\n▸ Folder: /workspace"),
+], ids=["another command", "another field", "two reasons", "a line outside its field", "no mark", "a field less"])
+def test_a_card_that_is_not_the_calls_own_has_no_approve_button(notify, change):
+    event, _ = CARDS["no reason"]
+    asked, _ = notify(event.tool, event.args, detail=change(event.description))
+    assert not shown_whole(asked)
+
+
+def test_a_network_request_with_more_than_a_target_is_decided_on_the_card(notify):
+    event = codex_command(command="make", cwd="/workspace", networkApprovalContext={
+        "host": "one.example", "protocol": "https", "port": 443, "mode": "x"})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert not shown_whole(asked)
 
 
 def test_a_command_request_that_names_no_command_has_no_approve_button(notify):

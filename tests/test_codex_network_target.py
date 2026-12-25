@@ -116,7 +116,8 @@ PAIRS = {
 @pytest.mark.parametrize("status", ["approved", "denied"])
 @pytest.mark.parametrize("first, second, reused", PAIRS.values(), ids=PAIRS)
 def test_a_decision_answers_only_a_request_for_the_same_target(manager, path, status, first, second, reused):
-    check_reuse(manager, permission(request(first)).args, request(second), path, status, reused)
+    stored = permission(request(first))
+    check_reuse(manager, stored.args, request(second), path, status, reused, stored.description)
 
 
 @pytest.mark.parametrize("path", ["same-call-id", "after-a-restart"])
@@ -129,14 +130,15 @@ def test_a_decision_stored_without_a_target_answers_no_network_request(manager, 
 @pytest.mark.parametrize("path", ["same-call-id", "after-a-restart"])
 def test_a_command_without_a_context_still_reuses_its_decision(manager, path):
     args = {"command": "rm -r src", "cwd": "/workspace"}
-    check_reuse(manager, args, request(command="rm -r src", cwd="/workspace"), path, "approved", True)
+    record = request(command="rm -r src", cwd="/workspace")
+    check_reuse(manager, args, record, path, "approved", True, permission(record).description)
 
 
-def check_reuse(m: Manager, stored: dict, record: dict, path: str, status: str, reused: bool) -> None:
+def check_reuse(m: Manager, stored: dict, record: dict, path: str, status: str, reused: bool, detail: str = "") -> None:
     recovered = path == "after-a-restart"
     m.db.sessions.insert_approval({"id": "a-old", "session_id": SID, "tool": "exec_command", "args": stored,
                                    "tool_call_id": "item-0" if recovered else "item-1", "reason": "asks",
-                                   "status": status})
+                                   "status": status, "detail": detail})
     if recovered:
         m.db.sessions.update_session(SID, status="waiting_approval")
         m.runner._recovery_unanswered[SID] = {"a-old"}
@@ -201,17 +203,19 @@ def test_the_default_policy_still_asks_about_a_network_request():
 # --- the approval card ------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("context, params, detail", [
-    (TARGET, {}, "Network request: https one.example port 443"),
+    (TARGET, {}, "▸ Network access to: one.example:443 (https)"),
     (without("port"), {"reason": "one.example is not in the allowed_domains"},
-     "Network request: https one.example port unknown\none.example is not in the allowed_domains"),
-    (without("protocol"), {}, "Network request: protocol unknown, one.example port 443"),
-    (TARGET, {"command": "make fetch"}, "Network request: https one.example port 443\nmake fetch"),
+     "▸ Network access to: one.example, port unknown (https)\n"
+     "▸ Reason from Codex: one.example is not in the allowed_domains"),
+    (without("protocol"), {}, "▸ Network access to: one.example:443 (protocol unknown)"),
+    (TARGET, {"command": "make fetch"}, "▸ Network access to: one.example:443 (https)\n▸ Command: make fetch"),
     ({**TARGET, "host": "a" * 5000 + ".example"}, {},
-     "Network request: https " + "a" * 5000 + ".example port 443"),
+     "▸ Network access to: " + "a" * 5000 + ".example:443 (https)"),
     ({**TARGET, "host": "one\n\x1b[2K\u202e\u2028\x85\\.example"}, {"reason": "ok\nNetwork request: x"},
-     r"Network request: https one\n\x1b[2K\u202e\u2028\x85\\.example port 443" + "\n" + r"ok\nNetwork request: x"),
+     r'▸ Network access to: "one\n\u001b[2K⟨U+202E⟩⟨U+2028⟩⟨U+0085⟩\\.example":443 (https)'
+     "\n▸ Reason from Codex (2 lines):\n    ok\n    Network request: x"),
     ({**TARGET, "protocol": "https\r", "host": "<b>one</b>\ud800"}, {},
-     r"Network request: https\r <b>one</b>\ud800 port 443"),
+     r'▸ Network access to: "<b>one</b>⟨U+D800⟩":443 ("https\r")'),
 ])
 def test_the_card_shows_the_whole_target_as_plain_text(manager, context, params, detail):
     m = manager
@@ -246,10 +250,18 @@ def test_only_usable_parts_of_a_context_become_arguments(context, target):
 
 @pytest.mark.parametrize("context", [None, {}])
 @pytest.mark.parametrize("params, detail", [
-    ({"command": "make\ttest", "cwd": "/workspace"}, "make\ttest"),
-    ({"command": "make test", "reason": "one\ntwo"}, "one\ntwo"),
-    ({}, ""),
+    ({"command": "make\ttest", "cwd": "/workspace"}, "▸ Command: make⟨U+0009⟩test\n▸ Folder: /workspace"),
+    ({"command": "make test", "reason": "one\ntwo"},
+     "▸ Command: make test\n▸ No folder is named\n▸ Reason from Codex (2 lines):\n    one\n    two"),
 ])
 def test_a_request_without_a_context_is_as_before(context, params, detail):
     args = {"command": params.get("command", ""), "cwd": params.get("cwd", "")}
-    assert permission(request(context, **params)) == PermissionRequest(7, "exec_command", args, "item-1", detail)
+    assert permission(request(context, **params)) == PermissionRequest(7, "exec_command", args, "item-1", detail,
+                                                                       shown=True)
+
+
+@pytest.mark.parametrize("context", [None, {}])
+def test_a_request_without_a_context_or_a_command_is_declined(context):
+    assert permission(request(context)) == PermissionRequest(
+        7, "exec_command", {"command": "", "cwd": ""}, "", "the request names no command, and neither does its item",
+        decidable=False)

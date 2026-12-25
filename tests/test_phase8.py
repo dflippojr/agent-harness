@@ -1170,7 +1170,7 @@ else:
     item_id = "item-2" if resumed else "item-1"
     if mode == "file":
         item = {"id": item_id, "type": "fileChange", "status": "inProgress",
-                "changes": [{"path": "src/a.py", "kind": "update", "diff": "+ok"}]}
+                "changes": [{"path": "src/a.py", "kind": {"type": "update"}, "diff": "+ok"}]}
         method = "item/fileChange/requestApproval"
         params = {"itemId": item_id, "threadId": thread_id, "turnId": "turn-1",
                   "startedAtMs": 1, "reason": "edit source"}
@@ -1244,7 +1244,8 @@ def test_codex_docker_command_is_sandboxed(tmp_path):
                  ["-e", "CODEX_HOME=/home/agent/.codex"], ["-v", "codex-auth:/home/agent/.codex"],
                  ["--memory", "3g"], ["--cpus", "1.5"], ["--pids-limit", "321"]):
         assert any(command[at:at + 2] == pair for at in range(len(command) - 1))
-    assert command[-3:] == ["codex", "app-server", "--stdio"]
+    assert command[-7:] == ["codex", "app-server", "--stdio", "-c", "features.exec_permission_approvals=false",
+                            "-c", "features.request_permissions_tool=false"]
     seccomp = f"seccomp={CLI_SECCOMP_PROFILE}"   # bubblewrap's namespaces, under the pinned profile
     assert ["--security-opt", seccomp] == command[command.index(seccomp) - 1:command.index(seccomp) + 1]
     assert not any("unconfined" in arg for arg in command)

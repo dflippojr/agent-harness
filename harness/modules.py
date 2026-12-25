@@ -121,6 +121,7 @@ _PUBLIC = {
     "untrusted_banner": ("harness.taint", "banner"),
     "scoped_store": ("harness.app_stores", "scoped"),
     "TOOLS_ONLY": ("harness.policy", "TOOLS_ONLY"),
+    "beside_call": ("harness.backends.cards", "beside_call"),  # what a hosted CLI's approval card says beside the call
     "harness_tool_names": ("harness.policy", "harness_tool_names"),
     "frozen_app_defaults": ("harness.settings", "frozen_app_defaults"),
     "use_live_app_settings": ("harness.settings", "use_live_app_settings"),
