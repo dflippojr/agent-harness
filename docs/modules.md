@@ -432,17 +432,22 @@ cache time, and the phone shows it, also on the lock screen unless its settings 
 | A run or a scheduled job ends | The title and the start of the answer, or the reason it stopped. |
 | The model, a target or memory is waited for | The title and what it waits for. |
 
-Two kinds of approval send only the paths, and a memory change's summary, with "contents not shown, open to read":
+Two kinds of approval leave the contents on the card and say "contents not shown, open to read":
 
-- a memory change that the memory library marks as sensitive ("added lines may mention ... details");
-- a change to a file whose path matches `homelab.deny`, the list of files that are never read out (`*.env`, `*.pem`,
-  `*/secrets/*` and so on). The list applies whether or not the homelab module is on. It covers the tools that write
-  files; a shell command is sent as it is, whatever file it writes.
+- A memory change (`memory_edit`, `memory_write`) sends its path and its summary.
+- A change to a file whose path matches `homelab.deny` sends the paths. That is the list of files that
+  `read_service_config` never reads (`*.env`, `*.pem`, `*/secrets/*` and so on), and it applies here whether or not the
+  homelab module is on. A pattern is compared with the path with and without its leading `/`. This covers `write_file`,
+  `edit_file` and `apply_delegated_edit`, Claude Code's `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, and Codex's
+  `apply_patch`. A tool of an MCP server is covered only when it names the file in `path`, `file_path`, `notebook_path`
+  or `file_paths`. Any other call is sent like the rest, a shell command too, whatever file it writes.
 
 **Approve** is there only when the text is the whole call and the card has nothing more. Otherwise there is only
 **Deny**, and a tap opens the card. The card has more when the text is cut or holds a character that a phone may not
 show, for a tool whose card is not known here, for a file change whose card names lines that the call does not, and
-when the smart reviewer does not recommend to approve, has a risk flag or wants a person to decide.
+when the smart reviewer does not recommend to approve, has a risk flag or wants a person to decide. The sets of
+characters that a phone may not show, or that look like one of the notification's marks, are not complete: that depends
+on the phone's fonts.
 
 ## Memory library clone health
 

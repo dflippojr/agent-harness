@@ -261,7 +261,9 @@ class CodexTranslator:
             root = str(params.get("grantRoot") or "")
             if root:  # it asks to write anywhere below this folder, for longer than this one change
                 args.update(file_paths=[*args["file_paths"], _workspace_path(root)], grant_root=root)
-            if not args["file_paths"]:
+            # A move that does not name the moved file: its new path alone does not say what the change does.
+            unnamed = any(change.get("move_path") and not change["path"] for change in args["changes"])
+            if unnamed or not args["file_paths"]:
                 return PermissionRequest(record.get("id"), name, args, item_id, decidable=False)
         return PermissionRequest(record.get("id"), name, args, item_id, detail,
                                  always_asks=bool(args.get("grant_root")))

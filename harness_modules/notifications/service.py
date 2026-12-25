@@ -4,8 +4,8 @@ Tapping a notification opens the session in the web app; long-pressing it shows 
 the ntfy iOS app sends straight to the daemon from the phone (so the phone must be on the tailnet). Those
 buttons carry a per-approval secret instead of a login. Approve is there only when the notification's text is the
 whole call, with its line ends marked, and the card shows nothing more. Otherwise the text says how much is missing,
-and the secret only denies. The new contents of a secret file, and of a memory change that the memory library marks as
-sensitive, stay on the card (docs/modules.md, "What a phone notification contains").
+and the secret only denies. The contents of a memory change, and of a change to a secret file, stay on the card
+(docs/modules.md, "What a phone notification contains").
 
 The iOS app doesn't dismiss a notification after an action button (ntfy issue #1728), so once an approval is
 decided the notification is replaced, using the approval id as ntfy's sequence id.
@@ -48,8 +48,11 @@ PREVIEW_CHARS = 400  # how much of a longer text is shown
 
 _LINE_END, _TAB, _SPACE, _NOT_SHOWN = "⏎", "⇥", "␣", "□"
 _MODEL_SAYS = "▸"  # starts a line that the model wrote about its request, so nothing in a call may show it or its like
-_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂🔲🔳"}
-_EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0")  # letters that look like a space
+# The marks and the characters known to look like one of them, and the letters known to look like a space. Neither set
+# is complete: what a character looks like depends on the phone's fonts.
+_OWN_MARKS = {_LINE_END, _TAB, _SPACE, _NOT_SHOWN, _MODEL_SAYS, *"▶▷▹►▻‣⏵➤⮞🞂🔲🔳",
+              *"ᐅᐆᐇᐈᐉᐒᐓᐔᐕᐖᐳᐴᐵᐶᐷᑀᑁᑂᑃᗆᗇᗈᗌᗍᗎ"}  # syllabics with a triangle or an arrowhead that points right
+_EMPTY_PICTURES = set("\u115f\u1160\u3164\uffa0\U00013441\U00013442")
 # The symbols that count as shown. Phones have had them for years, and none of them looks like a mark above. Any other
 # symbol may be an empty box, or nothing, on the phone that shows it.
 _SYMBOLS = frozenset((
@@ -72,8 +75,7 @@ _ARGUMENTS_ARE_ALL = frozenset((
     "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "Edit", "MultiEdit"))
 _CODEX_CHANGES = ("add", "delete", "update")
 _TEXT_IN_ARGUMENTS = ("Edit", "MultiEdit")  # the ones of _ARGUMENTS_ARE_ALL that hold a file's text
-# How the memory library marks a change in the approval's reason (its preview_bound).
-_MARKED_SENSITIVE = "⚠ added lines may mention "
+_MEMORY_CHANGES = ("memory_edit", "memory_write")
 _PATH_ARGUMENTS = ("path", "file_path", "notebook_path", "grant_root")
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 # Hosted commands and file changes whose detail is what the model says about the request, and the card's words for it.
@@ -218,7 +220,7 @@ def describe_call(tool: str, args: dict, named_in: str = "", detail: str = "") -
         first, covered = f"restart {arg('service')}", {"service"}
     elif tool == "rebuild_service":
         first, covered = f"rebuild and restart {arg('service')}", {"service"}
-    elif tool in ("memory_edit", "memory_write"):
+    elif tool in _MEMORY_CHANGES:
         first, covered = f"{arg('summary')} ({arg('path')})", {"summary", "path"}
     else:
         first, covered = tool, set()
@@ -271,11 +273,10 @@ def _only_on_card(tool: str, args: dict, detail: str) -> str:
     detail_shown = adds == "" or (adds is not None and tool in _ABOUT_REQUEST)  # _model_lines shows it
     if name == _CHANGE_IN_DETAIL:
         whole = bool(detail)  # describe_call shows it
-    elif name in ("write_file", "edit_file", "memory_write", "memory_edit"):
-        # A memory card opens with the summary and a blank line.
-        removed = _removed_lines(detail.split("\n\n", 1)[-1] if name.startswith("memory_") else detail)
+    elif name in ("write_file", "edit_file"):
+        removed = _removed_lines(detail)
         if removed is not None:
-            if name in ("edit_file", "memory_edit"):
+            if name == "edit_file":
                 removed -= Counter(str(args.get("old_text") or "").split("\n"))
             whole = not removed
             if removed:
@@ -341,23 +342,22 @@ def _files_changed(tool: str, args: dict, detail: str) -> list[str]:
 
 
 def _is_secret_file(path: str, patterns: list[str]) -> bool:
+    """Whether a pattern matches the path, with or without its leading "/": patterns are relative or start with "*/"."""
     absolute = "/" + path.replace("\\", "/").lstrip("/").lower()
-    return any(fnmatch.fnmatchcase(spelled, pattern.lower())
-               for spelled in (absolute, posixpath.normpath(absolute)) for pattern in patterns)
+    spellings = {spelled for form in (absolute, posixpath.normpath(absolute)) for spelled in (form, form[1:])}
+    return any(fnmatch.fnmatchcase(spelled, pattern.lower()) for spelled in spellings for pattern in patterns)
 
 
 def _without_contents(approval: dict, secret_files: list[str]) -> list[str]:
-    """The lines for a call whose contents stay on the card, or [] when they may be sent: the files it changes, and a
-    memory change's summary."""
+    """The lines for a call whose contents stay on the card, or [] when they may be sent: a memory change's summary and
+    path, or the files that a change to a secret file names."""
     tool, args = approval["tool"], approval["args"]
-    memory = tool.removeprefix("mcp__harness__") in ("memory_edit", "memory_write")
+    name = tool.removeprefix("mcp__harness__")
+    if name in _MEMORY_CHANGES:
+        return describe_call(name, {key: args.get(key, "") for key in ("summary", "path")})
     files = _files_changed(tool, args, approval.get("detail") or "")
-    if not (memory and _MARKED_SENSITIVE in (approval.get("reason") or "")
-            or any(_is_secret_file(path, secret_files) for path in files)):
+    if not any(_is_secret_file(path, secret_files) for path in files):
         return []
-    if memory:
-        return describe_call(tool.removeprefix("mcp__harness__"),
-                             {key: args.get(key, "") for key in ("summary", "path")})
     return [f"{tool} {files[0]}", *files[1:]]
 
 
@@ -365,7 +365,7 @@ def call_message(approval: dict, reason: str = "", secret_files: list[str] | Non
     """The text about an approval's call, after `reason` when there is one, and whether it leaves nothing to the card.
     The breaks between its own lines carry no mark, so a line end inside the call can't pass for one. What the model
     says about its request comes last, each text on one line behind a mark that the call can't show. The contents of a
-    file that `secret_files` matches, and of a memory change marked as sensitive, are left out."""
+    memory change, and of a change to a file that `secret_files` matches, are left out."""
     if lines := _without_contents(approval, secret_files or []):
         return _fit("\n".join(_visible(line)[0] for line in lines), 0, "contents")
     tool, args, detail = approval["tool"], approval["args"], approval.get("detail") or ""
