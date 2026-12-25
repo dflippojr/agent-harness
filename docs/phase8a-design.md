@@ -547,8 +547,8 @@ on a new card.". One that a later request of the run can still match stays open.
   closes as soon as its call is asked again, a declined request included. A card that stays open still has its deadline
   (`budgets.approval_timeout_seconds`), which ends the run.
 - **A denial** holds for the same Bash command with another `description`, which is text the model writes. An approval does
-  not: the call is asked again. It also holds through more restarts, until it has answered a request: the ids of the
-  approvals that a restart left unanswered are kept on the run (`unanswered_approvals`).
+  not: the call is asked again. It also holds through restarts, until the CLI has heard of it: the ids of the approvals
+  whose request has no answer yet are kept on the run (`unanswered_approvals`).
 
 **What Codex names only in the item.** A command request can leave its command to its item, whose text is for reading:
 Codex can write `[REDACTED_SECRET]` for a part of it

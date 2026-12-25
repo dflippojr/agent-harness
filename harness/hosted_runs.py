@@ -57,7 +57,7 @@ class CliLimitError(Exception):
         self.reset_at = reset_at
 
 
-# On `run`: the ids of the approvals that a restart left unanswered, for the next restart (`_note_unanswered`).
+# On `run`: the ids of the approvals whose request the CLI has no answer to yet, for a restart (`_note_unanswered`).
 UNANSWERED = "unanswered_approvals"
 DEVICE_KEY = "device_key"  # `_backend_credential` source: a device key's session on a built-in backend (#786)
 
@@ -633,6 +633,7 @@ class HostedRuns:
                 return
         if existing["status"] == "pending":
             await self._await_approval_status(sid)
+            self._keep_unanswered(sid, existing["id"])
             held = self._held_slots.get(sid)
             # Another session gets the backend slot while this one waits on a person (#524).
             # Decided while the slot is taken: it waits for one as `queued`, still holding its place (HOLDS_PLACE).
@@ -646,6 +647,7 @@ class HostedRuns:
                 # Another request for this call waited on the same card and took it: this one needs its own.
                 await self._authorize_cli(sid, cli, request_id, request, recovered)
                 return
+            self._forget_unanswered(sid, existing["id"])
             await self._allow_cli(sid, cli, request_id, name, args, call_id, existing.get("tool_call_id") or "",
                                   existing["id"])
             return
@@ -655,8 +657,8 @@ class HostedRuns:
 
     def _note_unanswered(self, sid: str) -> None:
         """Before a recovered run's CLI starts: the approvals still pending are the ones the restart left unanswered.
-        So are those that an earlier restart of the run left (UNANSWERED), when they were denied or closed since and no
-        request has come for them. An approval is not kept: its call is asked again."""
+        So are those kept from before (UNANSWERED) that were denied or closed, when the CLI has not heard of it. An
+        approval is not kept: its call is asked again."""
         ids = {approval["id"] for approval in self.db.sessions.pending_approvals(sid)}
         s = self.db.sessions.get_session(sid)
         kept = (s["run"] or {}).get(UNANSWERED) or [] if s is not None else []
@@ -667,6 +669,13 @@ class HostedRuns:
         self._recovery_unanswered[sid] = ids
         if sorted(ids) != sorted(kept):
             self.db.sessions.patch_run(sid, **{UNANSWERED: sorted(ids)})
+
+    def _keep_unanswered(self, sid: str, aid: str) -> None:
+        """A request waits on this approval: if it is denied and the server stops before the CLI hears of it (the run may
+        wait long for its backend slot), the denial still holds for the call."""
+        kept = (self._live(sid)["run"] or {}).get(UNANSWERED) or []
+        if aid not in kept:
+            self.db.sessions.patch_run(sid, **{UNANSWERED: sorted([*kept, aid])})
 
     def _forget_unanswered(self, sid: str, aid: str) -> None:
         """A request was answered by this approval, or by the card in its place: no later restart keeps it."""
