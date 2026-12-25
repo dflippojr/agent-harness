@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
-from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, OUTSIDE, PATH_ARGUMENTS, TOO_LONG, CallPaths, folded
+from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, PADDED, PATH_ARGUMENTS, TOO_LONG, CallPaths, folded
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -153,11 +153,12 @@ def _workspace_parts(value: str) -> list[str] | None:
     """The components under /workspace of a Claude Code read path (relative paths start at its cwd, /workspace),
     or None when the path leaves /workspace or uses a form the CLI may expand differently (~, $VAR). Any `..` is
     refused: normalizing it away would hide a link before it (`link/../x` opens x beside the link's target). So is a
-    backslash, which is part of a name in the CLI's container (and an escape in a Glob pattern)."""
-    raw = value.strip()
-    if raw.startswith(("~", "$")) or "\0" in raw or "\\" in raw or ".." in raw.split("/"):
+    backslash, which is part of a name in the CLI's container (and an escape in a Glob pattern), and white space
+    around the path, which is part of it there."""
+    if (value != value.strip() or value.startswith(("~", "$")) or "\0" in value or "\\" in value
+            or ".." in value.split("/")):
         return None
-    normalized = posixpath.normpath(raw if raw.startswith("/") else "/workspace/" + raw)
+    normalized = posixpath.normpath(value if value.startswith("/") else "/workspace/" + value)
     if normalized == "/workspace":
         return []
     if not normalized.startswith("/workspace/"):
@@ -1132,7 +1133,9 @@ class Policy:
                     and any(path.unknown for path in paths.all)):
                 return Decision(ASK, NOT_FOLLOWED)  # it may land in .claude/, or outside the workspace
             if decision is None and any(path.outside for path in paths.all):
-                return Decision(ASK, OUTSIDE)
+                return Decision(ASK, paths.why_asked)
+        if (decision is None or decision.action == ALLOW) and paths.padded:
+            return Decision(ASK, PADDED)
         if decision is not None:
             return decision
         if name in ALWAYS_ASK:
@@ -1159,13 +1162,13 @@ class Policy:
                 if name in ALWAYS_ASK and rule["action"] != DENY:
                     break
                 if outside and rule["action"] != DENY:
-                    return Decision(ASK, rule.get("reason", "") if rule["action"] == ASK else OUTSIDE)
+                    return Decision(ASK, rule.get("reason", "") if rule["action"] == ASK else paths.why_asked)
                 if (rule["action"] == ALLOW and name in _FILE_CHANGES and paths.key not in (rule.get("args") or {})
                         and any(path.outside for path in paths.all)):
-                    return Decision(ASK, OUTSIDE)  # a rule that doesn't name the place; it may be .claude/
+                    return Decision(ASK, paths.why_asked)  # a rule that doesn't name the place; it may be .claude/
                 return Decision(rule["action"], rule.get("reason", ""),
                                 smart_eligible=bool(rule.get("smart_eligible")))
-        return Decision(ASK, OUTSIDE) if outside else None
+        return Decision(ASK, paths.why_asked) if outside else None
 
     def needs_direct_path(self, name: str, args: dict) -> bool:
         """Whether a runner must refuse a link on this call's path: a rule decides calls of `name` by the path they

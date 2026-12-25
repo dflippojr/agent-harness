@@ -28,15 +28,17 @@
 #   tool:    tool name, list of names, or "*"
 #   args:    {argument: regex}; every listed argument must match (re.search). An argument that holds a path, or a list
 #            of them, is matched as `path` is, path by path. Write the regex relative to the workspace or starting with
-#            /workspace; an allow rule on a hosted CLI's own tool needs the /workspace form
+#            /workspace; an allow rule on a hosted CLI's own tool needs the /workspace form. Such a rule covers only
+#            the tools with that argument (a notebook edit has notebook_path, not file_path): use `path` to cover
+#            every tool
 #   path:    glob(s) matched against the workspace-relative path the call uses, however it is spelled ("./a", "x/../a",
 #            "/workspace/a", a link that lands there), for the file tools, git_clone's dest and the hosted CLIs' own
 #            file tools. An allow rule covers a call only when every file of it lands on a match. It does not settle
 #            where a clone comes from (add `args: {url: ...}` for that), nor a Glob pattern that leaves the workspace.
 #            A path that can't be followed to its file (".." on a runner, say) is refused where an ask or deny rule on
 #            paths covers the tool, unless an earlier rule matched. A hosted CLI's path outside /workspace is asked
-#            there, whatever a later rule allows. A search or listing is matched by the folder it starts in; a shell
-#            command by none
+#            there, whatever a later rule allows, and one with spaces around it is never allowed without asking. A
+#            search or listing is matched by the folder it starts in; a shell command by none
 #   network: true to match only run_shell calls that ask for network access
 #   action:  allow | ask | deny
 #   reason:  shown in the approval request

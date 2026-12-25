@@ -142,6 +142,72 @@ def test_a_hosted_edit_without_a_path_in_text_is_asked(tmp_path, tool, value):
     assert policy.decide(tool, other).action == ASK
 
 
+# Hosted paths that are not the same without the white space around them. The CLI takes the argument as it is.
+PADDED = [" /workspace/src/a", "\n/workspace/src/a", "\u00a0/workspace/src/a", "/workspace/src/a ", "/workspace/end ",
+          "\t/workspace/src/a\t", " src/a", " ", " /workspace/src/\0a"]
+
+
+def _padded_workspace(tmp_path: Path) -> Path:
+    """A workspace whose links are named with the white space of PADDED, where the host can have such names."""
+    root = _workspace(tmp_path)
+    if os.name != "nt":
+        (tmp_path / "elsewhere").mkdir()
+        for name in (" ", "\n", "\u00a0", "\t", "end "):
+            _link_dir(root / name, tmp_path / "elsewhere")
+        _link_dir(root / "kept ", root / "protected")
+    return root
+
+
+@pytest.mark.parametrize("allowed", [[], [{"action": ALLOW}], [{"path": "**", "action": ALLOW}]],
+                         ids=["defaults", "allow-rule", "allow-path-rule"])
+@pytest.mark.parametrize("seen", [True, False], ids=["workspace", "no-workspace"])
+@pytest.mark.parametrize("path", PADDED, ids=ascii)
+@pytest.mark.parametrize("tool", sorted([*HOSTED, "apply_patch"]))
+def test_a_hosted_path_with_spaces_around_it_is_asked(tmp_path, tool, path, seen, allowed):
+    root = _padded_workspace(tmp_path) if seen else None
+    policy = Policy([{"tool": tool, **rule} for rule in allowed], workspace_root=root)
+    assert policy.decide(tool, _args(tool, path)).action == ASK
+
+
+@pytest.mark.parametrize("tool", sorted([*HOSTED, "apply_patch"]))
+def test_a_deny_rule_covers_a_hosted_path_with_spaces_around_it(tmp_path, tool):
+    """By the path as it is, and by the path without the spaces."""
+    root = _padded_workspace(tmp_path)
+    whole = {"tool": tool, "action": DENY}
+    by_path = {"tool": tool, "path": GLOB, "action": DENY}
+    by_argument = {"tool": tool, "args": {TOOLS[tool]: "^/workspace/protected/"}, "action": DENY}
+    allow_first = {"tool": tool, "path": "**", "action": ALLOW}
+    for path in (" /workspace/protected/a", "/workspace/protected/a\n", "\u00a0/workspace/x/../protected/a "):
+        for rules in ([whole], [by_path], [by_argument], [allow_first, by_path]):
+            assert Policy(rules, workspace_root=root).decide(tool, _args(tool, path)).action == DENY
+    named = {"tool": tool, "path": "src/b ", "action": DENY}  # the file's name ends in a space
+    for path in ("/workspace/src/b ", "//workspace/src/b ", "src/b ", "/workspace/src/./b "):
+        for seen in (root, None):
+            assert Policy([named], workspace_root=seen).decide(tool, _args(tool, path)).action == DENY
+    # The name with its space: here a link to protected/. A Windows host can't look it up, so the call is refused.
+    folder = {"tool": tool, "path": ["protected", GLOB], "action": DENY}
+    assert Policy([folder], workspace_root=root).decide(tool, _args(tool, "/workspace/kept ")).action == DENY
+
+
+@pytest.mark.parametrize("tool", sorted(HOSTED))
+def test_a_hosted_path_with_spaces_inside_it_stays_as_it_is(tmp_path, tool):
+    root = _workspace(tmp_path)
+    policy = Policy(workspace_root=root)
+    for path in ("/workspace/src/a b", "/workspace/my docs/a b.txt"):
+        assert policy.decide(tool, _args(tool, path)).action == ALLOW
+        rule = {"tool": tool, "path": "src/**", "action": DENY}
+        assert Policy([rule], workspace_root=root).decide(tool, _args(tool, path)).action == (
+            DENY if "/src/" in path else ALLOW)
+
+
+@pytest.mark.parametrize("tool", sorted(NATIVE))
+def test_the_harness_s_own_tools_still_take_a_path_without_the_spaces_around_it(tmp_path, tool):
+    """They drop the spaces themselves, so the file is the one that the rule sees."""
+    policy = Policy([{"tool": tool, "path": GLOB, "action": DENY}], workspace_root=_workspace(tmp_path))
+    assert policy.decide(tool, _args(tool, " protected/a ")).action == DENY
+    assert policy.decide(tool, _args(tool, " src/a ")).action == ALLOW
+
+
 def test_a_notebook_edit_through_a_link_out_of_the_workspace_is_asked(tmp_path):
     root = _workspace(tmp_path)
     (tmp_path / "elsewhere").mkdir()
