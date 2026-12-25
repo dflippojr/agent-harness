@@ -711,7 +711,7 @@ def test_racing_disconnect_stops_inflight_git(tmp_path, fake):
         assert result.get("code") == "cancelled" and elapsed < scaled(25), f"{state()} elapsed={elapsed:.1f}"
         assert not (repos_dir(m.cfg, a) / "slow").exists()
         assert wait_for(lambda: fake.namespaces() == set())
-        disconnect.join(scaled(30))  # it still checks that the credential is gone
+        disconnect.join(scaled(20))  # it still checks that the credential is gone
         assert not disconnect.is_alive()
         assert m.db.accounts.get_github_connection(a)["status"] == "disconnected"
     finally:
