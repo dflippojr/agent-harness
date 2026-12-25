@@ -132,26 +132,6 @@ def display_repo(canonical: str) -> str:
     return canonical.removeprefix(f"https://{GITHUB_HOST}/").removesuffix(".git")
 
 
-# --- redaction ---------------------------------------------------------------------------------------
-
-_SECRET_PATTERNS = [
-    re.compile(r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{10,}"),
-    re.compile(r"(?i)\b(password|token|oauth_refresh_token|access_token|refresh_token)\s*[=:]\s*\S+"),
-    re.compile(r"(?i)\b(?:user[_ ]?code|device[_ ]?code)\b\s*(?:[=:]\s*)?\S+"),
-    re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b"),
-    re.compile(r"(?i)(authorization:\s*)(?:basic|bearer|token)\s+\S+"),
-    re.compile(r"https?://[^/\s:@]+:[^/\s@]+@"),
-]
-
-
-def redact(text: str) -> str:
-    """Defensive redaction for anything that might reach logs, events, transcripts, or task records."""
-    out = text or ""
-    for pattern in _SECRET_PATTERNS:
-        out = pattern.sub("[redacted]", out)
-    return out
-
-
 # --- configuration and preflight ---------------------------------------------------------------------
 
 @dataclass
