@@ -559,9 +559,16 @@ CODEX_TOOLS_ONLY_OVERRIDES = (
 CODEX_SPLIT_OVERRIDES = tuple(o for o in CODEX_TOOLS_ONLY_OVERRIDES if o != "tools.update_plan.enabled=false")
 
 
-# The features that let the model ask for more access, for one command or for the turn. Both are off in every session, as
-# they are by default in 0.154.0 (docs/phase8a-design.md "Approvals"). Recheck them when the Codex pin moves.
-CODEX_PERMISSION_OVERRIDES = ("features.exec_permission_approvals=false", "features.request_permissions_tool=false")
+# The two features that let the model ask for more access, for one command or for the turn. Both stay off in every
+# session, whatever name a config file uses: the managed cli_home/codex/requirements.toml holds the features themselves,
+# and these flags are the second guard, one for each name (`request_permissions` is the old name of
+# `exec_permission_approvals`). Codex ignores a name it doesn't know: recheck all of them when the Codex pin moves
+# (docs/phase8a-design.md, "Codex 0.154.0 verification", (d)).
+CODEX_PERMISSION_OVERRIDES = (
+    "features.exec_permission_approvals=false",
+    "features.request_permissions=false",
+    "features.request_permissions_tool=false",
+)
 
 
 class CodexSession(JsonlProcess):

@@ -4,3 +4,10 @@
 # instead of running its command.
 [mcp_servers.harness]
 identity = { url = "http://127.0.0.1:8790/mcp" }
+
+# Both features that let the model ask for more permissions stay off, whatever name a config file uses: Codex applies
+# this to the feature itself, after every config.toml and flag. Only requirements that an organisation's administrator
+# manages in Codex's cloud merge after this file and win.
+[features]
+exec_permission_approvals = false
+request_permissions_tool = false

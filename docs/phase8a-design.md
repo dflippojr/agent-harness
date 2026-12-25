@@ -222,7 +222,7 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
   | Claude Code | `settings.json`, `CLAUDE.md` | `agents`, `commands`, `skills`, `plugins`, `hooks`, `output-styles`, `rules` | Always `--strict-mcp-config` (with the harness server or none), which ignores user-scope MCP servers in the state's `.claude.json` |
   | Codex | `config.toml`, `AGENTS.md`, `AGENTS.override.md`, `hooks.json` | `rules`, `skills` (the bundled system skills then fail to install, which Codex logs and survives), `prompts` | |
   | Claude Code (managed) | `/etc/claude-code/managed-settings.json` (`{"allowManagedHooksOnly": true}`), mounted outside the state volume in every domain, App-tools-only sessions included | | Managed settings outrank project settings: `hooks` in the workspace's `.claude/settings.json` and `settings.local.json` are ignored (#388). `claude -p` also runs with `--setting-sources user` (#531), so no other key in those files (`env`, `apiKeyHelper`, `permissions`, ...) applies either; the workspace `CLAUDE.md` and `.claude/CLAUDE.md`, which that flag drops, reach the model through `--append-system-prompt` instead (links skipped, 16,000 characters at most). Write and Edit calls under `/workspace/.claude/` are always asked, even when a project rule would allow them. On 2.1.272 managed settings seat no plugin (`cc-plugin-sec-default` is not present) and change no tools, skills, agents or slash commands. A workspace `.mcp.json` never runs: `--strict-mcp-config` ignores it. |
-  | Codex (managed) | `/etc/codex/requirements.toml` (`[mcp_servers.harness]` identity = the relay URL), mounted outside the state volume in every domain | | Managed requirements outrank the workspace's `.codex/config.toml`: a project-scope `[mcp_servers.*]` is disabled instead of running its command (#394). The workspace `AGENTS.md` still loads. Study results below. |
+  | Codex (managed) | `/etc/codex/requirements.toml` (`[mcp_servers.harness]` identity = the relay URL, and `[features]` that keep both permission features off), mounted outside the state volume in every domain | | Managed requirements outrank the workspace's `.codex/config.toml`: a project-scope `[mcp_servers.*]` is disabled instead of running its command (#394). The workspace `AGENTS.md` still loads. Study results below. |
   | Cursor | `config/permissions.json` (`{}`: no extra allow-lists) | | `HOME` is the container's own `/home/agent`, which goes with the container: `~/.cursor` (`mcp.json`, `hooks.json`, `sandbox.json`, `cli.json`, rules, skills, agents), `~/.claude` and shell dotfiles never persist. Only `/home/agent/.cursor-state/config` and `data` do. `config/cli-config.json` stays writable: Cursor rewrites it on every run, and with `--force` its allow-lists grant nothing more. |
 - **Workspace-planted Codex config (#394):** a hosted Codex session loads the workspace's `.codex/` without asking, so
   each project-scope path was tried on Codex 0.154.0 (the image's pin) in a worker-shaped container (the real
@@ -338,7 +338,7 @@ instruction file that every later session loaded. `harness/cli_domains.py` now g
 
 Read from the source at tag [`rust-v0.154.0`](https://github.com/openai/codex/tree/rust-v0.154.0) (the version pinned
 in `sandbox/cli.Dockerfile`). `S` below is `https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs`. Recheck all
-three when the pin moves. Not yet run against the real Codex on the tower: that live check is left on #373.
+of it when the pin moves. Not yet run against the real Codex on the tower: that live check is left on #373.
 
 **(a) Registering the server from the command line.** `-c key=value` is a global flag on every subcommand,
 `app-server` included ([S/utils/cli/src/config_override.rs#L34](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/utils/cli/src/config_override.rs#L34)).
@@ -411,6 +411,49 @@ The full list is `CODEX_TOOLS_ONLY_OVERRIDES` in `harness/cli_backends.py`. Two 
 
 As a backstop, the runner stops a tools-only run as soon as app-server reports any item but a message, reasoning,
 plan, context compaction or a harness `mcpToolCall`.
+
+**(d) Requests for more permissions: off in every session.** Two features let the model ask for more access:
+
+| Feature | What it adds | Old name |
+| --- | --- | --- |
+| `exec_permission_approvals` ([S/features/src/lib.rs#L1155](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/features/src/lib.rs#L1155)) | `additionalPermissions` on a command | `request_permissions` ([S/features/src/legacy.rs#L25](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/features/src/legacy.rs#L25)) |
+| `request_permissions_tool` ([L1173](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/features/src/lib.rs#L1173)) | the `request_permissions` tool | none |
+
+Both are under development and off by default in 0.154.0. Two layers keep both features off, whatever name a config file
+uses:
+
+- **The managed requirements, which hold for every name:** `[features]` in `/etc/codex/requirements.toml`
+  (`harness/cli_home/codex/requirements.toml`), mounted read-only. Codex applies them to the feature itself, after every
+  `config.toml` and flag ([S/core/src/config/managed_features.rs#L161](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/config/managed_features.rs#L161)).
+  Only requirements that an organisation's administrator manages in Codex's cloud merge after this file and win
+  ([S/config/src/loader/mod.rs#L99](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/config/src/loader/mod.rs#L99)). A session whose workspace file sets a feature
+  still starts, with the feature off.
+- **The flags** (`CODEX_PERMISSION_OVERRIDES` in `harness/backends/codex.py`), a second guard. A flag covers the name it
+  uses, so each name has its own.
+
+`test_both_permission_features_stay_off_whatever_name_a_config_file_uses` in `tests/test_cli_domains.py` checks each layer
+alone and both together on the pinned CLI, without a network, a login or a turn. The test trusts the
+workspace with `-c`, because Codex's `experimentalFeature/list` leaves the file of any other workspace out.
+
+Recheck when the pin moves:
+
+- **Both names are still in `codex features list`.** Codex ignores a name it doesn't know, in a flag and in
+  `requirements.toml`.
+- **The old names**, in `codex-rs/features/src/legacy.rs` at the new tag. A new one for either feature gets its own flag.
+- **Both features read `false`** against a config file that sets every name to `true`, with the flags alone and with the
+  managed requirements alone. The first `docker run` has neither and must print both as `true`, which proves that the
+  names still work:
+
+  ```
+  printf '[features]\nexec_permission_approvals=true\nrequest_permissions_tool=true\nrequest_permissions=true\n' > /tmp/features-on.toml
+  docker run --rm --network none -v /tmp/features-on.toml:/home/agent/.codex/config.toml:ro agent-harness-cli:1 codex features list | grep -E 'exec_permission|request_permissions'
+  docker run --rm --network none -v /tmp/features-on.toml:/home/agent/.codex/config.toml:ro agent-harness-cli:1 codex -c features.exec_permission_approvals=false -c features.request_permissions=false -c features.request_permissions_tool=false features list | grep -E 'exec_permission|request_permissions'
+  docker run --rm --network none -v /tmp/features-on.toml:/home/agent/.codex/config.toml:ro -v "$PWD/harness/cli_home/codex/requirements.toml:/etc/codex/requirements.toml:ro" agent-harness-cli:1 codex features list | grep -E 'exec_permission|request_permissions'
+  ```
+
+- **The Docker tests** in `tests/test_cli_domains.py` (`python -m pytest tests/test_cli_domains.py -q -m docker`) pass: they
+  go through a started thread and the workspace's own config file.
+- **No other feature sets `additionalPermissions`** or offers a tool that asks for permissions.
 
 ### Login (requirement 1)
 
@@ -490,13 +533,10 @@ Codex"). Each field starts with a mark that no value can hold, and a hidden char
 number (`harness/backends/card_text.py`). An approval answers only a request with equal arguments and the same card; an
 approval in another form answers none, and the call is asked again.
 
-**Codex's extra permissions are off.** Two Codex features let the model ask for more access, for one command
-(`exec_permission_approvals`) or for the turn (`request_permissions_tool`). Both are under development and off by default
-in 0.154.0 ([features/src/lib.rs#L1155](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/features/src/lib.rs#L1155)), and every session starts with
-`-c features.exec_permission_approvals=false -c features.request_permissions_tool=false`. When the Codex pin moves, recheck
-that both names still exist, that no other feature adds permissions to a request, and that the fields of the approval
-requests (`codex app-server generate-json-schema`) are still the ones in `COMMAND_FIELDS`, `FILE_FIELDS`,
-`ELICITATION_FIELDS` and `META_FIELDS` (`harness/backends/codex.py`): a new field is declined until somebody adds it.
+**Codex's extra permissions are off** in every session, whatever name a config file uses: "Codex 0.154.0 verification",
+(d), above. When the Codex pin moves, recheck also that the fields of the approval requests
+(`codex app-server generate-json-schema`) are still the ones in `COMMAND_FIELDS`, `FILE_FIELDS`, `ELICITATION_FIELDS` and
+`META_FIELDS` (`harness/backends/codex.py`): a new field is declined until somebody adds it.
 
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
 `apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument
