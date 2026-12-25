@@ -842,7 +842,12 @@ Calls waiting for your app. Use it after a reconnect instead of relying on event
 
 `ok: false` reports an error to the agent. Output up to 200,000 characters. A second answer gets 409. An app that
 answers within 3 s keeps the session on the GPU; slower answers let other sessions run meanwhile (`waiting_app`). A
-call not answered within its `timeout_seconds` fails with an error the agent sees.
+call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
+of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
+answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
+When the agent makes the same call again after the first was cut off (its run was cancelled, say), you get a new call and
+the old one is no longer pending: answering it gets 409. A hosted CLI that goes on with its run after a restart asks for
+the same call again under the same id. That is still the call you have, or have answered, so you don't get it twice.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
@@ -1007,12 +1012,27 @@ awake; otherwise they stay until that runner's own cleanup.
 `{"decision": "approve" | "deny", "note": "..."}`. The note is recorded with your app's name. The owner's Web doesn't
 list your sessions' approvals (#330), so an App whose sessions can ask for approval needs this scope.
 
+#### What an approval lets run
+
+An approval is for one call of one run: the same tool, with the same arguments and the same call id, in the run of the
+session that asked. It is used once. It is marked used as its call starts, whatever comes of the call: the same call
+again, with the same id and arguments in the same run, gets a card of its own. That includes a file change refused
+because the file had changed. In a session of the harness's own loop, if the Server restarts before the mark, the
+approved call still runs, once. If it restarts after the mark, the call is not run again: the agent is told that it was
+interrupted. A hosted CLI makes an interrupted request again after a restart. With the same call id it runs on the
+approval if that is not marked yet; with a new id, a call whose approval was given before the restart is asked again.
+The mark is set just before the CLI is told to go on, so a restart at that moment can ask twice for a call that never
+ran. A denial is not used up: the same call again in that run is refused without another card.
+
 #### What an approved file change is checked against
 
 An approval of a file change (`write_file`, `edit_file`, an applied delegated edit, a memory library write) is for the
 diff on its card, and the change is made only while each file is still in the state that diff was worked out from:
 the same bytes, the same permission bits, and still present or still missing. The session's host (the Server, or the
-runner that holds the workspace) checks and writes in one step:
+runner that holds the workspace) checks and writes in one step. The card shows no permission bits, and a setuid or
+setgid file loses those two bits when it is changed. A `write_file` that creates an empty file has no diff, so its card
+says "Creates the empty file" and the path; a change that changes nothing is not asked, and the agent gets an error that
+says why. The step:
 
 1. Under the lock every harness write to those files takes, each file is read again through directories opened one
    at a time from the workspace root, without following a link, and compared with the approved state. A new file's
@@ -1021,7 +1041,8 @@ runner that holds the workspace) checks and writes in one step:
 2. The new contents are written to a new file beside each target.
 3. Each target is looked at once more: it must be the very file step 1 read, with the size and timestamps it had
    then (or must still be missing), and each new file must hold exactly the bytes that were written to it and the
-   permission bits it was given (the target's, or, for a target that was missing, those it was created with).
+   permission bits it was given (the target's without setuid and setgid, or, for a target that was missing, those it
+   was created with).
 4. Each new file is checked again and renamed over its target.
 
 A directory stays open even after it is moved, so before step 1 makes or opens each directory below the one it has
@@ -1033,10 +1054,10 @@ it), replaced, or swapped for a link stops the change, and gets nothing made in 
 Any difference found up to step 3, in any file of the change, writes nothing: the tool result says the file
 changed, and the agent reads it and proposes the change again. If a file of a change of several files can't be
 renamed in at step 4, the files already renamed are put back, and the tool result names any that could not be. Each
-is put back as it was changed: the bytes and mode step 1 read go to a new file beside it, which must still hold
-exactly those bytes and that mode, under no other name, before it is renamed in (a file that was missing is removed
-again only while it is still the file step 4 renamed in). A copy another writer changed is not renamed in, and that
-file is named as not put back.
+is put back as it was changed: the bytes and mode step 1 read (without setuid and setgid) go to a new file beside it,
+which must still hold exactly those bytes and that mode, under no other name, before it is renamed in (a file that was
+missing is removed again only while it is still the file step 4 renamed in). A copy another writer changed is not
+renamed in, and that file is named as not put back.
 
 **The bound.** Steps 3 and 4 are separate, and the lock in step 1 holds back only the harness's own writers.
 Another process with write access to the same workspace (a shell command the session started, or another tool

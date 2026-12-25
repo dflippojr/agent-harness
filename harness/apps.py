@@ -22,6 +22,7 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -35,7 +36,7 @@ from .fileops import ToolError
 from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
-from .policy import TOOLS_ONLY
+from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
 from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
@@ -322,6 +323,7 @@ class AppToolBroker:
         self.db = db
         self.bus = bus
         self._events: dict[str, asyncio.Event] = {}
+        self._unclaimed: set[str] = set()  # calls the App answered while nobody waited, after a restart say
 
     def schemas(self, s: dict) -> list[dict]:
         return [{"type": "function", "function": {
@@ -331,10 +333,29 @@ class AppToolBroker:
     def names(self, s: dict) -> set[str]:
         return {t["name"] for t in (s.get("app_tools") or [])}
 
+    def _same_call(self, s: dict, row: dict, tool: dict, args: dict) -> bool:
+        """Whether a hosted CLI's call is the one the App has in `row`: cut off while it waited, and made again in the
+        same run. The App may still answer it, or has answered it meanwhile and nobody got the answer."""
+        open_ = row["status"] == "pending" and time.time() < row["created_at"] + tool["timeout_seconds"]
+        return ((open_ or f"{s['id']}:{row['call_id']}" in self._unclaimed)
+                and row["created_at"] >= ((s.get("run") or {}).get("started_at") or 0)
+                and row["name"] == tool["name"] and canonical_args(row["args"]) == canonical_args(args))
+
     async def call(self, s: dict, call_id: str, name: str, args: dict, on_wait=None, on_resume=None) -> str:
+        """Have the App run a call, and wait for its answer. Each call is one the App gets under a call id of its own:
+        model output can repeat an id. Only a hosted CLI goes back into a call that was cut off; the harness's own loop
+        tells the agent that it was."""
         sid = s["id"]
         tool = next(t for t in s["app_tools"] if t["name"] == name)
         row = self.db.sessions.get_app_tool_call(sid, call_id)
+        if row is not None and f"{sid}:{call_id}" in self._events:  # another call waits for that answer
+            call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
+        elif row is not None:
+            same = s.get("backend", "local") != "local" and self._same_call(s, row, tool, args)
+            self._unclaimed.discard(f"{sid}:{call_id}")
+            if not same:  # nobody waits for the old one any more, so the App need not answer it
+                self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
+                call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
         if row is None:
             self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
             self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
@@ -387,6 +408,8 @@ class AppToolBroker:
         event = self._events.get(f"{sid}:{call_id}")
         if event:
             event.set()
+        else:
+            self._unclaimed.add(f"{sid}:{call_id}")
         return True
 
 

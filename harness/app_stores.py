@@ -66,7 +66,7 @@ _BY_SESSION = frozenset({
     "show_checkpoints_through", "delete_checkpoints", "put_artifact", "read_artifact", "full_artifact",
     "add_review_comment", "list_review_comments", "add_secret_dismissal", "secret_dismissals",
     "delete_review_comments", "insert_event", "events", "has_tool_result", "pushed_heads", "last_event_seq",
-    "session_card_bits", "approval_for_exact_call", "approvals", "insert_app_tool_call",
+    "session_card_bits", "approval_for_exact_call", "use_approval", "approvals", "insert_app_tool_call",
     "get_app_tool_call", "app_tool_calls", "finish_app_tool_call", "patch_run", "unset_run", "bump_run",
     "adopt_unnamed_run",
 })
@@ -75,7 +75,7 @@ _BY_SESSION = frozenset({
 _SESSION_WRITES = frozenset({
     "add_checkpoint", "show_checkpoints_through", "delete_checkpoints", "put_artifact", "add_review_comment",
     "add_secret_dismissal", "delete_review_comments", "insert_event", "insert_app_tool_call", "finish_app_tool_call",
-    "patch_run", "unset_run", "bump_run", "adopt_unnamed_run",
+    "patch_run", "unset_run", "bump_run", "adopt_unnamed_run", "use_approval",
 })
 # Session columns the in-memory index of App sessions mirrors.
 _INDEXED = ("app_id", "owner_id", "kind", "status")

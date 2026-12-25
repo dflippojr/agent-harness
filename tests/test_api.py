@@ -254,7 +254,9 @@ def test_approval_notification_and_token_buttons(tmp_path):
         assert sha256_hex(approve_url.split("/")[-2]) == approval["token"]  # the store keeps the link's digest
         # tokens never leak through the API
         assert "token" not in client.get(f"/sessions/{sid}").json()["pending_approvals"][0]
-        assert all("token" not in a for a in client.get(f"/sessions/{sid}/approvals?all=1").json())
+        shown = client.get(f"/sessions/{sid}/approvals?all=1").json()
+        private = {"token", "run_id", "binding", "used_at"}  # the harness's own fields never leak through the API
+        assert shown and private <= set(approval) and all(not private & set(a) for a in shown)
         # the button: POST with no body, as the ntfy app sends it
         assert client.post("/a/not-a-token/approve").status_code == 404
         path = approve_url[len(PUBLIC):]

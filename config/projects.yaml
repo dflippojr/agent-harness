@@ -23,10 +23,20 @@
 #              with no verify: list (including web-created projects) gets a "no configured checks" error.
 #
 # Policy rules are checked in order, project rules first, then the built-in defaults (harness/policy.py).
-# The first matching rule wins. Rule fields:
+# The first matching rule wins, whatever its action. A call can match one rule by how its path is spelled and another by
+# where it lands, so put a deny before an ask or allow that could match the same call. Rule fields:
 #   tool:    tool name, list of names, or "*"
-#   args:    {argument: regex}; every listed argument must match (re.search)
-#   path:    glob(s) matched against the workspace-relative path (file tools)
+#   args:    {argument: regex}; every listed argument must match (re.search). An argument that holds a path, or a list
+#            of them, is matched as `path` is, path by path. Write the regex relative to the workspace or starting with
+#            /workspace; an allow rule on a hosted CLI's own tool needs the /workspace form
+#   path:    glob(s) matched against the workspace-relative path the call uses, however it is spelled ("./a", "x/../a",
+#            "/workspace/a", a link that lands there), for the file tools, git_clone's dest and the hosted CLIs' own
+#            file tools. An allow rule covers a call only when every file of it lands on a match. It does not settle
+#            where a clone comes from (add `args: {url: ...}` for that), nor a Glob pattern that leaves the workspace.
+#            A path that can't be followed to its file (".." on a runner, say) is refused where an ask or deny rule on
+#            paths covers the tool, unless an earlier rule matched. A hosted CLI's path outside /workspace is asked
+#            there, whatever a later rule allows. A search or listing is matched by the folder it starts in; a shell
+#            command by none
 #   network: true to match only run_shell calls that ask for network access
 #   action:  allow | ask | deny
 #   reason:  shown in the approval request

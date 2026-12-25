@@ -289,9 +289,12 @@ class RemoteWorkspace(RemoteWorkspaceContract):
                 raise ToolError(str(e)) from None
             raise
 
-    async def call(self, name: str, args: dict) -> str:
+    async def call(self, name: str, args: dict, direct: bool = False) -> str:
+        """`direct`: the policy decided the call by the path it names, so the runner refuses a path with a link on the
+        way (FileOps.direct). A runner too old to know it follows the link."""
+        checked = {"direct": True} if direct else {}
         if name in FILE_TOOLS:
-            return await self._call("file", self._file_params(name, args))
+            return await self._call("file", {**self._file_params(name, args), **checked})
         if name == "run_shell":
             timeout = max(1, min(int(args.get("timeout", 120)), 1800))
             network = bool(args.get("network", False))
@@ -301,7 +304,7 @@ class RemoteWorkspace(RemoteWorkspaceContract):
         if name == "verify":
             return await self.verify()
         if name == "git_clone":
-            return await self._call("git_clone", args, timeout=700)
+            return await self._call("git_clone", {**args, **checked}, timeout=700)
         raise ToolError(f"{name} isn't available on the {self.target}")
 
     async def verify(self) -> ToolOutput:

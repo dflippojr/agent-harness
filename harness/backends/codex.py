@@ -85,8 +85,8 @@ def changes_of(item: dict) -> list:
 
 
 def _workspace_path(raw: str) -> str:
-    path = raw.replace("\\", "/")
-    return path if path.startswith("/") else "/workspace/" + path
+    """As Codex wrote it: a backslash is part of a name in its container, and the policy decides on this path."""
+    return raw if raw.startswith("/") else "/workspace/" + raw
 
 
 def file_args(item: dict) -> dict:

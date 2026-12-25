@@ -63,6 +63,7 @@ TOOL_SEEDS = ((".gradle", ("wrapper/dists", "jdks", "gradle.properties"), "gradl
               (".m2", ("repository", "wrapper"), "m2"))
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 WORKSPACE = "/workspace"  # the sandbox path the daemon addresses tool paths by
+DIRECT = "the policy decided this call by the path it names"
 OFFLINE_RULES = """;; No network except localhost (tests that start a server); no DNS either, so nothing leaks through lookups.
 (deny network*)
 (allow network-bind network-inbound (local ip "localhost:*"))
@@ -250,6 +251,8 @@ class Executor:
                         search_matches=int(p.get("search_matches") or 100),
                         search_matches_max=int(p.get("search_matches_max") or 500),
                         line_search=ProcessLineSearch)  # the Mac's Python has no time-limited regex engine
+        if p.get("direct"):
+            files.direct(p["args"].get("path"), DIRECT)
         return getattr(files, p["name"])(**p["args"])
 
     def op_file_bound(self, p: dict):
@@ -296,9 +299,10 @@ class Executor:
             raise OpError("url must be an https://... URL (local: repositories are only on the tower)", "tool")
         ws = self.workspace(p["session"], create=True)
         files = FileOps(ws, 65536, prefixes=(str(ws), WORKSPACE))
-        dest = p.get("dest") or url.rstrip("/").rsplit("/", 1)[-1]
-        if dest.endswith(".git"):
-            dest = dest[:-4]
+        # Only the repository's name loses its `.git`: a given `dest` is what the Server's policy decided on.
+        dest = p.get("dest") or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        if p.get("direct"):
+            files.direct(dest, DIRECT)
         target = files.resolve(dest)
         if target == files.root or target.exists() and any(target.iterdir()):
             raise OpError(f"destination already exists and is not empty: {files.rel(target)}", "tool")

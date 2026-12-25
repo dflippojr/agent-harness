@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from .digests import sha256_hex
-from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, require_bound_writes
+from .fileops import FileOps, ToolError, file_diff, normalize_path, replace_file_spans, require_bound_writes, unshown
 
 PROPOSE = "delegate_edit"
 APPLY = "apply_delegated_edit"
@@ -318,6 +318,9 @@ def preview_bound(files: FileOps, proposal: dict) -> tuple[str, dict]:
     writing over. ("", {}) when the proposal no longer applies; ToolError where approved changes can't be made
     safely."""
     require_bound_writes()
+    for path in proposal["hashes"]:
+        if (why := unshown(path)) is not None:
+            raise ToolError(why)
     texts: dict[str, str] = {}
     binding: dict[str, dict] = {}
     try:

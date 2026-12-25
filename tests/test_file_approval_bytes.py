@@ -8,10 +8,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import stat
 import subprocess
 
 import pytest
 
+from harness.fileops import FileOps
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.tools import Workspace
@@ -68,6 +70,70 @@ def test_a_line_ending_change_after_the_card_stops_an_approved_write(tmp_path, m
                         lambda p: p.write_bytes(OLD.replace(b"line 2\n", b"line 2\r\n")))
     assert "changed after this change was approved" in result, result
     assert data == OLD.replace(b"line 2\n", b"line 2\r\n")
+
+
+@pytest.mark.parametrize("tool_call, new", [
+    (call("write_file", 0, path=PATH, content="replaced\n"), b"replaced\n"),
+    (call("edit_file", 0, path=PATH, old_text="line 2", new_text="line two"), b"line 1\nline two\nline 3\n"),
+], ids=["write_file", "edit_file"])
+@pytest.mark.parametrize("mode", [0o4755, 0o2755, 0o2644, 0o6711])
+def test_an_approved_change_to_a_setuid_or_setgid_file_is_made_without_those_bits(tmp_path, monkeypatch, tool_call,
+                                                                                  new, mode):
+    """The kernel clears the bits when the new contents are written: that is not another writer's change."""
+    original = Workspace.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / PATH
+        if not path.exists():
+            path.write_bytes(OLD)
+            path.chmod(mode)
+            assert stat.S_IMODE(path.stat().st_mode) == mode, "this file system keeps no such bits"
+    monkeypatch.setattr(Workspace, "__init__", init)
+    left = []
+    monkeypatch.setattr(Manager, "stop", _then(Manager.stop, lambda m: left.append(
+        stat.S_IMODE((m.runner.workspace(m.db.sessions.sessions_with_status("done")[0]).root / PATH).stat().st_mode))))
+    result, data = _run(tmp_path, monkeypatch, tool_call, None, lambda _path: None)
+    assert not result.startswith("Error"), result
+    assert data == new and left == [mode & 0o1777]
+
+
+def _then(stop, look):
+    """`stop`, with `look` called on the manager just before it."""
+    async def looked(self, *args, **kwargs):
+        look(self)
+        return await stop(self, *args, **kwargs)
+    return looked
+
+
+@pytest.mark.parametrize("path", ["pkg/__init__.py", "empty.txt"])
+def test_an_approved_write_file_can_create_an_empty_file(tmp_path, monkeypatch, path):
+    """An empty file has no diff, so its card says in words what the write does."""
+    m = Manager(make_cfg(tmp_path, rules=RULES), chat=Script([
+        Completion(tool_calls=[call("write_file", 0, path=path, content="")]), Completion(content="ok")]))
+
+    async def body():
+        await m.start()
+        try:
+            sid = m.create("make a package", project="guarded")["id"]
+            await wait_status(m, sid, "waiting_approval", "done")
+            [approval] = m.db.sessions.pending_approvals(sid)
+            assert approval["detail"] == f"Creates the empty file {path}."
+            target = m.runner.workspace(m.db.sessions.get_session(sid)).root / path
+            assert not target.exists()
+            m.decide(sid, approval["id"], approve=True)
+            await wait_status(m, sid, "done")
+            assert target.read_bytes() == b""
+        finally:
+            await m.stop()
+    asyncio.run(body())
+
+
+def test_a_write_that_leaves_an_empty_file_empty_is_not_asked(tmp_path):
+    files = FileOps(tmp_path, 65536)
+    (tmp_path / PATH).write_bytes(b"")
+    assert files.approval_card("write_file", {"path": PATH, "content": ""})[0] == ""
 
 
 def test_an_empty_file_created_after_a_card_for_a_new_file_stops_the_write(tmp_path, monkeypatch):

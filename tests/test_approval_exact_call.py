@@ -79,8 +79,10 @@ def test_a_reused_call_id_is_asked_again_and_a_denial_holds(tmp_path, second):
 
 
 @needs_pinned_dirs
-def test_the_same_call_with_its_id_reused_keeps_its_approval(tmp_path):
-    """Id, tool and arguments all equal: it is the approved call (as on a replay), so it is not asked again."""
+def test_the_same_call_with_its_id_reused_does_not_run_on_the_used_approval(tmp_path):
+    """Id, tool and arguments all equal, but the first call used the approval. This one is decided on its own: the file
+    already has these contents, so there is no change to ask about (test_approval_used_once.py has calls that are
+    asked again)."""
     cfg = make_cfg(tmp_path, rules=RULES)
     script = Script([
         Completion(tool_calls=[FIRST]),
@@ -97,6 +99,8 @@ def test_the_same_call_with_its_id_reused_keeps_its_approval(tmp_path):
         m.decide(sid, None, approve=True)
         s = await wait_status(m, sid, "done")
         assert [a["status"] for a in m.db.sessions.approvals(sid)] == ["approved"]
+        results = events(m, sid, "tool_result")
+        assert [r["ok"] for r in results] == [True, False] and "nothing changes" in results[1]["output"]
         assert (Path(s["workspace"]) / "secret" / "a.txt").read_text() == "x"
         await m.stop()
     asyncio.run(body())

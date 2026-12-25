@@ -19,7 +19,7 @@ import logging
 import math
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -40,6 +40,7 @@ from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS, McpRelay, McpServer, McpToken
 from .principal import OWNER_USER_ID, session_user_id
 from .pattern_search import Budget, SearchTimeLimit
 from .policy_checks import PolicyChecks
+from .policy_paths import unshown_change
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
                      ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
@@ -138,8 +139,14 @@ def unresolved_calls(context: list[dict]) -> list[dict]:
         i -= 1
     if i < 0 or context[i]["role"] != "assistant" or not context[i].get("tool_calls"):
         return []
-    done = {m.get("tool_call_id") for m in context[i + 1:]}
-    return [c for c in context[i]["tool_calls"] if c["id"] not in done]
+    done = Counter(m.get("tool_call_id") for m in context[i + 1:])  # a reply can repeat an id: a result answers one call
+    left = []
+    for c in context[i]["tool_calls"]:
+        if done[c["id"]] > 0:
+            done[c["id"]] -= 1
+        else:
+            left.append(c)
+    return left
 
 
 def holds_place(s: dict) -> bool:
@@ -560,15 +567,18 @@ class Runner(HostedRuns):
             schemas = schemas + self.app_tools.schemas(s)
         return schemas
 
-    def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "") -> None:
+    def _grant_mcp(self, sid: str, name: str, args: dict, call_id: str, approval_call_id: str = "",
+                   approval_id: str | None = None) -> None:
         """Record that the policy allowed this mcp__harness__ call, so the MCP endpoint runs it exactly once. A call
         Claude regenerated after --resume keeps the call id its approval was recorded under (the memory library
-        looks the approval up by it)."""
+        looks the approval up by it). `approval_id`: the approval it runs on, as in `_write_approval`. It replaces an
+        earlier grant of the same call that was never taken."""
         bare = mcp_harness_tool(name)
         if bare is not None:
-            self._mcp_grants.setdefault(sid, []).append(
-                {"tool": bare, "args": canonical_args(args), "call_id": call_id,
-                 "approval_call_id": approval_call_id or call_id})
+            grant = {"tool": bare, "args": canonical_args(args), "call_id": call_id}
+            kept = [g for g in self._mcp_grants.get(sid) or [] if {key: g[key] for key in grant} != grant]
+            self._mcp_grants[sid] = [*kept, {**grant, "approval_call_id": approval_call_id or call_id,
+                                             "approval_id": approval_id}]
 
     def _take_mcp_grant(self, sid: str, name: str, args: dict, tool_use_id: str) -> dict | None:
         grants = self._mcp_grants.get(sid) or []
@@ -592,7 +602,7 @@ class Runner(HostedRuns):
             return f"Error: unknown tool {name!r}", False
         try:
             with telemetry.span("mcp_tool_call", {"gen_ai.tool.name": name, "harness.backend": s["backend"]}):
-                output = await self._dispatch_mcp(s, grant["approval_call_id"], name, args)
+                output = await self._dispatch_mcp(s, grant["approval_call_id"], name, args, grant["approval_id"])
         except (ToolError, OSError, UnicodeError) as e:
             return self._error_result(s, name, args, e), False
         self._taint_from_result(s, name, args, output)  # MCP results are untrusted content like the native tools' (#262)
@@ -612,14 +622,16 @@ class Runner(HostedRuns):
             asked = 120
         return {**args, "timeout": max(1, min(asked, math.ceil(left)))}
 
-    async def _split_call(self, s: dict, name: str, args: dict, call_id: str = "") -> str:
+    async def _split_call(self, s: dict, name: str, args: dict, call_id: str = "",
+                          approval_id: str | None = None) -> str:
         """A split-mode shell or file call: the same Workspace tools and Sandbox.exec the native loop runs, with the
-        same argument checks and output bound. `call_id`: the call its approval was recorded under."""
+        same argument checks and output bound. `call_id`: the call its approval was recorded under; `approval_id`:
+        that approval, as in `_write_approval`."""
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
         ws = self.split_workspace(s)
         schema = next(t for t in ws.schemas() if t["function"]["name"] == name)
-        binding = self._approved_binding(s["id"], call_id, name, args)
+        binding = self._approved_binding(s["id"], {"id": call_id, "approval_id": approval_id}, name, args)
         try:
             checked = validate_args(schema, args)
             output = await (ws.call(name, checked) if binding is None else ws.write_bound(name, checked, binding))
@@ -659,9 +671,9 @@ class Runner(HostedRuns):
         else:
             self._app_waits.pop(sid, None)
 
-    async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict):
+    async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict, approval_id: str | None = None):
         if name in SPLIT_TOOLS and self.split_mode(s):
-            return await self._split_call(s, name, args, call_id)
+            return await self._split_call(s, name, args, call_id, approval_id)
         if self.app_tools is not None and name in self.app_tools.names(s):
             sid = s["id"]
             parked = {"waiting": False}
@@ -700,7 +712,8 @@ class Runner(HostedRuns):
                    and s.get("target", "tower") == "tower" and module_effective(self.cfg, "mcp_client") else [])
         rules = (project.rules if project else []) + [r for server in servers for r in server.get("rules", [])]
         return Policy(rules, repo=bool(project and project.repo), mcp_servers=[server["name"] for server in servers],
-                      workspace_root=Path(s["workspace"]) if s.get("workspace") else None)
+                      workspace_root=Path(s["workspace"]) if s.get("workspace") else None,
+                      remote=s.get("target", "tower") != "tower")
 
     def quota_mb(self, s: dict) -> int:
         project = self.project_for(s)
@@ -984,7 +997,10 @@ class Runner(HostedRuns):
             await self._acquire(sid)
 
     async def _remote_call(self, sid: str, ws: RemoteWorkspace, name: str, args: dict) -> str:
-        return await self._remote_await(sid, ws, name, ws.call(name, args))
+        s = self.db.sessions.get_session(sid)
+        policy = self.policy(s) if s is not None else None
+        direct = {"direct": True} if isinstance(policy, Policy) and policy.needs_direct_path(name, args) else {}
+        return await self._remote_await(sid, ws, name, ws.call(name, args, **direct))
 
     async def _remote_await(self, sid: str, ws: RemoteWorkspace, name: str, coro) -> str:
         """A runner call that may outlive the runner's connection (the lid closed mid-command): once the runner
@@ -1585,7 +1601,7 @@ class Runner(HostedRuns):
         """Run the unresolved tool calls of the last assistant message. Returns True if `finish` was called."""
         sid = s["id"]
         await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
-        executing = s["run"].get("executing") or {}
+        executing = dict(s["run"].get("executing") or {})
         model = self.cfg.models[s["model"]]
         # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
         budget = int(0.35 * model.context_tokens * s["run"].get("chars_per_token", 3.0))
@@ -1665,6 +1681,7 @@ class Runner(HostedRuns):
         if mutating:
             await self._join_checkpoint(sid)    # the last turn's snapshot must read the files before this changes them
         if executing.get("id") == call["id"]:
+            executing.clear()                                     # a later call with this id did not start
             if mutating:                                          # it may have changed files before it was cut off
                 mutated.append(name)
             await self._record_result(sid, call, name, INTERRUPTED, ok=False)
@@ -1714,6 +1731,7 @@ class Runner(HostedRuns):
                                       invalid=True)
             return None, None
 
+        call = dict(call)  # `_authorize` adds to it; the original is part of the saved context
         with telemetry.tool_span(name, call["id"]) as span:
             output = await self._authorize(s, call, name, args, ws)
             executed = output is None
@@ -1895,15 +1913,19 @@ class Runner(HostedRuns):
                                                          "local merges, so it was not fast-forwarded."})
 
     async def _authorize(self, s: dict, call: dict, name: str, args: dict, ws: Workspace) -> str | None:
-        """Apply the policy. Returns None to proceed, or the tool result to record instead of running it."""
+        """Apply the policy. Returns None to proceed, or the tool result to record instead of running it. To proceed,
+        it names in `call["approval_id"]` the approval the call runs on, "" when the policy allowed it without one."""
         sid = s["id"]
         existing = self.db.sessions.approval_for_exact_call(sid, call["id"], name, args)
+        if existing is not None and existing["used_at"] is not None:
+            existing = None  # it let one call run, whatever came of that: this is another call
         if existing is None:
             decision = await self._decide_off_loop(s, name, args)
             telemetry.annotate({"harness.policy_decision": decision.action})
             await self.bus.aemit(sid, "tool_call", {"id": call["id"], "name": name, "args": args,
                                              "decision": decision.action, "reason": decision.reason})
             if decision.action == ALLOW:
+                call["approval_id"] = ""
                 return None
             if decision.action != ASK:
                 output = f"Error: blocked by policy ({decision.reason or 'not allowed'}). Don't retry this."
@@ -1927,6 +1949,7 @@ class Runner(HostedRuns):
                 span.set({"harness.approval_status": existing["status"]})
             await self._acquire(sid)
         if existing["status"] == "approved":
+            call["approval_id"] = existing["id"]  # `_execute` marks it used as the call starts
             return await self._member_tool_block(s, call, name, ws)
         note = f" Their note: {existing['note']}" if existing.get("note") else ""
         output = f"Error: the user denied this {name} call.{note} Don't retry it; choose another approach or explain."
@@ -2045,6 +2068,9 @@ class Runner(HostedRuns):
                         reason: str) -> tuple[str, str, str | None, dict]:
         """_ask_details and the approval's binding: the state of each file its card was made from (file_state), from
         the same read as the card. A file change is applied only while that state still holds."""
+        unshown = unshown_change(name, args)
+        if unshown is not None:
+            return "", reason, f"Error: {unshown}", {}
         if name in ("write_file", "edit_file"):
             empty = ("Error: the harness couldn't work out this change's diff (the path or old_text doesn't apply, "
                      "the file can't be read, or nothing changes), so it was not asked and nothing was written.")
@@ -2133,10 +2159,23 @@ class Runner(HostedRuns):
         assert s is not None  # the loop only resolves calls of a session it holds
         if name == "run_shell":
             args = self._shell_within_budget(s, args)
-        s["run"] = self.db.sessions.patch_run(sid, executing={"id": call["id"], "name": name}) or s["run"]
+        approval_id = call.get("approval_id")
+
+        def start() -> dict | None:
+            """Mark the call as started and its approval as used in one commit, so a restart finds both or neither:
+            before it the approved call still runs, once; after it, it never runs on this approval again. The new
+            `run`, or None when the approval was used already."""
+            if approval_id and not self.db.sessions.use_approval(sid, approval_id):
+                return None
+            return self.db.sessions.patch_run(sid, executing={"id": call["id"], "name": name}) or s["run"]
+        run = self.db.for_session(sid).write(start)
+        s["run"] = s["run"] if run is None else run
         started = time.monotonic()
         ok = True
         try:
+            if run is None:
+                raise ToolError("the approval of this call was already used, so nothing was run. Make the call again "
+                                "to ask for a new one.")
             kit = next((k for k in self.daemon_toolkits(s) if name in k.tool_names), None)
             gate = self._module_gate(kit)
             with telemetry.span((gate.span if gate is not None else "") or "sandbox_exec", {"gen_ai.tool.name": name}):
@@ -2260,7 +2299,7 @@ class Runner(HostedRuns):
             if not self.delegate_edit_available(s) or not isinstance(ws, Workspace):
                 raise ToolError(f"unknown tool '{name}'")
             output = await (self._delegate_propose(sid, args, ws) if name == delegate_edit.PROPOSE
-                            else self._delegate_apply(sid, args, ws, call["id"]))
+                            else self._delegate_apply(sid, args, ws, call))
         elif self.app_tools is not None and name in self.app_tools.names(s):
             def waiting() -> None:  # the app works on it: give the GPU to other sessions meanwhile
                 self.scheduler.release(sid)
@@ -2275,22 +2314,36 @@ class Runner(HostedRuns):
             output = await kit.call(name, args)  # daemon-side for every target
         elif isinstance(ws, RemoteWorkspace):
             await self._wait_for_target(sid)
-            binding = self._approved_binding(sid, call["id"], name, args)
+            binding = self._approved_binding(sid, call, name, args)
             output = await (self._remote_call(sid, ws, name, args) if binding is None
                             else self._remote_await(sid, ws, name, ws.write_bound(name, args, binding)))
         else:
-            binding = self._approved_binding(sid, call["id"], name, args)
+            binding = self._approved_binding(sid, call, name, args)
             output = await (ws.call(name, args) if binding is None else ws.write_bound(name, args, binding))
         return output
 
-    def _approved_binding(self, sid: str, call_id: str, name: str, args: dict) -> dict | None:
-        """For an approved write_file or edit_file, the state its card was made from (its binding: each file's bytes,
-        existence and mode), which the write checks as it writes (write_bound); None for a call the policy allowed,
-        which showed no card."""
-        if name not in ("write_file", "edit_file"):
+    def _write_approval(self, sid: str, call: dict, name: str, args: dict) -> dict | None:
+        """The approval a file change runs on; None for a call the policy allowed, which showed no card.
+
+        `call["approval_id"]` is what the decision said (`_authorize`): the approval's id, or "" for a call the policy
+        allowed. Without it, the newest approval recorded for this exact call counts, used or not. An approval that
+        says anything but yes, or that is not the one the call was let run on, writes nothing."""
+        approval_id = call.get("approval_id")
+        if approval_id == "":
             return None
-        approval = self.db.sessions.approval_for_exact_call(sid, call_id, harness_tool_names(name), args)
-        if approval is None or approval["status"] != "approved":
+        approval = self.db.sessions.approval_for_exact_call(sid, call["id"], harness_tool_names(name), args)
+        if approval is None and not approval_id:
+            return None
+        if approval is None or approval["status"] != "approved" or (approval_id and approval["id"] != approval_id):
+            raise ToolError("the approval of this change could not be found, so nothing was written. Propose the "
+                            "change again.")
+        return approval
+
+    def _approved_binding(self, sid: str, call: dict, name: str, args: dict) -> dict | None:
+        """For an approved write_file or edit_file (`_write_approval`), the state its card was made from (its binding:
+        each file's bytes, existence and mode), which the write checks as it writes (write_bound); else None."""
+        approval = self._write_approval(sid, call, name, args) if name in ("write_file", "edit_file") else None
+        if approval is None:
             return None
         if not approval.get("binding"):  # asked before approvals recorded it: it can't be checked, so ask again
             raise ToolError(f"{args.get('path')} changed after this change was approved, so the approved diff no "
@@ -2352,7 +2405,7 @@ class Runner(HostedRuns):
         await self.db.for_session(sid).awrite(store_proposal)
         return self._delegate_result(patch_id, summary)
 
-    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call_id: str = "") -> str:
+    async def _delegate_apply(self, sid: str, args: dict, ws: Workspace, call: dict) -> str:
         """Write a stored proposal, all of it or nothing. A stale file is an error and doesn't use up a retry. An
         approved apply writes only while the change worked out again is the one its card showed. The proposal goes off
         the run with the call's result (`_proposal_applied`)."""
@@ -2361,9 +2414,9 @@ class Runner(HostedRuns):
         try:
             if proposal is None:
                 raise ToolError(f"unknown patch_id {patch_id!r}; call delegate_edit first")
-            approval = self.db.sessions.approval_for_exact_call(sid, call_id, delegate_edit.APPLY, args)
+            approval = self._write_approval(sid, call, delegate_edit.APPLY, args)
             binding = None
-            if approval is not None and approval["status"] == "approved":
+            if approval is not None:
                 diff = await asyncio.to_thread(delegate_edit.preview, ws.files, proposal)
                 try:
                     card = card_diff(diff, FILE_SPLIT_HINTS[delegate_edit.APPLY]) if diff else None
@@ -2842,7 +2895,9 @@ class Runner(HostedRuns):
         s = self.db.sessions.get_session(sid)
         executing = (s["run"].get("executing") or {}).get("id")
         for call in unresolved_calls(s["context"]):
-            text = while_running if while_running and call["id"] == executing else not_run
+            text = not_run
+            if while_running and call["id"] == executing:
+                text, executing = while_running, None  # a later call with this id did not start
             await self._record_result(sid, call, call["function"].get("name", ""), text, ok=False)
 
     async def _record_cancel(self, sid: str) -> None:
