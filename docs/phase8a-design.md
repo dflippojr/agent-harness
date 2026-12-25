@@ -486,8 +486,10 @@ outranks any login and never refreshes. A session on the token has **no login vo
 Policy rules gain CLI tool names (`Bash`, `Edit`, `Write`, `WebFetch`, `mcp__harness__<tool>`, Codex `exec_command` /
 `apply_patch`), so the existing project rules format keeps working. A rule with `path`, or with `args` on the argument
 that holds a path, sees the file that the call uses, however the path is spelled and through links as the CLI's
-container follows them (`harness/policy_paths.py`). The built-in rule that lets a hosted CLI write inside the workspace
-follows links too: a write that lands outside asks.
+container follows them (`harness/policy_paths.py`). A file that Codex moves is decided on its new path too. The built-in
+rule that lets a hosted CLI write inside the workspace follows links too: a write that lands outside asks. The first
+matching rule decides, whatever its action: a path can match one rule as it is spelled and another where it lands, so a
+deny belongs before an ask or allow that could match the same call.
 
 ### Usage, limits and billing (requirement 5)
 
