@@ -127,24 +127,37 @@ proc = subprocess.Popen([helper, "device", "--code", code, "--url", "https://git
 safe = ns.replace("/", "_")
 approve = HERE / "approvals" / safe
 deny = HERE / "denials" / safe
+locked_reads = [int(mode.get("approval_locked_reads", 0))]
+
+def read_approval():
+    if locked_reads[0]:  # what Windows answers while another process still holds the file it just renamed
+        locked_reads[0] -= 1
+        raise PermissionError(13, "simulated sharing violation")
+    return approve.read_text(encoding="utf-8").strip()
+
+def kill_helper():
+    proc.kill()
+    if mode.get("kill_denied"):  # what Windows answers for a process that is already being ended
+        raise PermissionError(13, "simulated access denied")
+
 end = time.time() + float(mode.get("gcm_timeout", 60))
 while time.time() < end:
-    login = approve.read_text(encoding="utf-8").strip() if approve.exists() else ""
+    login = read_approval() if approve.exists() else ""
     if login:
         token = "gho_" + secrets.token_hex(18)
         append(ISSUED, {"token": token, "login": login})
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
-        proc.kill()
+        kill_helper()
         sys.stdout.write(f"protocol=https\nhost={host}\nusername={login}\npassword={token}\n")
         sys.exit(0)
     if deny.exists():
-        proc.kill()
+        kill_helper()
         sys.stderr.write("fatal: access_denied: The user has denied your request.\n"); sys.exit(1)
     if proc.poll() is not None:
         sys.stderr.write("fatal: User canceled device code authentication\n"); sys.exit(1)
     time.sleep(0.05)
-proc.kill()
+kill_helper()
 sys.stderr.write("fatal: device code expired\n"); sys.exit(1)
 '''
 

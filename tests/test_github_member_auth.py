@@ -342,6 +342,30 @@ def test_connect_routes_device_code_only_to_requesting_member(tmp_path, fake):
         close(client)
 
 
+@pytest.mark.parametrize("mode", [{"approval_locked_reads": 3}, {"kill_denied": True}],
+                         ids=["the approval is locked for a moment", "the helper is already ending"])
+def test_an_approved_sign_in_connects_although_windows_refuses_the_fake_a_moment(tmp_path, fake, mode):
+    """#1283: two errors Windows can give the fake GCM right after the approval. The fake must not die of them: the
+    daemon rightly takes a GCM that fails as a sign-in that was not authorized."""
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        fake.mode(**mode)
+        connect(client, fake, ALICE, ids[ALICE])
+        assert fake.namespaces() == {f"agent-harness/v1/{ids[ALICE]}"}
+    finally:
+        close(client)
+
+
+def test_a_failed_connect_says_why_the_sign_in_ended(tmp_path, fake, monkeypatch):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        monkeypatch.setattr(fake, "approve", lambda uid, login: fake.deny(uid))
+        with pytest.raises(AssertionError, match="authorization_failed"):
+            connect(client, fake, ALICE, ids[ALICE])
+    finally:
+        close(client)
+
+
 def test_connect_cancel_timeout_and_denied(tmp_path, fake, monkeypatch):
     client, m, ids = setup(tmp_path, fake)
     try:
