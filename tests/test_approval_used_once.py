@@ -18,7 +18,7 @@ from harness.db import Database
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import ALLOW, ASK, Decision
-from harness.runner import INTERRUPTED
+from harness.runner import INTERRUPTED, unresolved_calls
 from test_daemon import Script, call, events, make_cfg, needs_pinned_dirs, wait_status
 from waits import scaled
 
@@ -407,3 +407,193 @@ def test_an_approval_given_before_the_update_counts_as_used(tmp_path):
         assert db.sessions.use_approval("s2", "a-s2") is True
     finally:
         db.close()
+
+
+# An App's tool: the App knows a call by its call id, so another call needs an id of its own there.
+PAY = {"name": "pay", "description": "Pay an amount", "timeout_seconds": 60,
+       "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}
+REFUND = {**PAY, "name": "refund"}
+
+
+async def _app_call(m: Manager, seen: set[str], timeout: float = 10) -> dict:
+    """The next call that waits for the App and is not in `seen`."""
+    async with asyncio.timeout(scaled(timeout)):
+        while True:
+            new = [c for c in m.db.sessions.app_tool_calls("s1", "pending") if c["call_id"] not in seen]
+            if new:
+                seen.add(new[0]["call_id"])
+                return new[0]
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("second", [("pay", {"n": 2}), ("pay", {"n": 1}), ("refund", {"n": 1})],
+                         ids=["other arguments", "the same call again", "another tool"])
+def test_an_app_gets_every_call_also_when_the_call_id_is_reused(hosted, second):
+    m, s = hosted, {"id": "s1", "app_tools": [PAY, REFUND]}
+
+    async def body():
+        seen: set[str] = set()
+        for name, args in (("pay", {"n": 1}), second):
+            task = asyncio.create_task(m.app_tools.call(s, "c1", name, args))
+            asked = await _app_call(m, seen)
+            assert (asked["name"], asked["args"]) == (name, args)
+            assert m.app_tools.submit("s1", asked["call_id"], f"{name} {args['n']} done", True)
+            assert await asyncio.wait_for(task, scaled(10)) == f"{name} {args['n']} done"
+        told = [e["data"] for e in m.db.sessions.events("s1") if e["type"] == "app_tool_call"]
+        assert [(e["name"], e["args"]) for e in told] == [("pay", {"n": 1}), second]
+        assert told[0]["call_id"] == "c1" and told[1]["call_id"] != "c1"
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("args", [{"n": 1}, {"n": 2}], ids=["the same arguments", "other arguments"])
+def test_two_app_calls_with_one_id_at_the_same_time_are_two_calls(hosted, args):
+    m, s = hosted, {"id": "s1", "app_tools": [PAY]}
+
+    async def body():
+        seen: set[str] = set()
+        one = asyncio.create_task(m.app_tools.call(s, "c1", "pay", {"n": 1}))
+        first = await _app_call(m, seen)
+        two = asyncio.create_task(m.app_tools.call(s, "c1", "pay", args))
+        second = await _app_call(m, seen)
+        assert second["args"] == args
+        assert m.app_tools.submit("s1", second["call_id"], "second", True)
+        assert m.app_tools.submit("s1", first["call_id"], "first", True)
+        assert await asyncio.wait_for(asyncio.gather(one, two), scaled(10)) == ["first", "second"]
+    asyncio.run(body())
+
+
+def test_an_app_call_cut_off_while_it_waits_is_still_the_same_call(hosted):
+    """The App may be working on it already, so the call it knows is waited on again, not made a second time."""
+    m, s = hosted, {"id": "s1", "app_tools": [PAY]}
+
+    async def body():
+        task = asyncio.create_task(m.app_tools.call(s, "c1", "pay", {"n": 1}))
+        await _app_call(m, set())
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        again = asyncio.create_task(m.app_tools.call(s, "c1", "pay", {"n": 1}))
+        await asyncio.sleep(0)
+        assert m.app_tools.submit("s1", "c1", "paid", True)
+        assert await asyncio.wait_for(again, scaled(10)) == "paid"
+        assert len(m.db.sessions.app_tool_calls("s1")) == 1
+    asyncio.run(body())
+
+
+# One reply that holds the same call id twice, and a restart between the two calls.
+def _tool(call_: dict) -> dict:
+    return {"role": "tool", "tool_call_id": call_["id"], "content": "x"}
+
+
+def test_each_result_answers_one_call_also_when_an_id_repeats():
+    other = {**call("list_files", 0, path="src"), "id": LIST["id"]}
+    reply = {"role": "assistant", "content": "", "tool_calls": [LIST, other, WRITE]}
+    assert unresolved_calls([reply]) == [LIST, other, WRITE]
+    assert unresolved_calls([reply, _tool(LIST)]) == [other, WRITE]
+    assert unresolved_calls([reply, _tool(LIST), _tool(LIST)]) == [WRITE]
+    assert unresolved_calls([reply, _tool(LIST), _tool(LIST), _tool(WRITE)]) == []
+
+
+@pytest.mark.parametrize("stopped_in", ["first", "second"])
+def test_a_restart_loses_no_call_of_a_reply_that_repeats_an_id(tmp_path, stopped_in):
+    """The Server stops while the first or the second of two calls with one id runs. That call was interrupted. The
+    other one is asked about, or has its result, on its own."""
+    cfg = make_cfg(tmp_path, rules=RULES)
+
+    async def body():
+        m = Manager(cfg, chat=Script([Completion(tool_calls=[LIST, LIST])]))
+        entered, seen, dispatch, ran = asyncio.Event(), set(), m.runner._dispatch, []
+
+        async def stop_here(sid, s, call_, name, *rest):
+            ran.append(name)
+            if len(ran) == (1 if stopped_in == "first" else 2):
+                entered.set()
+                await asyncio.Event().wait()
+            return await dispatch(sid, s, call_, name, *rest)
+        m.runner._dispatch = stop_here  # type: ignore[method-assign]
+        await m.start()
+        try:
+            sid = m.create("look around", project="guarded")["id"]
+            for _ in range(1 if stopped_in == "first" else 2):
+                m.decide(sid, (await _next_card(m, sid, seen))["id"], approve=True)
+            await asyncio.wait_for(entered.wait(), scaled(20))
+        finally:
+            await m.stop()
+            m.db.close()
+        m = Manager(cfg, chat=Script([Completion(content="unused"), Completion(content="done")]))
+        again = _spy(m)
+        await m.start()
+        try:
+            if stopped_in == "first":
+                m.decide(sid, (await _next_card(m, sid, seen))["id"], approve=True)
+            await wait_status(m, sid, "done")
+            results = [x["content"] for x in m.db.sessions.get_session(sid)["context"] if x["role"] == "tool"]
+            assert len(results) == 2
+            assert [r == INTERRUPTED for r in results] == [stopped_in == "first", stopped_in == "second"]
+            assert again == (["list_files"] if stopped_in == "first" else [])
+        finally:
+            await m.stop()
+    asyncio.run(body())
+
+
+def test_an_approved_second_call_with_the_same_id_still_runs_after_a_restart(tmp_path):
+    cfg = make_cfg(tmp_path, rules=RULES)
+
+    async def body():
+        m = Manager(cfg, chat=Script([Completion(tool_calls=[LIST, LIST])]))
+        reached, seen, execute, started = asyncio.Event(), set(), m.runner._execute, []
+
+        async def stop_second(*args, **kwargs):
+            started.append(1)
+            if len(started) == 2:
+                reached.set()
+                await asyncio.Event().wait()
+            return await execute(*args, **kwargs)
+        m.runner._execute = stop_second  # type: ignore[method-assign]
+        await m.start()
+        try:
+            sid = m.create("look around", project="guarded")["id"]
+            for _ in range(2):
+                m.decide(sid, (await _next_card(m, sid, seen))["id"], approve=True)
+            await asyncio.wait_for(reached.wait(), scaled(20))
+        finally:
+            await m.stop()
+            m.db.close()
+        m = Manager(cfg, chat=Script([Completion(content="unused"), Completion(content="done")]))
+        ran = _spy(m)
+        await m.start()
+        try:
+            await wait_status(m, sid, "done")
+            assert ran == ["list_files"]
+            assert [e["ok"] for e in events(m, sid, "tool_result")] == [True, True]
+            assert len(m.db.sessions.approvals(sid)) == 2  # not asked a third time
+        finally:
+            await m.stop()
+    asyncio.run(body())
+
+
+def test_a_cancel_says_was_running_only_of_the_call_that_ran(hosted):
+    """Of two open calls with one id, the first is the one that was running."""
+    m = hosted
+    m.db.sessions.update_session("s1", run={"run_id": "r", "executing": {"id": LIST["id"], "name": "list_files"}}, context=[
+        {"role": "user", "content": "x"}, {"role": "assistant", "content": "", "tool_calls": [LIST, LIST]}])
+    asyncio.run(m.runner._close_unresolved("s1", "Not run.", "Was running."))
+    results = [x["content"] for x in m.db.sessions.get_session("s1")["context"] if x["role"] == "tool"]
+    assert results == ["Was running.", "Not run."]
+
+
+@needs_pinned_dirs
+def test_a_split_mode_grant_that_was_never_taken_does_not_block_the_next_approval(tmp_path):
+    """The CLI was told to go on, but never made the call. The same call, approved anew, runs at once, and once."""
+    m = _split_session(tmp_path)
+    cli, args, seen = _FakeCli(), {"path": "a.txt", "content": "approved\n"}, set()
+
+    async def body():
+        await _split_ask(m, cli, "r1", args, seen, "approved")
+        await _split_ask(m, cli, "r2", args, seen, "approved")
+        text, ok = await m.runner.mcp_call("s1", "write_file", args, "toolu-1")
+        assert ok, text
+        assert (await m.runner.mcp_call("s1", "write_file", args, "toolu-1"))[1] is False
+    try:
+        asyncio.run(body())
+    finally:
+        m.db.close()
