@@ -497,7 +497,7 @@ def claude_call(tool: str, args: dict, says: str = ""):
 
 CARDS = {  # the request, and the last line of its notification
     "command": (codex_command(command="make", cwd="/workspace", reason="to run the tests"), CODEX + "to run the tests"),
-    "lines": (codex_command(command="make", cwd="/workspace", reason="one\n\ttwo"), CODEX + "one⏎ ␣␣␣two"),
+    "lines": (codex_command(command="make", cwd="/workspace", reason="one\n\ttwo"), CODEX + "one⏎⇥two"),
     "network": (codex_command(networkApprovalContext={"host": "one.example", "protocol": "https", "port": 443},
                               reason="to read the list"), CODEX + "to read the list"),
     "no reason": (codex_command(command="make", cwd="/workspace"), "cwd: /workspace"),
@@ -534,6 +534,19 @@ def test_a_network_request_with_more_than_a_target_is_decided_on_the_card(notify
         "host": "one.example", "protocol": "https", "port": 443, "mode": "x"})
     asked, _ = notify(event.tool, event.args, detail=event.description)
     assert not shown_whole(asked)
+
+
+@pytest.mark.parametrize("params", [{"networkApprovalContext": {"host": "one.example", "protocol": "https"}},
+                                    {"approvalId": "u-1"}], ids=["network", "callback"])
+def test_a_command_that_only_its_item_names_is_decided_on_the_card(notify, params):
+    """Codex gives the exact command in the request itself; an item's is a text to read."""
+    translator = CodexTranslator()
+    translator.translate({"method": "item/started", "params": {"item": {
+        "id": "c1", "type": "commandExecution", "command": "make", "cwd": "/workspace"}}})
+    [event] = translator.translate({"id": 1, "method": COMMAND_APPROVAL, "params": {"itemId": "c1", **params}})
+    asked, _ = notify(event.tool, event.args, detail=event.description)
+    assert event.decidable and not shown_whole(asked)
+    assert asked["message"].startswith("details not shown, open to read\n")
 
 
 def test_a_command_request_that_names_no_command_has_no_approve_button(notify):

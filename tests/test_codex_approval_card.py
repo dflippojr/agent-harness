@@ -8,15 +8,17 @@ import asyncio
 import dataclasses
 import json
 import re
+import sys
 
 import pytest
 
+from harness.backends.card_text import plain
 from harness.backends.codex import COMMAND_APPROVAL, ELICITATION, FILE_APPROVAL, CodexSession, CodexTranslator
 from harness.backends.events import PermissionRequest
 from harness.config import BackendConfig, SandboxConfig
 from harness.manager import Manager
 from harness.policy_paths import unshown_change
-from harness_modules.notifications.service import Notifier
+from harness_modules.notifications.service import Notifier, _shows
 from test_codex_approval_ids import FakeCli, _ask, _drop, _permission, _request, _session
 from test_codex_approval_ids import manager as manager  # the fixture
 from test_daemon import make_cfg
@@ -219,7 +221,9 @@ def test_a_card_in_another_form_answers_no_request(asking, name, state, path):
         await _restart(m, sid, "approved" if state == "approved" else "")
         task = await _ask(m, sid, cli, event, recovered=True)
         assert cli.answers == [], "answered on a card in another form"
-        assert [c["status"] for c in m.db.sessions.approvals(sid)] == [state, "pending"]
+        # An open card for the same call is replaced. A file change stored without its changes is not known to be that.
+        first = "cancelled" if state == "pending" and "patch" not in args else state
+        assert [c["status"] for c in m.db.sessions.approvals(sid)] == [first, "pending"]
         await _drop(task)
 
     asyncio.run(body())
@@ -386,6 +390,24 @@ def test_a_request_the_card_cannot_show_is_declined_with_its_reason(manager, bui
     assert (data["name"], data["reason"]) == (tool, reason)
 
 
+@pytest.mark.parametrize("params", [{"networkApprovalContext": {"host": "one.example", "protocol": "https"}},
+                                    {"approvalId": "u-1"}], ids=["network", "callback"])
+def test_a_command_that_its_item_shows_in_part_is_declined(manager, params):
+    """Codex puts this mark where an item's command leaves something out. A request's own command is the exact one."""
+    command = "make test token=[REDACTED_SECRET]"
+    data = _declined(manager, _command(item={"command": command, "cwd": "/workspace"}, **params))
+    assert data["reason"] == "the request names no command, and its item shows only a part of it"
+    assert data["args"]["command"] == ""
+    assert _command(command=command, cwd="/workspace", **params).decidable
+
+
+@pytest.mark.parametrize("arguments", [[], "", 0, False, ["x"], "x"], ids=repr)
+def test_mcp_arguments_that_are_no_object_are_declined(manager, arguments):
+    data = _declined(manager, _elicitation(calls=(("rm", arguments),)))
+    assert data["reason"] == "the call's arguments cannot be shown"
+    assert _fields(_elicitation(calls=(("rm", None),)).description)[1] == "No arguments"
+
+
 @pytest.mark.parametrize(("context", "said"), [
     ({"host": "one.example", "protocol": "https", "port": 22}, "one.example:22 (https)"),
     ({"host": "one.example", "protocol": "https"}, "one.example, port unknown (https)"),
@@ -531,10 +553,52 @@ def test_a_hidden_character_never_reads_like_other_text():
     assert _fields(_command(command="cafe\u0301", cwd="/").description)[0] == "Command: cafe\u27e8U+0301\u27e9"
 
 
-@pytest.mark.parametrize("mark", "\u25b6\u2023\u23f5\u27a2\u27a3\u27a4\u2b9a\u2b9e\u2bc8\U0001f782")
+@pytest.mark.parametrize("mark", "\u25b6\u2023\u23f5\u27a2\u27a3\u27a4\u2b9a\u2b9e\u2bc8\U0001f782"
+                         "\u1405\u1433\u15d2\u22b3\u22b5\u22eb\U0001f892\u29d0\u23ce\u21b5\u21e5", ids=ascii)
 def test_a_mark_that_looks_like_a_fields_is_written_out(mark):
     text = _command(**COMMAND, reason=f"Tidy up{' ' * 80}{mark} Update: src/safe.py").description
     assert mark not in text and f"\u27e8U+{ord(mark):04X}\u27e9 Update: src/safe.py" in text
+
+
+@pytest.mark.parametrize("blank", "\u115f\u1160\u2800\u3164\uffa0\ufffc\U00013441\U00013442\U0001d159", ids=ascii)
+def test_a_character_that_shows_nothing_is_written_out(blank):
+    assert _fields(_command(command="ls" + blank, cwd="/").description)[0] == f"Command: ls\u27e8U+{ord(blank):04X}\u27e9"
+
+
+def test_a_card_and_a_notification_leave_out_the_same_look_alikes():
+    from harness.backends.card_text import misread
+    found = [char for char in map(chr, range(sys.maxunicode + 1)) if misread(char)]
+    assert len(found) > 100
+    assert [char for char in found if plain(char) == char or _shows(char)] == []
+
+
+@pytest.mark.parametrize("char", "\u2192\u2713\u26a0\u2500\u2026\u203a\u276f\u2206\u1401\U0001f4d0\U0001f600", ids=ascii)
+def test_an_ordinary_symbol_is_shown_as_it_is(char):
+    assert plain(char) == char
+
+
+@pytest.mark.parametrize(("command", "shown"), [
+    ("cat <<-E\n\tE\necho", "Command (3 lines):\n    cat <<-E\n    \u21e5E\n    echo"),
+    ("cat <<-E\n    E\necho", "Command (3 lines):\n    cat <<-E\n        E\n    echo"),
+    ("cat <<-E\n\tE\n", "Command (2 lines):\n    cat <<-E\n    \u21e5E\u23ce"),
+    ("a\tb", "Command: a\u21e5b"), ("a\n", "Command: a\u23ce"), ("a", "Command: a"),
+    ("a\n\n", "Command (2 lines):\n    a\n    \u23ce")])
+def test_a_tab_and_a_last_line_break_are_shown(command, shown):
+    """Both can decide what a command does: where a here-document ends, for one."""
+    assert _command(command=command, cwd="/").description == f"{FIELD}{shown}\n{FIELD}Folder: /"
+
+
+RIGHT_TO_LEFT = "Holds letters that are read from right to left: the parts of a line can appear in another order"
+
+
+@pytest.mark.parametrize("event", [
+    lambda text: _command(command=f"cp {text} b", cwd="/"), lambda text: _file(_change(f"/srv/{text}/b")),
+    lambda text: _elicitation(calls=(("rm", {"path": text}),))], ids=["command", "path", "argument"])
+def test_a_card_with_letters_read_from_right_to_left_says_so_first(event):
+    for text in ("\u05d0\u05d1", "\u0627\u0628", "\u0661"):
+        card = event(text).description
+        assert text in card and _fields(card)[0] == RIGHT_TO_LEFT
+    assert RIGHT_TO_LEFT not in event("ab").description
 
 
 def test_a_letter_of_another_script_is_shown_as_it_is():

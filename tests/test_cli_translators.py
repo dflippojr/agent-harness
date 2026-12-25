@@ -79,7 +79,7 @@ PATCH_CARD = """\
 ▸ Diff (3 lines):
     @@ -1 +1 @@
     -RETRIES = 1
-    +RETRIES = 3
+    +RETRIES = 3⏎
 ▸ Reason from Codex: Raise the retry count"""
 SEARCH_CARD = """\
 ▸ Tool: mcp__harness__web_search

@@ -116,7 +116,9 @@ PAIRS = {
 @pytest.mark.parametrize("status", ["approved", "denied"])
 @pytest.mark.parametrize("first, second, reused", PAIRS.values(), ids=PAIRS)
 def test_a_decision_answers_only_a_request_for_the_same_target(manager, path, status, first, second, reused):
+    """After a restart, a request with another item id is another request, whatever its target."""
     stored = permission(request(first))
+    reused = reused and path == "same-call-id"
     check_reuse(manager, stored.args, request(second), path, status, reused, stored.description)
 
 
@@ -250,7 +252,7 @@ def test_only_usable_parts_of_a_context_become_arguments(context, target):
 
 @pytest.mark.parametrize("context", [None, {}])
 @pytest.mark.parametrize("params, detail", [
-    ({"command": "make\ttest", "cwd": "/workspace"}, "▸ Command: make⟨U+0009⟩test\n▸ Folder: /workspace"),
+    ({"command": "make\ttest", "cwd": "/workspace"}, "▸ Command: make⇥test\n▸ Folder: /workspace"),
     ({"command": "make test", "reason": "one\ntwo"},
      "▸ Command: make test\n▸ No folder is named\n▸ Reason from Codex (2 lines):\n    one\n    two"),
 ])

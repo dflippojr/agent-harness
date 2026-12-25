@@ -72,7 +72,7 @@ CARDS = {
     "LS": ({"path": "/home"}, ["Folder: /home"]),
     "Edit": ({"old_string": "a", "new_string": "b\nc", "replace_all": True, "file_path": "/etc/hosts"},
              ["File: /etc/hosts", "Replaces every match: true", "Old text: a", "New text (2 lines):"]),
-    "Write": ({"content": "x\n", "file_path": "/etc/cron.d/x"}, ["File: /etc/cron.d/x", "Content: x"]),
+    "Write": ({"content": "x\n", "file_path": "/etc/cron.d/x"}, ["File: /etc/cron.d/x", "Content: x\u23ce"]),
     "MultiEdit": ({"file_path": "/etc/a", "edits": [{"old_string": "a", "new_string": "b"}]},
                   ["File: /etc/a", "Other arguments (8 lines):"]),
     "NotebookEdit": ({"notebook_path": "/etc/n.ipynb", "new_source": "", "cell_id": "c1", "cell_type": "code",
@@ -129,6 +129,15 @@ def test_the_models_words_are_shown_once_and_last(asking):
     assert _fields(same["detail"])[-2:] == ["Timeout in milliseconds: 60000", f"{WROTE}: Run the tests"]
     other = _claude("Bash", args, description="Deploy")
     assert (other.description, other.remark) == (same["detail"], "Deploy")
+
+
+def test_a_card_with_letters_read_from_right_to_left_says_so_first(asking):
+    """What the model says about the request does not change the card that is compared."""
+    card = _card(asking, _claude("Bash", {"command": "cp \u05d0 \u05d1"}, description="Copy \u05d0"))
+    assert _fields(card["detail"]) == [
+        "Holds letters that are read from right to left: the parts of a line can appear in another order",
+        "Tool: Bash", "Command: cp \u05d0 \u05d1", f"{SAYS}: Copy \u05d0"]
+    assert _fields(_claude("Bash", BASH, description="\u05d0").description)[0] == "Tool: Bash"
 
 
 @pytest.mark.parametrize("args", [None, [], "rm -rf /"])
@@ -194,12 +203,13 @@ OTHER = {  # what was asked first, and what is asked after the restart with the 
 }
 
 
-async def _asked_anew(m: Manager, sid: str, event: PermissionRequest, state: str) -> None:
+async def _asked_anew(m: Manager, sid: str, event: PermissionRequest, state: str, replaced: bool = False) -> None:
     cli = FakeCli()
     await _restart(m, sid, "approved" if state == "approved" else "")
     task = await _ask(m, sid, cli, event, recovered=True)
     assert cli.answers == [], "answered on another call's card"
-    assert [c["status"] for c in m.db.sessions.approvals(sid)] == [state, "pending"]
+    first = "cancelled" if replaced and state == "pending" else state
+    assert [c["status"] for c in m.db.sessions.approvals(sid)] == [first, "pending"]
     await _drop(task)
 
 
@@ -226,7 +236,8 @@ def test_a_card_in_another_form_answers_no_request(asking, detail, state, call_i
     m, sid = asking, _session(asking, "claude")
     m.db.sessions.insert_approval({"id": "a-old", "session_id": sid, "tool_call_id": "toolu-1", "tool": "Bash",
                                    "args": BASH, "reason": "", "detail": detail})
-    asyncio.run(_asked_anew(m, sid, _claude("Bash", BASH, "r-2", call_id, description="Run the tests"), state))
+    asyncio.run(_asked_anew(m, sid, _claude("Bash", BASH, "r-2", call_id, description="Run the tests"), state,
+                            replaced=not detail.startswith(FIELD)))
 
 
 # --- the text of a request is not the card's --------------------------------------------------------------------
