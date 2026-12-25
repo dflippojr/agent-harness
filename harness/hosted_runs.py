@@ -528,7 +528,7 @@ class HostedRuns:
             await cli.respond_permission(event.request_id, "deny", {})
             return
         request = {"tool_name": event.tool, "input": event.args, "tool_use_id": event.call_id,
-                   "description": event.description}
+                   "description": event.description, "always_asks": event.always_asks}
         await self._authorize_cli(sid, cli, event.request_id, request, recovered=recovered)
 
     def _rate_limits(self, sid: str, event: RateLimits) -> None:
@@ -664,6 +664,8 @@ class HostedRuns:
         decision = rules if rules.undecided else self._taint_layer(s, bare or name, args, rules)
         if bare is not None and bare not in {t["function"]["name"] for t in self.mcp_tool_schemas(sid)}:
             decision = Decision(DENY, f"{bare} is not a harness tool this session can use over MCP")
+        if decision.action == ALLOW and request.get("always_asks"):
+            decision = Decision(ASK, "asks for more than this one change")
         await self.bus.aemit(sid, "tool_call", {"id": call_id, "name": name, "args": args,
                                          "decision": decision.action, "reason": decision.reason})
         if decision.action == ALLOW:

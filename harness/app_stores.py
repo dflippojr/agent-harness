@@ -890,11 +890,11 @@ class SessionStores:
             app_id = self._tokens.get(digest) if digest else None
         return self._call(app_id, "approval_by_token", token) if app_id else self.web.sessions.approval_by_token(token)
 
-    def issue_approval_link(self, aid: str) -> str | None:
+    def issue_approval_link(self, aid: str, may_approve: bool = True) -> str | None:
         """Web's approvals only: an App's approval gets no one-tap link (an App decides its own approvals)."""
         with self._lock:
             app_id = self._approvals.get(aid)
-        return None if app_id else self.web.sessions.issue_approval_link(aid)
+        return None if app_id else self.web.sessions.issue_approval_link(aid, may_approve)
 
     def decide_approval(self, aid: str, status: str, note: str = "") -> bool:
         with self._lock:

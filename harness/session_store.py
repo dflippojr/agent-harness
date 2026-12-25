@@ -33,6 +33,11 @@ from .policy import canonical_args
 _CURRENT_RUN = "COALESCE((SELECT json_extract(run, '$.run_id') FROM sessions WHERE id = ?), '')"
 
 
+# What the link token of a notification without an Approve button starts with. A token that may approve never holds a
+# dot. The stored digest covers the whole token, so the start can't be taken off.
+_DENY_ONLY = "deny."
+
+
 def approval_link_digest(token: str) -> str:
     """What an approval keeps of its one-tap link token: the SHA-256 hex digest, "" for no token or one that is not
     text UTF-8 can encode (no link was ever issued as such)."""
@@ -40,6 +45,11 @@ def approval_link_digest(token: str) -> str:
         return sha256_hex(token) if token else ""
     except UnicodeEncodeError:
         return ""
+
+
+def link_may_approve(token: str) -> bool:
+    """Whether a one-tap link token, found by its digest, may approve and not only deny."""
+    return not token.startswith(_DENY_ONLY)
 
 
 def _like_prefix(prefix: str) -> str:
@@ -564,11 +574,11 @@ class SessionStore(CoreStore):
             )
 
     @_writes
-    def issue_approval_link(self, aid: str) -> str | None:
+    def issue_approval_link(self, aid: str, may_approve: bool = True) -> str | None:
         """The one-tap link token for a pending approval, issued once: the row keeps only its digest
-        (`approval_link_digest`), so the token is returned here and never again. None when the approval is not
-        pending or already has a link."""
-        token = secrets.token_urlsafe(24)
+        (`approval_link_digest`), so the token is returned here and never again. Without `may_approve` it can only
+        deny (`link_may_approve`). None when the approval is not pending or already has a link."""
+        token = ("" if may_approve else _DENY_ONLY) + secrets.token_urlsafe(24)
         with self.lock:
             issued = self.conn.execute(
                 "UPDATE approvals SET token = ? WHERE id = ? AND status = 'pending' AND token = ''",
