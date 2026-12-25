@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .pattern_search import Budget, Compiled, SearchTimeLimit, compile_pattern
-from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, OUTSIDE, TOO_LONG, CallPaths, folded
+from .policy_paths import HOSTED_PATHS, NATIVE_PATHS, NOT_FOLLOWED, OUTSIDE, PATH_ARGUMENTS, TOO_LONG, CallPaths, folded
 from .storage import is_reparse_point
 from .tools import normalize_path
 
@@ -249,9 +249,18 @@ def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
     return _no_match(paths)
 
 
-def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: Callable[[str], bool]) -> bool:
+def _caseless(rule: dict, key: str, pattern: str) -> str | None:
+    """The pattern that is tried after `pattern` itself, without regard to case: for an ask or deny rule on a path
+    argument on a Windows host, whose disk ignores case (fnmatch does the same there for `path` rules)."""
+    # A second flag group at the start is fine to re, so a pattern may bring its own.
+    return "(?i)" + pattern if os.name == "nt" and rule["action"] != ALLOW and key in PATH_ARGUMENTS else None
+
+
+def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths,
+                           searcher: Callable[[str], Callable[[str], bool]]) -> bool:
     """An `args` rule on the argument that holds the call's path (or its list of paths), compared as _path_rule_matches
     does, each path of a list by itself. An ask or deny rule still matches the argument as it was spelled, too."""
+    search = searcher(pattern)
     value = paths.args.get(paths.key, "")
     if rule["action"] == ALLOW:
         if value in (None, "") and not _path_settles(rule, paths):
@@ -260,8 +269,10 @@ def _path_argument_matches(rule: dict, pattern: str, paths: CallPaths, search: C
         if not landings or None in landings:
             return not paths.all and search(str(value))  # no path in the call: only the argument itself is there
         return all(search(str(landing)) for landing in landings)
-    found = [str(value), *(form for path in paths.all for form in path.argument_forms(pattern))]
-    if any(search(text) for text in dict.fromkeys(found)):
+    found = dict.fromkeys([str(value), *(form for path in paths.all for form in path.argument_forms(pattern))])
+    if any(search(text) for text in found):
+        return True
+    if (caseless := _caseless(rule, paths.key, pattern)) and any(map(searcher(caseless), found)):
         return True
     return _no_match(paths)
 
@@ -300,18 +311,18 @@ def _matches(rule: dict, name: str, paths: CallPaths,
         return False
     if "shell" in rule and (shell is None or not getattr(shell, rule["shell"])):
         return False
-    for key, pattern in (rule.get("args") or {}).items():
-        budget = budget or Budget()
-        budget.check()  # no matching once the decision's time is spent
+    left = budget or Budget()
+
+    def searcher(pattern: str) -> Callable[[str], bool]:
+        left.check()  # no matching once the decision's time is spent
         compiled = prepared.patterns.get(pattern) if prepared is not None else None
         if compiled is None:  # refused, or not prepared within the load limit: this rule fails closed
             raise _Unusable(prepared.failed.get(pattern, "the pattern was not prepared") if prepared else
                             "the pattern was not prepared")
-
-        def search(text: str, matcher=compiled.line, left: Budget = budget) -> bool:
-            return left.search(matcher, text) is not None
-        if not (_path_argument_matches(rule, pattern, paths, search) if key == paths.key
-                else search(str(args.get(key, "")))):
+        return lambda text: left.search(compiled.line, text) is not None
+    for key, pattern in (rule.get("args") or {}).items():
+        if not (_path_argument_matches(rule, pattern, paths, searcher) if key == paths.key
+                else searcher(pattern)(str(args.get(key, "")))):
             return False
     if "path" in rule and not _path_rule_matches(rule, paths):
         return False
@@ -969,13 +980,13 @@ _LOADING: dict[str, threading.Lock] = {}  # one load at a time per rule set; lat
 
 
 def _patterns_in_load_order(rules: list[dict]) -> list[str]:
-    """Each distinct argument pattern once: the built-in rules' first, then the rest in rule order."""
+    """Each distinct argument pattern once: the built-in rules' first, then the rest in rule order, then the forms
+    that ignore case (_caseless)."""
     builtin = [r for r in rules if any(r is b for b in DEFAULT_RULES + REPO_RULES)]
-    ordered: dict[str, None] = {}
-    for rule in builtin + [r for r in rules if not any(r is b for b in builtin)]:
-        for pattern in (rule.get("args") or {}).values():
-            ordered.setdefault(pattern, None)
-    return list(ordered)
+    ordered = builtin + [r for r in rules if not any(r is b for b in builtin)]
+    patterns = [(rule, key, pattern) for rule in ordered for key, pattern in (rule.get("args") or {}).items()]
+    caseless = [found for each in patterns if (found := _caseless(*each))]
+    return list(dict.fromkeys([*(pattern for _, _, pattern in patterns), *caseless]))
 
 
 def _rule_set_key(patterns: list[str]) -> str:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 import sys
 import unicodedata
 from functools import cached_property
@@ -36,6 +37,7 @@ NATIVE_PATHS = {"list_files": "path", "read_file": "path", "search": "path", "wr
 HOSTED_PATHS = {"Read": "file_path", "Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
                 "NotebookEdit": "notebook_path", "Glob": "path", "Grep": "path", "LS": "path",
                 "apply_patch": "file_paths"}
+PATH_ARGUMENTS = frozenset({"path", *NATIVE_PATHS.values(), *HOSTED_PATHS.values()})
 _FOLDER_TOOLS = {"list_files", "search", "Glob", "Grep", "LS", "git_clone"}  # `protected` is what is in protected/
 _DEFAULT_HERE = _FOLDER_TOOLS - {"git_clone"}  # no path means the workspace root
 CHANGES = {"write_file", "edit_file", "git_clone", "generate_image", "memory_edit", "memory_write", "Edit", "Write",
@@ -45,6 +47,7 @@ MAX_LINKS = 40
 # doesn't keep, a device, a short (8.3) name.
 _WINDOWS_READS_OTHERWISE = re.compile(
     r'[<>:"|?*\x00-\x1f]|[. ]$|~\d|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[\d\u00b9\u00b2\u00b3]) *(\.|$)', re.I)
+_LINK_FILE = b"XSym\n"  # how a file starts that holds a container's link on some shared disks of a Windows host
 MAX_PATH = 4096  # characters; Linux takes no longer path
 OUTSIDE = "the path is outside the workspace, where it can't be followed from here: it may lead back into the workspace"
 TOO_LONG = f"a path is longer than {MAX_PATH} characters"
@@ -82,11 +85,26 @@ def _link_target(link: Path, root: Path) -> str | None:
     return target.replace("\\", "/") if os.name == "nt" else target
 
 
+def _a_file_on_the_way(host: Path, more: bool) -> bool:
+    """Whether a Windows host shows a file at `host` where the container may see a link: a file that holds one
+    (_LINK_FILE), or any file with `more` of the path behind it. True where that can't be told."""
+    try:
+        mode = host.stat().st_mode
+        if stat.S_ISDIR(mode) or more:
+            return not stat.S_ISDIR(mode)
+        with host.open("rb") as f:
+            return f.read(len(_LINK_FILE)) == _LINK_FILE
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def follow(root: Path, path: str) -> str | None:
     """The absolute path `path` lands on for a process in the session's container, where the host folder `root` is
     /workspace: links are followed one name at a time, and `..` leaves the folder a link led to. None when it can't be
-    told: too many links, `..` below a folder of the container that isn't visible here, or a name that a Windows host
-    would look up as another."""
+    told: too many links, `..` below a folder of the container that isn't visible here, or on a Windows host a name that
+    it would look up as another, or a file that may be a link in the container."""
     todo, at, links = path.split("/")[::-1], [], 0
     while todo:
         part = todo.pop()
@@ -102,6 +120,8 @@ def follow(root: Path, path: str) -> str | None:
             return None
         host = root.joinpath(*at[1:], part)
         if not visible or not is_reparse_point(host):
+            if visible and os.name == "nt" and _a_file_on_the_way(host, any(p not in ("", ".") for p in todo)):
+                return None
             at.append(part)
             continue
         links += 1

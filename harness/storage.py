@@ -113,8 +113,8 @@ def _get_file_attributes():
 
 
 def is_reparse_point(path: Path) -> bool:
-    """True for symlinks and Windows junctions / mount points / other reparse points, and where that can't be told. A
-    missing file is none; a path too long for Windows may be reported as missing, so it doesn't count as that."""
+    """True for symlinks and Windows junctions / mount points / other reparse points, and where the look at the path
+    fails. A missing file is none; a path too long for Windows may be reported as missing, so it doesn't count as that."""
     try:
         if path.is_symlink():
             return True
@@ -131,7 +131,7 @@ def is_reparse_point(path: Path) -> bool:
                     or len(text.encode("utf-16-le", "surrogatepass")) // 2 >= MAX_PATH)
         return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
     except (AttributeError, OSError, ValueError):
-        return False
+        return False  # no way to look at all: as links, all folders would count as empty in account_usage_bytes
 
 
 def _norm_key(path: Path) -> str:
