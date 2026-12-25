@@ -2,6 +2,7 @@
 Otherwise it says how much is missing, keeps Deny, and opens the card when tapped."""
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import sys
@@ -11,12 +12,14 @@ import pytest
 from harness import delegate_edit
 from harness.backends.claude import ClaudeTranslator
 from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator, network_detail
+from harness.config import MemoryLibraryConfig
 from harness.fileops import file_diff
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
+from harness_modules.memory_library.service import MemoryLibrary
 from harness_modules.notifications.service import Notifier
 from test_api import PUBLIC as SERVER, make_client, wait_for
-from test_daemon import call, make_cfg
+from test_daemon import call, make_cfg, needs_pinned_dirs
 
 SID = "s-whole-1"
 PUBLIC = "https://harness.example"
@@ -33,10 +36,10 @@ def notify(tmp_path):
                                   "updated_at": 1.0, "context": [], "run": {}})
     notifier, ids = Notifier(m.cfg, m.db), itertools.count(1)
 
-    def build(tool: str, args: dict, reason: str = "asks", detail: str = "") -> tuple[dict, dict]:
+    def build(tool: str, args: dict, reason: str = "asks", detail: str = "", **row) -> tuple[dict, dict]:
         aid = f"a{next(ids)}"
         approval = {"id": aid, "session_id": SID, "tool_call_id": "c1", "tool": tool, "args": args,
-                    "reason": reason, "detail": detail}
+                    "reason": reason, "detail": detail, **row}
         m.db.sessions.insert_approval(approval)
         asked = notifier.build({"type": "approval_requested", "session_id": SID, "data": approval})
         decided = notifier.build({"type": "approval_decided", "session_id": SID,
@@ -294,7 +297,7 @@ def test_a_kind_of_call_that_nobody_has_looked_at_has_no_approve_button(notify, 
 
 # --- a file change that Codex asks about ------------------------------------------------------------------------------
 
-def codex_change(kind: object, path: str = "/data/x.conf", **params) -> tuple[str, dict, str]:
+def codex_change(kind: object, path: str = "/srv/x.conf", **params) -> tuple[str, dict, str]:
     """The tool, arguments and detail of the approval for one file change."""
     translator = CodexTranslator()
     translator.translate({"method": "item/started", "params": {"item": {
@@ -311,9 +314,9 @@ def test_a_codex_file_change_says_what_it_does_to_the_file(notify, kind):
 
 
 def test_a_codex_file_change_names_the_new_path_of_a_moved_file(notify):
-    tool, args, detail = codex_change({"type": "update", "move_path": "/data/y.conf"})
+    tool, args, detail = codex_change({"type": "update", "move_path": "/srv/y.conf"})
     asked, _ = notify(tool, args, detail=detail)
-    assert "/data/y.conf" in asked["message"] and shown_whole(asked)
+    assert "/srv/y.conf" in asked["message"] and shown_whole(asked)
 
 
 def test_a_codex_file_change_names_the_folder_it_asks_for(notify):
@@ -334,16 +337,31 @@ def test_a_codex_file_change_of_an_unknown_kind_has_no_approve_button(notify, ki
     {"file_paths": ["/x"], "patch": "", "changes": [], "grant_root": "/x"},
     {"file_paths": ["/x"], "patch": "a", "changes": "add"},
     {"file_paths": ["/x"], "patch": "a", "changes": [{"path": "/x", "kind": "add"}, "y"]},
+    # a change without a path, or an update that does not say what it changes
+    {"file_paths": ["/x"], "patch": "a", "changes": [{"path": "/x", "kind": "add"}, {"path": "", "kind": "delete"}]},
+    {"file_paths": ["/x"], "patch": "a", "changes": [{"path": " ", "kind": "add", "diff_lines": 1}]},
+    {"file_paths": ["/x"], "patch": "", "changes": [{"path": "/x", "kind": "update", "diff_lines": 0}]},
+    {"file_paths": ["/x"], "patch": "", "changes": [{"path": "/x", "kind": "update"}]},
+    {"file_paths": ["/x"], "patch": "", "changes": [{"path": "/x", "kind": "update", "move_path": ""}]},
 ])
 def test_a_codex_file_change_that_does_not_name_its_changes_has_no_approve_button(notify, args):
     asked, _ = notify("apply_patch", args)
     assert not shown_whole(asked)
 
 
+@pytest.mark.parametrize("change", [
+    {"kind": "add", "diff_lines": 0}, {"kind": "delete", "diff_lines": 0},  # an empty file
+    {"kind": "update", "move_path": "/y", "diff_lines": 0},                  # only a move
+])
+def test_a_codex_file_change_that_needs_no_text_keeps_its_button(notify, change):
+    asked, _ = notify("apply_patch", {"file_paths": ["/x"], "changes": [{"path": "/x", **change}], "patch": ""})
+    assert shown_whole(asked)
+
+
 def test_an_entry_of_a_codex_file_change_that_is_no_change_is_not_left_out(notify):
     translator = CodexTranslator()
     translator.translate({"method": "item/started", "params": {"item": {"id": "i1", "type": "fileChange", "changes": [
-        {"path": "/data/x", "kind": {"type": "add"}, "diff": "a"}, "odd"]}}})
+        {"path": "/srv/x", "kind": {"type": "add"}, "diff": "a"}, "odd"]}}})
     [event] = translator.translate({"id": 1, "method": FILE_APPROVAL, "params": {"itemId": "i1"}})
     asked, _ = notify(event.tool, event.args, detail=event.description)
     assert not shown_whole(asked)
@@ -458,6 +476,118 @@ def test_the_text_of_a_claude_request_is_in_the_message(notify):
     assert asked["message"] == f"asks: make test\n{DESCRIPTION}Run the tests" and shown_whole(asked)
 
 
+def test_a_command_request_that_names_no_command_has_no_approve_button(notify):
+    for tool, args in (("exec_command", {"command": "", "cwd": "/workspace"}), ("Bash", {"command": " \n"}),
+                       ("run_shell", {}), ("exec_command", {"command": "", "network": True, "protocol": "https"})):
+        asked, _ = notify(tool, args)
+        assert not shown_whole(asked) and asked["message"].startswith("details not shown, open to read\n")
+
+
+# --- the smart reviewer's answer --------------------------------------------------------------------------------------
+
+AGREES = {"recommendation": "approve", "confidence": 0.95, "reason": "runs the tests", "risk_flags": [],
+          "escalate_reason": "", "mode": "shadow"}
+
+
+@pytest.mark.parametrize("smart, whole", [
+    ({}, True),
+    (AGREES, True),
+    ({**AGREES, "recommendation": "deny"}, False),
+    ({**AGREES, "recommendation": "escalate"}, False),
+    ({**AGREES, "recommendation": "error"}, False),
+    ({**AGREES, "recommendation": ""}, False),
+    ({**AGREES, "risk_flags": ["injection"]}, False),
+    ({**AGREES, "escalate_reason": "low confidence"}, False),
+    ({"recommendation": "approve"}, False),  # it does not say that there are no flags
+    ({"confidence": 1}, False),
+])
+def test_a_reviewer_that_does_not_agree_takes_the_button_away(notify, smart, whole):
+    asked, decided = notify("Bash", {"command": "pytest tests/x.py"}, smart=smart)
+    assert shown_whole(asked) == whole
+    if not whole:
+        assert asked["message"] == "details not shown, open to read\nasks: pytest tests/x.py"
+        assert decided["message"] == "details not shown, open to read\npytest tests/x.py"
+    assert "runs the tests" not in asked["message"]
+
+
+# --- text that stays on the card --------------------------------------------------------------------------------------
+
+BODY = "KEY-41c7"  # what must not be sent
+SENSITIVE = "changes your memory library ⚠ added lines may mention health details"
+
+
+@pytest.mark.parametrize("prefix", ["", "mcp__harness__"])
+@pytest.mark.parametrize("tool, args", [
+    ("memory_write", {"content": BODY}), ("memory_edit", {"old_text": f"old {BODY}", "new_text": BODY})])
+def test_a_memory_change_marked_as_sensitive_sends_its_path_and_summary(notify, prefix, tool, args):
+    asked, decided = notify(prefix + tool, {"path": "n.md", "summary": "add n", **args}, reason=SENSITIVE,
+                            detail="add n\n\n" + card("", BODY))
+    for note in (asked, decided):
+        assert BODY not in json.dumps(note) and note["message"].startswith("contents not shown, open to read\n")
+        assert "add n" in note["message"] and "n.md" in note["message"]
+    assert not shown_whole(asked)
+
+
+@needs_pinned_dirs
+def test_the_memory_librarys_own_mark_is_the_one_looked_for(notify, tmp_path):
+    library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path / "library"), categories=["work"]))
+    (tmp_path / "library").mkdir()
+    args = {"path": "categories/work/n.md", "content": "My new medication\n", "summary": "add n"}
+    detail, warning, _ = asyncio.run(library.preview_bound("memory_write", args))
+    asked, _ = notify("memory_write", args, reason=f"changes your memory library {warning}".strip(), detail=detail)
+    assert "medication" not in asked["message"] and not shown_whole(asked)
+
+
+SECRET_CHANGES = {
+    "write_file": ("write_file", {"path": "app/.env", "content": BODY}, card("", BODY)),
+    "over MCP": ("mcp__harness__write_file", {"path": ".env", "content": BODY}, card("", BODY)),
+    "other case": ("write_file", {"path": "Server.PEM", "content": BODY}, card("", BODY)),
+    "edit_file": ("edit_file", {"path": "/x/id.key", "old_text": BODY, "new_text": "a"}, card(BODY, "a")),
+    "Write": ("Write", {"file_path": "/x/.env.local", "content": BODY}, BODY),
+    "Edit": ("Edit", {"file_path": "/x/secrets/a", "old_string": BODY, "new_string": "a"}, BODY),
+    "MultiEdit": ("MultiEdit", {"file_path": "/x/a.token", "edits": [{"old_string": BODY, "new_string": "a"}]}, ""),
+    "NotebookEdit": ("NotebookEdit", {"notebook_path": "/x/password.ipynb", "new_source": BODY}, ""),
+    "memory": ("memory_write", {"path": "credentials.md", "summary": "s", "content": BODY}, "s\n\n" + card("", BODY)),
+    "other tool": ("mcp__files__write", {"path": "/x/.env", "text": BODY}, ""),
+    "delegated": (delegate_edit.APPLY, {"patch_id": "p1"}, card("a", "b") + "\n" + card("", BODY, "app/.env")),
+    "Codex": ("apply_patch", {"file_paths": ["/x/.env"], "patch": BODY, "changes": [
+        {"path": "/x/.env", "kind": "add", "diff_lines": 1}]}, BODY),
+    "Codex move": ("apply_patch", {"file_paths": ["/x/a"], "patch": BODY, "changes": [
+        {"path": "/x/a", "kind": "update", "move_path": "/x/.env", "diff_lines": 1}]}, ""),
+}
+
+
+@pytest.mark.parametrize("tool, args, detail", SECRET_CHANGES.values(), ids=SECRET_CHANGES)
+def test_a_change_to_a_secret_file_sends_its_path_only(notify, tool, args, detail):
+    asked, decided = notify(tool, args, detail=detail)
+    for note in (asked, decided):
+        assert BODY not in json.dumps(note) and note["message"].startswith("contents not shown, open to read\n")
+    assert not shown_whole(asked)
+    names = {"path", "file_path", "notebook_path"} & set(args)
+    assert all(args[name] in asked["message"] for name in names)
+    assert names or ".env" in asked["message"]
+
+
+def test_the_names_of_secret_files_are_the_configured_ones(tmp_path):
+    m = Manager(make_cfg(tmp_path))
+    m.cfg.homelab.deny = ["*.vault"]
+    m.db.sessions.insert_session({"id": SID, "title": "t", "project": "guarded", "target": "tower", "model": "m",
+                                  "backend": "local", "status": "running", "workspace": "", "created_at": 1.0,
+                                  "updated_at": 1.0, "context": [], "run": {}})
+    notifier = Notifier(m.cfg, m.db)
+    for aid, path, sent in (("a1", "x.vault", False), ("a2", ".env", True)):
+        m.db.sessions.insert_approval({"id": aid, "session_id": SID, "tool_call_id": aid, "tool": "write_file",
+                                       "args": {"path": path, "content": BODY}, "reason": "asks"})
+        asked = notifier.build({"type": "approval_requested", "session_id": SID, "data": {"id": aid}})
+        assert asked is not None and (BODY in asked["message"]) == sent
+
+
+def test_reading_a_secret_file_shows_the_whole_call(notify):
+    """The call holds only the path."""
+    asked, _ = notify("Read", {"file_path": "/x/.env"})
+    assert asked["message"] == "asks: Read\nfile_path: /x/.env" and shown_whole(asked)
+
+
 # --- characters the phone does not show as they are --------------------------------------------------------------------
 
 @pytest.mark.parametrize("char", [
@@ -470,6 +600,8 @@ def test_the_text_of_a_claude_request_is_in_the_message(notify):
     "\u115f", "\u3164", "\uffa0", "\u2800",        # letters and symbols with an empty picture
     "\U000e0041", "\ue000", "\ud800",              # tags, private use, half a pair
     "⏎", "⇥", "␣", "□", "▸",                       # the notification's own marks
+    "⯈", "↵", "⊳",                                 # and symbols that look like one of them
+    "\U0001d159", "\u2800", "●", "★", "🂠", "\U0001f3fb",  # symbols outside the named ranges
 ], ids=ascii)
 def test_a_character_that_does_not_show_takes_the_button_away(notify, char):
     asked, decided = notify("run_shell", {"command": f"echo a{char}b"})
@@ -511,6 +643,12 @@ def test_characters_that_do_not_show_are_counted_in_one_pass(notify):
     finally:
         sys.setprofile(before)
     assert not shown_whole(asked) and len(searches) < 1000
+
+
+def test_common_symbols_keep_the_button(notify):
+    symbols = "$+<=>^`|~ ¢£€₿ ©®°±×÷ ←→⇒ ≤≠∑∞ ─│└╬ 🎉🚀🤖🪄 ⚠⚡✅✓✔✗✘❌✨❤⭐♻™"
+    asked, _ = notify("run_shell", {"command": f"echo {symbols}"})
+    assert asked["message"] == f"asks: echo {symbols}" and shown_whole(asked)
 
 
 def test_letters_of_other_languages_keep_the_button(notify):
