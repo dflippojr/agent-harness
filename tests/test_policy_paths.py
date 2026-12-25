@@ -641,6 +641,36 @@ def test_a_hosted_change_with_a_control_character_in_its_path_is_refused(tmp_pat
         m.db.close()
 
 
+def test_a_hosted_notebook_edit_waits_for_the_owner_unless_the_notebook_is_in_the_workspace(tmp_path):
+    m = Manager(make_cfg(tmp_path))
+
+    async def answer(call_id: str, args: dict, approve: bool | None) -> str:
+        """What the CLI is told; `approve` is the owner's answer to the card, None where there must be none."""
+        cli = _Cli()
+        request = {"tool_name": "NotebookEdit", "tool_use_id": call_id, "input": {**args, "new_source": "x"}}
+        asked = asyncio.create_task(m.runner._authorize_cli("s1", cli, call_id, request))
+        while approve is not None and not (cards := m.db.sessions.pending_approvals("s1")):
+            assert not asked.done(), cli.answers
+            await asyncio.sleep(0.01)
+        if approve is not None:
+            assert cards[0]["args"]["notebook_path"] == args["notebook_path"]
+            m.decide("s1", cards[0]["id"], approve=approve)
+        await asked
+        return cli.answers[0][0]
+
+    async def body():
+        inside, outside = "/workspace/a.ipynb", "/tmp/a.ipynb"
+        assert await answer("t1", {"notebook_path": inside}, None) == "allow"
+        assert m.db.sessions.approvals("s1") == []
+        assert await answer("t2", {"notebook_path": outside, "file_path": inside}, False) == "deny"
+        assert await answer("t3", {"notebook_path": outside}, True) == "allow"
+    try:
+        _hosted_session(m, tmp_path, "claude")
+        asyncio.run(asyncio.wait_for(body(), 20))
+    finally:
+        m.db.close()
+
+
 # Whole runs: nothing is written without the owner.
 @needs_pinned_dirs
 @pytest.mark.parametrize("action", [ASK, DENY])

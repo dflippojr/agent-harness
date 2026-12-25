@@ -84,7 +84,8 @@ def test_owner_assigns_opaque_refs_and_apps_only_see_their_policy(tmp_path, monk
         assert revoked["provider_policy"]["allowed"] is False
         assert client.post("/api/v1/sessions", headers=h2,
                            json={"prompt": "x", "backend": "claude", "model": "claude-sonnet-5"}).status_code == 403
-        assert backends1["claude"]["provider_policy"]["allowed"] is True
+        unaffected = {row["name"]: row for row in client.get("/api/v1/backends", headers=h1).json()}["claude"]
+        assert unaffected["provider_policy"] == status1
 
     stored = manager.db.conn.execute(
         "SELECT secret_ref, models FROM app_provider_credentials WHERE app_id = ?", (app1["id"],)

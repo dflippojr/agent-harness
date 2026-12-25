@@ -974,7 +974,7 @@ def test_claude_auto_approves_and_renders_badge(tmp_path):
 
 
 def test_claude_failures_and_denies_still_ask_once(tmp_path):
-    async def one(root, complete, escalate):
+    async def one(root, complete, recommendation, escalate):
         m, _, _ = _claude_manager(root, "ask")
         _enable_smart(m.cfg, root, "auto")
         m.runner.smart.complete = complete
@@ -983,18 +983,19 @@ def test_claude_failures_and_denies_still_ask_once(tmp_path):
         await wait_status(m, sid, "waiting_approval")
         pending = m.db.sessions.pending_approvals(sid)
         assert len(pending) == 1
-        assert pending[0]["smart"].get("escalate_reason") == escalate or pending[0]["smart"]["recommendation"] in (
-            "deny", "escalate")
+        assert pending[0]["smart"]["escalate_reason"] == escalate
+        assert pending[0]["smart"]["recommendation"] == recommendation
         m.decide(sid, pending[0]["id"], approve=True)
         await wait_status(m, sid, "done")
         assert len(m.db.sessions.approvals(sid)) == 1
         await m.stop()
 
-    asyncio.run(one(tmp_path / "timeout", lambda _p: (_ for _ in ()).throw(TimeoutError("timed out")), "timeout"))
-    asyncio.run(one(tmp_path / "json", lambda _p: "not-json", "malformed JSON"))
+    asyncio.run(one(tmp_path / "timeout", lambda _p: (_ for _ in ()).throw(TimeoutError("timed out")),
+                    "escalate", "timeout"))
+    asyncio.run(one(tmp_path / "json", lambda _p: "not-json", "escalate", "malformed JSON"))
     asyncio.run(one(tmp_path / "deny",
                     lambda _p: {"recommendation": "deny", "confidence": 0.99, "reason": "nope", "risk_flags": []},
-                    ""))
+                    "deny", ""))
 
 
 def test_claude_human_only_and_injection_never_call_reviewer(tmp_path):
