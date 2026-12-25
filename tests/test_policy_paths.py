@@ -233,6 +233,7 @@ def _windows_host(monkeypatch, errors: dict[str, int] | None = None, reparse: tu
     monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
     monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel32, raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: last[0], raising=False)
+    monkeypatch.setattr(storage, "_get_file_attributes", storage._get_file_attributes.__wrapped__)
     windows = SimpleNamespace(**{**vars(os), "name": "nt"})
     monkeypatch.setattr(storage, "os", windows)
     monkeypatch.setattr(policy_paths, "os", windows)
@@ -240,6 +241,7 @@ def _windows_host(monkeypatch, errors: dict[str, int] | None = None, reparse: tu
 
 def test_a_missing_file_is_no_link(tmp_path):
     (tmp_path / "file").write_text("x", encoding="utf-8")
+    (tmp_path / "folder").mkdir()
     _link_dir(tmp_path / "link", tmp_path / "folder")
     for name in ("missing", "missing/below", "file", "file/below"):
         assert not storage.is_reparse_point(tmp_path / name), name

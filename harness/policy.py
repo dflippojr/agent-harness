@@ -232,7 +232,8 @@ def _no_match(paths: CallPaths) -> bool:
 
 def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
     """A `path` rule on a call: an allow rule needs every path of it to land on a match, any other rule one path that
-    matches in any of its forms (harness/policy_paths.py). _Unusable when such a rule can't tell."""
+    matches in any of its forms (harness/policy_paths.py). _Unusable when such a rule can't tell. An allow rule compares
+    the exact spelling on every host: a runner's disk or a container may tell Docs from docs."""
     globs = [rule["path"]] if isinstance(rule["path"], str) else rule["path"]
 
     def matches(texts: list[str], fold: bool = False) -> bool:
@@ -240,7 +241,8 @@ def _path_rule_matches(rule: dict, paths: CallPaths) -> bool:
             return any(fnmatch.fnmatchcase(t, g) for t in folded(texts) for g in folded(globs))
         return any(fnmatch.fnmatch(t, g) for t in texts for g in globs)
     if rule["action"] == ALLOW:
-        return (bool(paths.all) and all(matches(path.globbed_landing()) for path in paths.all)
+        return (bool(paths.all) and all(any(fnmatch.fnmatchcase(t, g) for t in path.globbed_landing() for g in globs)
+                                        for path in paths.all)
                 and _path_settles(rule, paths))
     if any(matches(path.globbed()) or (path.folds and matches(path.globbed(), fold=True)) for path in paths.all):
         return True
@@ -934,7 +936,7 @@ def _target_outside_scratch(target: str) -> bool:
     path = target if target.startswith("/tmp") else normalize_path(target)
     if path in (".", "..") or path.startswith("../") or "/../" in path:
         return True
-    return not any(fnmatch.fnmatch(path, g) for g in SCRATCH_GLOBS)
+    return not any(fnmatch.fnmatchcase(path, g) for g in SCRATCH_GLOBS)  # the command runs on Linux or a runner
 
 
 class Prepared:

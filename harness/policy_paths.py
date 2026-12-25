@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import sys
 import unicodedata
 from functools import cached_property
@@ -40,6 +41,10 @@ _DEFAULT_HERE = _FOLDER_TOOLS - {"git_clone"}  # no path means the workspace roo
 CHANGES = {"write_file", "edit_file", "git_clone", "generate_image", "memory_edit", "memory_write", "Edit", "Write",
            "MultiEdit", "NotebookEdit", "apply_patch"}
 MAX_LINKS = 40
+# Names that a Linux container takes as they are and Windows does not: a drive or stream, a character or an ending it
+# doesn't keep, a device, a short (8.3) name.
+_WINDOWS_READS_OTHERWISE = re.compile(
+    r'[<>:"|?*\x00-\x1f]|[. ]$|~\d|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[\d\u00b9\u00b2\u00b3]) *(\.|$)', re.I)
 MAX_PATH = 4096  # characters; Linux takes no longer path
 OUTSIDE = "the path is outside the workspace, where it can't be followed from here: it may lead back into the workspace"
 TOO_LONG = f"a path is longer than {MAX_PATH} characters"
@@ -80,7 +85,8 @@ def _link_target(link: Path, root: Path) -> str | None:
 def follow(root: Path, path: str) -> str | None:
     """The absolute path `path` lands on for a process in the session's container, where the host folder `root` is
     /workspace: links are followed one name at a time, and `..` leaves the folder a link led to. None when it can't be
-    told: too many links, or `..` below a folder of the container that isn't visible here."""
+    told: too many links, `..` below a folder of the container that isn't visible here, or a name that a Windows host
+    would look up as another."""
     todo, at, links = path.split("/")[::-1], [], 0
     while todo:
         part = todo.pop()
@@ -92,6 +98,8 @@ def follow(root: Path, path: str) -> str | None:
                 return None
             at = at[:-1]
             continue
+        if visible and os.name == "nt" and _WINDOWS_READS_OTHERWISE.search(part):
+            return None
         host = root.joinpath(*at[1:], part)
         if not visible or not is_reparse_point(host):
             at.append(part)

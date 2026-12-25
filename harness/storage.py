@@ -12,6 +12,7 @@ that would resolve outside the account root. Quota measurement never follows lin
 
 from __future__ import annotations
 
+import functools
 import os
 import unicodedata
 from pathlib import Path
@@ -21,6 +22,8 @@ from .principal import OWNER_USER_ID
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND = 2, 3
+MAX_PATH = 260  # UTF-16 units with the closing NUL, where Windows' long paths are off
 
 
 class ContainmentError(ValueError):
@@ -98,8 +101,20 @@ def _safe_id(user_id: str) -> str:
     return text
 
 
+@functools.lru_cache(maxsize=None)
+def _get_file_attributes():
+    assert os.name == "nt"  # the only caller has checked; it tells the type checker
+    import ctypes
+    from ctypes import wintypes
+    fn = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+    fn.argtypes = (wintypes.LPCWSTR,)
+    fn.restype = wintypes.DWORD  # ctypes' default is a signed int, which never equals INVALID_FILE_ATTRIBUTES
+    return fn
+
+
 def is_reparse_point(path: Path) -> bool:
-    """True for symlinks and Windows junctions / mount points / other reparse points."""
+    """True for symlinks and Windows junctions / mount points / other reparse points, and where that can't be told. A
+    missing file is none; a path too long for Windows may be reported as missing, so it doesn't count as that."""
     try:
         if path.is_symlink():
             return True
@@ -109,8 +124,12 @@ def is_reparse_point(path: Path) -> bool:
         return False
     try:
         import ctypes
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-        return attrs != INVALID_FILE_ATTRIBUTES and bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        text = str(path)
+        attrs = _get_file_attributes()(text)
+        if attrs == INVALID_FILE_ATTRIBUTES:
+            return (ctypes.get_last_error() not in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
+                    or len(text.encode("utf-16-le", "surrogatepass")) // 2 >= MAX_PATH)
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
     except (AttributeError, OSError, ValueError):
         return False
 
