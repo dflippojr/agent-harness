@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections import OrderedDict
 
@@ -24,6 +25,7 @@ from harness.policy import ALLOW, DEFAULT_RULES, DENY, REPO_RULES, Policy
 from loop_watch import assert_loop_not_computing, watching
 from test_daemon import Script, call, make_cfg, wait_status
 from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT, _heap_frozen, _trace
+from test_policy_load import _FakeClock
 
 LIMIT_SECONDS = 0.3
 
@@ -49,7 +51,20 @@ ARG_VALUES = ["", "git push origin main", "echo hi\ngit push", "rm  -rf /tmp/x",
               "https://github.com/example/repo", "local:demo", "https://example.com/github.com/x"]
 
 
+@pytest.fixture
+def no_time_passes(monkeypatch):
+    """What a pattern decides, apart from the time it takes (#1282): the clock of the limits stands still, matching has
+    no time-out of its own, and nothing an earlier test prepared, or is preparing still, counts. The limits keep
+    their values; the tests above and below, and test_policy_load.py, are about them."""
+    monkeypatch.setattr(pattern_search, "time", _FakeClock())
+    monkeypatch.setattr(pattern_search.Budget, "search", lambda _self, rx, text, pos=0: rx.search(text, pos))
+    monkeypatch.setattr(pattern_search, "_PREPARING", threading.Lock())
+    monkeypatch.setattr(policy_module, "_LOADED", OrderedDict())
+    monkeypatch.setattr(policy_module, "_LOADING", {})
+
+
 @pytest.mark.parametrize("pattern", RULE_PATTERNS)
+@pytest.mark.usefixtures("no_time_passes")
 def test_a_rule_pattern_decides_as_re_search_does(pattern):
     for value in ARG_VALUES:
         policy = Policy([{"tool": "run_shell", "args": {"command": pattern}, "action": "deny", "reason": "rule"},
@@ -59,7 +74,8 @@ def test_a_rule_pattern_decides_as_re_search_does(pattern):
         assert decision is not None and decision.action == expected, (pattern, value)
 
 
-def test_the_decisions_as_re_search_do_not_depend_on_the_machines_speed(request, monkeypatch):
+@pytest.mark.usefixtures("no_time_passes")
+def test_the_decisions_as_re_search_do_not_depend_on_the_machines_speed(monkeypatch):
     """A machine on which every limit is over before a pattern is prepared (#1282)."""
     real_prepare = pattern_search._prepare
 
@@ -68,7 +84,6 @@ def test_the_decisions_as_re_search_do_not_depend_on_the_machines_speed(request,
         return real_prepare(*args)
 
     pattern_search.clear_compiled()
-    monkeypatch.setattr(policy_module, "_LOADED", OrderedDict())
     monkeypatch.setattr(pattern_search, "_prepare", prepare)
     monkeypatch.setattr(policy_module, "LOAD_SECONDS", 0.01)
     monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 1e-9)
