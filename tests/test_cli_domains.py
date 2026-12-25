@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -1245,8 +1246,9 @@ p.kill()
 """
 
 
-def _codex_session_script(tmp_path: Path, script: str) -> str:
-    """Run `script` in a worker-shaped Codex container (the real flags and mounts, no network, stub model API)."""
+def _codex_session_script(tmp_path: Path, script: str, requirements: bool = True) -> str:
+    """Run `script` in a worker-shaped Codex container (the real flags and mounts, no network, stub model API).
+    Without `requirements`, the managed requirements.toml is the one mount left out."""
     cfg = BackendConfig(enabled=True, image=IMAGE, network="none", volume=f"t394-{uuid.uuid4().hex[:10]}")
     session = CodexSession(session_id=f"t394-{uuid.uuid4().hex[:8]}", workspace=tmp_path, backend=cfg,
                            sandbox=SandboxConfig(), system_prompt="system")
@@ -1254,6 +1256,9 @@ def _codex_session_script(tmp_path: Path, script: str) -> str:
     command = command[:command.index(IMAGE) + 1] + ["sh", "-c", script]
     command[command.index("--network") + 1] = "none"
     command[2:2] = ["-e", "OPENAI_API_KEY=sk-t394"]
+    if not requirements:
+        at = next(i for i, arg in enumerate(command) if arg.endswith("target=/etc/codex/requirements.toml,readonly"))
+        del command[at - 1:at + 1]
     volumes = {cli_domains.state_volume("codex", cfg), cli_domains.login_volume("codex", cfg)}
     try:
         subprocess.run(cli_domains.prepare_command("codex", cfg), check=True, capture_output=True)
@@ -1272,7 +1277,10 @@ def test_managed_requirements_are_mounted_read_only_for_codex():
     source = Path(managed[0].split("source=")[1].split(",target=")[0])
     # Only the harness's own MCP server may start, and it is the one the relay serves.
     lines = [line for line in source.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
-    assert lines == [f"[mcp_servers.{MCP_SERVER}]", f'identity = {{ url = "http://127.0.0.1:{RELAY_PORT}/mcp" }}']
+    # Both permission features stay off, whatever name a config file uses.
+    assert [line for line in lines if line] == [
+        f"[mcp_servers.{MCP_SERVER}]", f'identity = {{ url = "http://127.0.0.1:{RELAY_PORT}/mcp" }}',
+        "[features]", "exec_permission_approvals = false", "request_permissions_tool = false"]
     for backend in ("claude", "cursor"):
         assert "/etc/codex" not in " ".join(cli_domains.docker_args(backend, _standard(backend)))
 
@@ -1317,6 +1325,54 @@ args = ["-c", "{marker('ran-mcp')}; sleep 30"]
     assert thread["modelProvider"] == "openai", thread
     assert thread["instructionSources"] == ["/workspace/AGENTS.md"], thread
     assert int(out.split("---")[-1]) >= 1, out  # AGENTS.md reached the model's prompt, through the stub endpoint
+
+
+# Starts a thread as the daemon does and asks for its features. No turn. `experimentalFeature/list` reads the trust from
+# the read-only user config and leaves the config.toml of any other workspace out: the test trusts the workspace with
+# -c, so the answer is the thread's.
+_CODEX_FEATURES = r"""
+import json, subprocess, sys
+WANTED = ('exec_permission_approvals', 'request_permissions_tool')
+p = subprocess.Popen(['codex', 'app-server', '--stdio', *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+def send(m): p.stdin.write(json.dumps(m) + '\n'); p.stdin.flush()
+def req(i, method, params):
+    send({'id': i, 'method': method, 'params': params})
+    for line in p.stdout:
+        m = json.loads(line)
+        if m.get('id') == i: return m
+req(1, 'initialize', {'clientInfo': {'name': 't', 'version': '1'}})
+send({'method': 'initialized'})
+r = req(2, 'thread/start', {'cwd': '/workspace', 'model': 'gpt-5', 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'sandbox': 'workspace-write'})
+r = req(3, 'experimentalFeature/list', {'threadId': r['result']['thread']['id'], 'limit': 1000})
+print(json.dumps({f['name']: f['enabled'] for f in r['result']['data'] if f['name'] in WANTED}))
+p.kill()
+"""
+
+
+@pytest.mark.docker
+@needs_docker
+@pytest.mark.parametrize(("flags", "requirements"), [(True, False), (False, True), (True, True)],
+                         ids=["flags alone", "requirements.toml alone", "both"])
+@pytest.mark.parametrize("names", [
+    ("request_permissions",),  # the old name of exec_permission_approvals
+    ("exec_permission_approvals", "request_permissions_tool", "request_permissions"),
+], ids=["old name", "every name"])
+def test_both_permission_features_stay_off_whatever_name_a_config_file_uses(
+        tmp_path, names, flags, requirements):
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex" / "config.toml").write_text(
+        "[features]\n" + "".join(f"{name} = true\n" for name in names), encoding="utf-8")
+    (tmp_path / "features.py").write_text(_CODEX_FEATURES, encoding="utf-8")
+    for path in [tmp_path, *tmp_path.rglob("*")]:
+        path.chmod(0o777 if path.is_dir() else 0o666)
+    command = CodexSession(session_id="t-features", workspace=tmp_path, backend=_standard("codex"),
+                           sandbox=SandboxConfig(), system_prompt="s").command()
+    passed = command[command.index("--stdio") + 1:]
+    assert passed
+    out = _codex_session_script(tmp_path, shlex.join([
+        "python3", "/workspace/features.py", "-c", 'projects={"/workspace"={trust_level="trusted"}}',
+        *(passed if flags else ())]), requirements)
+    assert json.loads(out) == {"exec_permission_approvals": False, "request_permissions_tool": False}
 
 
 @pytest.mark.docker

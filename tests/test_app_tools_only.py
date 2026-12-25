@@ -245,7 +245,8 @@ def test_codex_command_switches_off_every_builtin_tool(tmp_path):
     agent = CodexSession(session_id="abc", workspace=tmp_path, backend=_backend(), sandbox=SandboxConfig(),
                          system_prompt="s")
     assert [arg for arg in agent.command() if "features." in arg] == [
-        "features.exec_permission_approvals=false", "features.request_permissions_tool=false"]
+        "features.exec_permission_approvals=false", "features.request_permissions=false",
+        "features.request_permissions_tool=false"]
     assert "environments" not in agent._turn_start_params("hi")
 
 

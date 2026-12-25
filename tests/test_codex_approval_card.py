@@ -601,10 +601,15 @@ def test_a_notification_keeps_the_grant_root_in_quotes(manager, fake):
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("mode", [{}, {"split": True}, {"tools_only": True}], ids=["ordinary", "split", "app tools only"])
+@pytest.mark.parametrize("mode", [
+    {}, {"backend_session_id": "thread-1"}, {"split": True}, {"tools_only": True},
+    {"app_id": "app", "end_user": "person"},
+], ids=["ordinary", "resumed", "split", "app tools only", "end user"])
 def test_every_session_starts_without_the_extra_permission_features(tmp_path, mode):
-    """Both features are off in every session, whatever a configuration file says."""
+    """Both features are off in every session: a flag for each name that a configuration file can use."""
     command = CodexSession(session_id="abc", workspace=tmp_path, backend=BackendConfig(enabled=True),
                            sandbox=SandboxConfig(), system_prompt="s", **mode).command()
     given = [command[at + 1] for at, arg in enumerate(command) if arg == "-c" and at > command.index("app-server")]
-    assert {"features.exec_permission_approvals=false", "features.request_permissions_tool=false"} <= set(given)
+    assert [flag for flag in given if "permission" in flag] == [
+        "features.exec_permission_approvals=false", "features.request_permissions=false",
+        "features.request_permissions_tool=false"]

@@ -1244,7 +1244,8 @@ def test_codex_docker_command_is_sandboxed(tmp_path):
                  ["-e", "CODEX_HOME=/home/agent/.codex"], ["-v", "codex-auth:/home/agent/.codex"],
                  ["--memory", "3g"], ["--cpus", "1.5"], ["--pids-limit", "321"]):
         assert any(command[at:at + 2] == pair for at in range(len(command) - 1))
-    assert command[-7:] == ["codex", "app-server", "--stdio", "-c", "features.exec_permission_approvals=false",
+    assert command[-9:] == ["codex", "app-server", "--stdio", "-c", "features.exec_permission_approvals=false",
+                            "-c", "features.request_permissions=false",
                             "-c", "features.request_permissions_tool=false"]
     seccomp = f"seccomp={CLI_SECCOMP_PROFILE}"   # bubblewrap's namespaces, under the pinned profile
     assert ["--security-opt", seccomp] == command[command.index(seccomp) - 1:command.index(seccomp) + 1]
