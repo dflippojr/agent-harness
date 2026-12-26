@@ -367,7 +367,25 @@ class Checkpointer:
         failures = fork.restore(workspace, ckpt["sha"])
         if failures:
             raise GitError("could not rebuild the workspace at that checkpoint: " + "; ".join(failures)[:600], 500)
+        if clone:
+            try:
+                self._compare_content(workspace)
+            except (GitError, OSError, subprocess.SubprocessError) as e:    # the files are right already
+                log.warning("could not read the index of the fork %s again: %s", new_sid, e)
         return git_fields
+
+    @staticmethod
+    def _compare_content(workspace: Path) -> None:
+        """The checkout of a fork ran no filter, so its index has the size of a filtered file (Git LFS) as it is in the
+        commit, and git takes the checkpoint's file for changed. A new index compares the content. If a filter fails
+        then, the index stays as it was."""
+        if not projects._uncommitted(workspace):
+            return
+        with projects.isolated_git_dir(workspace, projects._isolate_env(), keep_on_error=False) as (flags, env, _tmp):
+            projects._run([*flags, "read-tree", "HEAD"], env=env)
+            done = projects._run([*flags, "update-index", "-q", "--refresh"], env=env, check=False)
+            if done.code > 1:       # 1: some files have changed
+                raise GitError(f"git update-index failed: {done.text[-300:]}")
 
     @staticmethod
     def _fork_clone(parent: dict, ckpt: dict, new_sid: str, workspace: Path) -> dict:

@@ -1634,6 +1634,15 @@ def _inject_config(env: dict, entries: list[tuple[str, str]]) -> None:
     env["GIT_CONFIG_COUNT"] = str(start + len(entries))
 
 
+def _no_filters(git_dir: Path) -> None:
+    """Have git calls through the throwaway `git_dir` write files as they are in the commit: a filter in the global or
+    system config (Git LFS) is set up for the owner's repositories, not for a workspace. Git takes the attributes
+    here before those of any `.gitattributes`, so this holds for every filter, whatever its name."""
+    info = git_dir / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("* -filter\n", encoding="utf-8")
+
+
 def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
     # -c overrides beat any copied key and any trusted global config for these executable settings.
     return [
@@ -1673,6 +1682,7 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
     Isolation uses a throwaway GIT_DIR with an allowlisted config, shared objects/index, and copied refs, so
     workspace hooks, filters, fsmonitor, credential helpers, and gitdir escapes cannot run on the host.
     Global/system config is kept so reviewed fetch/push can still use the owner's credential helper.
+    Its filters take no part in a `checkout`, which writes files (`_no_filters`).
     """
     # No core.autocrlf override on trusted repos: source repos keep their own checkout settings (Git for Windows
     # defaults to true), or every CRLF file there would look modified. Workspaces get autocrlf=false at clone.
@@ -1695,7 +1705,9 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
                           env=_with_index(env, index), lossless=lossless, own_index=index)
         else:
             with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
-                    (flags, env, _tmp):
+                    (flags, env, tmp):
+                if args[:1] == ("checkout",):
+                    _no_filters(tmp)
                 if add_all:
                     result, left_out = _add_all(Path(repo), flags, env, timeout)
                     if left_out:    # as `git add` does; all the rest is staged, which git leaves undone
