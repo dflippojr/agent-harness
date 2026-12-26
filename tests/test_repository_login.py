@@ -609,9 +609,10 @@ def add_module(workspace: Path, name: str = "lib") -> Path:
 
 
 @needs_host_git
-def test_a_session_whose_submodule_belongs_to_the_container_user_goes_on(tmp_path, host, monkeypatch):
+@pytest.mark.parametrize("folder, mode", [(".git/modules/lib", 0o555), (".git", 0)], ids=["submodule", "git-dir"])
+def test_a_session_whose_git_files_belong_to_the_container_user_goes_on(tmp_path, host, monkeypatch, folder, mode):
     """The sandbox runs as root, so a submodule the agent added is root's. Stands in for it here: a folder without
-    write permission, which only the hand-back container (a fake `docker`) can change."""
+    permission, which only the hand-back container (a fake `docker`) can change."""
     cfg = make_cfg(tmp_path)
     cfg.projects["proj"] = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
     m = Manager(cfg, chat=Script([Completion(content="done")]))
@@ -626,17 +627,18 @@ def test_a_session_whose_submodule_belongs_to_the_container_user_goes_on(tmp_pat
         if args[0] == "run":
             docker.append(args)
             if up:
-                real_chmod(module, 0o755)
+                real_chmod(barred, 0o755)
         return subprocess.CompletedProcess(args, 0 if up else 1, "", "docker is down")
 
     async def body():
-        nonlocal module
+        nonlocal barred
         await m.start()
         try:
             sid = m.create("look around", project="proj")["id"]
             workspace = Path((await wait_status(m, sid, "done", "failed"))["workspace"])
-            module = add_module(workspace)
-            module.chmod(0o555)
+            add_module(workspace)
+            barred = workspace / folder
+            barred.chmod(mode)
             monkeypatch.setattr(os, "chmod", chmod)
             monkeypatch.setattr(maintenance, "_daemon_ids", lambda: (os.getuid() + 1, 7))
             monkeypatch.setattr(maintenance, "_docker", run_docker)
@@ -655,7 +657,7 @@ def test_a_session_whose_submodule_belongs_to_the_container_user_goes_on(tmp_pat
         finally:
             await m.stop()
 
-    module = tmp_path
+    barred = tmp_path
     asyncio.run(body())
 
 
@@ -724,6 +726,27 @@ def test_a_config_that_git_can_not_read_is_not_taken_for_clean(tmp_path, workspa
     refused(tmp_path, workspace, "git can't read")
     projects.drop_login(workspace, ADDRESS)  # the project's own login is known without git
     assert files_with_the_login(workspace) == []
+
+
+@needs_host_git
+@pytest.mark.parametrize("project_address", ["", ADDRESS])
+def test_an_empty_user_name_does_not_stop_the_run(workspace, project_address):
+    config(workspace, "remote.origin.url", "https://@example.com/o/r.git")
+    projects.drop_login(workspace, project_address)
+    assert config(workspace, "remote.origin.url") == "https://example.com/o/r.git"
+
+
+@needs_host_git
+def test_many_leftover_locks_are_waited_for_once(tmp_path, workspace, monkeypatch):
+    config(workspace, "remote.origin.url", ADDRESS)
+    for number in range(12):
+        (add_module(workspace, f"lib{number}") / "config.lock").write_bytes(b"")
+    slept, real = [], projects._sleep
+    monkeypatch.setattr(projects, "_sleep", lambda seconds: (slept.append(seconds), real(seconds)))
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.3)
+    assert projects.refresh_origin(local_project(tmp_path), workspace) == ""
+    assert files_with_the_login(workspace) == []
+    assert 0 < sum(slept) <= 0.6  # not 12 times 0.3
 
 
 @needs_host_git
