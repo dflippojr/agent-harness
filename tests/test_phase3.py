@@ -60,6 +60,34 @@ async def finished(m: Manager, sid: str) -> dict:
 
 # git projects
 @needs_host_git
+def test_files_git_cannot_store_are_named_at_the_end_of_a_run_and_stop_a_merge(tmp_path):
+    src = make_repo(tmp_path / "src")
+    cfg = project_cfg(tmp_path, str(src))
+
+    async def body():
+        m = Manager(cfg, chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump the value", project="proj")["id"])
+        sid, ws = s["id"], Path(s["workspace"])
+        assert not events(m, sid, "error")
+        for name in ("more", "git~1"):
+            (ws / name).write_text("1\n")
+        await m.runner.save_branch(sid)
+        (error,) = events(m, sid, "error")
+        assert "saved without some files" in error["message"] and "'git~1'" in error["message"]
+        assert set(events(m, sid, "branch_saved")[-1]) == {"branch", "auto_commit", "published", "head", "commits"}
+        assert sh(src, "show", f"agent/{sid}:more") == "1"
+        with pytest.raises(HarnessError, match="git~1"):
+            await m.review(sid, "merge")
+        assert (src / "app.py").read_text() == "VALUE = 1\n"
+        (ws / "git~1").rename(ws / "git-1")
+        assert (await m.review(sid, "merge"))["review"] == "merged"
+        assert (src / "git-1").exists()
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
 def test_session_branch_saved_and_squash_merged(tmp_path):
     src = make_repo(tmp_path / "src")
     cfg = project_cfg(tmp_path, str(src))

@@ -19,7 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .fileops import remove_tree
 from .principal import PUBLIC_CLONE_HOSTS
-from .projects import GitError, GitResult, isolated_git_dir, workspace_args
+from .projects import NO_LAZY_FETCH, GitError, GitResult, isolated_git_dir, workspace_args
 from .storage import ContainmentError, require_contained
 
 _LOCAL_SCHEME = re.compile(r"^(file|git|ssh|git\+ssh|rsync)$", re.I)
@@ -108,6 +108,7 @@ def isolated_clone_env() -> dict[str, str]:
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_ASKPASS"] = ""
     env["SSH_ASKPASS"] = ""
+    env.update(NO_LAZY_FETCH)
     env["GIT_CONFIG_COUNT"] = "3"
     env["GIT_CONFIG_KEY_0"] = "credential.helper"
     env["GIT_CONFIG_VALUE_0"] = ""

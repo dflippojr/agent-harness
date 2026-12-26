@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .projects import workspace_args
+from .projects import NO_LAZY_FETCH, workspace_args
 
 NAMESPACE_VERSION = 1
 NAMESPACE_PREFIX = f"agent-harness/v{NAMESPACE_VERSION}"
@@ -336,6 +336,7 @@ def broker_env(cfg, user_id: str | None, *, connect: bool = False, namespace: st
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_LFS_SKIP_SMUDGE": "1",
         "GIT_NO_REPLACE_OBJECTS": "1",
+        **NO_LAZY_FETCH,
         "GIT_PROTOCOL_FROM_USER": "0",
         "GIT_ALLOW_PROTOCOL": "https",
         "GCM_NAMESPACE": namespace or namespace_for(user_id),

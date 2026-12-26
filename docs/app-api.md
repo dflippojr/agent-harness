@@ -916,6 +916,15 @@ submodule this means:
 - The list of modified files a local model gets after a context reset names a submodule once its pointer has moved,
   whatever its `ignore` setting, and not for uncommitted files inside it.
 
+Two more rules hold for the commit the harness makes of uncommitted work:
+
+- Git stores no file whose name can stand for its own `.git` folder (`git~1` does on Windows), and no link named
+  `.gitmodules`. Everything else is committed, and an `error` event names the files left out. **Merge**, **Push** and
+  the cleanup of the workspace stop with the same message until those files are renamed or removed.
+- In a sparse checkout, new files outside the chosen folders are committed too. Plain `git add` refuses them.
+
+The harness never fetches an object that is missing in a workspace's repository. A diff that needs one fails.
+
 Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
 would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
 `secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is

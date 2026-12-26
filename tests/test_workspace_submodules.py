@@ -4,6 +4,7 @@ submodule's own settings, and a changed submodule pointer still shows and is sti
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from host_git import needs_host_git
 from harness import changes, checkpoints, clone, projects, repomap, state
 from harness.checkpointer import Checkpointer
 from harness.config import Project
+from macrunner import harness_runner
 
 IDENTITY = {"GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example.com",
             "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example.com"}
@@ -33,10 +35,10 @@ def plain_git(monkeypatch):
         monkeypatch.setenv(key, value)
 
 
-def sh(repo: Path, *args: str, check: bool = True) -> str:
+def sh(repo: Path, *args: str, check: bool = True, input_: str = "") -> str:
     """Plain git, as the session's own shell runs it."""
     done = subprocess.run(["git", "-C", str(repo), *args], check=check, capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL, timeout=60)
+                          input=input_, timeout=60)
     return done.stdout.strip()
 
 
@@ -265,6 +267,23 @@ def test_a_missing_object_is_fetched_from_nowhere(tmp_path, monkeypatch, key):
 
 
 @needs_host_git
+@pytest.mark.parametrize("env", [None, projects._isolate_env, clone.isolated_clone_env])
+def test_git_itself_is_told_to_fetch_no_missing_object(tmp_path, env):
+    """The second lock: here git reads the repository's own config, which names a remote to ask."""
+    ws = make_repo(tmp_path / "ws")
+    blob = sh(ws, "rev-parse", "HEAD:f")
+    (ws / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    asked = tmp_path / "asked"
+    for key, value in (("remote.o.url", "ssh://nowhere.invalid/x"), ("remote.o.promisor", "true"),
+                       ("core.sshCommand", f'echo >> "{asked}"; false')):
+        sh(ws, "config", key, value)
+    assert projects._run(["-C", str(ws), "log", "-p"], env=env and env(), check=False).code != 0
+    assert not asked.exists()
+    sh(ws, "log", "-p", check=False)
+    assert asked.exists()       # plain git asks
+
+
+@needs_host_git
 def test_a_repository_in_the_place_of_a_file_is_staged_at_once(tmp_path):
     ws = make_repo(tmp_path / "ws")
     (ws / "f").unlink()
@@ -379,6 +398,227 @@ def test_a_repository_without_a_commit_is_refused_as_git_add_refuses_it(tmp_path
     assert projects.git(ws, "add", "-A", check=False).code != 0
     with pytest.raises(subprocess.CalledProcessError):
         sh(ws, "add", "-A")
+
+
+@needs_host_git
+def test_a_submodule_in_conflict_that_is_not_checked_out_is_refused_as_git_add_refuses_it(tmp_path):
+    """Its pointer must not get lost: nobody has decided which one counts."""
+    ws = make_repo(tmp_path / "ws")
+    commits = [sh(ws, "commit-tree", "HEAD^{tree}", "-m", name) for name in ("base", "side", "main")]
+    (ws / "lib").mkdir()
+    for branch, commit in zip(("base", "side", "main"), commits, strict=True):
+        sh(ws, "checkout", "-q", *(("-b", branch, "base") if branch == "side" else ("-B", branch)))
+        sh(ws, "update-index", "--add", "--cacheinfo", f"160000,{commit},lib")
+        sh(ws, "commit", "-q", "-m", branch)
+        if branch == "side":
+            sh(ws, "checkout", "-q", "base")
+    sh(ws, "merge", "-q", "side", check=False)
+    staged = index_of(ws)
+    assert len(staged) == 4 and not (ws / "lib" / ".git").exists()
+    with pytest.raises(subprocess.CalledProcessError):
+        sh(ws, "add", "-A")
+    with pytest.raises(projects.GitError, match="lib"):
+        projects.snapshot(ws, "work")
+    assert index_of(ws) == staged
+
+
+PLACES = ["nothing", "file", "link", "empty folder", "folder", "repository"]
+ENTRIES = {"-": "", "file": "100644", "link": "120000", "submodule": "160000"}
+
+
+@needs_host_git
+@pytest.mark.parametrize("place", PLACES)
+def test_whatever_the_index_holds_and_whatever_lies_there_is_staged_as_git_add_does(tmp_path, place):
+    """Every combination of the last commit's entry and the index's (or of a conflict's three sides) with what lies at
+    the path now. Where `git add -A` needs a second run, one is enough here."""
+    base = make_repo(tmp_path / "base")
+    blob, commit = sh(base, "rev-parse", "HEAD:f"), sh(base, "rev-parse", "HEAD")
+    ids = {"100644": blob, "120000": blob, "160000": commit}
+    cases = [(head, (index,)) for head in ENTRIES for index in (*ENTRIES, "marked")]
+    cases += [("-", sides) for sides in itertools.product(ENTRIES, repeat=3) if any(side != "-" for side in sides)]
+    wrong = []
+    for number, (head, index) in enumerate(cases):
+        ws, plain = tmp_path / f"ws{number}", tmp_path / f"plain{number}"
+        shutil.copytree(base, ws)
+        path = ws / "p"
+        if head != "-":
+            sh(ws, "update-index", "--add", "--cacheinfo", f"{ENTRIES[head]},{ids[ENTRIES[head]]},p")
+            sh(ws, "commit", "-q", "-m", "p")
+            sh(ws, "rm", "-q", "--cached", "p")
+        if index == ("marked",):
+            path.write_text("", encoding="utf-8")
+            sh(ws, "add", "-N", "p")
+            path.unlink()
+        else:
+            stages = enumerate(index, 1) if len(index) == 3 else [(0, index[0])]
+            sh(ws, "update-index", "--index-info", input_="".join(
+                f"{ENTRIES[entry]} {ids[ENTRIES[entry]]} {stage}\tp\n" for stage, entry in stages if entry != "-"))
+        if place == "file":
+            path.write_text("new\n", encoding="utf-8")
+        elif place == "link":
+            path.symlink_to("f")
+        elif place == "repository":
+            shutil.copytree(base, path)
+        elif place != "nothing":
+            path.mkdir()
+            if place == "folder":
+                (path / "a").write_text("1\n", encoding="utf-8")
+        shutil.copytree(ws, plain, symlinks=True)
+        runs = [subprocess.run(["git", "-C", str(plain), "add", "-A"], capture_output=True).returncode for _ in "12"]
+        ours = projects.git(ws, "add", "-A", check=False)
+        if (ours.code == 0) != (runs == [0, 0]) or (ours.code == 0 and index_of(ws) != index_of(plain)):
+            wrong.append((head, index, runs, index_of(plain), ours.code, ours.text, index_of(ws)))
+    assert wrong == []
+
+
+# ---------------------------------------------------------------- the snapshot's commit
+
+def last_commit(ws: Path) -> list[str]:
+    """What the last commit holds, and what HEAD's and the branch's reflog say of it, without the times."""
+    logs = [log.read_text(encoding="utf-8").splitlines()[-1] if log.exists() else ""
+            for log in (ws / ".git" / "logs" / "HEAD", ws / ".git" / "logs" / "refs" / "heads" / "main")]
+    # `<old> <new> <name> <email> <time> <zone>\t<message>`: whether there was an old one, then who and what
+    said = [re.sub(r"^(0{40})?\w* \w+ (.*>) \d+ \S+", r"\1 \2", line) for line in logs]
+    return [sh(ws, "log", "-1", "--format=%T|%P|%an|%ae|%cn|%ce|%G?|%B"), sh(ws, "rev-parse", "HEAD:"),
+            sh(ws, "symbolic-ref", "-q", "HEAD", check=False), sh(ws, "status", "--porcelain"), *said]
+
+
+def unborn(ws: Path) -> None:
+    ws.mkdir()
+    sh(ws, "init", "-q", "-b", "main")
+
+
+def born(ws: Path) -> None:
+    make_repo(ws)
+
+
+def detached(ws: Path) -> None:
+    make_repo(ws)
+    sh(ws, "checkout", "-q", "--detach")
+
+
+def packed(ws: Path) -> None:
+    make_repo(ws)
+    sh(ws, "pack-refs", "--all")
+
+
+@needs_host_git
+@pytest.mark.parametrize("own_name", [False, True], ids=["agent", "own name"])
+@pytest.mark.parametrize("start", [unborn, born, detached, packed], ids=lambda start: start.__name__)
+def test_the_commit_is_the_one_git_makes(tmp_path, monkeypatch, start, own_name):
+    ws, plain, ran = tmp_path / "ws", tmp_path / "plain", tmp_path / "ran"
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-01-02T03:04:05+0100")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-01-02T03:04:05+0100")
+    start(ws)
+    (ws / "new").write_text("1\n", encoding="utf-8")
+    shutil.copytree(ws, plain, symlinks=True)
+    for hook in ("pre-commit", "commit-msg", "prepare-commit-msg", "post-commit", "reference-transaction"):
+        path = ws / ".git" / "hooks" / hook
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'#!/bin/sh\necho {hook} >> "{ran}"\n', encoding="utf-8")
+        path.chmod(0o755)
+    if not own_name:        # the server's environment names nobody, so the agent's name counts
+        for key in IDENTITY:
+            monkeypatch.delenv(key)
+    assert projects.snapshot(ws, "work\n\nand why") is True
+    assert not ran.exists()
+    sh(plain, "add", "-A")
+    sh(plain, "-c", f"user.name={projects.AGENT_NAME}", "-c", f"user.email={projects.AGENT_EMAIL}",
+       "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", "work\n\nand why")
+    shutil.rmtree(ws / ".git" / "hooks")
+    assert last_commit(ws) == last_commit(plain)
+    assert sh(ws, "rev-parse", "HEAD") == sh(plain, "rev-parse", "HEAD")
+    assert projects.snapshot(ws, "again") is False
+
+
+@needs_host_git
+def test_an_empty_repository_has_nothing_to_commit(tmp_path):
+    ws = tmp_path / "ws"
+    unborn(ws)
+    (ws / "gone").write_text("1\n", encoding="utf-8")
+    sh(ws, "add", "gone")
+    (ws / "gone").unlink()
+    assert projects.snapshot(ws, "work") is False
+    assert sh(ws, "for-each-ref") == ""
+
+
+@needs_host_git
+def test_a_branch_that_moved_during_the_commit_stays(case, monkeypatch):
+    (case.ws / "new").write_text("1\n", encoding="utf-8")
+    real, moved = projects._run, []
+
+    def run(args, **kwargs):
+        if "commit-tree" in args and not moved:
+            moved.append(sh(case.ws, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "the session's own"))
+            sh(case.ws, "update-ref", "HEAD", moved[0])
+        return real(args, **kwargs)
+    monkeypatch.setattr(projects, "_run", run)
+    with pytest.raises(projects.GitError, match="changed during this operation"):
+        projects.snapshot(case.ws, "work")
+    assert [sh(case.ws, "rev-parse", "HEAD")] == moved
+
+
+@needs_host_git
+def test_what_the_work_tree_does_after_staging_starts_nothing(case, monkeypatch):
+    """The last change is undone between the staging and the commit: still no look into the submodule."""
+    (case.ws / "f").write_text("mine\n", encoding="utf-8")
+    real = projects._add_all
+
+    def add_all(*args):
+        result = real(*args)
+        sh(case.ws, "-c", "core.hooksPath=", "reset", "-q")
+        case.marker.unlink(missing_ok=True)
+        return result
+    monkeypatch.setattr(projects, "_add_all", add_all)
+    assert projects.snapshot(case.ws, "work") is False
+    assert not case.marker.exists()
+
+
+@needs_host_git
+def test_the_end_of_a_run_saves_the_rest_and_says_what_is_missing(case):
+    base = sh(case.ws, "rev-parse", "HEAD")
+    sh(case.ws, "checkout", "-q", "-b", "work")
+    for name in ("new", "git~1"):
+        (case.ws / name).write_text("1\n", encoding="utf-8")
+    saved = projects.save_work(case.ws, "work")
+    assert saved.pop("auto_commit") is True and "'git~1'" in saved.pop("not_saved") and saved == {}
+    assert len(projects.commits_ahead(case.ws, base)) == 1
+    assert sh(case.ws, "show", "HEAD:new") == "1"
+    saved = projects.save_work(case.ws, "again")
+    assert saved.pop("auto_commit") is False and "'git~1'" in saved["not_saved"]
+    (case.ws / "git~1").unlink()
+    assert projects.save_work(case.ws, "again") == {"auto_commit": False}
+
+
+@needs_host_git
+def test_the_mac_runner_saves_the_rest_and_says_what_is_missing(case):
+    sid = "0123456789"
+    ws, branch = case.root / "workspaces" / sid, f"agent/{sid}"
+    base = sh(case.source, "rev-parse", "HEAD")
+    projects.prepare(case.project, ws, sid)
+    for name in ("new", "git~1"):
+        (ws / name).write_text("1\n", encoding="utf-8")
+    runner = harness_runner.Executor(ws.parent, [case.root], None, case.root, min_free_gb=0)
+    info = runner.op_save_branch({"session": sid, "repo": str(case.source), "branch": branch,
+                                  "base_commit": base})
+    assert "'git~1'" in info["not_saved"] and info["auto_commit"] and info["published"]
+    assert sh(case.source, "show", f"{branch}:new") == "1"
+
+
+@needs_host_git
+def test_new_files_outside_a_sparse_checkout_are_committed(tmp_path):
+    ws = make_repo(tmp_path / "ws")
+    for name in ("in/a", "out/a"):
+        (ws / name).parent.mkdir()
+        (ws / name).write_text("1\n", encoding="utf-8")
+    sh(ws, "add", "-A")
+    sh(ws, "commit", "-q", "-m", "two folders")
+    sh(ws, "sparse-checkout", "set", "in")
+    assert not (ws / "out").exists()
+    (ws / "out").mkdir()
+    (ws / "out" / "new").write_text("1\n", encoding="utf-8")
+    assert projects.snapshot(ws, "work") is True
+    assert sh(ws, "ls-tree", "-r", "--name-only", "HEAD").split() == ["f", "in/a", "out/a", "out/new"]
 
 
 # ---------------------------------------------------------------- each host call, for each layout
@@ -567,7 +807,7 @@ def test_a_kept_checkpoint_index_with_a_nested_repository_is_rebuilt(case):
 # ---------------------------------------------------------------- one place decides it
 
 COMMANDS = {
-    "status": (), "diff": ("HEAD",), "log": ("-p",), "show": ("HEAD",), "commit": ("-q", "-a", "-m", "x"),
+    "status": (), "diff": ("HEAD",), "log": ("-p",), "show": ("HEAD",),
     "fetch": ("-q", "SOURCE", "+refs/heads/*:refs/remotes/origin/*"), "push": ("-q", "SOURCE", "HEAD:refs/heads/x"),
     "clone": ("-q", "SOURCE", "copy"), "checkout": ("-q", "-f", "HEAD~1"), "reset": ("-q", "--hard", "HEAD~1"),
     "read-tree": ("-u", "--reset", "HEAD~1"), "add": ("-A",), "cat-file": ("-e", "HEAD:lib"),
@@ -581,15 +821,57 @@ COMMANDS = {
 }
 
 
+# Each time a branch that can be fast-forwarded to, but not over the uncommitted work.
+FAILS_ALSO = {"merge": ("ahead",), "checkout": ("ahead",), "read-tree": ("-m", "-u", "HEAD", "ahead"),
+              "reset": ("--merge", "ahead")}
+# The same commands with nothing to do, and so that they fail: git then prints other things, a status for one.
+NOTHING_TO_DO = {
+    "status": ("-s", "--", "none"), "diff": ("--cached",), "log": ("-p", "HEAD..HEAD"), "show": ("-s", "HEAD"),
+    "fetch": ("SOURCE", "HEAD"), "push": ("SOURCE", "HEAD:refs/heads/there"), "clone": ("-n", "SOURCE", "copy"),
+    "checkout": ("HEAD",), "reset": (), "read-tree": ("-m", "-u", "HEAD"), "add": ("--", "f"),
+    "cat-file": ("-t", "HEAD"), "checkout-index": ("-a",), "commit-tree": ("HEAD^{tree}", "-p", "HEAD", "-m", "x"),
+    "config": ("--get", "core.bare"), "diff-tree": ("-p", "HEAD", "HEAD"), "for-each-ref": ("refs/none",),
+    "gc": ("--auto",), "hash-object": ("f",), "init": (), "ls-files": ("--", "none"), "ls-tree": ("HEAD", "none"),
+    "merge": ("--ff-only", "HEAD~1"), "merge-base": ("HEAD", "HEAD"), "mktree": (), "pack-refs": (), "reflog": (),
+    "remote": (), "rev-list": ("HEAD..HEAD",), "rev-parse": ("--git-dir",), "symbolic-ref": ("-q", "HEAD"),
+    "update-index": ("--refresh", "-q"), "update-ref": ("HEAD", "HEAD"), "write-tree": (),
+}
+FAILS = {
+    "status": ("--none",), "diff": ("none",), "log": ("none",), "show": ("none",),
+    "fetch": ("SOURCE", "none"), "push": ("SOURCE", "HEAD~1:refs/heads/there"), "clone": ("none", "copy"),
+    "checkout": ("side",), "reset": ("--merge", "side"), "read-tree": ("-m", "-u", "HEAD", "side"),
+    "add": ("--", "none"), "cat-file": ("-e", "HEAD:none"), "checkout-index": ("none",),
+    "commit-tree": ("none", "-m", "x"), "config": ("--get", "no.key"), "diff-tree": ("none",),
+    "for-each-ref": ("--none",), "gc": ("--none",), "hash-object": ("none",), "init": ("f",),
+    "ls-files": ("--error-unmatch", "none"), "ls-tree": ("none",), "merge": ("side",), "merge-base": ("HEAD", "none"),
+    "mktree": ("--none",), "pack-refs": ("--none",), "reflog": ("--none",), "remote": ("show", "none"),
+    "rev-list": ("none",), "rev-parse": ("--verify", "none"), "symbolic-ref": ("none",),
+    "update-index": ("--refresh",), "update-ref": ("HEAD", "none"), "write-tree": ("--prefix=none/",),
+}
+
+
 def test_every_listed_command_has_a_case():
-    assert set(COMMANDS) == set(projects._WORKSPACE_COMMANDS)
+    assert set(COMMANDS) == set(NOTHING_TO_DO) == set(FAILS) == set(projects._WORKSPACE_COMMANDS)
 
 
 @needs_host_git
-@pytest.mark.parametrize("command", COMMANDS)
-def test_a_listed_command_leaves_submodules_alone(case, monkeypatch, command):
+@pytest.mark.parametrize(("does", "command"), [
+    *((does, command) for does in ("something", "nothing", "fails") for command in COMMANDS),
+    *(("fails on work", command) for command in FAILS_ALSO)])
+def test_a_listed_command_leaves_submodules_alone(case, monkeypatch, command, does):
     sh(case.ws, "config", "submodule.lib.active", "true")
-    (case.ws / "f").write_text("mine\n", encoding="utf-8")
+    sh(case.source, "branch", "there", "main")
+    if does == "nothing":
+        sh(case.ws, "push", "-q", str(case.source), "+HEAD:refs/heads/there")
+    if does.startswith("fails"):
+        # `side` and `ahead` change the file with uncommitted work, and move the submodule's pointer.
+        blob = sh(case.ws, "hash-object", "-w", "--stdin", input_="side\n")
+        tree = sh(case.ws, "mktree", input_=f"100644 blob {blob}\tf\n"
+                                            f"160000 commit {sh(case.ws, 'rev-parse', 'HEAD')}\tlib\n")
+        for branch, parent in (("side", "HEAD~1"), ("ahead", "HEAD")):
+            sh(case.ws, "branch", branch, sh(case.ws, "commit-tree", tree, "-p", parent, "-m", branch))
+    if does != "nothing" or command == "status":
+        (case.ws / "f").write_text("mine\n", encoding="utf-8")
     config, trace, own = case.root / "gitconfig", case.root / "trace", None
     config.write_text(RECURSE, encoding="utf-8")
     trace.mkdir()
@@ -597,9 +879,12 @@ def test_a_listed_command_leaves_submodules_alone(case, monkeypatch, command):
     if command == "add":
         own = case.root / "index"
         env["GIT_INDEX_FILE"] = str(own)
-    args = [arg.replace("SOURCE", str(case.source)) for arg in COMMANDS[command]]
+    args = [arg.replace("SOURCE", str(case.source))
+            for arg in {"something": COMMANDS, "nothing": NOTHING_TO_DO, "fails": FAILS, "fails on work": FAILS_ALSO}[
+                does][command]]
+    case.marker.unlink(missing_ok=True)
     result = projects._run(["-C", str(case.ws), command, *args], env=env, own_index=own, check=False)
-    assert result.code == 0, result.text
+    assert (result.code != 0) is does.startswith("fails"), result.text
     assert not case.marker.exists(), case.marker.read_text(encoding="utf-8")
     assert started_inside(trace, case) == []
 
@@ -618,10 +903,12 @@ def test_an_alternate_is_not_asked_for_its_refs(case):
 
 
 @pytest.mark.parametrize("args", [
-    (), ("-C", "x"), ("submodule", "update"), ("stash",), ("pull",), ("-c", "a.b=c", "worktree", "add", "x"),
+    (), ("-C", "x"), ("submodule", "update"), ("stash",), ("pull",), ("commit", "-m", "x"),
+    ("-c", "a.b=c", "worktree", "add", "x"),
     ("fetch", "--recurse-submodules"), ("push", "--recurse-submodules=on-demand", "x"),
     ("ls-files", "--recurse-submodules"), ("status", "--ignore-submodules=none"), ("status", "--ignore-submodules"),
-    ("diff", "--submodule=log"), ("log", "--submodule"), ("add", "-A"),
+    ("diff", "--submodule=log"), ("log", "--submodule"), ("merge", "--no-ff", "x"), ("checkout", "--no-quiet"),
+    ("add", "-A"),
 ])
 def test_a_command_that_would_go_into_submodules_is_refused(args):
     with pytest.raises(ValueError):

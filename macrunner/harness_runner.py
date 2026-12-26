@@ -473,9 +473,9 @@ class Executor:
 
     def op_save_branch(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
-        committed = projects.snapshot(ws, f"Uncommitted work at the end of a run (session {sid})")
+        saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
         published = projects.publish_local(project, ws, p["branch"])
-        return {"auto_commit": committed, "published": published, "head": projects.head(ws)[:12],
+        return {**saved, "published": published, "head": projects.head(ws)[:12],
                 "commits": projects.commits_ahead(ws, p["base_commit"])}
 
     def op_changes(self, p: dict):
