@@ -4,13 +4,17 @@ MacBook sessions use the same schemas through the runners add-on's RemoteWorkspa
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shlex
+import tempfile
+import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from .fileops import (FILE_TOOLS, SKIP_DIRS, FileOps, ToolError, dir_size, normalize_path, resolve_path,  # noqa: F401
-                      truncate_middle)
-from .sandbox import Sandbox, run_cmd
+from .fileops import (FILE_TOOLS, SKIP_DIRS, FileOps, ToolError, dir_size, normalize_path, remove_tree,  # noqa: F401
+                      resolve_path, truncate_middle)
+from .sandbox import CLIENT_DRAIN, Sandbox, run_cmd
 from .config import ToolOutputConfig
 from .verify import ARTIFACT_FOOTER, ToolOutput, run_verify
 
@@ -181,6 +185,10 @@ def clone_dest(url: str) -> str:
     return url.strip().removeprefix("local:").rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
 
 
+def _clone_failed(code: int, output: str) -> ToolError:
+    return ToolError(f"git clone failed (exit {code}): {truncate_middle(output.strip(), 2000)}")
+
+
 class Workspace:
     """Tools for a tower session: file tools run host-side on the bind-mounted workspace, commands in Docker."""
 
@@ -249,13 +257,56 @@ class Workspace:
             return url, None, clone_dest(url)
         raise ToolError("url must be https://... or local:<name>")
 
-    async def _clone_public(self, url: str, target: Path, branch_args: list[str]) -> None:
-        from .clone import QuotaExceeded, _run_clone
+    async def _clone_outside(self, target: Path, clone: Callable[[Path], Awaitable[None]]) -> None:
+        """Have `clone` make a repository in a folder of the host's own, then move it to `target` in the workspace.
+
+        Git on the host uses the hooks and the settings it finds in the folder it clones into, and the session's
+        container can write to all of the workspace. So the clone is made beside the workspace, on its file system,
+        where no container has it mounted, and once it is in the workspace no git of the host's runs in it for this
+        tool. The folder is removed however this ends. One that a stopped Server left is not a session's, so the
+        cleanup removes it like any other such folder; until then it counts toward a member's quota."""
+        from .db import finish_then_cancel
+        outside = Path(tempfile.mkdtemp(prefix=".clone-", dir=self.root.parent))   # only for the Server's user
+        try:
+            await clone(outside / "tree")
+            await finish_then_cancel(asyncio.to_thread(self.files.move_in, outside / "tree", target))
+        finally:
+            with contextlib.suppress(OSError):   # what is left goes with the cleanup
+                await finish_then_cancel(asyncio.to_thread(remove_tree, outside))
+
+    async def _clone_local(self, source: Path, tree: Path, branch_args: list[str]) -> None:
+        from .projects import NO_LAZY_FETCH, workspace_args
+        code, out, err = await run_cmd(
+            ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", *branch_args, "--",
+                                     str(source), str(tree)])], timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN)
+        if code != 0:
+            raise _clone_failed(code, out + err)
+
+    async def _clone_public(self, url: str, tree: Path, branch_args: list[str]) -> None:
+        """A cancel stops git and waits for it, so nothing writes to `tree` any more when its folder is removed."""
+        from .clone import QuotaExceeded, _run_clone, _stop_clone
         from .projects import GitError
         cmd = ["git", "-c", "core.quotepath=off", "-c", "credential.helper=", "-c", "core.askPass=",
-               "clone", "--config", "core.autocrlf=false", *branch_args, "--", url, str(target)]
+               "clone", "--config", "core.autocrlf=false", *branch_args, "--", url, str(tree)]
+        started: list = []
+        cancelled = threading.Event()
+
+        def on_start(proc) -> None:
+            started.append(proc)
+            if cancelled.is_set():
+                _stop_clone(proc)
+        work = asyncio.ensure_future(asyncio.to_thread(_run_clone, cmd, tree, timeout=600,
+                                                       max_bytes=self.clone_max_bytes, on_start=on_start))
         try:
-            await asyncio.to_thread(_run_clone, cmd, target, timeout=600, max_bytes=self.clone_max_bytes)
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            cancelled.set()
+            for proc in started.copy():
+                _stop_clone(proc)
+            await asyncio.wait({work}, timeout=CLIENT_DRAIN)
+            if work.done():
+                work.exception()    # retrieved, so it is not logged as unhandled
+            raise
         except (QuotaExceeded, GitError) as e:
             raise ToolError(str(e)) from e
 
@@ -273,19 +324,14 @@ class Workspace:
         rel = self.rel(target)
         branch_args = ["--branch", branch] if branch else []
         if source is not None:
-            from .projects import workspace_args
-            code, out, err = await run_cmd(
-                ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", *branch_args, "--",
-                                         str(source), str(target)])], timeout=600)
-            output = out + err
+            await self._clone_outside(target, lambda tree: self._clone_local(source, tree, branch_args))
         elif self.public_clone_only:
-            await self._clone_public(url, target, branch_args)
-            return f"cloned {url} into {rel}"
+            await self._clone_outside(target, lambda tree: self._clone_public(url, tree, branch_args))
         else:
             cmd = " ".join(shlex.quote(a) for a in ["git", "clone", *branch_args, "--", url, rel])
             code, output = await self.sandbox.exec(cmd, timeout=600, network=True)
-        if code != 0:
-            raise ToolError(f"git clone failed (exit {code}): {truncate_middle(output.strip(), 2000)}")
+            if code != 0:
+                raise _clone_failed(code, output)
         return f"cloned {url} into {rel}"
 
     def schemas(self) -> list[dict]:
