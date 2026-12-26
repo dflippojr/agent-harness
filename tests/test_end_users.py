@@ -726,7 +726,7 @@ def test_the_pinned_claude_binary_takes_the_pasted_code_on_stdin(tmp_path, monke
             assert started["verification_url"].startswith("https://") and started["needs_code"] is True
             sent = await logins.submit_code(app, "dana", "claude", started["attempt_id"], CANARY)
             # Offline the code is refused, and that may have ended the sign-in by the time the answer is made.
-            assert sent["state"] in ("submitted", "failed")
+            assert sent["state"] in (("failed",) if ended_first else ("submitted", "failed"))
             proc = logins._attempts[started["attempt_id"]].process
             await asyncio.to_thread(proc.wait, 60)
             assert wait_for(lambda: logins.attempt_state(app, "dana", "claude")["state"] in ("failed", "completed"), 10)
