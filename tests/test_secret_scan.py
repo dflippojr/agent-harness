@@ -397,6 +397,7 @@ def test_ask_fix_on_a_commit_already_pushed_says_dismiss_instead(tmp_path):
         result = await m.secret_findings_fix(sid)
         assert result["rewrite"] == [] and len(result["pushed"]) == 1 and result["drafts"] == []
         assert "force-push" in result["message"] and "dismiss them with a reason" in result["message"]
+        assert "that are, or may be, on the remote branch already" in result["message"]
         assert _user_messages(m, sid) == sent  # nothing asked of the agent
 
         # A push the harness recorded counts too (a member GitHub push leaves no remote-tracking ref here).

@@ -130,7 +130,7 @@ def _status_files(repo: Path, strict: bool = False, within: Path | None = None) 
 def _base_commit(repo: Path, workspace: Path, base_commit: str | None) -> str:
     # Compare against where the branch started (its upstream), so commits the agent made show up too.
     base = base_commit if base_commit and repo == workspace else ""
-    for ref in () if base else ("@{upstream}", "origin/HEAD"):
+    for ref in () if base else ("@{upstream}", "refs/remotes/origin/HEAD"):
         base = _git(repo, "merge-base", "HEAD", ref).strip()
         if base:
             break
@@ -585,14 +585,19 @@ def _commits(out: str) -> list[tuple[str, str, str]]:
 
 def published(repo: Path, commit: str, tips: list[str]) -> bool:
     """Whether `commit` is at or before one of `tips` (remote-tracking refs, pushed heads): already on the remote,
-    so rewriting it would need a force-push. A pushed head that no longer resolves counts as covering it."""
-    for tip in tips:
-        if not _git(repo, "rev-parse", "--verify", "-q", f"{tip}^{{commit}}").strip():
-            if tip.startswith("refs/"):
-                continue  # no such remote branch
+    so rewriting it would need a force-push. So does a tip that git can't compare it with: a pushed head that no
+    longer resolves, or a damaged history. Only a tracking ref that doesn't exist covers nothing."""
+    def ask(*args: str) -> bool | None:
+        """Git's yes (exit code 0) or no (1, without a message), or None when it can't tell."""
+        answer = git(repo, *args, timeout=60, check=False, read_only=True)
+        if answer.code == 0:
             return True
-        if git(repo, "merge-base", "--is-ancestor", commit, tip, timeout=60, check=False,
-               read_only=True).code == 0:
+        return False if answer.code == 1 and not answer.err.strip() else None
+
+    for tip in tips:
+        if tip.startswith("refs/") and ask("rev-parse", "--verify", "-q", tip) is False:
+            continue  # no such remote branch
+        if ask("merge-base", "--is-ancestor", commit, tip) is not False:
             return True
     return False
 

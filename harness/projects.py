@@ -50,6 +50,7 @@ Windows refuses every host git operation on a workspace for now (`require_host_g
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import re
 import secrets
@@ -72,6 +73,8 @@ if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's
     from collections.abc import Sequence
 
     from .config import Project
+
+log = logging.getLogger("harness.projects")
 
 AGENT_NAME = "Agent (agent-harness)"
 AGENT_EMAIL = "agent@agent-harness.local"
@@ -2749,10 +2752,27 @@ def head(workspace: Path, trusted: bool = False) -> str:
     return git(workspace, "rev-parse", "HEAD", trusted=trusted, read_only=True).out.strip()
 
 
-def commits_ahead(workspace: Path, base_commit: str) -> list[str]:
-    out = git(workspace, "log", "--format=%h %s", "--no-color", f"{base_commit}..HEAD", check=False,
-              read_only=True).out
-    return out.splitlines()
+def commits_ahead(workspace: Path, base: str) -> list[str]:
+    """The commits of HEAD that `base` (a commit or a ref) doesn't have, one line each. Raises GitError when git can't
+    list them: an empty list always means that there are none."""
+    try:
+        listed = git(workspace, "log", "--format=%h %s", "--no-color", f"{base}..HEAD", check=False, read_only=True)
+        problem = "" if listed.code == 0 else listed.text[-500:] or f"exit code {listed.code}"
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git could not list the commits after {base}: it ran into the time limit") from None
+    if problem:
+        raise GitError(f"git could not list the commits after {base}: {problem}")
+    return listed.out.splitlines()
+
+
+def saved_commits(workspace: Path, base_commit: str) -> dict:
+    """`commits_ahead` for the end of a run, where the branch is saved already: `commits`, and `commits_error` only when
+    git couldn't list them. That is a fixed sentence for the session; what git said goes to the log."""
+    try:
+        return {"commits": commits_ahead(workspace, base_commit)}
+    except GitError as e:
+        log.warning("the branch in %s is saved, but its commits are not listed: %r", workspace.name, str(e))
+        return {"commits": [], "commits_error": "git could not list its commits"}
 
 
 def publish_local(project: Project, workspace: Path, branch: str, source_ref: str | None = None) -> bool:
@@ -2768,7 +2788,8 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
         if source_ref is not None:  # the scanned commit is what must be published, and it can't be
             raise GitError("the workspace is not a git repository; nothing to publish")
         return False
-    git(workspace, "push", "--quiet", "--no-verify", str(src), f"+{source_ref or branch}:refs/heads/{branch}")
+    git(workspace, "push", "--quiet", "--no-verify", str(src),
+        f"+{source_ref or f'refs/heads/{branch}'}:refs/heads/{branch}")
     return True
 
 
@@ -2779,7 +2800,7 @@ def push(project: Project, workspace: Path, branch: str, source_ref: str | None 
     """
     if not is_url(project.repo):
         raise GitError("push is for URL projects; local projects already have the branch", 400)
-    commit = git(workspace, "rev-parse", "--verify", f"{source_ref or branch}^{{commit}}",
+    commit = git(workspace, "rev-parse", "--verify", f"{source_ref or f'refs/heads/{branch}'}^{{commit}}",
                  read_only=True).out.strip()
     result = git(workspace, "push", "--quiet", "--no-verify", "--", project.repo,
                  f"{commit}:refs/heads/{branch}", timeout=300, check=False)
@@ -2810,8 +2831,7 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
     publish_local(project, workspace, branch, source_ref)
-    subjects = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}",
-                   check=False, trusted=True).out.strip()
+    subjects = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}", trusted=True).out.strip()
     if not subjects:
         _delete_branch(src, branch)
         return {"merged": False, "message": "nothing to merge: the branch has no commits beyond the base"}
