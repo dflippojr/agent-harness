@@ -1009,7 +1009,7 @@ def _packed_refs(data: bytes) -> dict[str, bytes]:
 
 # What `git check-ref-format` refuses anywhere in a ref name: control characters, space and ~^:?*[\, `..`, `@{`, an empty
 # component, one that starts with `.` or ends in `.lock`, and a `.` at the end.
-_NO_REF_NAME = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|\Z)|[/.]\Z")
+_NO_REF_NAME = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|\Z)|(?:[/.]\Z)")
 
 
 def _under_refs(name: str) -> bool:
