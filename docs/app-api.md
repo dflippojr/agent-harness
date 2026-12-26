@@ -907,6 +907,18 @@ deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pu
 a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
 is not scanned with it.
 
+The Changes view, the scan and the gate of a merge read changed files from private copies. One call reads them for up to
+90 seconds, copies up to 4 GB, and leaves some of the disk free; a file with several names is copied once. When a file
+or a submodule can't be read, or there is no time or room for it, the view still answers: the repo lists it under
+`unread` (`.` stands for all changes of tracked files, and for all of a repository inside the workspace, or a folder
+there that may hold one, that can't be opened), the diff it shows was scanned and masked, and `secret_scan.status` is
+`unavailable` with a message that names it. A runner sends no part: its session's view then has no repos. Merge and Push
+return an error until everything can be read. Masking goes by the findings, so it needs the scanner to run: with a
+scanner that doesn't, the status is `unavailable` or `error` and there are no findings.
+
+A session's views are read one after the other. Requests that arrive while one is read share the next one, which begins
+after they asked.
+
 The harness's own Git commands in a workspace leave submodules alone. They compare, commit and push a submodule's
 pointer, start no Git inside a submodule, and use none of its settings, hooks or filters; a fetch doesn't fetch
 submodules. Only the Changes view and the scan read a submodule's content, as described above. For work inside a
