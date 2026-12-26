@@ -35,6 +35,8 @@ def plain_git(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     for key, value in IDENTITY.items():
         monkeypatch.setenv(key, value)
+    for key in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):   # the same commit ids in every run, but for a date given
+        monkeypatch.setenv(key, os.environ.get(key, "@1700000000 +0000"))
 
 
 def sh(repo: Path, *args: str, check: bool = True, input_: str = "") -> str:
@@ -44,12 +46,12 @@ def sh(repo: Path, *args: str, check: bool = True, input_: str = "") -> str:
     return done.stdout.strip()
 
 
-def make_repo(path: Path) -> Path:
+def make_repo(path: Path, message: str = "one") -> Path:
     path.mkdir(parents=True)
     sh(path, "init", "-q", "-b", "main")
     (path / "f").write_text("1\n", encoding="utf-8")
     sh(path, "add", "-A")
-    sh(path, "commit", "-q", "-m", "one")
+    sh(path, "commit", "-q", "-m", message)
     return path
 
 
@@ -103,7 +105,7 @@ def case(tmp_path) -> Case:
     ws = tmp_path / "ws"
     sh(tmp_path, "clone", "-q", str(source), str(ws))
     case = Case(tmp_path, source, ws, tmp_path / "marker")
-    make_repo(case.lib)
+    make_repo(case.lib, "one of its own")       # never the source's commit, also when both have the same date
     (ws / ".gitmodules").write_text('[submodule "lib"]\n\tpath = lib\n\turl = ./x\n\tfetchRecurseSubmodules = true\n'
                                     "\tignore = none\n", encoding="utf-8")
     sh(ws, "add", "-A")
@@ -674,8 +676,9 @@ def test_a_host_call_starts_no_tidying(tmp_path, monkeypatch, call, background):
     (ws / "new").write_text("1\n", encoding="utf-8")
     loose = ws / ".git" / "objects" / "17"      # where git counts to guess how many there are
     loose.mkdir(exist_ok=True)
-    for number in range(40):
-        (loose / f"{number:038x}").touch()
+    made_up = {f"{number:038x}" for number in range(40)}
+    for name in made_up:
+        (loose / name).touch()
     config, trace = tmp_path / "gitconfig", tmp_path / "trace"
     trace.mkdir()
     for file in (config, ws / ".git" / "config"):
@@ -694,7 +697,7 @@ def test_a_host_call_starts_no_tidying(tmp_path, monkeypatch, call, background):
     assert [argv for sid, argv in started if not sid.startswith(owners or "-")
             and {"gc", "maintenance", "repack", "prune", "commit-graph"} & set(argv)] == []
     assert not (ws / ".git" / "objects" / "info" / "commit-graphs").exists()
-    assert len(list(loose.iterdir())) == 40
+    assert made_up <= {path.name for path in loose.iterdir()}       # a real object's id can begin with 17 too
 
 
 # ---------------------------------------------------------------- the snapshot's commit
@@ -1059,7 +1062,7 @@ COMMANDS = {
     "status": (), "diff": ("HEAD",), "log": ("-p",), "show": ("HEAD",),
     "fetch": ("-q", "SOURCE", "+refs/heads/*:refs/remotes/origin/*"), "push": ("-q", "SOURCE", "HEAD:refs/heads/x"),
     "clone": ("-q", "SOURCE", "copy"), "checkout": ("-q", "-f", "HEAD~1"), "reset": ("-q", "--hard", "HEAD~1"),
-    "read-tree": ("-u", "--reset", "HEAD~1"), "add": ("-A",), "cat-file": ("-e", "HEAD:lib"),
+    "read-tree": ("-u", "--reset", "HEAD~1"), "add": ("-A",), "cat-file": ("-p", "HEAD:"),
     "checkout-index": ("-f", "-a"), "commit-tree": ("HEAD^{tree}", "-m", "x"), "config": ("--list",),
     "diff-tree": ("-r", "HEAD~1", "HEAD"), "for-each-ref": (), "gc": ("--quiet",), "hash-object": ("-w", "f"),
     "init": ("-q", "other"), "ls-files": ("--stage", "--modified", "--others"), "ls-tree": ("-r", "HEAD"),

@@ -27,6 +27,8 @@ def plain_git(monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     for key, value in IDENTITY.items():
         monkeypatch.setenv(key, value)
+    for key in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):   # the same commit ids in every run, but for a date given
+        monkeypatch.setenv(key, os.environ.get(key, "@1700000000 +0000"))
 
 
 def sh(cwd: Path, *args: str, check: bool = True) -> str:
