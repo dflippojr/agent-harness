@@ -528,3 +528,20 @@ test('#940 A boot /me lost to a network error recovers once the stream is live',
   await signIn(page);
   expect(identityRequests).toBeGreaterThan(1);
 });
+
+// #1256: one GET /projects lost to a network error (net::ERR_NO_BUFFER_SPACE on the Windows runner) left the Agents list on
+// "Can't reach Agent Harness Server" beside a Live badge. The list loads again on the server's next event, and an idle server
+// sends none. While the app is connected it must load the list by itself. Only the first request after sign-in fails.
+for (const lost of ['projects', 'sessions', 'queue']) {
+  test(`#1256 An Agents list whose ${lost} request is lost to a network error loads by itself`, async ({ page }) => {
+    await signIn(page);
+    let requests = 0;
+    await page.route(url => url.pathname === `/api/admin/v1/${lost}`, route => {
+      if (route.request().method() !== 'GET') return route.continue();
+      return ++requests === 1 ? route.abort('failed') : route.continue();
+    });
+    await page.goto('/#/agents');
+    await expect(page.locator('a.agent-row').first()).toBeVisible();
+    expect(requests).toBeGreaterThan(1);
+  });
+}
