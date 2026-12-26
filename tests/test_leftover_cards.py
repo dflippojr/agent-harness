@@ -279,6 +279,21 @@ def test_a_denied_command_stays_denied_with_another_description(eager, words):
     asyncio.run(body())
 
 
+def test_a_denial_answers_one_request_with_another_description(eager):
+    """The next one is a new request, handled as any other, with no restart in between."""
+    m, sid, cli = eager, _session(eager, "claude"), FakeCli()
+    _open(m, sid, "a-old", _bash("Run the tests"))
+
+    async def body():
+        await _restart(m, sid, "denied")
+        await _drop(await _ask(m, sid, cli, _bash("Try the tests"), recovered=True))
+        assert cli.answers == [("r-2", "deny")]
+        await _drop(await _ask(m, sid, cli, _bash("Try them again", "r-3"), recovered=True))
+        assert cli.answers == [("r-2", "deny"), ("r-3", "allow")]
+
+    asyncio.run(body())
+
+
 def test_an_approval_does_not_answer_the_command_with_another_description(eager):
     m, sid, cli = eager, _session(eager, "claude"), FakeCli()
     _open(m, sid, "a-old", _bash("Run the tests"))
