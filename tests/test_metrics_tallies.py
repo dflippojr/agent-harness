@@ -224,3 +224,25 @@ def test_the_rendered_page_equals_one_from_a_new_tally(tmp_path):
         assert any(line.startswith('harness_tool_calls_total{tool="Bash"') for line in counted)
     finally:
         m.db.close()
+
+
+def test_a_page_never_has_two_samples_with_the_same_labels(tmp_path):
+    """Prometheus keeps one sample per label set in a scrape and drops the others, so a repeated one is lost counts."""
+    m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="ok")]))
+    try:
+        # rows that SQL groups apart and the labels do not: the text after a stop reason's colon, and a missing outcome
+        for i, reason in enumerate(("internal_error: KeyError", "internal_error: OSError", "internal_error", "")):
+            m.db.sessions.insert_session(_session(f"f{i}", status="failed", stop_reason=reason))
+        for data in ({"name": "Bash"}, {"name": "Bash", "ok": False}, {"name": "Bash", "ok": True},
+                     {"ok": True}, {"name": "", "ok": True}, {"name": "?", "ok": True}):
+            m.db.sessions.insert_event("f0", "tool_result", data)
+        samples = [line.rpartition(" ") for line in metrics.render(m).splitlines() if not line.startswith("#")]
+        names = [name for name, _, _ in samples]
+        assert sorted(n for n in set(names) if names.count(n) > 1) == []
+        values = {name: float(value) for name, _, value in samples}
+        assert values['harness_sessions_finished_total{status="failed",reason="internal_error"}'] == 3
+        assert values['harness_sessions_finished_total{status="failed",reason=""}'] == 1
+        assert values['harness_tool_calls_total{tool="Bash",ok="false"}'] == 2
+        assert values['harness_tool_calls_total{tool="?",ok="true"}'] == 3
+    finally:
+        m.db.close()
