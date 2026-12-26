@@ -1839,7 +1839,8 @@ class Runner(HostedRuns):
 
             def workspace_ready() -> None:
                 self.db.sessions.update_session(s["id"], context=context, **info)
-                self.bus.emit(s["id"], "workspace_ready", {"repo": project.repo, **info})
+                self.bus.emit(s["id"], "workspace_ready",
+                              {"repo": projects.without_login(project.repo, project.repo), **info})
             await self.db.for_session(s["id"]).awrite(workspace_ready)
         elif not s["run"].get("origin_refreshed"):
             error = await self._refresh_origin(s, project, ws, remote, member)
