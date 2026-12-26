@@ -102,6 +102,28 @@ def test_remote_history_matrix(tmp_path, action):
     asyncio.run(body())
 
 
+@needs_host_git
+def test_a_remote_merge_that_ends_in_conflicts_records_what_it_saved(tmp_path):
+    async def body():
+        async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            sid, name = s["id"], next(p.name for p in src.iterdir() if p.is_file())
+            for repo, text in ((ws, "ours"), (src, "theirs")):
+                (repo / name).write_text(f"{text}\n")
+                projects.git(repo, "commit", "-q", "-a", "-m", text, trusted=True)
+            await m.runner.save_branch(sid)
+            projects.git(ws, "commit", "-q", "--amend", "-m", "rewritten", trusted=True)
+            with pytest.raises(HarnessError, match="merge conflicts") as error:
+                await m.review(sid, "merge")
+            assert error.value.status == 409
+            failed = m.db.sessions.events(sid)[-1]
+            assert failed["type"] == "error" and failed["data"]["message"].startswith("merge failed: merge conflicts")
+            assert failed["data"]["saved"] == projects.head(ws)[:12]
+            projects.git(ws, "commit", "-q", "--amend", "-m", "once more", trusted=True)
+            await m.runner.save_branch(sid)
+            assert m.db.sessions.events(sid)[-1]["data"]["saved"] == projects.head(ws)[:12]
+    asyncio.run(body())
+
+
 # Push and merge share the gate (Manager._review_remote -> _remote_scan_input and _secret_gate), so every failure mode
 # runs on push and one runs on merge.
 @pytest.mark.parametrize("failure,action", [

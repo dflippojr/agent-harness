@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .projects import GitError, git, scratch_index, shared_reads
+from .projects import GitError, git, scratch_index, shared_reads, yes_or_no
 from .review_comments import parse_diff
 
 MAX_DIFF_CHARS = 400_000
@@ -587,17 +587,10 @@ def published(repo: Path, commit: str, tips: list[str]) -> bool:
     """Whether `commit` is at or before one of `tips` (remote-tracking refs, pushed heads): already on the remote,
     so rewriting it would need a force-push. So does a tip that git can't compare it with: a pushed head that no
     longer resolves, or a damaged history. Only a tracking ref that doesn't exist covers nothing."""
-    def ask(*args: str) -> bool | None:
-        """Git's yes (exit code 0) or no (1, without a message), or None when it can't tell."""
-        answer = git(repo, *args, timeout=60, check=False, read_only=True)
-        if answer.code == 0:
-            return True
-        return False if answer.code == 1 and not answer.err.strip() else None
-
     for tip in tips:
-        if tip.startswith("refs/") and ask("rev-parse", "--verify", "-q", tip) is False:
+        if tip.startswith("refs/") and yes_or_no(repo, "rev-parse", "--verify", "-q", tip) is False:
             continue  # no such remote branch
-        if ask("merge-base", "--is-ancestor", commit, tip) is not False:
+        if yes_or_no(repo, "merge-base", "--is-ancestor", commit, tip) is not False:
             return True
     return False
 

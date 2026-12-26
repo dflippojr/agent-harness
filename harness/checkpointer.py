@@ -325,12 +325,16 @@ class Checkpointer:
     def _undo(sid: str, store: Store, workspace: Path, tree: str, before: dict | None, error: Exception,
               status: int) -> tuple[GitError, bool]:
         """Put the workspace back as it was before a failed rewind; returns the error to raise and whether the
-        workspace was put back."""
+        workspace was put back. The files are, also when the branch, HEAD or the index can't be."""
+        failures = []
         try:
             put_git_state(workspace, before)
-            failures = store.restore(workspace, tree)
         except (GitError, OSError, subprocess.SubprocessError) as e:
-            failures = [str(e)]
+            failures.append(str(e))
+        try:
+            failures += store.restore(workspace, tree)
+        except (GitError, OSError, subprocess.SubprocessError) as e:
+            failures.append(str(e))
         if failures:
             log.error("rewind of %s failed and could not be undone: %s; %s", sid, error, failures)
             return GitError(f"the rewind failed ({str(error)[:300]}) and the workspace could not be put back "

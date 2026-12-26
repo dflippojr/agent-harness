@@ -3058,12 +3058,12 @@ class Runner(HostedRuns):
         project = self.project_for(s) if s else None
         if not project or not project.repo or not s["base_commit"] or s["workspace_removed"]:
             return
-        ws = Path(s["workspace"])
+        ws, last_saved = Path(s["workspace"]), projects.saved_head(self.db.sessions.events(sid))
 
         def work() -> dict:
             saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
-            published = projects.publish_local(project, ws, s["branch"])
-            return {**saved, "published": published, "head": projects.head(ws)[:12],
+            published = projects.publish_local(project, ws, s["branch"], last_saved=last_saved)
+            return {**saved, "published": bool(published), "head": projects.head(ws)[:12], "saved": published[:12],
                     **projects.saved_commits(ws, s["base_commit"])}
 
         try:
@@ -3073,8 +3073,8 @@ class Runner(HostedRuns):
                                                              "wasn't saved yet; review saves it when it's back"})
                     return
                 info = await self.hub.call(s["target"], "save_branch", {
-                    "session": sid, "repo": project.repo, "branch": s["branch"], "base_commit": s["base_commit"]},
-                    timeout=300)
+                    "session": sid, "repo": project.repo, "branch": s["branch"], "base_commit": s["base_commit"],
+                    "saved": last_saved}, timeout=300)
             else:
                 info = await asyncio.to_thread(work)
         except (projects.GitError, RunnerError) as e:

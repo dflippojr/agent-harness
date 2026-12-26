@@ -65,7 +65,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
@@ -139,6 +139,7 @@ class GitError(Exception):
     def __init__(self, message: str, status: int = 409):
         super().__init__(message)
         self.status = status
+        self.saved = ""     # the commit that the session branch was saved at before this went wrong (`publish_local`)
 
 
 def _readable(path: str) -> str:
@@ -2775,22 +2776,278 @@ def saved_commits(workspace: Path, base_commit: str) -> dict:
         return {"commits": [], "commits_error": "git could not list its commits"}
 
 
-def publish_local(project: Project, workspace: Path, branch: str, source_ref: str | None = None) -> bool:
-    """Copy the session branch into a local source repository. No-op for URL projects.
+def yes_or_no(repo: Path, *args: str) -> bool | None:
+    """Git's yes (exit code 0) or no (1, without a message) to a command that asks something in a workspace, or None
+    when it can't tell."""
+    answer = git(repo, *args, timeout=60, check=False, read_only=True)
+    if answer.code == 0:
+        return True
+    return False if answer.code == 1 and not answer.err.strip() else None
+
+
+WORK_SECONDS = 200          # for the check of one workspace; the Server waits 300 for a runner's answer
+WORK_REPOSITORIES = 200     # that a workspace may hold and still be checked
+SANDBOX_WORKSPACE = "/workspace"    # where the container has it
+
+
+def reason_to_keep(project: Any, workspace: Path, sid: str, branch: str, base_commit: str, merged: str = "") -> str:
+    """Why removing this workspace would lose work, for a person to read, or ''. The branch of a local project is saved
+    to its source first. `project` is the Server's or the runner's, None when it isn't configured any more. A session
+    without a base commit never had a repository checked out. `merged` is the start of the commit that was merged into
+    the base: a branch that is still there needs no saving."""
+    if not base_commit:
+        return ""
+    if not project or not project.repo:
+        return "its project is no longer set up with a repository"
+    if not os.path.lexists(workspace / ".git"):
+        return "its git repository is missing"
+    known = [base_commit]
+    try:
+        if source_path(project) is not None:
+            snapshot(workspace, f"Uncommitted work before cleanup (session {sid})")
+            tip = git(workspace, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False, read_only=True).out
+            if not merged or not tip.startswith(merged):
+                publish_local(project, workspace, branch, ahead_stays=True)
+            known.append(f"refs/heads/{branch}")
+        return _work_only_here(workspace, known)
+    except subprocess.TimeoutExpired:
+        return "git could not save or check it: it ran into the time limit"
+    except GitError as e:
+        return f"git could not save or check it: {e}"
+
+
+def _work_only_here(workspace: Path, known: list[str]) -> str:
+    """What the workspace, or a repository checked out inside it, holds that is nowhere else: a commit of HEAD, of a
+    local branch, of a stash or of a paused rebase that neither `origin` nor `known` has, or an uncommitted file. ''
+    only when git has said for each of them that there is none; GitError when it can't tell. What git ignores isn't
+    looked at, but for linked worktrees, and neither are commits that only a tag or the reflog still names: tags come
+    with the clone, too, and git doesn't record who made one."""
+    ends, seen, waiting = time.monotonic() + WORK_SECONDS, set(), [(workspace, "")]
+    count = 0
+    while waiting:
+        (repo, recorded), count = waiting.pop(), count + 1
+        if count > WORK_REPOSITORIES:
+            return "it has too many repositories inside to check"
+        top = repo == workspace
+        within, which = (None, "it") if top else (workspace, "a repository inside it")
+        metadata = _resolve_workspace_git(repo, within)[1]
+        seen.add(metadata)
+        with shared_reads():
+            if not top:
+                known = _from_a_remote(repo, within, ends, metadata, recorded)
+            # `--all` is HEAD and every ref. Stashes behind the last one are in its reflog, so the last one is enough.
+            if _told(repo, within, ends, "rev-list", "--max-count=1", "--exclude=refs/remotes/*",
+                     "--exclude=refs/tags/*", "--all", *_parked_commits(metadata), "--stdin",
+                     "--not", "--remotes=origin", input_="".join(f"^{commit}\n" for commit in known)):
+                return f"{which} has commits or stashed changes that exist only there"
+            # "<tag> <mode> <object> <stage>\t<path>": the tag is a small letter or S for a file `status` passes over.
+            listed = _told(repo, within, ends, "ls-files", "-v", "--stage", "-z").split("\0")
+            inside = {entry.partition("\t")[2] for entry in listed if entry[2:].startswith(f"{GITLINK:o} ")}
+            passed_over = [entry.partition("\t")[2] for entry in listed if entry[:1].islower() or entry[:1] == "S"]
+            status = _told(repo, within, ends, "status", "--porcelain=v1", "-z", "--no-renames",
+                           "--untracked-files=normal").split("\0")
+            changed = [(entry[:2], entry[3:]) for entry in status if entry]
+            pointers = _pointers(repo, within, ends, known[0] if top else "HEAD", inside) if inside else {}
+        if top and changed:         # what `_uncommitted` leaves out as well: no commit can hold it
+            hidden = inside & _ignored_submodules(workspace)
+            changed = [(code, path) for code, path in changed if code not in (" M", " D") or path not in hidden]
+        if changed:
+            return f"{which} has files that were not committed"
+        if any(os.path.lexists(repo / path) for path in passed_over):
+            return f"{which} has files that git was told not to look at"
+        for path in sorted(inside):
+            if os.path.lexists(repo / path / ".git"):
+                waiting.append((repo / path, pointers.get(path, "")))
+            elif _holds_entries(repo / path):       # git shows nothing of such a folder
+                return "a repository inside it has lost its .git, but not its files"
+        if _worktree_changed(workspace, metadata, ends):
+            return "a linked worktree inside it has files that were not committed"
+    if any(_submodule_repositories(metadata) - seen for metadata in list(seen)):
+        return "it has the repository of a submodule that is no longer checked out"
+    return ""
+
+
+def _told(repo: Path, within: Path | None, ends: float, *args: str, input_: str | None = None) -> str:
+    """What git answers before the time `ends`. A message counts as a failure (GitError): a broken ref or a folder that
+    git can't open is only a warning to it."""
+    left = ends - time.monotonic()
+    if left <= 0:
+        raise GitError("it ran into the time limit")
+    told = git(repo, *args, timeout=left, check=False, within=within, lossless=True, read_only=True, input_=input_)
+    if told.code != 0 or told.err.strip():
+        raise GitError(f"git {args[0]}: {told.err.strip()[-300:] or f'exit code {told.code}'}")
+    return told.out
+
+
+def _pointers(repo: Path, within: Path | None, ends: float, commit: str, paths: set[str]) -> dict[str, str]:
+    """The commits that `commit`, which a remote has, records for the repositories at `paths`."""
+    listed = _told(repo, within, ends, "ls-tree", "-z", commit, "--", *sorted(paths)).split("\0")
+    entries = [entry.partition("\t")[::2] for entry in listed if entry.startswith(f"{GITLINK:o} ")]
+    return {path: entry.split()[2] for entry, path in entries}
+
+
+_CLONED = re.compile(rb"0+ ([0-9a-f]{40,64}) [^\n]*\tclone: from ")
+
+
+def _from_a_remote(repo: Path, within: Path | None, ends: float, metadata: Path, recorded: str) -> list[str]:
+    """The commits that a repository inside the workspace shows to come from a remote, though no branch of `origin` has
+    to name them, as at a release's tag: what the outer repository `recorded`, where a shallow history ends (git makes
+    no such commit itself) and what it was cloned at (the first entry of the reflog)."""
+    commits = [recorded] if recorded else []
+    commits += (read_state_file(metadata, "shallow") or b"").decode("ascii", "replace").split()
+    cloned = _CLONED.match(read_state_file(metadata / "logs", "HEAD") or b"") if _is_folder(metadata / "logs") else None
+    commits += [cloned.group(1).decode()] if cloned else []
+    if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
+        raise GitError("refusing git state that holds no commit id")
+    if not commits:
+        return []
+    # Only those that it still has: git takes no other in a question. Through stdin: a command line may be too short.
+    return _told(repo, within, ends, "rev-list", "--no-walk", "--ignore-missing", "--stdin",
+                 input_="\n".join(commits) + "\n").split()
+
+
+def _parked_commits(metadata: Path) -> list[str]:
+    """The commits that a repository holds outside its refs: where its linked worktrees are without a branch (their
+    branches are its own), and the uncommitted files that a paused rebase there or in it has put aside."""
+    commits, worktrees = [], [metadata / "worktrees" / name for name in _folder_names(metadata / "worktrees")]
+    for folder in worktrees:
+        commits.append(head_names(read_state_file(folder, "HEAD") or b"")[0])
+    for folder in (metadata, *worktrees):
+        for rebase in ("rebase-merge", "rebase-apply"):
+            if os.path.lexists(folder / rebase):
+                aside = (read_state_file(folder / rebase, "autostash") or b"").decode("ascii", "replace").strip()
+                if aside and not _COMMIT_ID.fullmatch(aside):
+                    raise GitError("refusing git state that holds no commit id")
+                commits.append(aside)
+    return [commit for commit in commits if commit]
+
+
+def _worktree_changed(workspace: Path, metadata: Path, ends: float) -> bool:
+    """Whether a linked worktree that lies inside the workspace has files that were not committed. Git records where it
+    is as an absolute path: the sandbox's, or the host's."""
+    base = metadata.relative_to(_resolve(workspace)).parts
+    for name in _folder_names(metadata / "worktrees"):
+        pointer = (read_state_file(metadata / "worktrees" / name, "gitdir") or b"").decode("utf-8", "replace").strip()
+        if pointer.startswith(f"{SANDBOX_WORKSPACE}/"):
+            pointer = str(_resolve(workspace) / pointer[len(SANDBOX_WORKSPACE) + 1:])
+        try:
+            parts = _pointer_parts(pointer, (*base, "worktrees", name), _resolve(workspace), "worktree")[:-1]
+        except GitError:        # it is elsewhere
+            continue
+        folder = _resolve(workspace).joinpath(*parts)
+        if not parts or not os.path.lexists(folder):
+            continue
+        with _StateDir.open(_resolve(workspace)) as root, _open_parts(root, parts, "worktree"):
+            pass                # no link on the way
+        left = ends - time.monotonic()
+        if left <= 0:
+            raise GitError("it ran into the time limit")
+        where = (metadata / "worktrees" / name, metadata, folder)
+        with isolated_git_dir(folder, _isolate_env(), within=workspace, read_only=True, resolved=where) as (flags, env, _):
+            told = _run([*flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"],
+                        timeout=left, check=False, env=env, lossless=True)
+        if told.code != 0 or told.err.strip():
+            raise GitError(f"git status: {told.err.strip()[-300:] or f'exit code {told.code}'}")
+        if told.out:
+            return True
+    return False
+
+
+def _folder_names(folder: Path) -> list[str]:
+    """The folders in a folder of a git dir, none when it doesn't exist. A link in its place is refused (GitError)."""
+    if not os.path.lexists(folder):
+        return []
+    if not _is_folder(folder):
+        raise GitError(f".git/{folder.name} is not a folder")
+    with os.scandir(folder) as entries:
+        return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+
+
+def _holds_entries(folder: Path) -> bool:
+    try:
+        with os.scandir(folder) as entries:
+            return next(entries, None) is not None
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _submodule_repositories(metadata: Path) -> set[Path]:
+    """The git dirs that a repository keeps for its submodules, checked out or not. A name can have several parts."""
+    found, waiting, steps = set(), [metadata / "modules"], 0
+    while waiting:
+        folder, steps = waiting.pop(), steps + 1
+        if steps > 10 * WORK_REPOSITORIES:
+            raise GitError("too many folders of submodules")
+        if os.path.lexists(folder / "HEAD"):
+            found.add(folder)
+            waiting.append(folder / "modules")
+        else:
+            waiting += [folder / name for name in _folder_names(folder)]
+    return found
+
+
+def saved_head(events: list[dict]) -> str:
+    """The start (12 characters) of the commit that a session's branch was last saved at, by a run's end or a review
+    (one that failed after it, too), from the Server's record of the session. '' when it holds none."""
+    for event in reversed(events):
+        if event["type"] in ("branch_saved", "review", "error") and event["data"].get("saved"):
+            return event["data"]["saved"]
+        if event["type"] in ("branch_saved", "review"):     # a review's head is what it saved; an old runner names no other
+            return event["data"].get("head") or ""
+    return ""
+
+
+def _saved_tip(src: Path, ref: str) -> str:
+    """The commit that branch `ref` is at in the source repository, '' when there is no such branch."""
+    listed = git(src, "for-each-ref", "--format=%(refname) %(objectname)", ref, check=False, trusted=True)
+    if listed.code != 0:
+        log.warning("could not read a saved branch: %r", listed.text[-500:])
+        raise GitError("git could not read the saved branch in the project's repository")
+    return dict(line.split() for line in listed.out.splitlines()).get(ref, "")
+
+
+def publish_local(project: Project, workspace: Path, branch: str, source_ref: str | None = None, *,
+                  last_saved: str = "", ahead_stays: bool = False) -> str:
+    """Copy the session branch into a local source repository and return the commit that it is at there. No-op for URL
+    projects ('').
+
+    A branch saved there before is replaced only by one that contains it, or by one that was rewritten (a rewind, an
+    amended commit) and shares a commit with it, when the saved one is still at `last_saved`: the start of the commit
+    that the session saved last, from the Server's own record. Otherwise somebody added to it there: GitError. With
+    `ahead_stays`, a saved branch that contains this one stays as it is.
 
     Push from the isolated workspace into the trusted source so receive-pack (and its hooks) run in the source,
     not upload-pack inside the agent-writable clone.
     """
     src = source_path(project)
     if src is None:
-        return False
+        return ""
     if not (workspace / ".git").exists():
         if source_ref is not None:  # the scanned commit is what must be published, and it can't be
             raise GitError("the workspace is not a git repository; nothing to publish")
-        return False
-    git(workspace, "push", "--quiet", "--no-verify", str(src),
-        f"+{source_ref or f'refs/heads/{branch}'}:refs/heads/{branch}")
-    return True
+        return ""
+    ref = f"refs/heads/{branch}"
+    commit = git(workspace, "rev-parse", "--verify", f"{source_ref or ref}^{{commit}}", read_only=True).out.strip()
+    lease: tuple[str, ...] = ()
+    saved = _saved_tip(src, ref)
+    if saved == commit:
+        return saved
+    if saved:
+        with shared_reads():
+            contained = yes_or_no(workspace, "merge-base", "--is-ancestor", saved, commit)
+            if contained is False and ahead_stays and yes_or_no(workspace, "merge-base", "--is-ancestor", commit, saved):
+                return saved
+            if contained is False and last_saved and saved.startswith(last_saved) and \
+                    yes_or_no(workspace, "merge-base", saved, commit):
+                lease = (f"--force-with-lease={ref}:{saved}",)      # git refuses it when the branch moves meanwhile
+        if not contained and not lease:
+            raise GitError(f"the saved branch {branch} in the project's repository has commits that this session's "
+                           f"branch doesn't have, so it was not replaced. Ask the agent to merge origin/{branch} into "
+                           "its branch (with --allow-unrelated-histories if git asks for it); then it can be saved. "
+                           "Merging also brings back what those commits hold: if something was removed on purpose, a "
+                           "secret say, don't merge, and ask the person who runs the server to delete the saved branch")
+    git(workspace, "push", "--quiet", "--no-verify", *lease, str(src), f"{commit}:{ref}")
+    return commit
 
 
 def push(project: Project, workspace: Path, branch: str, source_ref: str | None = None) -> str:
@@ -2817,7 +3074,7 @@ def _delete_branch(src: Path, branch: str) -> None:
 
 
 def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch: str, title: str,
-          source_ref: str | None = None) -> dict:
+          source_ref: str | None = None, last_saved: str = "") -> dict:
     """Squash-merge the session branch into the base branch of a local source repository.
 
     A checked-out source is merged in place, which needs it to be on the base branch with nothing staged
@@ -2830,8 +3087,21 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     # A runner has already snapshotted and checked its scanned head; publish that immutable commit.
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
-    publish_local(project, workspace, branch, source_ref)
-    subjects = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}", trusted=True).out.strip()
+    saved = publish_local(project, workspace, branch, source_ref, last_saved=last_saved)
+    try:
+        return _merge_saved(src, sid, branch, base_branch, title)
+    except GitError as e:
+        e.saved = saved
+        raise
+
+
+def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str) -> dict:
+    """`merge` once the session branch is in the source repository."""
+    listed = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}", check=False, trusted=True)
+    if listed.code != 0:        # git's text names a path of the host, and whoever asked for the merge reads the error
+        log.warning("could not compare %s with its base: %r", branch, listed.text[-500:])
+        raise GitError(f"git could not compare {branch} with {base_branch} in the project's repository")
+    subjects = listed.out.strip()
     if not subjects:
         _delete_branch(src, branch)
         return {"merged": False, "message": "nothing to merge: the branch has no commits beyond the base"}

@@ -265,9 +265,9 @@ def test_runner_cleanup_keeps_a_workspace_it_cannot_check(refuse, tmp_path):
     workspace = make_repo(executor.workspace(SID), branch=f"agent/{SID}")
     base = sh(workspace, "rev-parse", "HEAD").strip()
     before = tree(workspace)
-    with pytest.raises(GitError, match=REFUSAL):
-        executor.op_cleanup_workspace({"session": SID, "repo": "https://example.invalid/r.git",
-                                       "branch": f"agent/{SID}", "base_commit": base, "review": ""})
+    done = executor.op_cleanup_workspace({"session": SID, "repo": "https://example.invalid/r.git",
+                                          "branch": f"agent/{SID}", "base_commit": base, "review": ""})
+    assert done["removed"] is False and REFUSAL in done["reason"]
     assert tree(workspace) == before
 
 

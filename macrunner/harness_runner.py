@@ -474,8 +474,8 @@ class Executor:
     def op_save_branch(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
         saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
-        published = projects.publish_local(project, ws, p["branch"])
-        return {**saved, "published": published, "head": projects.head(ws)[:12],
+        published = projects.publish_local(project, ws, p["branch"], last_saved=p.get("saved") or "")
+        return {**saved, "published": bool(published), "head": projects.head(ws)[:12], "saved": published[:12],
                 **projects.saved_commits(ws, p["base_commit"])}
 
     def op_changes(self, p: dict):
@@ -487,8 +487,13 @@ class Executor:
     def op_merge(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
         self._review_head(ws, sid, p)
-        result = projects.merge(project, ws, sid, p["branch"], p["base_branch"], p["title"],
-                                source_ref=p["expect_head"])
+        try:
+            result = projects.merge(project, ws, sid, p["branch"], p["base_branch"], p["title"],
+                                    source_ref=p["expect_head"], last_saved=p.get("saved") or "")
+        except projects.GitError as e:
+            if not e.saved or "saved" not in p:     # a Server that keeps no record of it takes the error as such
+                raise
+            result = {"merged": False, "message": "", "error": str(e), "saved": e.saved[:12]}
         result["head"] = p["expect_head"]
         return result
 
@@ -537,23 +542,17 @@ class Executor:
         return {"head": ""}
 
     def op_cleanup_workspace(self, p: dict):
-        """Remove a session's workspace unless it holds unpushed commits. When git can't tell, its GitError goes to
-        the Server, which reports it as the reason that the workspace was kept."""
+        """Remove a session's workspace, or say why it stays: it holds work that exists only there, or git can't
+        tell."""
         ws, sid = self.workspace(p["session"]), p["session"]
-        if not ws.exists():
-            self.drop_tmpdir(sid)
-            return {"removed": True}
-        if p.get("repo") and p.get("base_commit") and (ws / ".git").exists():
-            project = self.project(p)
-            if not projects.is_url(project.repo):
-                projects.snapshot(ws, f"Uncommitted work before cleanup (session {sid})")
-                projects.publish_local(project, ws, p["branch"])
-            elif p.get("review") in ("pushed", "discarded"):
-                if projects.commits_ahead(ws, f"refs/remotes/origin/{p['branch']}"):
-                    return {"removed": False, "reason": "branch has commits that weren't pushed"}
-            elif projects.commits_ahead(ws, p["base_commit"]):
-                return {"removed": False, "reason": "branch was never pushed"}
-        remove_tree(ws)
+        if ws.exists() and p.get("base_commit"):
+            project = self.project(p) if p.get("repo") else None
+            merged = (p.get("saved") or "") if p.get("review") == "merged" else ""
+            reason = projects.reason_to_keep(project, ws, sid, p["branch"], p["base_commit"], merged)
+            if reason:
+                return {"removed": False, "reason": reason}
+        if ws.exists():
+            remove_tree(ws)
         self.drop_tmpdir(sid)
         return {"removed": True}
 

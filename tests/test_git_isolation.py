@@ -281,7 +281,8 @@ def test_prepare_refresh_snapshot_and_publish_ignore_workspace_exec_config(tmp_p
     assert "+VALUE = 2" in diff["diff"]
     assert not has_marker(diff["diff"])
 
-    assert publish_local(Project(name="proj", repo=str(src)), workspace, info["branch"]) is True
+    saved = publish_local(Project(name="proj", repo=str(src)), workspace, info["branch"])
+    assert saved == sh(src, "rev-parse", info["branch"]).stdout.strip()
     assert sh(src, "show", f"{info['branch']}:app.py").stdout == "VALUE = 2\n"
 
 
@@ -363,7 +364,7 @@ def test_trusted_source_operations_still_see_the_source_repo(tmp_path):
     info = prepare(Project(name="proj", repo=str(src)), workspace, "cafebabe02")
     (workspace / "app.py").write_text("VALUE = 9\n", encoding="utf-8")
     assert snapshot(workspace, "wip") is True
-    assert publish_local(Project(name="proj", repo=str(src)), workspace, info["branch"]) is True
+    assert publish_local(Project(name="proj", repo=str(src)), workspace, info["branch"])
     listed = git(src, "branch", "--list", info["branch"], trusted=True).out.strip()
     assert info["branch"] in listed
 

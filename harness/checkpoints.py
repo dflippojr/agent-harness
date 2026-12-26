@@ -505,17 +505,24 @@ def git_state(workspace: Path, branch: str) -> dict | None:
 
 def put_git_state(workspace: Path, state: dict | None) -> None:
     """Put back what `git_state` saved. HEAD and the index are written through `projects.put_state_file`, which
-    refuses a link at either name or on the path to it (GitError)."""
+    refuses a link at either name or on the path to it (GitError). They are put back also when the branch can't be (its
+    commit is missing, say), which then raises at the end."""
     if state is None:
         return
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
+    problem = None
     if state["branch"]:
         if state["tip"]:
-            projects.git(workspace, "update-ref", projects.branch_ref(state["branch"]), state["tip"])
+            try:
+                projects.git(workspace, "update-ref", projects.branch_ref(state["branch"]), state["tip"])
+            except GitError as e:
+                problem = e
         else:
             projects.git(workspace, "update-ref", "-d", projects.branch_ref(state["branch"]), check=False)
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
+    if problem is not None:
+        raise problem
 
 
 def head_and_branch(workspace: Path) -> tuple[str, str]:
