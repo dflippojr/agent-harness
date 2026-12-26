@@ -462,11 +462,11 @@ def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path
     try:
         root = _StateDir.open(bound)
     except OSError as e:
-        raise GitError(f"{repo} is not a git repository") from e
+        raise GitError(f"{repo.name} is not a git repository") from e
     with root, _open_parts(root, top, "work tree") as tree:
         kind = tree.kind(".git")
         if kind == _MISSING:
-            raise GitError(f"{repo} is not a git repository")
+            raise GitError(f"{repo.name} is not a git repository")
         if kind == _FILE:
             git_parts = _pointer_parts(_gitdir_line(_read_pointer(tree, ".git")), top, bound, "directory")
         elif kind == _DIR:
@@ -1556,15 +1556,81 @@ _BLOCK = 4096
 _LEFT_FREE, _LEFT_FREE_PART = 1 << 30, 20
 # Seconds between the tries of `when_there_is_room`: a minute together, and less where a person waits for the answer.
 ROOM_WAITS, SHORT_ROOM_WAITS = (0.5, 1, 2, 4, 8, 15, 30), (0.5, 1, 2, 4)
+# Seconds in which one call reads the changed files of a workspace (`reading_time`). A runner's answer is waited for no
+# longer than 120.
+READ_TIME = 90
 
 
 class ObjectsLimit(GitError):
     """Host git doesn't read the workspace's objects: they are more than one call takes (`_Taken`), or, with status 503,
     there is no room for them at the moment. `git` raises it with `check=False` too."""
+    what = "git objects"
 
 
-def _no_room(why: str) -> ObjectsLimit:
-    return ObjectsLimit(f"could not read the workspace's git objects now: {why}; try again", 503)
+class FilesLimit(ObjectsLimit):
+    """The same for the workspace's files, which are read from private copies (`store_files`). `late`: the call's time
+    is over (`reading_time`), so it reads no other file either."""
+    what = "files"
+
+    def __init__(self, message: str, status: int = 409, late: bool = False):
+        super().__init__(message, status)
+        self.late = late
+
+
+def _no_room(why: str, kind: type[ObjectsLimit] = ObjectsLimit) -> ObjectsLimit:
+    return kind(f"could not read the workspace's {kind.what} now: {why}; try again", 503)
+
+
+_READ_UNTIL: ContextVar[float | None] = ContextVar("harness_read_until", default=None)
+
+
+@contextmanager
+def reading_time():
+    """One host call that reads the files of a workspace: all that it copies of them, what git does with the copies and
+    its waits for other host calls take `READ_TIME` seconds together. Then `FilesLimit`."""
+    token = _READ_UNTIL.set(time.monotonic() + READ_TIME)
+    try:
+        yield
+    finally:
+        _READ_UNTIL.reset(token)
+
+
+def _too_late() -> FilesLimit:
+    return FilesLimit(f"reading the workspace's files took too long (more than {READ_TIME} seconds); try again", 503,
+                      late=True)
+
+
+def time_to_read(most: float) -> float:
+    """The seconds that a step of `reading_time` may take, `most` without one."""
+    until = _READ_UNTIL.get()
+    left = most if until is None else min(most, until - time.monotonic())
+    if left <= 0:
+        raise _too_late()
+    return left
+
+
+@contextmanager
+def _in_time():
+    """A git command that `time_to_read` stopped is a `FilesLimit`."""
+    try:
+        yield
+    except subprocess.TimeoutExpired:
+        if _READ_UNTIL.get() is None:
+            raise
+        raise _too_late() from None
+
+
+@contextmanager
+def _locked_state(metadata: Path):
+    """Hold the lock that host calls on the git dir `metadata` share. Within `reading_time`, wait no longer than that:
+    each call that waits keeps a thread."""
+    lock, until = _git_state_lock(metadata), _READ_UNTIL.get()
+    if not lock.acquire(timeout=-1 if until is None else max(0, until - time.monotonic())):
+        raise _no_room("another call is using them")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def when_there_is_room(waits: Iterator[float], step: Callable[..., _T], *args) -> _T:
@@ -1676,10 +1742,12 @@ class _Taken:
                                        "run `git gc` in the workspace")
                 yield entry
 
-    def charge(self, size: int, target: int) -> None:
+    def charge(self, size: int, target: int, kind: type[ObjectsLimit] = ObjectsLimit) -> None:
         """Count `size` bytes that are about to be written to the folder open on `target`."""
         assert self.whose is not None
         if self.copied + size > _COPIED:
+            if kind is FilesLimit:
+                raise _no_room(f"one call copies no more than {_COPIED >> 20} MB", kind)
             if self.held.refused:
                 raise _no_room("other calls hold too many files open")
             raise ObjectsLimit(f"more than {_COPIED >> 20} MB of the workspace's git objects would have to be "
@@ -1687,9 +1755,15 @@ class _Taken:
         free = _free_for_copies(target)
         if not _BYTES.take(self.whose, size, _COPIED_IN_ALL, free):
             if free is not None and free < _COPIED_IN_ALL - _BYTES.in_all():
-                raise _no_room("too little of the disk is free")
-            raise _no_room("other calls are copying some")
+                raise _no_room("too little of the disk is free", kind)
+            raise _no_room("other calls are copying some", kind)
         self.copied += size
+
+    def give_back(self, size: int) -> None:
+        """Copies of `size` bytes are gone."""
+        assert self.whose is not None
+        _BYTES.give(self.whose, size)
+        self.copied -= size
 
 
 def _free_for_copies(folder: int) -> int | None:
@@ -2161,6 +2235,8 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
 _STORE = ("update-index", "--add", "--remove", "--replace", "-z", "--stdin")
 _STORE_TRIES = 3            # times a workspace is listed and stored while listed paths keep going away
 _STORE_FILES, _STORE_BYTES = 10_000, 1 << 30    # what one batch of private copies holds, but for one larger file
+# The same for files that are only read: their text is worked on after each batch, and the time ends between batches.
+_READ_BYTES = 64 << 20
 _COPY_CHUNK = 1 << 20
 _HELD = 16                  # levels of a folder that stay open while files are stored
 _ATTRIBUTES = 100 << 20     # git reads a `.gitattributes` that is smaller (ATTR_MAX_FILE_SIZE)
@@ -2207,8 +2283,78 @@ def _remove_folder(folder: Path) -> None:
     os.rmdir(folder)
 
 
-def store_files(root: Path, paths: Sequence[str], folder: Path, store, prefix: str = "",
-                pointer=None) -> tuple[GitResult, list[str]]:
+class _Copied:
+    """The private copies that one call makes of a workspace's files, in all its batches (`_Copies`).
+
+    A file with several names is copied once: its copy stays in `folder` for the other names, the last ones up to
+    `_STORE_BYTES`. With `taken`, the copies count there while they are on the disk. `stored`: git stores each batch as
+    objects that stay until the call ends, so its bytes stay counted."""
+
+    def __init__(self, folder: Path, taken: _Taken | None = None, stored: bool = False):
+        self.folder, self.taken, self.stored = folder, taken, stored
+        self.batch = 0      # bytes of the copies that go with their batch
+        self.kept: dict[tuple[int, ...], tuple[str, int]] = {}      # name in `folder` and bytes, the last used last
+
+    def __enter__(self) -> _Copied:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        for file in list(self.kept):
+            self._drop(file)
+        self.end_batch()
+        if self.folder.exists():
+            _remove_folder(self.folder)
+
+    def _drop(self, file: tuple[int, ...]) -> None:
+        name, size = self.kept.pop(file)
+        self.batch += size
+        with suppress(FileNotFoundError):
+            os.unlink(self.folder / name)
+
+    def end_batch(self) -> None:
+        """The batch's folder is gone."""
+        while len(self.kept) > 1 and sum(size for _, size in self.kept.values()) > _STORE_BYTES:
+            self._drop(next(iter(self.kept)))
+        if self.taken is not None and not self.stored:
+            self.taken.give_back(self.batch)
+        self.batch = 0
+
+    def _charge(self, target: int, size: int) -> None:
+        assert self.taken is not None
+        self.taken.charge(size, target, FilesLimit)
+        self.batch += size
+
+    def put(self, source: int, name: str, out: int) -> bool:
+        """Copy the file open on `source` to `name` in the folder open on `out`; False when its copy got one more
+        name."""
+        st = os.fstat(source)
+        # The number alone may be another file's by now, one that came after the first was removed.
+        file = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        kept = self.kept.pop(file, None)
+        if kept is not None:
+            self.kept[file] = kept
+            with suppress(OSError):     # it has as many names as it can have: copy it again
+                os.link(self.folder / kept[0], name, dst_dir_fd=out)
+                return False
+            self._drop(file)
+        before = self.batch
+        if self.taken is None:
+            _copy_file(source, name, out)
+        else:
+            _copy_file(source, name, out, functools.partial(self._charge, out), lambda: time_to_read(1))
+        if st.st_nlink > 1:
+            self.folder.mkdir(mode=0o700, exist_ok=True)
+            copy = secrets.token_hex(16)
+            with suppress(OSError):     # no hard links on this disk
+                os.link(name, self.folder / copy, src_dir_fd=out)
+                self.kept[file] = copy, self.batch - before if self.taken is not None else st.st_size
+                self.batch = before
+        return True
+
+
+def store_files(root: Path, paths: Sequence[str], folder: Path, store, prefix: str = "", pointer=None,
+                taken: _Taken | None = None, stored: bool = True, unread: list[str] | None = None,
+                ) -> tuple[GitResult, list[str]]:
     """Give the files `paths` of a workspace to git through private copies: the one way files get into an index.
 
     Git opens a file by its path, and the workspace may change meanwhile: a folder on the way that becomes a link would
@@ -2219,21 +2365,42 @@ def store_files(root: Path, paths: Sequence[str], folder: Path, store, prefix: s
 
     `pointer(path)` gives the commit a repository at `path` is at, or None: git sees a repository at that commit there.
     Without `pointer` a folder counts as missed. Returns git's result and the missed paths, which git wasn't given: no
-    longer there, or behind a link."""
+    longer there, or behind a link.
+
+    With `taken`, the copies have its limits (`FilesLimit`), and `reading_time` has one for all of it. `stored`: whether
+    `store` makes objects of the files. A file that can't be copied, or has no room, is an error, or goes to `unread`."""
     missed: list[str] = []
+    most = _STORE_BYTES if stored else _READ_BYTES
     said, done = [], GitResult(0, "", "")
     try:
-        with _Files(root, tuple(part for part in prefix.split("/") if part)) as files:
+        with _Files(root, tuple(part for part in prefix.split("/") if part)) as files, \
+                _Copied(folder / "copies", taken, stored) as copied:
             waiting = list(reversed(paths))
             while waiting and done.code == 0:
-                with _Copies(files, folder / "files", pointer) as copies:
+                with _Copies(files, folder / "files", pointer, copied) as copies:
                     batch = []
-                    while waiting and (not batch or len(batch) < _STORE_FILES and copies.size < _STORE_BYTES):
+                    while waiting and (not batch or len(batch) < _STORE_FILES and copies.size < most):
+                        time_to_read(1)
                         path = waiting.pop()
                         try:
                             (batch if copies.take(path) else missed).append(path)
+                        except FilesLimit as e:
+                            if e.late:
+                                raise
+                            if batch:       # there is more room without the others
+                                waiting.append(path)
+                                break
+                            if unread is None:
+                                raise
+                            unread.append(path)
                         except OSError as e:
-                            raise GitError(f"could not read {_readable(path)[:200]}: {e.strerror or e}") from e
+                            if unread is None:
+                                raise GitError(f"could not read {_readable(path)[:200]}: {e.strerror or e}") from e
+                            unread.append(path)
+                        except GitError:
+                            if unread is None:
+                                raise
+                            unread.append(path)
                     if batch:
                         done = store(copies.tree, batch)
                         said.append(done.err)
@@ -2308,13 +2475,12 @@ class _Copies:
     """A private folder `tree` with copies of a workspace's files, there until the block ends. It is written through
     handles as well, so a path may be as long here as git takes it in the workspace."""
 
-    def __init__(self, files: _Files, tree: Path, pointer):
-        self.files, self.tree, self.pointer = files, tree, pointer
-        self.size = 0                               # of all the copies
+    def __init__(self, files: _Files, tree: Path, pointer, copied: _Copied):
+        self.files, self.tree, self.pointer, self.copied = files, tree, pointer, copied
+        self.size = 0                               # of all the files, each with all its names: git reads them all
         # The folders made here (a copied link is never walked through), each with the size of the `.gitattributes`
         # files in it and above it.
         self.made: dict[tuple[str, ...], int] = {(): 0}
-        self.attributes: dict[tuple[int, ...], str] = {}    # copies of a `.gitattributes` that has several names
 
     def __enter__(self) -> _Copies:
         self.tree.mkdir(mode=0o700)
@@ -2328,12 +2494,8 @@ class _Copies:
 
     def __exit__(self, *_exc) -> None:
         self.out.__exit__()
-        for folder in (self.tree, self._shared()):
-            if folder.exists():
-                _remove_folder(folder)
-
-    def _shared(self) -> Path:
-        return self.tree.with_name("attributes")
+        _remove_folder(self.tree)
+        self.copied.end_batch()
 
     def _make_folder(self, parts: tuple[str, ...]) -> bool:
         there = len(parts)
@@ -2345,8 +2507,20 @@ class _Copies:
             except FileExistsError:     # a file or link was here a moment ago
                 return False
             self.made[parts[:n + 1]] = self.made[parts[:n]]
-            self._copy((*parts[:n + 1], ".gitattributes"), attributes=True)
+            try:
+                self._copy((*parts[:n + 1], ".gitattributes"), attributes=True)
+            except (GitError, OSError):     # no file is read without the attributes it has
+                self._unmake(parts[:n + 1])
+                raise
         return True
+
+    def _unmake(self, parts: tuple[str, ...]) -> None:
+        """Remove a folder that was just made."""
+        del self.made[parts]
+        with suppress(FileNotFoundError):
+            os.unlink(".gitattributes", dir_fd=self.out.folder(parts))
+        self.out.forget()
+        os.rmdir(parts[-1], dir_fd=self.out.folder(parts[:-1]))
 
     def take(self, path: str) -> bool:
         """Copy `path`; False when it isn't there, or is behind a link."""
@@ -2386,13 +2560,16 @@ class _Copies:
                     if attributes:
                         self._copy_attributes(fd, out, parts[:-1])
                     else:
-                        self.size += _copy_file(fd, name, out)
+                        self.size += os.fstat(fd).st_size
+                        self.copied.put(fd, name, out)
                 finally:
                     os.close(fd)
                 return True
         except OSError as e:
             if attributes and e.errno in (*_GONE, errno.EACCES):
                 return False
+            if e.errno in (errno.ENOSPC, errno.EDQUOT) and self.copied.taken is not None:
+                raise _no_room(e.strerror or str(e), FilesLimit) from e
             raise
         if attributes:
             return False
@@ -2416,19 +2593,8 @@ class _Copies:
         if self.made[folder] > _ABOVE:
             raise GitError(f"{_readable('/'.join((*folder, name)))[:200]} and those above it are larger than "
                            f"{_ABOVE >> 20} MB together")
-        # The number alone may be another file's by now, one that came after the first was removed.
-        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-        if key in self.attributes:
-            with suppress(OSError):     # it has as many names as it can have: copy it again
-                os.link(self._shared() / self.attributes[key], name, dst_dir_fd=out)
-                return
-        self.size += _copy_file(source, name, out)
-        if st.st_nlink > 1:
-            self._shared().mkdir(mode=0o700, exist_ok=True)
-            copy = secrets.token_hex(16)
-            with suppress(OSError):     # no hard links on this disk
-                os.link(name, self._shared() / copy, src_dir_fd=out)
-                self.attributes[key] = copy
+        if self.copied.put(source, name, out):
+            self.size += st.st_size
 
     def _repository(self, parts: tuple[str, ...]) -> bool:
         """A folder that git takes for a repository at the same commit, or for an empty one."""
@@ -2456,10 +2622,11 @@ def _whole_blocks(size: int) -> int:
     return size + -size % _BLOCK
 
 
-def _copy_file(source: int, name: str, at: int, charge: Callable[[int], None] | None = None) -> int:
+def _copy_file(source: int, name: str, at: int, charge: Callable[[int], None] | None = None,
+               go_on: Callable[[], object] | None = None) -> int:
     """Copy the open regular file `source` to the new file `name` in the folder open on `at`, no further than its size
     now, since it may be growing. On Linux, holes stay holes. `charge` is told what the copy takes of the disk before it
-    does, most of it at the start. Returns the size."""
+    does, most of it at the start. `go_on` can stop it, by raising. Returns the size."""
     st = os.fstat(source)
     if not stat.S_ISREG(st.st_mode):
         raise FileNotFoundError(errno.ENOENT, "not a regular file any more")
@@ -2484,6 +2651,8 @@ def _copy_file(source: int, name: str, at: int, charge: Callable[[int], None] | 
                 os.lseek(source, at, os.SEEK_SET)
                 os.lseek(fd, at, os.SEEK_SET)
             while at < end:
+                if go_on is not None:
+                    go_on()
                 data = os.read(source, min(_COPY_CHUNK, end - at))
                 if not data:
                     break       # it was cut short
@@ -2720,14 +2889,16 @@ class _SharedReads:
     submodule's `.git` file may name the outer `.git`) would otherwise wait on a lock their own thread holds. The
     second of them is refused instead (GitError), as a repository that can't be read."""
 
-    def __init__(self, stack: ExitStack):
-        self.stack = stack
+    def __init__(self, stack: ExitStack, exact: bool = False):
+        self.stack, self.exact = stack, exact
         self.taken = stack.enter_context(_Taken())
         self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
 
     def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
         # A GitError here is the call's own, as without sharing; the next read tries again.
         resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
+        if self.exact and str(resolved[2]) != os.path.normpath(str(repo)):
+            raise GitError("refusing git work tree outside the workspace")
         held = self.dirs.get(resolved[1])
         if held is None:
             flags, env, _tmp = self.stack.enter_context(
@@ -2742,7 +2913,7 @@ _SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_read
 
 
 @contextmanager
-def shared_reads():
+def shared_reads(exact: bool = False):
     """Inside this block, read-only git calls (`git(..., read_only=True)`) on one workspace repository share one
     throwaway git dir: its ref state, config and index are copied once, by the first of them, rather than once per
     call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
@@ -2750,12 +2921,15 @@ def shared_reads():
     Each repository's state lock is held from its first read to the end of the block, so make no other host git call
     on those repositories inside it. A block inside another adds nothing. The limits of one call (`_Taken`) are those of
     the whole block.
+
+    `exact`: every repository is named by its canonical path, as for one found inside a workspace. One that is somewhere
+    else by now, behind a link, is refused (GitError).
     """
     if _SHARED_READS.get() is not None:
         yield
         return
     with ExitStack() as stack:
-        token = _SHARED_READS.set(_SharedReads(stack))
+        token = _SHARED_READS.set(_SharedReads(stack, exact))
         try:
             yield
         finally:
@@ -2768,6 +2942,189 @@ def scratch_index():
     read-only git commands that build an index of their own (`git(..., index=...)`)."""
     with tempfile.TemporaryDirectory(prefix="harness-index-", dir=_temp_dir()) as raw_tmp:
         yield _resolve(Path(raw_tmp)) / "index"
+
+
+@contextmanager
+def _private_reads(repo: Path, within: Path | None):
+    """For host code that reads the files of the workspace repository `repo` itself: yield (flags, env, root, prefix,
+    folder, taken). The first two are for git (`shared_reads`), `folder` is private and on the workspace's disk, and the
+    files lie below `prefix` in the canonical path `root`, the outer repository or folder, for `store_files`."""
+    with _in_time(), shared_reads():
+        shared = _SHARED_READS.get()
+        assert shared is not None
+        flags, env = shared.enter(repo, within)
+        # Not looked up again: what the path leads to may have changed.
+        work_tree = next(resolved[2] for resolved, _flags, known in shared.dirs.values() if known is env)
+        top = Path(os.path.normpath(str(repo))).relative_to(within).parts if within is not None else ()
+        root = Path(*work_tree.parts[:len(work_tree.parts) - len(top)])
+        yield flags, env, root, "/".join(top), Path(env["GIT_OBJECT_DIRECTORY"]).parent, shared.taken
+
+
+def _in_tree(tree: Path) -> tuple[str, ...]:
+    """Options before a git command that make the private folder `tree` its work tree."""
+    return "--work-tree", str(tree), "-C", str(tree)
+
+
+def read_files(repo: Path, paths: Sequence[str], read: Callable[[tuple[str, ...], list[str]], None],
+               within: Path | None = None, unread: list[str] | None = None) -> None:
+    """Call `read(options, paths)` for files of a workspace, a batch at a time and in this order. With `options` before
+    the command, `git(repo, ..., read_only=True)` finds private copies of them in place of the work tree, so that it
+    opens nothing by name there (`store_files`). A path that is gone, or behind a link, is left out. One that can't be
+    read is a GitError, or goes to `unread`; so do those that are left when it can't go on."""
+    done: set[str] = set()
+
+    def each(tree: Path, batch: list[str]) -> GitResult:
+        read(_in_tree(tree), batch)
+        done.update(batch)
+        return GitResult(0, "", "")
+    try:
+        with _private_reads(repo, within) as (_flags, _env, root, prefix, folder, taken):
+            store_files(root, paths, folder, each, prefix=prefix, taken=taken, stored=False, unread=unread)
+    except GitError:
+        if unread is None:
+            raise
+        done.update(unread)
+        unread += [path for path in paths if path not in done]
+
+
+@contextmanager
+def work_tree_index(repo: Path, untracked: Sequence[str] = (), within: Path | None = None, timeout: float = 600,
+                    unread: list[str] | None = None):
+    """The work tree of a workspace repository as an index, for `git diff --cached`: yield (index, options).
+
+    `index` is a copy of the workspace's, in which every file that differs from it is stored as it is now, through
+    private copies (`store_files`). With it as `index=` and `options` before the command,
+    `git(repo, ..., read_only=True)` tells what `git diff` tells about the work tree, and opens no file there: `options`
+    name a private folder as the work tree. It holds only the `.gitattributes` files among the `untracked` paths; git
+    finds the others in the index. A path that went away meanwhile, or is behind a link by now, counts as deleted.
+    GitError when a file can't be read. With `unread` it goes there and stays as the workspace's index has it. One that
+    git takes into no index (a link named `.gitmodules`) goes there too, and counts as deleted."""
+    with _private_reads(repo, within) as (flags, env, root, prefix, folder, taken), scratch_index() as index:
+        copied = Path(env["GIT_INDEX_FILE"])
+        if copied.is_file():
+            shutil.copy2(copied, index)     # with its time, which git compares with the files'
+        env = _with_index(env, index)
+        # This index is never checked out, so any name in it will do. A diff doesn't mind line endings.
+        flags = [*flags, "-c", "core.protectNTFS=false", "-c", "core.protectHFS=false", "-c", "core.safecrlf=false"]
+
+        def run(*args: str, paths: Sequence[str] = (), tree: Path | None = None) -> GitResult:
+            result = _run([*flags, *(_in_tree(tree) if tree is not None else ()), *args],
+                          timeout=time_to_read(timeout), check=False, env=env, lossless=True,
+                          input_="".join(f"{path}\0" for path in paths) if paths else None)
+            if result.code != 0 or "Ignoring path " in result.err:
+                raise GitError(f"could not read the workspace's changed files: {result.text[-300:]}")
+            return result
+
+        def store(tree: Path, paths: list[str]) -> GitResult:
+            try:
+                return run(*_STORE, paths=paths, tree=tree)
+            except FilesLimit:
+                raise
+            except GitError:
+                if len(paths) == 1:
+                    if unread is not None and (tree / paths[0]).is_symlink():
+                        unread.append(paths[0])
+                        return run("update-index", "--force-remove", "-z", "--stdin", paths=paths)
+                    return _store_as_it_is(run, tree, paths[0])
+            half = len(paths) // 2
+            store(tree, paths[:half])
+            return store(tree, paths[half:])
+        listed = run("diff", "--raw", "-z", "--no-renames")
+        gone, there, repositories, unmerged = _changed_files(listed.out)
+        inside = f"{prefix}/" if prefix else ""
+        top = tuple(part for part in prefix.split("/") if part)
+        if listed.err:      # git leaves out what it can't look at, and only says so
+            closed = _closed(root, top, [path for path in dict.fromkeys(run("ls-files", "-z").out.split("\0")) if path])
+            if closed and unread is None:
+                raise GitError(f"could not read {_readable(closed[0])[:200]}: its folder can't be opened")
+            if unread is not None:
+                unread += closed
+        unknown = {path for path in repositories if _unreadable(root, [inside + path])}    # git compares nothing then
+        gone, there = ([path for path in paths if path not in unknown] for paths in (gone, there))
+        if gone:
+            run("update-index", "--force-remove", "-z", "--stdin", paths=gone)
+        if unmerged:        # whose kind of file counts where the disk can't tell
+            run("update-index", "-z", "--index-info", paths=_first_entries(run("ls-files", "-u", "-z").out, unmerged))
+        if there:
+            _, missed = store_files(root, there, folder, store, prefix=prefix,
+                                    pointer=lambda path: _pointer(root, inside + path), taken=taken, unread=unread)
+            if missed:
+                run("update-index", "--force-remove", "-z", "--stdin", paths=missed)
+        with ExitStack() as stack:
+            try:
+                files = stack.enter_context(_Files(root, top))
+                copied = stack.enter_context(_Copied(folder / "copies", taken))
+                copies = stack.enter_context(_Copies(files, folder / "files", None, copied))
+                for path in untracked:
+                    if path.rpartition("/")[2] == ".gitattributes":
+                        copies.take(path)
+            except OSError as e:
+                raise GitError(f"could not copy the workspace's files: {e.strerror or e}") from e
+            yield index, _in_tree(copies.tree)
+
+
+def _closed(root: Path, top: tuple[str, ...], paths: list[str]) -> list[str]:
+    """Those of `paths`, below `top` in `root`, of which nobody can say whether they are there. One behind a link is
+    gone, wherever the link leads."""
+    def fails(look: Callable[[str], object], path: str) -> bool:
+        try:
+            look(path)
+        except OSError as e:
+            return e.errno not in _GONE
+        return False
+    where = root.joinpath(*top)
+    try:
+        with _Files(root, top) as files:
+            def held(path: str) -> None:
+                *folder, name = path.split("/")
+                os.stat(name, dir_fd=files.folder(tuple(folder)), follow_symlinks=False)
+            # By its name too: git can look into a folder that can't be listed.
+            return [path for path in paths if fails(held, path) and fails(lambda path: os.lstat(where / path), path)]
+    except OSError as e:
+        raise GitError(f"could not read the workspace's files: {e.strerror or e}") from e
+
+
+def _changed_files(raw: str) -> tuple[list[str], list[str], list[str], set[str]]:
+    """From `git diff --raw -z` between an index and its work tree: the paths that have to leave the index first, those
+    to store, those that are repositories, and those in conflict that are in the work tree."""
+    submodule, fields = f"{GITLINK:o}", raw.split("\0")
+    gone, there, repositories, unmerged = {}, {}, {}, set()      # in git's order
+    for meta, path in zip(fields[::2], fields[1::2], strict=False):
+        before, now, _, _, status = meta.removeprefix(":").split(" ")
+        if now == "000000":
+            gone[path] = True
+            continue
+        there[path] = True
+        if status == "U":
+            unmerged.add(path)
+        if now == submodule:
+            repositories[path] = True
+            if before != submodule and status != "U":       # it stands where a file was
+                gone[path] = True
+    return list(gone), list(there), list(repositories), unmerged
+
+
+def _first_entries(listed: str, unmerged: set[str]) -> list[str]:
+    """From `git ls-files -u -z`, for `update-index --index-info`: the first entry of each path that is `unmerged`, the
+    one that `git diff` of a commit and the work tree goes by."""
+    entries: dict[str, str] = {}
+    for line in filter(None, listed.split("\0")):
+        meta, _, path = line.partition("\t")
+        if path in unmerged:
+            mode, blob, _ = meta.split(" ")
+            entries.setdefault(path, f"{mode} {blob} 0\t{path}")
+    return list(entries.values())
+
+
+def _store_as_it_is(run, tree: Path, path: str) -> GitResult:
+    """Store one file that git can't convert as `.gitattributes` says (`working-tree-encoding`), unconverted: a diff
+    shows it so."""
+    mode = os.lstat(tree / path).st_mode
+    if not stat.S_ISREG(mode):
+        raise GitError(f"could not store {_readable(path)[:200]}")
+    blob = run("hash-object", "-w", "--no-filters", "--", path, tree=tree).out.strip()
+    executable = "100755" if mode & stat.S_IXUSR else "100644"
+    return run("update-index", "--add", "--replace", "--cacheinfo", f"{executable},{blob},{path}")
 
 
 @contextmanager
@@ -2790,7 +3147,7 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
     # Copy-in and copy-out are one transaction among host callers (#426). Git in the container takes no part in this
     # lock; `_write_back` handles what it changes meanwhile (#1164). Keep other repos independent.
     shared = _SHARED_READS.get()
-    with _git_state_lock(metadata), ExitStack() as stack:
+    with _locked_state(metadata), ExitStack() as stack:
         taken = shared.taken if shared is not None else stack.enter_context(_Taken())
         raw_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()))
         base = _resolve(Path(raw_tmp))  # canonical: the state copy refuses links anywhere on its paths

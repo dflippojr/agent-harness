@@ -10,13 +10,15 @@ checked-out submodule is shown with its parent repository, under its path from t
 from __future__ import annotations
 
 import difflib
+import errno
 import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .projects import GitError, git, scratch_index, shared_reads, yes_or_no
+from .projects import (FilesLimit, GitError, ObjectsLimit, git, read_files, reading_time, scratch_index, shared_reads, time_to_read,
+                       work_tree_index, yes_or_no)
 from .review_comments import parse_diff
 
 MAX_DIFF_CHARS = 400_000
@@ -42,9 +44,10 @@ CODECS = ((b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\x00\x00\xfe\xff", "utf-32-b
 # Merge whose input states neither.
 SCAN_COVERS = ("submodules", "utf-16", "utf-32", "submodule-pointers", "merge-head-tree")
 SECTION = re.compile(r"(?m)^(?=diff --git )")
-# Untracked files are read in one run: added with intent to add (`add -N`) to an index that holds nothing else, then
-# diffed against the working tree, which gives each the text `git diff --no-index /dev/null <file>` gives. The
-# executable bit and links come from the disk, as with --no-index, whatever the workspace's config says.
+# Untracked files are read in one run for each batch of private copies: added with intent to add (`add -N`) to an index
+# that holds nothing else, then diffed against the copies, which gives each the text `git diff --no-index /dev/null
+# <file>` gives. The executable bit and links come from the copies, as with --no-index, whatever the workspace's config
+# says.
 UNTRACKED = ("-c", "core.filemode=true", "-c", "core.symlinks=true", "--literal-pathspecs")
 # The history since the base is read in one `git log` (#1165): every commit in base..head, oldest first, each diffed
 # against its first parent as `git diff <parent> <commit>` would, under a line that names it and its parents. A diff
@@ -66,15 +69,18 @@ EXACT_DIFF_LINES = 5_000
 class Diff:
     """A diff for the viewer and the scan. `raw` holds, for the scan only, the as-written lines of each file shown
     decoded in `text`; `undecoded` names files that claim UTF-16 or UTF-32 but don't decode (shown raw; `raw` also
-    holds a lenient decode of them)."""
+    holds a lenient decode of them). `unread`: the files, or submodules, whose content could not be read and is missing
+    here; `.` stands for all changes of tracked files."""
     text: str = ""
     raw: str = ""
     undecoded: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
 
     def add(self, other: Diff) -> Diff:
         self.text += other.text
         self.raw += other.raw
         self.undecoded += other.undecoded
+        self.unread += other.unread
         return self
 
 
@@ -97,18 +103,25 @@ def _git(repo: Path, *args: str, strict: bool = False, within: Path | None = Non
     return git(repo, *args, timeout=60, check=strict, within=within, read_only=True).out
 
 
-def find_repos(root: Path, depth: int = 2) -> list[Path]:
-    if (root / ".git").exists():
-        return [root]
+def find_repos(root: Path, depth: int = 2, closed: list[Path] | None = None) -> list[Path]:
+    """The repositories in the folder `root`: itself, or those in its folders. A folder that can't be opened goes to
+    `closed`, since nobody can say whether it is one or holds any."""
     found: list[Path] = []
-    if depth == 0:
-        return found
     try:
-        children = sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and p.name not in SKIP)
-    except OSError:
+        entries = list(root.iterdir())
+        try:
+            os.stat(root / ".git")
+            return [root]
+        except OSError as e:
+            if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+        children = sorted(p for p in entries if p.is_dir() and not p.is_symlink() and p.name not in SKIP)
+    except OSError as e:
+        if closed is not None and e.errno not in (errno.ENOENT, errno.ENOTDIR):     # it is gone by now
+            closed.append(root)
         return found
-    for child in children:
-        found += find_repos(child, depth - 1)
+    for child in children if depth else ():
+        found += find_repos(child, depth - 1, closed)
     return found
 
 
@@ -148,35 +161,41 @@ def _run_diff(repo: Path, args: tuple[str, ...], prefix: str, within: Path | Non
 
 def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, strict: bool = False,
           ok: tuple[int, ...] = (0,), what: str = "", command: tuple[str, ...] = ("diff",),
-          index: Path | None = None, timeout: float = 60) -> Diff:
+          index: Path | None = None, timeout: float = 60, timed: bool = False) -> Diff:
     """One `git diff`, with each UTF-16 or UTF-32 file (byte order mark on either side) replaced by a diff of its
-    decoded text.
+    decoded text. `timed`: it reads copies of a workspace's files, in the time that all of them have (`time_to_read`).
 
     The output is read losslessly (surrogate escapes) so the files' bytes can be rebuilt, and turned into the usual
     text at the end (`_text`)."""
-    result = _run_diff(repo, args, prefix, within, command=command, index=index, timeout=timeout)
+    left = time_to_read if timed else lambda most: most
+    result = _run_diff(repo, args, prefix, within, command=command, index=index, timeout=left(timeout))
     if result.code not in ok:
         if strict:
             raise GitError(what or f"git diff {' '.join(args[:2])} failed for the secret scan")
         return Diff()
 
     def whole() -> list[str]:  # one more run with every line as context, only when some file needs it
-        again = _run_diff(repo, args, prefix, within, whole=True, command=command, index=index, timeout=timeout)
+        again = _run_diff(repo, args, prefix, within, whole=True, command=command, index=index,
+                          timeout=left(timeout))
         return SECTION.split(again.out) if again.code in ok else []
-    return _decoded_diff(result.out, whole)
+    return _decoded_diff(result.out, whole, lambda: left(1))
 
 
-def _decoded_diff(output: str, read_whole: Callable[[], list[str]]) -> Diff:
+def _decoded_diff(output: str, read_whole: Callable[[], list[str]], go_on: Callable[[], object] = lambda: None) -> Diff:
     """Lossless `git diff` output `output` with each UTF-16 or UTF-32 file replaced by a diff of its decoded text.
     `read_whole` gives the same diff's sections with every line as context, for a file whose sections don't hold it
-    all; it is called at most once."""
-    sections = SECTION.split(output)
-    candidates = [i for i, s in enumerate(sections) if _maybe_encoded(s)]
+    all; it is called at most once. `go_on` is called for each file, and can stop it by raising."""
+    sections, candidates = SECTION.split(output), []
+    for i, section in enumerate(sections):
+        go_on()
+        if _maybe_encoded(section):
+            candidates.append(i)
     if not candidates:
         return Diff(_text(output))
     whole: list[str] | None = None
     out = Diff()
     for i, section in enumerate(sections):
+        go_on()
         if i not in candidates:
             out.text += _text(section)
             continue
@@ -341,32 +360,64 @@ def _hunks(old: list[tuple[str, bool]], new: list[tuple[str, bool]]) -> list[str
 
 def _repo_diff(repo: Path, base: str, untracked: list[str], strict: bool = False, *, prefix: str = "",
                within: Path | None = None) -> Diff:
-    diff = _diff(repo, base, prefix=prefix, within=within, strict=strict) if base else Diff()
+    """`base` to the work tree. The text comes from private copies and from what is stored of them, since a folder in the
+    work tree can become a link at any time. Git goes through the work tree by name only to find which files differ."""
+    diff, unread = Diff(), None if strict else []
+    if base:
+        try:
+            with work_tree_index(repo, untracked, within, BATCH_TIMEOUT, unread) as (index, options):
+                diff = _diff(repo, "--cached", base, prefix=prefix, within=within, strict=True,
+                             command=(*options, "diff"), index=index, timed=True)
+                diff.unread += unread or []
+        except GitError:
+            if strict:
+                raise
+            diff = Diff(unread=["."])
     return diff.add(_untracked_diff(repo, untracked, strict, prefix, within))
 
 
 def _untracked_diff(repo: Path, untracked: list[str], strict: bool, prefix: str, within: Path | None) -> Diff:
-    """Each untracked file as a new file, in one run (`UNTRACKED`). A nested repository (listed as `dir/`) and a
-    path gone since the listing add nothing, as `git diff --no-index` gives nothing for them. If the run fails, each
-    file is read on its own, so one that can't be read fails a strict read and is left out otherwise."""
-    paths = [path for path in untracked if not path.endswith("/") and os.path.lexists(repo / path)]
-    if not paths:
-        return Diff()
+    """Each untracked file as a new file (`UNTRACKED`). A nested repository (listed as `dir/`) and a path gone since the
+    listing add nothing, as `git diff --no-index` gives nothing for them. One that can't be read fails a strict read and
+    is named in `unread` otherwise."""
+    diff = Diff()
+    paths = sorted((path for path in untracked if not path.endswith("/")), key=os.fsencode)
+
+    def read(options: tuple[str, ...], some: list[str]) -> None:
+        diff.add(_untracked_batch(repo, options, some, strict, prefix, within))
+    if paths:
+        read_files(repo, paths, read, within, None if strict else diff.unread)
+    return diff
+
+
+def _untracked_batch(repo: Path, options: tuple[str, ...], paths: list[str], strict: bool, prefix: str,
+                     within: Path | None) -> Diff:
+    """If the one run for `paths` fails, each file is read on its own."""
     with scratch_index() as index:
-        added = git(repo, *UNTRACKED, "add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul",
-                    input_="\0".join(paths), timeout=BATCH_TIMEOUT, check=False, within=within, read_only=True,
-                    index=index)
+        added = git(repo, *options, *UNTRACKED, "add", "--intent-to-add", "--pathspec-from-file=-",
+                    "--pathspec-file-nul", input_="\0".join(paths), timeout=time_to_read(BATCH_TIMEOUT), check=False,
+                    within=within, read_only=True, index=index)
         if added.code == 0:
             try:
-                return _diff(repo, prefix=prefix, within=within, strict=True, command=(*UNTRACKED, "diff"),
-                             index=index, timeout=BATCH_TIMEOUT)
+                return _diff(repo, prefix=prefix, within=within, strict=True, command=(*options, *UNTRACKED, "diff"),
+                             index=index, timeout=BATCH_TIMEOUT, timed=True)
+            except FilesLimit:
+                raise
             except GitError:
                 pass
     diff = Diff()
     for path in paths:
-        # Git for Windows maps /dev/null for --no-index too.
-        diff.add(_diff(repo, "--no-index", "--", "/dev/null", path, prefix=prefix, within=within, strict=strict,
-                       ok=(0, 1), what="could not read an untracked file for the secret scan"))
+        try:
+            # Git for Windows maps /dev/null for --no-index too.
+            diff.add(_diff(repo, "--no-index", "--", "/dev/null", path, prefix=prefix, within=within, strict=True,
+                           ok=(0, 1), command=(*options, "diff"), timed=True,
+                           what="could not read an untracked file for the secret scan"))
+        except FilesLimit:
+            raise
+        except GitError:
+            if strict:
+                raise
+            diff.unread.append(path)
     return diff
 
 
@@ -435,6 +486,7 @@ class _Walk:
     outer: Path
     found: Submodules
     files: list[dict] | None = None  # the outer repository's file list, when submodule files belong in it
+    strict: bool = False    # whether a submodule that has no room or time now (`ObjectsLimit`) is an error
 
 
 def _submodule(walk: _Walk, repo: Path, path: str, prefix: str, depth: int, needs: tuple[str, ...]) -> Path | None:
@@ -474,11 +526,13 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
             if old != recorded:
                 walk.found.note(walk.found.not_checked_out, prefix + path)
             continue
-        sub = _submodule(walk, repo, path, prefix, depth, (old, recorded))
-        if sub is None:
-            continue
         here = f"{prefix}{path}/"
         try:
+            sub = _submodule(walk, repo, path, prefix, depth, (old, recorded))
+            if sub is None:
+                if prefix + path in walk.found.unavailable:
+                    out.unread.append(prefix + path)
+                continue
             files = _status_files(sub, True, walk.outer)
             untracked = [f["path"] for f in files if f["status"] == "??" and "__pycache__/" not in f["path"]]
             diff = _repo_diff(sub, old or EMPTY_TREE, untracked, True, prefix=here, within=walk.outer)
@@ -487,8 +541,14 @@ def _worktree_submodules(walk: _Walk, repo: Path, base: str, prefix: str, depth:
                 upto = _diff(sub, old or EMPTY_TREE, commit, prefix=here, within=walk.outer, strict=True)
                 diff.raw += upto.text + upto.raw
                 diff.undecoded += [name for name in upto.undecoded if name not in diff.undecoded]
+        except ObjectsLimit:    # its commits may all be there
+            if walk.strict:
+                raise
+            out.unread.append(prefix + path)
+            continue
         except GitError:
             walk.found.note(walk.found.unavailable, prefix + path)
+            out.unread.append(prefix + path)
             continue
         if walk.files is not None:
             walk.files += [{**f, "path": here + f["path"]} for f in files]
@@ -600,6 +660,10 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     """Each repository's full (untruncated) diff from its base to the working tree, untracked files included,
     and each commit since the base with its own diff (`commits`).
 
+    The changed files of all repositories are read within one `reading_time`. When one can't be read, or there is no time
+    or room for it, a strict read fails, and any other names it in the optional key `unread` (`Diff`). So it is with a
+    repository, or a folder that may hold some, that can't be opened: its `unread` is `.`.
+
     Checked-out submodules add their changed content under their paths (`files` too). Optional keys: `raw` (as
     written, for the scan, of files shown decoded), `undecoded`, `submodules_unavailable` (could not be read, so
     the scan can't pass), `submodules_not_checked_out` (only their pointer is known) and `submodule_pointers` (the
@@ -609,16 +673,33 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     working diff) where it differs from the repository's own working-tree diff, and `net_same: True` where it
     doesn't, so each entry states its net diff one way or the other."""
     workspace = workspace.resolve()
-    out = []
-    for repo in find_repos(workspace):
-        with shared_reads():  # one throwaway git dir for each repository's reads (#1165)
-            out.append(_repo_entry(workspace, repo, base_commit, strict, net))
+    out, closed = [], []
+    with reading_time():
+        for repo in find_repos(workspace, closed=closed):
+            try:
+                with shared_reads(exact=True):  # one throwaway git dir for each repository's reads (#1165)
+                    out.append(_repo_entry(workspace, repo, base_commit, strict, net))
+            except PermissionError:
+                closed.append(repo)
+    names = [repo.relative_to(workspace).as_posix() for repo in closed]
+    if names and strict:
+        raise GitError(f"could not read {'the workspace' if names[0] == '.' else names[0]}: it can't be opened")
+    out += [{"repo": repo, "path": name, "files": [], "base": "", "diff": "", "head": "", "commits": [], "branch": "",
+             "subjects": [], "unread": ["."]} for repo, name in zip(closed, names, strict=True)]
     return out
 
 
 def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bool, net: bool) -> dict:
     """`repo_diffs`' entry for one repository."""
-    files = _status_files(repo, strict)
+    unread: list[str] = []
+    try:
+        files = _status_files(repo, strict=True)
+    except ObjectsLimit:
+        raise
+    except GitError:
+        if strict:
+            raise
+        files, unread = [], ["."]
     # Show untracked files in the diff too, without staging anything for real.
     untracked = [f["path"] for f in files if f["status"] == "??" and "__pycache__/" not in f["path"]]
     base = _base_commit(repo, workspace, base_commit)
@@ -628,8 +709,9 @@ def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bo
     head = _git(repo, "rev-parse", "--verify", "-q", "HEAD", strict=strict).strip()
     found = Submodules()
     diff = _repo_diff(repo, base, untracked, strict)
+    diff.unread += [path for path in unread if path not in diff.unread]
     own = Diff(diff.text, diff.raw, list(diff.undecoded))  # the repository's own files, before its submodules
-    diff.add(_worktree_submodules(_Walk(repo, found, files), repo, base, "", 0))
+    diff.add(_worktree_submodules(_Walk(repo, found, files, strict), repo, base, "", 0))
     entry: dict = {"repo": repo, "path": repo.relative_to(workspace).as_posix() or ".", "files": files,
                    "base": base, "diff": diff.text, "head": head,
                    "commits": commit_diffs(repo, base, strict, head or "HEAD", found=found),
@@ -643,7 +725,7 @@ def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bo
     if net and base and head:  # every pointer that differs between the base and the commit Merge applies
         for path, _, _ in _gitlink_changes(repo, base, head, None):
             found.note(found.moved, path)
-    for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded),
+    for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded), ("unread", diff.unread),
                        ("submodules_unavailable", found.unavailable),
                        ("submodules_not_checked_out", found.not_checked_out),
                        ("submodule_pointers", found.moved)):
@@ -693,6 +775,6 @@ def changes_from_diffs(diffs: list[dict], scan=None) -> dict:
         repos.append({"path": d["path"], "branch": d["branch"], "files": d["files"], "diff": diff,
                       "truncated": truncated, "base": base[:12], "head": d["head"][:12],
                       "parsed": parse_diff(diff),
-                      "commits": d["subjects"],
+                      "commits": d["subjects"], "unread": list(d.get("unread", ())),
                       "submodules_not_checked_out": list(d.get("submodules_not_checked_out", ()))})
     return {"repos": repos} if secret is None else {"repos": repos, "secret_scan": secret}

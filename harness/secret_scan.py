@@ -177,7 +177,8 @@ class Scanner:
         as-written lines of files the diff shows decoded, and a lenient decode of `undecoded` files), `undecoded`
         (files that claim UTF-16 or UTF-32 but don't decode, scanned as written and listed in the result: Push and
         Merge wait for them), and per repo `submodules_unavailable` (submodules that could
-        not be read: the scan is `unavailable`, naming them).
+        not be read) and `unread` (files whose content is missing in `diff`). With either, the rest is scanned, and the
+        result is `unavailable`, names them and has the findings.
 
         Returns {status: ok|unavailable|error, message, scanner, findings, undecoded, cached, elapsed_ms}. Each
         finding carries a private `_spans` list [(diff line index, byte start, byte end)] for `redact`."""
@@ -190,7 +191,7 @@ class Scanner:
         if hit is not None:
             return {**hit, "cached": True, "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
         result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": [], "undecoded": _undecoded(repos)}
-        if problem := self.problem() or _unreadable(repos):
+        if problem := self.problem():
             return {**result, "status": "unavailable", "message": problem, "cached": False, "elapsed_ms": 0}
         # Commits and scan-only text come after the repos, so their spans never match a repo index in `redact`.
         commits = [(r, c) for r in repos for c in r.get("commits", ())]
@@ -206,6 +207,8 @@ class Scanner:
                 result["findings"] = _findings(self._run(text), text, where, entries, salt)
             except ScannerUnavailable as e:
                 return {**result, "status": "error", "message": str(e), "cached": False, "elapsed_ms": 0}
+        if missing := "; ".join(filter(None, (_unreadable(repos), _unread(repos)))):
+            result.update(status="unavailable", message=missing)
         with self._lock:
             self._cache[key] = result
             while len(self._cache) > CACHE_SIZE:
@@ -246,7 +249,7 @@ def _input_key(r: dict) -> tuple:
     """Everything a repo entry feeds the scan: a commit's diff can change without its SHA (a submodule checked out
     since), so diffs are hashed, not named."""
     return (r["path"], r.get("head", ""), _digest(r["diff"]), _digest(r.get("raw", "")),
-            tuple(r.get("undecoded", ())), tuple(r.get("submodules_unavailable", ())),
+            tuple(r.get("undecoded", ())), tuple(r.get("submodules_unavailable", ())), tuple(r.get("unread", ())),
             tuple((c["sha"], _digest(c["diff"]), _digest(c.get("raw", "")), tuple(c.get("undecoded", ())))
                   for c in r.get("commits", ())))
 
@@ -265,6 +268,16 @@ def _unreadable(repos: list[dict]) -> str:
         return ""
     return (f"{UNREADABLE}{'' if len(names) == 1 else 's'} {', '.join(names)}: a commit "
             "it records is missing or it could not be opened, so its content was not scanned")
+
+
+def _unread(repos: list[dict]) -> str:
+    names = [("the changed files" if path == "." else path) if r["path"] == "."
+             else f"the changed files of {r['path']}" if path == "." else f"{r['path']}/{path}"
+             for r in repos for path in r.get("unread", ()) if path not in r.get("submodules_unavailable", ())]
+    if not names:
+        return ""
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return f"could not read {', '.join(names[:5])}{more}, so that content was not scanned"
 
 
 def scan_input(repos: list[dict]) -> tuple[str, list]:

@@ -121,7 +121,7 @@ def _secret_rewrite_message(findings: list[dict], bases: dict[str, str]) -> str:
 def _scan_extras_valid(entry: dict) -> bool:
     """A runner's optional scan fields (see `harness.changes.repo_diffs`) have the types the scanner reads."""
     lists = ("undecoded", "net_undecoded", "submodules_unavailable", "submodules_not_checked_out",
-             "submodule_pointers")
+             "submodule_pointers", "unread")
     return (isinstance(entry.get("raw", ""), str) and isinstance(entry.get("net_raw", ""), str)
             and all(isinstance(entry.get(k, []), list) and all(isinstance(v, str) for v in entry.get(k, []))
                     for k in lists))
@@ -250,6 +250,9 @@ class Manager:
         self.erase_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # By account, held while it creates a project (`acreate_member_project`).
         self.project_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # By session: the view of its changes that waits to begin, and the lock of the one that is read (`changes`).
+        self._next_views: dict[str, asyncio.Task] = {}
+        self._view_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # Operations that need an idle session throughout (rewind, fork, review), by session: claimed in one write
         # with the idle check, released when they end. In memory, so a daemon restart clears a stale claim.
         self.operations: dict[str, str] = {}
@@ -1516,7 +1519,27 @@ class Manager:
             raise HarnessError(e.status, str(e)) from None
 
     async def changes(self, ref: str) -> dict:
-        s = self.get(ref)
+        """The Changes view of a session. A session's views are read one after the other, and all who ask before the next
+        one begins share it: they never see an older state than when they asked, and take one thread together."""
+        sid = self.get(ref)["id"]
+        view = self._next_views.get(sid)
+        if view is None:
+            def ended(task: asyncio.Task) -> None:
+                if self._next_views.get(sid) is task:       # stopped before it began
+                    del self._next_views[sid]
+                if not task.cancelled():
+                    task.exception()        # nobody may be left to ask for it
+            view = self._next_views[sid] = asyncio.create_task(self._next_view(sid), name=f"changes-{sid}",
+                                                               context=claims.outside())
+            view.add_done_callback(ended)
+        return await asyncio.shield(view)
+
+    async def _next_view(self, sid: str) -> dict:
+        async with self._view_locks.setdefault(sid, asyncio.Lock()):
+            self._next_views.pop(sid, None)
+            return await self._read_changes(self.get(sid))
+
+    async def _read_changes(self, s: dict) -> dict:
         if s["workspace_removed"]:
             return {"repos": [], "removed": True}
         sid = s["id"]
