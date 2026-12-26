@@ -475,7 +475,10 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     detached then: detach it at that commit again and leave every branch where it is."""
     if not head or not (workspace / ".git").exists():
         return
-    if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True).code != 0:
+    found = projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True)
+    if found.refused is not None:       # git has not looked
+        raise found.refused
+    if found.code != 0:
         raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
         projects.git(workspace, "symbolic-ref", "HEAD", projects.branch_ref(branch))
@@ -512,13 +515,12 @@ def put_git_state(workspace: Path, state: dict | None) -> None:
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
     problem = None
     if state["branch"]:
-        if state["tip"]:
-            try:
-                projects.git(workspace, "update-ref", projects.branch_ref(state["branch"]), state["tip"])
-            except GitError as e:
-                problem = e
-        else:
-            projects.git(workspace, "update-ref", "-d", projects.branch_ref(state["branch"]), check=False)
+        ref, tip = projects.branch_ref(state["branch"]), state["tip"]
+        try:        # there may be no room to read the objects, either
+            projects.when_there_is_room(iter(projects.SHORT_ROOM_WAITS), lambda: projects.git(
+                workspace, "update-ref", *((ref, tip) if tip else ("-d", ref)), check=bool(tip)))
+        except GitError as e:
+            problem = e
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
     if problem is not None:

@@ -42,6 +42,15 @@ in private folders too, and `isolated_git_dir` moves them into the workspace thr
 name to list what changed, and after a store it reads the files once more (`update-index --refresh`) to note in the
 index the times of those that hold what was stored. Nothing of what it reads then goes into a commit or a checkpoint.
 
+Git reads the workspace's objects from a private folder too (`_workspace_objects`): it holds the workspace's object
+files themselves, taken through held handles, and nothing else of its objects folder. So whatever that folder names
+(`info/alternates`, a list of packs, a link) leads git nowhere outside the workspace. A folder inside it that
+`info/alternates` names is taken the same way (`_lent_inside`). How much one call takes has limits (`_Taken`).
+
+A clone that the harness made to borrow objects from the project's source goes on borrowing: that path comes from the
+project (`borrowed`), never from the workspace, and `session_workspace` or a finder (`find_sessions_with`) says which
+project it is. A workspace that nobody knows, and a repository nested in one, borrow nothing from outside.
+
 A host call in a workspace never fetches an object that its repository lacks (`NO_LAZY_FETCH`): it fails.
 
 Windows refuses every host git operation on a workspace for now (`require_host_git`, #973).
@@ -50,6 +59,7 @@ Windows refuses every host git operation on a workspace for now (`require_host_g
 from __future__ import annotations
 
 import errno
+import functools
 import logging
 import os
 import re
@@ -61,17 +71,16 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import unquote
-from weakref import WeakValueDictionary
+from weakref import WeakMethod, WeakValueDictionary
 
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
-    from collections.abc import Sequence
-
     from .config import Project
 
 log = logging.getLogger("harness.projects")
@@ -186,6 +195,7 @@ class GitResult:
     code: int
     out: str
     err: str
+    refused: GitError | None = None     # git didn't run at all
 
     @property
     def text(self) -> str:
@@ -266,8 +276,8 @@ _WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
     "merge": ("--ff-only",),    # a merge of two lines of work looks into submodules when it can't be done
     **dict.fromkeys((
         "add", "cat-file", "checkout-index", "commit-tree", "config", "diff-tree", "for-each-ref", "gc",
-        "hash-object", "init", "ls-files", "ls-tree", "merge-base", "mktree", "pack-refs", "reflog", "remote",
-        "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref", "write-tree"), ()),
+        "hash-object", "init", "ls-files", "ls-tree", "merge-base", "mktree", "pack-objects", "pack-refs", "reflog",
+        "remote", "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref", "write-tree"), ()),
 }
 _VALUE_OPTIONS = ("-c", "-C", "--git-dir", "--work-tree")   # git's own options whose value is the next argument
 # Options that would undo the above again, whatever stands before them.
@@ -1105,7 +1115,7 @@ def _check_ref_state(state: _RefState) -> None:
             raise GitError(f"refusing git ref {_shown_name(name)}: it leads to {_shown_name(target)}, which is no ref name")
 
 
-def _check_git_folder(index_dir: Path, metadata: Path) -> None:
+def _check_git_folder(index_dir: Path, metadata: Path, taken: _Taken) -> None:
     """Refuse (GitError) a link in the workspace's git dir at a place git writes to directly: the index, the objects
     folder and what is in it. Makes the objects folder if there is none."""
     try:
@@ -1113,9 +1123,9 @@ def _check_git_folder(index_dir: Path, metadata: Path) -> None:
             if folder.kind("index") not in (_FILE, _MISSING):
                 raise GitError("refusing symlinked or special git state index")
         with _StateDir.open(metadata) as folder, folder.open_or_create_subdir("objects") as objects:
-            for name in objects.names():
-                if objects.kind(name) == _OTHER:
-                    raise GitError(f"refusing symlinked or special git state objects/{name}")
+            for entry in taken.entries(objects):
+                if objects.kind(entry.name) == _OTHER:
+                    raise GitError(f"refusing symlinked or special git state objects/{entry.name}")
     except OSError as e:
         raise GitError(f"could not read the git folder: {e.strerror or e}") from e
 
@@ -1514,18 +1524,436 @@ def _index_back(copy: _IndexCopy, index_dir: Path) -> None:
 
 # ---------------------------------------------------------------- the objects a host call makes
 
-def _own_objects(folder: Path, metadata: Path) -> Path:
-    """An objects folder in `folder` for a host call's git: it writes there, and reads the workspace's as well."""
+def _own_objects(folder: Path, lines: Sequence[bytes]) -> Path:
+    """An objects folder in `folder` for a host call's git: it writes there, and reads the folders in `lines` as well
+    (each as `_quoted` gives it)."""
     objects = folder / "objects"
     (objects / "info").mkdir(parents=True)
-    (objects / "info" / "alternates").write_bytes(_quoted(os.fsencode(metadata / "objects")) + b"\n")
+    (objects / "info" / "alternates").write_bytes(b"".join(line + b"\n" for line in lines))
     return objects
+
+
+_LOOSE_FOLDER, _LOOSE = re.compile(r"[0-9a-f]{2}"), re.compile(r"[0-9a-f]{38}([0-9a-f]{24})?")
+_PACK_TRIES = 5             # listings of the packs, while the workspace's git replaces them
+_MANY_OBJECTS = 1000        # so many new objects of one call go into the workspace as a pack
+# A large object file that can't be linked is held open instead of copied, on Linux: from this size on, and so many at
+# most: loose ones and pack files in one repository, and all in this process.
+_HELD_FROM, _HELD_LOOSE, _HELD_PACKS, _HELD_IN_ALL = 1 << 20, 4, 16, 128
+_BY_HANDLE = sys.platform == "linux" and os.path.isdir("/proc/self/fd")
+_HELD_AT = "/proc/"
+_LENT, _LENT_BYTES = 8, 1 << 16         # other objects folders of the workspace that one repository can name
+
+
+_T = TypeVar("_T")
+# What one call may read of a workspace's objects folders. Names: a workspace with 50,000 objects in files of their own
+# is a large one, and git packs them from 7,000 on. Bytes copied, where the files belong to the user of a container and
+# can't be linked: large files are held open on Linux, so most of what is copied is smaller than 1 MB, and 100,000
+# files may have 40 KB each. And bytes for all calls of the process together, shared by `_Shares`: a session by itself
+# can get 4 GB of them.
+_NAMES, _COPIED, _COPIED_IN_ALL = 100_000, 4 << 30, 16 << 30
+_BLOCK = 4096
+# What a copy leaves free of the disk it is on: 1 GB, or a twentieth of a small one.
+_LEFT_FREE, _LEFT_FREE_PART = 1 << 30, 20
+# Seconds between the tries of `when_there_is_room`: a minute together, and less where a person waits for the answer.
+ROOM_WAITS, SHORT_ROOM_WAITS = (0.5, 1, 2, 4, 8, 15, 30), (0.5, 1, 2, 4)
+
+
+class ObjectsLimit(GitError):
+    """Host git doesn't read the workspace's objects: they are more than one call takes (`_Taken`), or, with status 503,
+    there is no room for them at the moment. `git` raises it with `check=False` too."""
+
+
+def _no_room(why: str) -> ObjectsLimit:
+    return ObjectsLimit(f"could not read the workspace's git objects now: {why}; try again", 503)
+
+
+def when_there_is_room(waits: Iterator[float], step: Callable[..., _T], *args) -> _T:
+    """`step(*args)`, again after each of `waits` while there is no room for the workspace's objects. A step that is
+    refused has done nothing yet, or can be done twice. Several steps may use up one `waits` together."""
+    while True:
+        try:
+            return step(*args)
+        except ObjectsLimit as e:
+            wait = next(waits, None) if e.status == 503 else None
+            if wait is None:
+                raise
+        time.sleep(wait)
+
+
+class _Shares:
+    """How much each session has of something that all calls of this process share, by its user and its own name.
+
+    A session gets no more than what it leaves for the other sessions of its user, and a user no more than what is left
+    for the others. So there is always some for whoever comes next."""
+
+    def __init__(self) -> None:
+        self.guard = threading.Lock()
+        self.held: dict[tuple[str, ...], int] = {}
+
+    def in_all(self) -> int:
+        return self.held.get((), 0)
+
+    def take(self, whose: tuple[str, str], count: int, total: int, free: int | None = None) -> bool:
+        """Give `whose` session `count` of the `total`, of which no more than `free` are there now."""
+        with self.guard:
+            in_all, user, session = (self.held.get(whose[:n], 0) for n in range(3))
+            room = total - in_all if free is None else min(total - in_all, free)
+            # The user can get (room - user) / 2 more, and `count` has to leave as much of that as the session has then.
+            if 2 * (session + 2 * count) > room - user:
+                return False
+            for n in range(3):
+                self.held[whose[:n]] = self.held.get(whose[:n], 0) + count
+            return True
+
+    def others(self, whose: tuple[str, str]) -> bool:
+        """Whether a session other than `whose` has any."""
+        with self.guard:
+            return self.held.get((), 0) > self.held.get(whose, 0)
+
+    def give(self, whose: tuple[str, str], count: int) -> None:
+        with self.guard:
+            for n in range(3):
+                left = self.held.get(whose[:n], 0) - count
+                if left:
+                    self.held[whose[:n]] = left
+                else:
+                    self.held.pop(whose[:n], None)
+
+
+_BYTES, _FILES = _Shares(), _Shares()
+
+
+class _HeldFiles:
+    """The object files that one call holds open."""
+
+    def __init__(self) -> None:
+        self.fds: list[int] = []
+        self.before = 0     # how many of them are for the folders that were read earlier
+        self.refused = False    # whether other sessions hold files while there was none left for this call
+
+    def keep(self, fd: int, most: int, whose: tuple[str, str]) -> bool:
+        """Take over `fd`, unless this call holds `most` already or the session's share is used up."""
+        if len(self.fds) - self.before >= most:
+            return False
+        if not _FILES.take(whose, 1, _HELD_IN_ALL):
+            self.refused = _FILES.others(whose)
+            return False
+        self.fds.append(fd)
+        return True
+
+    def close(self, whose: tuple[str, str]) -> None:
+        while self.fds:
+            os.close(self.fds.pop())
+            _FILES.give(whose, 1)
+
+
+class _Taken:
+    """What one host call has taken from the workspace's objects folders so far, or all calls in one `shared_reads`."""
+
+    def __init__(self) -> None:
+        self.names = self.copied = 0
+        self.whose: tuple[str, str] | None = None   # the user and the workspace, once they are known
+        self.held = _HeldFiles()
+        # Of each file that wasn't linked: its copy, or where it is held open.
+        self.places: dict[tuple[int, ...], str] = {}
+
+    def __enter__(self) -> _Taken:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self.whose is not None:
+            self.held.close(self.whose)
+            _BYTES.give(self.whose, self.copied)
+        self.copied = 0
+
+    def entries(self, folder: _StateDir) -> Iterator[os.DirEntry]:
+        """What is in `folder`, whatever it is: each name counts."""
+        with os.scandir(folder.fd if folder.fd is not None else folder.path) as entries:
+            for entry in entries:
+                self.names += 1
+                if self.names > _NAMES:
+                    raise ObjectsLimit(f"the workspace's git folder has more than {_NAMES} object files; "
+                                       "run `git gc` in the workspace")
+                yield entry
+
+    def charge(self, size: int, target: int) -> None:
+        """Count `size` bytes that are about to be written to the folder open on `target`."""
+        assert self.whose is not None
+        if self.copied + size > _COPIED:
+            if self.held.refused:
+                raise _no_room("other calls hold too many files open")
+            raise ObjectsLimit(f"more than {_COPIED >> 20} MB of the workspace's git objects would have to be "
+                               "copied; run `git gc` in the workspace")
+        free = _free_for_copies(target)
+        if not _BYTES.take(self.whose, size, _COPIED_IN_ALL, free):
+            if free is not None and free < _COPIED_IN_ALL - _BYTES.in_all():
+                raise _no_room("too little of the disk is free")
+            raise _no_room("other calls are copying some")
+        self.copied += size
+
+
+def _free_for_copies(folder: int) -> int | None:
+    """How many bytes copies may take of the disk that the folder open on `folder` is on; None when it doesn't say."""
+    disk = os.fstatvfs(folder)
+    size = disk.f_blocks * disk.f_frsize
+    return disk.f_bavail * disk.f_frsize - min(_LEFT_FREE, size // _LEFT_FREE_PART) if size else None
+
+
+def _workspace_objects(metadata: Path, lent: Sequence[Path], folder: Path, taken: _Taken) -> list[Path]:
+    """Private objects folders, in `folder`, with the object files of the workspace's git dir `metadata` and of the
+    objects folders `lent` (`_lent_inside`).
+
+    Only the files that hold objects are in them, by their names: `ab/<rest of the id>`, and packs with their index.
+    Each is a hard link to the workspace's file, made through held folder handles; where the system allows none, a copy,
+    or for a large file on Linux a link to the file held open by `taken`. A link among the workspace's files is refused,
+    and one that comes later changes nothing. Loose objects are taken before the packs, so one that the workspace's git
+    packs meanwhile is found in either."""
+    views = []
+    for number, objects in enumerate((metadata / "objects", *lent)):
+        view = folder / f"workspace{number}"
+        view.mkdir(mode=0o700)
+        try:
+            source = _StateDir.open(objects)
+        except OSError as e:
+            if number:      # it is gone, or behind a link: git goes on without it as well
+                continue
+            raise GitError(f"could not read the workspace's git objects: {e.strerror or e}") from e
+        try:
+            with source, _StateDir.open(view) as out:
+                _take_all(source, out, taken)
+        except OSError as e:
+            if e.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise _no_room(e.strerror or str(e)) from e
+            raise GitError(f"could not read the workspace's git objects: {e.strerror or e}") from e
+        views.append(view)
+    return views
+
+
+def _lent_inside(metadata: Path, workspace: Path) -> list[Path]:
+    """The objects folders inside `workspace` that git dir `metadata` names as places to look for objects, by their
+    path alone. What such a folder names in turn doesn't count."""
+    objects = metadata / "objects"
+    try:
+        with _StateDir.open(objects / "info") as info:
+            listed = info.read_bytes("alternates", most=_LENT_BYTES)
+    except (OSError, GitError):
+        return []
+    lent: dict[Path, None] = {}
+    for line in listed.splitlines():
+        if line and not line.startswith((b"#", b'"')):
+            path = Path(os.path.normpath(objects / os.fsdecode(line)))
+            if path not in (objects, workspace) and _lexically_within(path, workspace):
+                lent[path] = None
+    return list(lent)[:_LENT]
+
+
+def _take_all(objects: _StateDir, out: _StateDir, taken: _Taken) -> None:
+    taken.held.before = len(taken.held.fds)
+    names = {entry.name for entry in taken.entries(objects)}
+    for name in sorted(filter(_LOOSE_FOLDER.fullmatch, names)):
+        try:
+            source = objects.subdir(name)
+        except FileNotFoundError:       # git removes one that its last object left
+            continue
+        with source, out.ensure_subdir(name) as target:
+            _take_objects(source, target, _LOOSE.fullmatch, taken)
+    if "pack" in names:
+        with objects.subdir("pack") as source, out.ensure_subdir("pack") as target:
+            _take_packs(source, target, taken)
+
+
+def _take_objects(source: _StateDir, target: _StateDir, wanted: Callable[[str], object], taken: _Taken,
+                  most: int = _HELD_LOOSE) -> None:
+    """Bring the files of `source` that are `wanted` into `target`, but for those that go away meanwhile. `most`: how
+    many files of this repository may be held open after it."""
+    there = {entry.name: (entry.is_file(follow_symlinks=False), entry.inode()) for entry in taken.entries(source)
+             if wanted(entry.name)}
+    linked, left = [], []
+    for name, (is_file, _) in there.items():
+        if not is_file:
+            raise GitError(f"refusing symlinked or special git state {source.path.name}/{name}")
+        try:
+            os.link(name, name, src_dir_fd=source.fd, dst_dir_fd=target.fd, follow_symlinks=False)
+            linked.append(name)
+        except FileNotFoundError:
+            pass
+        except (OSError, NotImplementedError):  # another owner's file, one with too many names, another disk, ...
+            left.append(name)
+    if linked:      # what was linked has to be the file that was listed: its name may have become a link's
+        with os.scandir(target.fd if target.fd is not None else target.path) as entries:
+            here = {entry.name: (entry.is_file(follow_symlinks=False), entry.inode()) for entry in entries}
+        for name in linked:
+            if here.get(name) != there[name]:
+                target.remove(name)
+                left.append(name)
+    for name in sorted(left, key=lambda name: _size(source, name), reverse=True):   # the largest are held open
+        _take_by_handle(source, target, name, taken, most)
+
+
+def _size(folder: _StateDir, name: str) -> int:
+    try:
+        return os.stat(folder._at(name), dir_fd=folder.fd, follow_symlinks=False).st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _take_by_handle(source: _StateDir, target: _StateDir, name: str, taken: _Taken, most: int) -> None:
+    """Bring file `name` into `target` without a hard link to it, if it is still there. A file with several names is
+    copied once, and its copy gets them."""
+    assert target.fd is not None and taken.whose is not None
+    try:
+        fd = source.open_read(name)
+    except FileNotFoundError:
+        return
+    try:
+        st = os.fstat(fd)
+        file = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns     # a number alone can be another file's by now
+        place = taken.places.get(file)
+        if place is not None and place.startswith(_HELD_AT):
+            os.symlink(place, name, dir_fd=target.fd)
+            return
+        if place is not None:
+            try:
+                os.link(place, name, dst_dir_fd=target.fd)
+                return
+            except (OSError, NotImplementedError):
+                pass        # that copy is gone, or can have no more names: make another
+        if _BY_HANDLE and st.st_size >= _HELD_FROM and taken.held.keep(fd, most, taken.whose):
+            taken.places[file], fd = f"{_HELD_AT}{os.getpid()}/fd/{fd}", -1
+            os.symlink(taken.places[file], name, dir_fd=target.fd)
+        else:
+            _copy_file(fd, name, target.fd, functools.partial(taken.charge, target=target.fd))
+            taken.places[file] = str(target.path / name)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _take_packs(source: _StateDir, target: _StateDir, taken: _Taken) -> None:
+    """Bring the packs of `source` into `target`, each with its index. Git writes a new pack before it removes the ones
+    the new one replaces, so when one goes away, another listing has its objects."""
+    for _ in range(_PACK_TRIES):
+        names = {entry.name for entry in taken.entries(source)}
+        wanted = {f"{name[:-4]}{end}" for name in names if name.endswith(".idx") and f"{name[:-4]}.pack" in names
+                  for end in (".pack", ".idx")} - set(target.names())
+        if wanted:
+            _take_objects(source, target, wanted.__contains__, taken, _HELD_LOOSE + _HELD_PACKS)
+        gone = wanted - set(target.names())
+        if not gone:
+            return
+        for pack in {name.rpartition(".")[0] for name in gone}:
+            for end in (".pack", ".idx"):
+                target.remove(f"{pack}{end}")
+    raise _no_room("its packs kept changing")
+
+
+# ---------------------------------------------------------------- whose workspace it is, and what that one borrows
+
+@dataclass(frozen=True)
+class SessionWorkspace:
+    """A session's workspace as the harness's own records know it. `borrows` gives the objects folders outside it that
+    its repository uses (`borrowed`). `user` is whose session it is, for the shares (`_Shares`)."""
+    path: Path
+    borrows: Callable[[], Sequence[bytes]] = tuple
+    user: str = ""
+
+
+_SESSION: ContextVar[SessionWorkspace | None] = ContextVar("harness_session_workspace", default=None)
+_FINDERS: list[WeakMethod] = []
+
+
+def find_sessions_with(finder: Callable[[Path], SessionWorkspace | None]) -> None:
+    """Ask bound method `finder` which session's workspace a path is, or lies in. It is held weakly."""
+    _FINDERS.insert(0, WeakMethod(finder))
+
+
+def stop_finding_with(finder: Callable[[Path], SessionWorkspace | None]) -> None:
+    with suppress(ValueError):
+        _FINDERS.remove(WeakMethod(finder))
+
+
+@contextmanager
+def session_workspace(workspace: Path, borrows: Callable[[], Sequence[bytes]] = tuple):
+    """Inside this block, `workspace` is a session's, whose repository borrows what `borrows` gives."""
+    token = _SESSION.set(SessionWorkspace(_resolve(workspace), borrows))
+    try:
+        yield
+    finally:
+        _SESSION.reset(token)
+
+
+def _session_of(path: Path) -> SessionWorkspace | None:
+    known = _SESSION.get()
+    if known is not None and _lexically_within(path, known.path):
+        return known
+    for reference in list(_FINDERS):
+        finder = reference()
+        if finder is None:
+            with suppress(ValueError):      # another thread was first
+                _FINDERS.remove(reference)
+            continue
+        found = finder(path)
+        if found is not None:
+            return found
+    return None
+
+
+def borrowed(repo: str, shared: bool = False, base_only: bool = False) -> tuple[bytes, ...]:
+    """The objects folders that a clone of `repo` made by `prepare` borrows from, each as `_quoted` gives it: with
+    `shared` the source's own, and otherwise those the source itself borrows from, whose names git copies. Worked out
+    from the source, which is the owner's or a member's managed copy: no agent writes there."""
+    if base_only or not repo or is_url(repo):
+        return ()
+    source = Path(repo)
+    objects = _source_objects(source)
+    if objects is None:
+        return ()
+    if shared:
+        return (_quoted(os.fsencode(objects)),)
+    if not (objects / "info" / "alternates").is_file():
+        return ()
+    listed = git(source, "count-objects", "-v", trusted=True, lossless=True, check=False).out
+    # Git quotes a path here the way it reads one from a list.
+    return tuple(line[len("alternate: "):].encode("utf-8", "surrogateescape") for line in listed.split("\n")
+                 if line.startswith("alternate: "))
+
+
+def _source_objects(source: Path) -> Path | None:
+    """The objects folder of repository `source`, or None when there is none."""
+    folder = source / ".git"
+    if not folder.is_dir():     # a bare repository, or a linked worktree
+        # Its own repository only, never one of a folder above it.
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(source.parent)}
+        found = _run(["-c", f"safe.directory={source.as_posix()}", "-C", str(source), "rev-parse", "--git-common-dir"],
+                     check=False, lossless=True, trusted=True, env=env)
+        if found.code != 0:
+            return None
+        folder = source / found.out.removesuffix("\n")
+    objects = _resolve(folder / "objects")
+    return objects if objects.is_dir() else None
 
 
 def _quoted(path: bytes) -> bytes:
     """`path` in the quotes that git reads in a list of paths, one a line. For a nested repository the workspace chooses
     the path, and a folder's name may hold a line break."""
     return b'"' + b"".join(b"\\%03o" % c if c < 0x20 or c > 0x7e or c in b'"\\' else b"%c" % c for c in path) + b'"'
+
+
+def _pack_many(flags: list[str], env: dict, made: Path) -> None:
+    """Put the loose objects that a host call's git made into one pack, if they are many: each later call links every
+    loose object of the workspace (`_workspace_objects`). When git can't, they stay as they are."""
+    ids = [f"{folder.name}{file.name}" for folder in made.iterdir() if _LOOSE_FOLDER.fullmatch(folder.name)
+           for file in folder.iterdir() if _LOOSE.fullmatch(file.name)]
+    if len(ids) < _MANY_OBJECTS:
+        return
+    # As fast as git stores a loose object, and without a search for similar ones.
+    command = [*flags, "-c", "pack.compression=1", "pack-objects", "-q", "--window=0", str(made / "pack" / "pack")]
+    try:
+        _run(command, env=env, input_="".join(f"{sha}\n" for sha in ids))
+    except (GitError, subprocess.TimeoutExpired):
+        return
+    for sha in ids:
+        (made / sha[:2] / sha[2:]).unlink()
 
 
 def _objects_back(made: Path, metadata: Path) -> None:
@@ -1720,9 +2148,9 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
                     result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
                                   env=_with_index(env, index), lossless=lossless, own_index=index)
     except GitError as e:
-        if check:
+        if check or isinstance(e, ObjectsLimit):    # as with `require_host_git`
             raise
-        return GitResult(1, "", str(e))
+        return GitResult(1, "", str(e), e)
     if check and result.code != 0:
         raise GitError(f"git {' '.join(args[:3])} failed: {result.text[-1500:]}")
     return result
@@ -1742,11 +2170,11 @@ _ABOVE = 10 << 20
 
 
 @contextmanager
-def _private_folder(work_tree: Path):
+def _private_folder(work_tree: Path | None):
     """An empty folder that no sandbox reaches, on the workspace's own disk where possible: a workspace may be larger
-    than the folder for temporary files."""
-    where = _temp_dir() or str(work_tree.parent)
-    if not os.access(where, os.W_OK | os.X_OK):
+    than the folder for temporary files. `work_tree` is the session's workspace, or None when it isn't known."""
+    where = _temp_dir() or (str(work_tree.parent) if work_tree is not None else None)
+    if where is not None and not os.access(where, os.W_OK | os.X_OK):
         where = None
     folder = _resolve(Path(tempfile.mkdtemp(prefix="harness-files-", dir=where)))
     try:
@@ -2024,17 +2452,25 @@ class _Copies:
         return True
 
 
-def _copy_file(source: int, name: str, at: int) -> int:
-    """Copy the open regular file `source` to the new file `name` in the folder open on `at`, no further than its size now, since it may be
-    growing. On Linux, holes stay holes. Returns the size."""
+def _whole_blocks(size: int) -> int:
+    return size + -size % _BLOCK
+
+
+def _copy_file(source: int, name: str, at: int, charge: Callable[[int], None] | None = None) -> int:
+    """Copy the open regular file `source` to the new file `name` in the folder open on `at`, no further than its size
+    now, since it may be growing. On Linux, holes stay holes. `charge` is told what the copy takes of the disk before it
+    does, most of it at the start. Returns the size."""
     st = os.fstat(source)
     if not stat.S_ISREG(st.st_mode):
         raise FileNotFoundError(errno.ENOENT, "not a regular file any more")
+    charged = max(_BLOCK, _whole_blocks(min(st.st_size, st.st_blocks * 512)))
+    if charge is not None:
+        charge(charged)
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700 if st.st_mode & stat.S_IXUSR else 0o600,
                  dir_fd=at)
     try:
         # Linux only: another system may take a file that its file system compressed for one hole.
-        at, sparse = 0, sys.platform == "linux" and st.st_blocks * 512 < st.st_size
+        at, taken, sparse = 0, 0, sys.platform == "linux" and st.st_blocks * 512 < st.st_size
         while at < st.st_size:
             end = st.st_size
             if sparse:
@@ -2051,6 +2487,10 @@ def _copy_file(source: int, name: str, at: int) -> int:
                 data = os.read(source, min(_COPY_CHUNK, end - at))
                 if not data:
                     break       # it was cut short
+                taken += _whole_blocks(len(data))
+                if charge is not None and taken > charged:      # a hole that isn't one any more, for example
+                    charge(taken - charged)
+                    charged = taken
                 _write_all(fd, data)
                 at += len(data)
             else:
@@ -2282,6 +2722,7 @@ class _SharedReads:
 
     def __init__(self, stack: ExitStack):
         self.stack = stack
+        self.taken = stack.enter_context(_Taken())
         self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
 
     def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
@@ -2307,7 +2748,8 @@ def shared_reads():
     call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
 
     Each repository's state lock is held from its first read to the end of the block, so make no other host git call
-    on those repositories inside it. A block inside another adds nothing.
+    on those repositories inside it. A block inside another adds nothing. The limits of one call (`_Taken`) are those of
+    the whole block.
     """
     if _SHARED_READS.get() is not None:
         yield
@@ -2334,20 +2776,22 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
     """Yield (git flags, env, temp git dir) that run git on workspace `repo` through a throwaway GIT_DIR.
 
     The temp git dir gets an allowlisted copy of the workspace config and an empty hooks dir. Git works on a copy of the
-    index and writes objects into a folder of its own, reading the workspace's beside it, so it opens nothing in the
-    workspace's git dir to write. On exit (on an exception too, unless `keep_on_error` is False) the host moves the new
-    objects there, then the index if git changed it (`_index_back`), then the refs its git changed, those only
-    (`_write_back`). With `read_only`, nothing is ever written back. `base_env`
-    is the caller's environment: the owner's (global config kept for reviewed push credentials) or a member's (no
-    owner config at all). Raises GitError for a workspace whose git dir escapes it. `resolved` is what
-    `_resolve_workspace_git` gave for `repo` and `within`, when the caller has read it.
+    index and writes objects into a folder of its own, reading the workspace's in another (`_workspace_objects`), so it
+    opens nothing in the workspace's git dir. On exit (on an exception too, unless `keep_on_error` is False) the host
+    moves the new objects there, then the index if git changed it (`_index_back`), then the refs its git changed, those
+    only (`_write_back`). With `read_only`, nothing is ever written back. `base_env` is the caller's environment: the
+    owner's (global config kept for reviewed push credentials) or a member's (no owner config at all). Raises GitError
+    for a workspace whose git dir escapes it. `resolved` is what `_resolve_workspace_git` gave for `repo` and `within`,
+    when the caller has read it.
     """
     if resolved is None:
         resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
     index_dir, metadata, work_tree = resolved
     # Copy-in and copy-out are one transaction among host callers (#426). Git in the container takes no part in this
     # lock; `_write_back` handles what it changes meanwhile (#1164). Keep other repos independent.
+    shared = _SHARED_READS.get()
     with _git_state_lock(metadata), ExitStack() as stack:
+        taken = shared.taken if shared is not None else stack.enter_context(_Taken())
         raw_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()))
         base = _resolve(Path(raw_tmp))  # canonical: the state copy refuses links anywhere on its paths
         tmp, hooks = base / "git", base / "hooks"
@@ -2356,15 +2800,26 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
         _copy_git_state(metadata, tmp)
         state = _RefState.read(tmp)
         _check_ref_state(state)
-        _check_git_folder(index_dir, metadata)
+        _check_git_folder(index_dir, metadata, taken)
         _write_isolated_config(tmp / "config", hooks)
         env = dict(base_env)
         _inject_config(env, _allowlisted_config(metadata / "config"))
         index = _copy_index(index_dir, base)
-        # Beside the workspace, not in it, so that the objects can be moved there rather than copied. `_add_all` keeps
-        # its copies of files there too.
-        made = _own_objects(base if read_only else stack.enter_context(_private_folder(_resolve(within or repo))),
-                            metadata)
+        # Beside the workspace, not in it, so that objects can be linked and moved rather than copied. `_add_all` keeps
+        # its copies of files there too. For a repository to read that nobody knows, the folder above it may be an
+        # agent's.
+        outer = _resolve(within or repo)
+        session = _session_of(outer)
+        if taken.whose is None:
+            taken.whose = (session.user, str(session.path)) if session is not None else ("", str(outer))
+        private = stack.enter_context(_private_folder(
+            session.path if session is not None else None if read_only else outer))
+        lent = _lent_inside(metadata, session.path if session is not None else outer)
+        lines = [_quoted(os.fsencode(view)) for view in _workspace_objects(metadata, lent, private, taken)]
+        if session is not None and (work_tree == session.path or session.path / ".git" in (
+                metadata, *(path.parent for path in lent if path.name == "objects"))):
+            lines += session.borrows()
+        made = _own_objects(private, lines)
         env["GIT_INDEX_FILE"] = str(base / "index")
         env["GIT_OBJECT_DIRECTORY"] = str(made)
         if read_only:
@@ -2372,6 +2827,7 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
 
         def keep() -> None:
             try:
+                _pack_many(flags, env, made)
                 _objects_back(made, metadata)
                 try:
                     _index_back(index, index_dir)
@@ -2383,8 +2839,9 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
             except OSError as e:    # a link or a type change raced in after a check: fail closed
                 raise GitError(f"could not write git state: {e.strerror or e}") from e
             _copy_git_state(_HostCall(tmp, state), metadata)
+        flags = _isolated_flags(work_tree, tmp, hooks)
         try:
-            yield _isolated_flags(work_tree, tmp, hooks), env, tmp
+            yield flags, env, tmp
         except BaseException:
             if keep_on_error and not read_only:
                 with suppress(_RefConflict):  # the command's own error says more
@@ -2643,6 +3100,12 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
     workspace.mkdir(parents=True, exist_ok=True)
     if any(workspace.iterdir()):
         raise GitError(f"workspace {workspace} is not empty")
+    with session_workspace(workspace, lambda: borrowed(src, shared, base_only)):
+        return _prepare(project, workspace, sid, shared, base_only)
+
+
+def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_only: bool) -> dict:
+    src = project.repo
     if base_only:
         args = ["clone", "--no-local", "--single-branch", "--config", "core.autocrlf=false"]
     else:
@@ -2680,7 +3143,10 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
     drop_login(workspace, project.repo)
     refspec = (f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if base_branch
                else "+refs/heads/*:refs/remotes/origin/*")
-    result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
+    try:
+        result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
+    except ObjectsLimit as e:       # the run starts all the same: its agent can run `git gc`
+        return str(e)
     return "" if result.code == 0 else without_login(result.text, project.repo)[-500:]
 
 

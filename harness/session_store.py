@@ -73,6 +73,14 @@ def _session_filter(owner_id: str | None, kind: str, target: str | None) -> tupl
     return where, params
 
 
+def _data_of(store: CoreStore, sid: str, kind: str, most: int = -1) -> list[dict]:
+    """The data of a session's events of one type, oldest first: the first `most`, or all."""
+    with store.lock:
+        rows = store.conn.execute("SELECT data FROM events WHERE session_id = ? AND type = ? ORDER BY seq LIMIT ?",
+                                  (sid, kind, most)).fetchall()
+    return [json.loads(row["data"]) for row in rows]
+
+
 class SessionStore(CoreStore):
     """Sessions, checkpoints, artifacts, review comments, secret dismissals, events, search, approvals and smart reviews;
     and each App's tool calls, end users, idempotency keys and namespace audit."""
@@ -497,24 +505,23 @@ class SessionStore(CoreStore):
     @_reads
     def events(self, sid: str, after: int = 0) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute(
-                "SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq", (sid, after)
-            ).fetchall()
+            rows = self.conn.execute("SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq",
+                                     (sid, after)).fetchall()
         return _rows(rows)
 
     @_reads
     def has_tool_result(self, sid: str) -> bool:
-        with self.lock:
-            return self.conn.execute("SELECT 1 FROM events WHERE session_id = ? AND type = 'tool_result' LIMIT 1",
-                                     (sid,)).fetchone() is not None
+        return bool(_data_of(self, sid, "tool_result", 1))
+
+    @_reads
+    def cloned_from(self, sid: str) -> str | None:
+        """The repository that a session's workspace was cloned from, without a login; None before that."""
+        return next((d.get("repo") for d in _data_of(self, sid, "workspace_ready", 1)), None)
 
     @_reads
     def pushed_heads(self, sid: str) -> list[str]:
         """The short heads a session's branch was pushed at, from its `review` events (issue #263)."""
-        with self.lock:
-            rows = self.conn.execute("SELECT data FROM events WHERE session_id = ? AND type = 'review'",
-                                     (sid,)).fetchall()
-        return [d["head"] for d in (json.loads(r["data"]) for r in rows) if d.get("action") == "push" and d.get("head")]
+        return [d["head"] for d in _data_of(self, sid, "review") if d.get("action") == "push" and d.get("head")]
 
     @_reads
     def snippet_events(self) -> list[dict]:

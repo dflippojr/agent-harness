@@ -664,7 +664,9 @@ def unshown(path: str) -> str | None:
 
 
 def dir_size(path: Path) -> int:
+    """The size of all files in `path`; one with several names there counts once."""
     total = 0
+    linked: set[tuple[int, int]] = set()
     stack = [str(path)]
     while stack:
         try:
@@ -673,8 +675,13 @@ def dir_size(path: Path) -> int:
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
-                        else:
-                            total += entry.stat(follow_symlinks=False).st_size
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_nlink > 1:
+                            if (st.st_dev, st.st_ino) in linked:
+                                continue
+                            linked.add((st.st_dev, st.st_ino))
+                        total += st.st_size
                     except OSError:
                         pass
         except OSError:

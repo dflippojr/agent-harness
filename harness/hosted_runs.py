@@ -71,10 +71,16 @@ def hosted_refused(key: dict | None, backend_cfg) -> bool:
 
 
 class _HeldSlot:
-    """A hosted backend slot held for one run, which can give it up while the run waits on an approval (#524)."""
+    """A hosted backend slot held for one run, which can give it up while the run waits on an approval (#524). `run`
+    has it, and the lock on the run's login."""
 
-    def __init__(self, sem: asyncio.Semaphore):
-        self.sem, self.held = sem, False
+    def __init__(self, sem: asyncio.Semaphore, run: contextlib.AsyncExitStack | None = None):
+        self.sem, self.held, self.run = sem, False, run
+
+    async def give_up(self) -> None:
+        """For good, and the login too: the run's CLI has ended."""
+        if self.run is not None:
+            await self.run.aclose()
 
     async def __aenter__(self):
         await self.sem.acquire()
@@ -196,9 +202,9 @@ class HostedRuns:
             backend_session_id = str(s["run"].get("backend_session_id") or "")
             credential, use_api_key, api_key = self._cli_credentials(sid, s, backend_name)
             await self._memory_gate(sid, f"{backend_name} worker container")
-            held = _HeldSlot(slot)
             try:
                 async with contextlib.AsyncExitStack() as stack:
+                    held = _HeldSlot(slot, stack)
                     await self._admit_hosted(sid, s, stack)
                     await stack.enter_async_context(held)
                     if self.admitted.get(sid) and self._live(sid)["status"] == "queued":

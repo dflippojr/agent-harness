@@ -29,7 +29,8 @@ from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
-                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run)
+                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
+                     remote_source)
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
@@ -236,6 +237,7 @@ class Manager:
         self.guard = None
         self.hub = NoRunnerHub()
         self.runner = Runner(cfg, self.db, self.bus, self.scheduler, chat=chat, warmer=self.warmer, hub=self.hub)
+        projects.find_sessions_with(self.runner.session_workspace)
         self.tasks: dict[str, asyncio.Task] = {}
         self._key_activity_last_touch: dict[str, float] = {}
         self._key_activity_tasks: dict[str, asyncio.Task] = {}
@@ -442,6 +444,7 @@ class Manager:
         await self.maintenance.stop()
         await self.modules.stop()
         self.runner.policy_checks.close()  # refused from now on; the next start opens new workers
+        projects.stop_finding_with(self.runner.session_workspace)
 
     def _spawn(self, sid: str, recovered: bool = False) -> None:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))
@@ -1501,8 +1504,9 @@ class Manager:
 
     async def remote(self, s: dict, op: str, params: dict, timeout: float = 300):
         """A request to a session's runner from a user action: fails fast instead of waiting for a sleeping Mac."""
+        source = remote_source(self.db, s, self.project_for_session(s))
         try:
-            return await self.hub.call(s["target"], op, {"session": s["id"], **params}, timeout=timeout,
+            return await self.hub.call(s["target"], op, {"session": s["id"], **source, **params}, timeout=timeout,
                                        wait_if_offline=False)
         except RunnerOffline as e:
             raise HarnessError(503, f"{e}; try again when it's awake") from None
@@ -1713,7 +1717,10 @@ class Manager:
         if s["target"] != "tower":
             return await self.remote(s, "secret_published", {"path": finding["repo"],
                                                            "commit": finding["commit"], "tips": tips}, timeout=120)
-        return await asyncio.to_thread(published, Path(s["workspace"]) / finding["repo"], finding["commit"], tips)
+        try:
+            return await asyncio.to_thread(published, Path(s["workspace"]) / finding["repo"], finding["commit"], tips)
+        except projects.GitError as e:
+            raise HarnessError(e.status, str(e)) from e
 
     async def secret_findings_fix(self, ref: str) -> dict:
         """Ask agent to fix (rule and place, never the value): one draft review comment per open finding in the diff;
@@ -2056,8 +2063,8 @@ class Manager:
         def checked_out() -> None:
             if not (ws / ".git").exists():
                 raise projects.GitError(f"{action} refused: the workspace is not a git repository")
-            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True).out.strip()
-            if ref != f"refs/heads/{s['branch']}":
+            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True)
+            if ref.out.strip() != f"refs/heads/{s['branch']}":
                 raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
                                         f"ask the agent to switch back to it")
         await self._settled_thread(checked_out)
@@ -2066,6 +2073,8 @@ class Manager:
         try:
             diffs = await self._settled_thread(repo_diffs, ws, s["base_commit"] or None, strict=True,
                                                net=action == "merge")
+        except projects.ObjectsLimit:
+            raise
         except projects.GitError:  # git's output may quote the diff; none of it belongs in events or logs
             raise HarnessError(503, f"{action} is blocked: the secret scan could not read the workspace's git "
                                     "history; ask the agent to repair the repository and retry",

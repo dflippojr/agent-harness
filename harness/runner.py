@@ -256,6 +256,33 @@ def _app_base_only(s: dict, project) -> bool:
     return bool(s.get("app_id")) and project is not None and not projects.is_url(project.repo)
 
 
+def _borrows_nothing(db, s: dict, project) -> bool:
+    """An App's session, or one that was cloned from another repository than its project names by now."""
+    if project is None or _app_base_only(s, project):
+        return project is not None
+    cloned = db.sessions.cloned_from(s["id"])
+    return cloned is not None and cloned != projects.without_login(project.repo, project.repo)
+
+
+async def _when_there_is_room(waits, step, *args):
+    """`projects.when_there_is_room`, with each try in a thread and the waits in none."""
+    while True:
+        try:
+            return await asyncio.to_thread(step, *args)
+        except projects.ObjectsLimit as e:
+            wait = next(waits, None) if e.status == 503 else None
+            if wait is None:
+                raise
+        await asyncio.sleep(wait)
+
+
+def remote_source(db, s: dict, project) -> dict:
+    """What a runner needs to work out which repository a session's workspace borrows its objects from: none with
+    `base_only`."""
+    return {"repo": (project.repo if project is not None else "") or "",
+            "base_only": _borrows_nothing(db, s, project)}
+
+
 class Runner(HostedRuns):
     def __init__(self, cfg: Config, db: Database, bus: EventBus, scheduler: GpuScheduler, chat=llm.chat,
                  warmer=None, hub=None):
@@ -383,6 +410,26 @@ class Runner(HostedRuns):
                 await sb.stop_if_idle()
             except Exception:
                 log.warning("could not park the sandbox of %s", sid, exc_info=True)
+
+    def session_workspace(self, path: Path) -> projects.SessionWorkspace | None:
+        """The session whose workspace `path` is, or lies in (`projects.find_sessions_with`)."""
+        data = Path(self.cfg.data_dir).resolve()    # all of this server's workspaces are in it
+        if data not in path.parents:
+            return None
+        for folder in (path, *path.parents):
+            if folder == data:
+                break
+            s = self.db.sessions.get_session(folder.name)      # a session's workspace is named for it
+            if s is not None and s["target"] == "tower" and Path(s["workspace"]).resolve() == folder:
+                return projects.SessionWorkspace(folder, functools.partial(self._borrows, s),
+                                                 admission_key(self.db, s) or OWNER_USER_ID)
+        return None
+
+    def _borrows(self, s: dict) -> tuple[bytes, ...]:
+        project = self.project_for(s)
+        if project is None or s.get("parent_id"):       # a fork has all its objects itself
+            return ()
+        return projects.borrowed(project.repo, base_only=_borrows_nothing(self.db, s, project))
 
     def project_for(self, s: dict):
         from . import catalog
@@ -1922,7 +1969,7 @@ class Runner(HostedRuns):
     async def _refresh_origin(self, s: dict, project, ws: Path, remote: bool, member: bool):
         base = (s.get("base_branch") or "") if _app_base_only(s, project) else ""
         if remote:
-            params = {"session": s["id"], "repo": project.repo, "base_branch": base}
+            params = {"session": s["id"], **remote_source(self.db, s, project), "base_branch": base}
             return await self.hub.call(s["target"], "refresh_origin", params, timeout=400)
         if member:
             from . import clone, storage
@@ -2995,6 +3042,10 @@ class Runner(HostedRuns):
             elif sid in self._recovered_runs and s["target"] == "tower" and self.split_mode(s):
                 # recovered split mode: an earlier process may have left a container that no object here knows of
                 await asyncio.shield(self.sandbox(s).stop())
+            held = self._held_slots.get(sid)
+            if held is not None:        # nothing of the run uses the backend any more, and the save may wait for room
+                await held.give_up()
+            await self._release_cli_turn(sid)
         await asyncio.shield(self.save_branch(sid))
         if s.get("kind") == TOOLS_ONLY:
             await asyncio.to_thread(self._clear_tools_only_workspace, s)
@@ -3067,15 +3118,19 @@ class Runner(HostedRuns):
         """Commit leftovers on the session branch and copy it to a local source repo."""
         s = self.db.sessions.get_session(sid)
         project = self.project_for(s) if s else None
-        if not project or not project.repo or not s["base_commit"] or s["workspace_removed"]:
+        if not s or not project or not project.repo or not s["base_commit"] or s["workspace_removed"]:
             return
         ws, last_saved = Path(s["workspace"]), projects.saved_head(self.db.sessions.events(sid))
 
-        def work() -> dict:
-            saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
-            published = projects.publish_local(project, ws, s["branch"], last_saved=last_saved)
-            return {**saved, "published": bool(published), "head": projects.head(ws)[:12], "saved": published[:12],
-                    **projects.saved_commits(ws, s["base_commit"])}
+        async def work() -> dict:
+            waits = iter(projects.ROOM_WAITS)   # for all steps together, and no thread waits
+            saved = await _when_there_is_room(waits, projects.save_work, ws,
+                                              f"Uncommitted work at the end of a run (session {sid})")
+            published = await _when_there_is_room(waits, lambda: projects.publish_local(
+                project, ws, s["branch"], last_saved=last_saved))
+            head = await _when_there_is_room(waits, projects.head, ws)
+            return {**saved, "published": bool(published), "head": head[:12], "saved": published[:12],
+                    **await asyncio.to_thread(projects.saved_commits, ws, s["base_commit"])}
 
         try:
             if s["target"] != "tower":
@@ -3084,10 +3139,10 @@ class Runner(HostedRuns):
                                                              "wasn't saved yet; review saves it when it's back"})
                     return
                 info = await self.hub.call(s["target"], "save_branch", {
-                    "session": sid, "repo": project.repo, "branch": s["branch"], "base_commit": s["base_commit"],
-                    "saved": last_saved}, timeout=300)
+                    "session": sid, **remote_source(self.db, s, project), "branch": s["branch"],
+                    "base_commit": s["base_commit"], "saved": last_saved}, timeout=300)
             else:
-                info = await asyncio.to_thread(work)
+                info = await work()
         except (projects.GitError, RunnerError) as e:
             await self.bus.aemit(sid, "error", {
                 "message": f"could not save the session branch: {projects.without_login(str(e), project.repo)}"})

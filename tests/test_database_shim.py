@@ -521,6 +521,21 @@ def test_has_tool_result_reads_the_sessions_own_store(tmp_path):
     finally:
         stores.close()
 
+
+def test_cloned_from_reads_the_sessions_own_store(tmp_path):
+    main = Database(tmp_path / "state.sqlite")
+    stores = SessionStores(main, tmp_path / "apps")
+    try:
+        for sid, app_id in (("own", ""), ("a1", "k-aaaa")):
+            stores.sessions.insert_session(_agent_session(sid, app_id))
+            assert stores.sessions.cloned_from(sid) is None
+            for repo in (f"/{sid}/first", f"/{sid}/second"):
+                stores.sessions.insert_event(sid, "workspace_ready", {"repo": repo})
+            assert stores.sessions.cloned_from(sid) == f"/{sid}/first"
+    finally:
+        stores.close()
+
+
 def test_an_app_route_holds_its_store_per_call_and_writes_only_from_its_own_writer(tmp_path):
     main = Database(tmp_path / "state.sqlite")
     stores = SessionStores(main, tmp_path / "apps")
