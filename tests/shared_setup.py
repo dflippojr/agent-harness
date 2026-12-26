@@ -35,7 +35,7 @@ def _what_migrates() -> tuple:
     """Everything that decides what a new database looks like, each migration step included. A test that patches any of
     it, or passes its own `migrations`, runs the real bootstrap and steps."""
     return (tuple(migrations.discover()), migrations.discover, migrations.apply_pending, migrations.validate,
-            db.Database._bootstrap, db.Database._ensure_search_index_columns, db.SCHEMA, db.APP_SETTINGS_SCHEMA, tuple(db.LEGACY_COLUMNS),
+            db.bootstrap, db.Database._ensure_search_index_columns, db.SCHEMA, db.APP_SETTINGS_SCHEMA, tuple(db.LEGACY_COLUMNS),
             db.BASELINE_VERSION, db.sqlite3.connect)
 
 

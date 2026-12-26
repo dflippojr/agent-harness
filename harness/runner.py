@@ -22,6 +22,7 @@ import uuid
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
 from .backends.claude import ClaudeSession
@@ -272,6 +273,7 @@ class Runner(HostedRuns):
         self.approval_events: dict[str, asyncio.Event] = {}
         # Per recovered session: the approvals a restart left unanswered, the only ones a regenerated request binds to.
         self._recovery_unanswered: dict[str, set[str]] = {}
+        self._read_clis: dict[str, Any] = {}          # hosted session -> its CLI, while its records are read
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
         self._sandboxes: dict[str, Sandbox] = {}
@@ -1156,6 +1158,7 @@ class Runner(HostedRuns):
           call). The clock stops while the run is parked, so this follows the clock rather than a fixed deadline;
         - an approval past `approval_timeout_seconds` that the run is not waiting on itself (e.g. a recovered run
           held for its offline Mac first): it is denied as expired. One the run waits on, `_wait_approval` expires.
+          One that nothing waits for (`_left_over`: a hosted run's, from before a restart) closes, and the run goes on.
         It watches its own run (`started_at`) only: once that has ended, a run a message queued next is not its."""
         while True:
             s = self.db.sessions.get_session(sid)
@@ -1173,6 +1176,13 @@ class Runner(HostedRuns):
                 if approval_left is None or approval["id"] in self.approval_events:
                     continue
                 if approval_left <= 0:
+                    left_over = self._left_over(sid, approval["id"])
+                    if left_over:
+                        self._close_left_over(sid, approval)
+                        continue
+                    if left_over is None:
+                        waits.append(0.1)
+                        continue
                     if await self._decide_expired(approval):
                         self._stop_on_deadline(sid, run, "approval_expired")
                         return
@@ -3032,9 +3042,9 @@ class Runner(HostedRuns):
         ws = Path(s["workspace"])
 
         def work() -> dict:
-            committed = projects.snapshot(ws, f"Uncommitted work at the end of a run (session {sid})")
+            saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
             published = projects.publish_local(project, ws, s["branch"])
-            return {"auto_commit": committed, "published": published, "head": projects.head(ws)[:12],
+            return {**saved, "published": published, "head": projects.head(ws)[:12],
                     "commits": projects.commits_ahead(ws, s["base_commit"])}
 
         try:
@@ -3051,6 +3061,10 @@ class Runner(HostedRuns):
         except (projects.GitError, RunnerError) as e:
             await self.bus.aemit(sid, "error", {"message": f"could not save the session branch: {e}"})
             return
+        not_saved = info.pop("not_saved", "")
+        if not_saved:
+            await self.bus.aemit(sid, "error", {
+                "message": f"the session branch was saved without some files: {not_saved}"})
 
         def branch_saved() -> None:
             reviewed = next((e["data"] for e in reversed(self.db.sessions.events(sid)) if e["type"] == "review"), None)

@@ -32,6 +32,7 @@ from pathlib import Path
 
 from . import github_auth as ga
 from .github_auth import ERRORS, GitHubAuthError
+from .projects import workspace_args
 
 log = logging.getLogger(__name__)
 
@@ -542,7 +543,7 @@ class MemberGitHub:
     def _git(self, user_id: str, args: list[str], *, timeout: int, generation: int) -> None:
         git = ga.git_executable(self.cfg)
         env = ga.broker_env(self.cfg, user_id)
-        cmd = [git, *ga.git_config_args(self.cfg, user_id), *args]
+        cmd = [git, *workspace_args([*ga.git_config_args(self.cfg, user_id), *args])]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding="utf-8", errors="replace", env=env, **ga._popen_kwargs())
         self.ops.register(user_id, proc)
@@ -566,8 +567,9 @@ class MemberGitHub:
 
     def _ref_commit(self, user_id: str, repo: Path, ref: str) -> str:
         """The commit `ref` names in the managed repository, or '' when it names none."""
-        cmd = [ga.git_executable(self.cfg), *ga.git_config_args(self.cfg, user_id), "-C", str(repo),
-               "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"]
+        args = workspace_args([*ga.git_config_args(self.cfg, user_id), "-C", str(repo),
+                               "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+        cmd = [ga.git_executable(self.cfg), *args]
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                               env=ga.broker_env(self.cfg, user_id), stdin=subprocess.DEVNULL, **ga._popen_kwargs())
         return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -683,12 +685,13 @@ def _fast_forward(cfg, user_id: str, repo: Path) -> str:
     """Fast-forward the managed checkout to origin/<branch>; credential-free (no network)."""
     git = ga.git_executable(cfg)
     env = ga.broker_env(cfg, user_id)
-    base = [git, "-c", "credential.helper=", "-c", "core.fsmonitor=false",
+    base = ["-c", "credential.helper=", "-c", "core.fsmonitor=false",
             "-c", f"core.hooksPath={(ga.member_dir(cfg, user_id) / 'empty-hooks').as_posix()}", "-C", str(repo)]
 
     def run(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([*base, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env=env, timeout=120, stdin=subprocess.DEVNULL, **ga._popen_kwargs())
+        return subprocess.run([git, *workspace_args([*base, *args])], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=env, timeout=120, stdin=subprocess.DEVNULL,
+                              **ga._popen_kwargs())
 
     head = run("symbolic-ref", "--quiet", "--short", "HEAD")
     branch = head.stdout.strip()

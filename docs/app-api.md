@@ -623,7 +623,12 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
   `done` and `stop_reason` `budget_time`, wherever it is (a model call, a tool); time queued or parked does not count. A pending approval nobody decides
   within `budgets.approval_timeout_seconds` (default 24 hours) is denied with an `approval_decided` event carrying
   `expired: true`, and the run ends with `stop_reason` `approval_expired`. Send a message to continue either one.
-  An approval that nobody decided and that a new one replaces is closed with the status `cancelled`.
+  The exception is an approval of a hosted session (Claude Code, Codex) that was left open by a restart of the Server
+  and that nothing waits for any more: at the deadline it is closed with the status `cancelled`, not denied, and the run
+  goes on. If the agent makes the call again, a person decides it on a new approval. While the Server cannot be sure that
+  nothing waits for it, the approval ends the run as above.
+  An approval that nobody decided is also closed with the status `cancelled` when a new one replaces it, or when the turn
+  of a hosted session is over; the `note` of its `approval_decided` event says which.
 - **Stuck caps (#643).** On the local model, a tool call that fails with the same name and arguments a third time
   gets a note appended to its result saying repeating it will not work; the eighth such failure ends the run with
   `stop_reason` `stuck_repeat`. Five invalid tool calls in a row (bad JSON, an unknown tool, bad arguments) end it
@@ -901,6 +906,28 @@ repository or through a link, the scan returns `unavailable` and names it. Submo
 deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pushing the parent repository sends only
 a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
 is not scanned with it.
+
+The harness's own Git commands in a workspace leave submodules alone. They compare, commit and push a submodule's
+pointer, start no Git inside a submodule, and use none of its settings, hooks or filters; a fetch doesn't fetch
+submodules. Only the Changes view and the scan read a submodule's content, as described above. For work inside a
+submodule this means:
+
+- Commit it in the submodule first. The commit the harness makes of uncommitted work (after a run, before a review and
+  before a cleanup) holds the submodule's new pointer, never uncommitted or untracked files inside it. When those are
+  the only change, there is nothing to commit.
+- With `ignore = all` in `.gitmodules`, a moved pointer that is the only change is not committed. Together with another
+  change it is.
+- The list of modified files a local model gets after a context reset names a submodule once its pointer has moved,
+  whatever its `ignore` setting, and not for uncommitted files inside it.
+
+Two more rules hold for the commit the harness makes of uncommitted work:
+
+- Git stores no file whose name can stand for its own `.git` folder (`git~1` does on Windows), and no link named
+  `.gitmodules`. Everything else is committed, and an `error` event names the files left out. **Merge**, **Push** and
+  the cleanup of the workspace stop with the same message until those files are renamed or removed.
+- In a sparse checkout, new files outside the chosen folders are committed too. Plain `git add` refuses them.
+
+The harness never fetches an object that is missing in a workspace's repository. A diff that needs one fails.
 
 Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
 would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**

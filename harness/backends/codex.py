@@ -33,7 +33,7 @@ from ..cli_backends import (HARDENING, INNER_SANDBOX_SECCOMP, WORKSPACE, CliBack
 from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER, canonical_args
 from ..policy_paths import relative
-from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, quoted, statement, tool_card, with_direction
+from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, path_field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
                      ToolResult, obj, text_of)
 
@@ -297,7 +297,7 @@ def _command_card(args: dict) -> str:
     for key, label in (("command", "Command"), ("cwd", "Folder")):
         origin = " (from its item, the request names none)" if key in from_item else ""
         if args.get(key):
-            fields.append(field(label + origin, args[key]))
+            fields.append((path_field if key == "cwd" else field)(label + origin, args[key]))
         elif not network:
             fields.append(statement(f"No {label.lower()} is named"))
         elif key == "command":  # Codex knows it and leaves it out
@@ -310,12 +310,12 @@ def _command_card(args: dict) -> str:
 def _file_card(args: dict) -> str:
     fields = []
     if args.get("grant_root"):
-        fields.append(field("Allows writes for the rest of the session under", args["grant_root"]))
+        fields.append(path_field("Allows writes for the rest of the session under", args["grant_root"]))
     lines = args["patch"].split("\n")
     for change in args["changes"]:
-        fields.append(field(change["kind"].capitalize(), change["path"]))
+        fields.append(path_field(change["kind"].capitalize(), change["path"]))
         if change.get("move_path"):
-            fields.append(field("Moved to", change["move_path"]))
+            fields.append(path_field("Moved to", change["move_path"]))
         text, lines = lines[:change["diff_lines"]], lines[change["diff_lines"]:]
         fields.append(field(CHANGE_TEXTS[change["kind"]], "\n".join(text)))
     if not args["changes"]:
@@ -721,6 +721,10 @@ class CodexSession(JsonlProcess):
 
     async def send(self, item: dict) -> None:
         await self._write(item)
+
+    @property
+    def unread(self) -> bool:
+        return bool(self._pending) or super().unread
 
     async def receive(self, timeout: float | None = None) -> dict | None:
         event = self._pending.pop(0) if self._pending else await self._read(timeout)

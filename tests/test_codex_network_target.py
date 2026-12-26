@@ -14,6 +14,7 @@ from harness.backends.events import PermissionRequest
 from harness.manager import Manager
 from harness.policy import ALLOW, ASK, DENY, Policy
 from harness_modules.notifications.service import Notifier
+from test_codex_approval_ids import _ask, _drop
 from test_daemon import make_cfg
 
 SID = "s-codex-net"
@@ -56,17 +57,26 @@ def manager(tmp_path):
 async def asking(m: Manager, record: dict, recovered: bool = False):
     """The runner handling one request, until it is answered or waits on a person; the CLI that gets the answer."""
     cli = FakeCli()
-    waiting = set(m.runner.approval_events)
-    task = asyncio.create_task(m.runner._permission_request(SID, cli, permission(record), recovered=recovered))
+    task = await _ask(m, SID, cli, permission(record), recovered)
     try:
-        for _ in range(500):
-            if task.done() or set(m.runner.approval_events) - waiting:
-                break
-            await asyncio.sleep(0.01)
         yield cli, task
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await _drop(task)
+
+
+def test_a_request_that_gets_no_card_in_time_fails_the_wait_for_it(manager, monkeypatch):
+    """A slow machine can hold a request back before its card exists: the test must not go on as if it had one."""
+    monkeypatch.setenv("HARNESS_TEST_TIMEOUT_SCALE", "0.02")
+
+    async def held(*_args):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager.runner.policy_checks, "decide", held)
+
+    async def body():
+        async with asking(manager, request(TARGET)):
+            pass
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was neither answered nor waiting on a person"):
+        asyncio.run(body())
 
 
 def test_a_network_request_gives_an_approval_and_notifications_that_name_its_target(manager):

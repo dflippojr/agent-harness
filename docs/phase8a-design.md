@@ -531,7 +531,7 @@ environment and network target, or each file with its diff and the folder it ask
 wrote about the request comes last, under a label that says so ("About this request, written by the model", "Reason from
 Codex"). Each field starts with a mark that no value can hold, and a hidden character in a value, or one that looks like
 a mark, is written out by its number (`harness/backends/card_text.py`). A tab is shown as `⇥` and three spaces, and a line
-break at the very end of a value as `⏎`. A card with letters that are read from right to left says so in its first line, since the parts of
+break at the very end of a value as `⏎`. A space at either end of a path is written out as `⟨U+0020⟩`. A card with letters that are read from right to left says so in its first line, since the parts of
 such a line can appear in another order.
 
 **When the CLI asks again after a restart.** An approval answers only a request with equal arguments and the same card. A
@@ -539,6 +539,29 @@ decision about a network request answers only the request with the same item id.
 again, and a person decides it: neither the policy nor the smart reviewer allows it. A call that was denied stays denied. An
 open approval in the former form is closed when the new card is made, with the status `cancelled` and the note "Asked again
 on a new card.". One that a later request of the run can still match stays open. Another call is a new request.
+
+- **When a card closes.** Until the CLI's turn is over the model can make any call again, so an open card in today's form
+  stays open that long, also when its call was asked again on another card, denied by another card, or declined because a
+  card cannot show the request. The result of the turn ends the run, and the cards still open then are closed with the note
+  "The turn is over, so nothing waits for this decision any more.". No request can match a card in the former form, so it
+  closes as soon as its call is asked again, a declined request included.
+- **The deadline of a card** (`budgets.approval_timeout_seconds`). A card that a request waits for is denied and the run
+  ends (`approval_expired`). A card that nothing waits for is closed with the note "Nobody decided it in time and nothing
+  waits for it, so the run goes on without it.", and the run goes on. The session then no longer reads as
+  `waiting_approval`, unless another card is open, and its running time counts again. The Server knows that nothing waits
+  for a card when all of this holds (`_left_over`, `harness/hosted_runs.py`); in any other case the card counts as waited
+  for:
+  - The card is from before a restart, and no request has taken it since. The CLI process that asked is gone, and with it
+    its request.
+  - The CLI works again and the Server reads what it says. A run held before that (for a slot, a usage limit) still ends.
+  - The Server has read everything the CLI has said. While the run waits on a person for one request, a record that came
+    after it stays unread, and it could ask for this card.
+
+  Closing a card allows nothing. If its call comes back, a person decides it on a new card, also after more restarts:
+  neither the policy nor the smart reviewer allows it.
+- **A denial** holds for the same Bash command with another `description`, which is text the model writes. An approval does
+  not: the call is asked again. It also holds through restarts, until the CLI has heard of it: the ids of the approvals
+  whose request has no answer yet are kept on the run (`unanswered_approvals`).
 
 **What Codex names only in the item.** A command request can leave its command to its item, whose text is for reading:
 Codex can write `[REDACTED_SECRET]` for a part of it

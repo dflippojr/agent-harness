@@ -373,6 +373,8 @@ class Checkpointer:
     def _fork_clone(parent: dict, ckpt: dict, new_sid: str, workspace: Path) -> dict:
         projects.require_host_git()  # before git init writes the fork's workspace
         parent_ws = Path(parent["workspace"])
+        # Also refuses a parent whose refs lead out of its workspace, before git runs there for the fetch.
+        projects.git(parent_ws, "cat-file", "-e", f"{ckpt['head']}^{{commit}}", read_only=True)
         projects._run(["init", "-q", "-b", "main", str(workspace)], env=projects._isolate_env())
         projects.git(workspace, "config", "core.autocrlf", "false")
         projects.git(workspace, "fetch", "-q", "--no-tags", str(parent_ws), ckpt["head"], timeout=900)
