@@ -8,10 +8,12 @@ source, the same as the repo map.
 
 from __future__ import annotations
 
+import io
 import re
 from pathlib import Path
 
 from . import repomap
+from .fileops import read_inside
 from .storage import is_reparse_point
 
 GUIDANCE_FILES = ("AGENTS.md", "CLAUDE.md")  # the first one present wins
@@ -25,14 +27,10 @@ def read_workspace_file(workspace: Path, name: str) -> str:
     """The stripped text of `name` (a posix path under `workspace`), or "" when it is missing, unreadable or reached
     through a link: it is read on the host, where a link could point anywhere."""
     parts = name.split("/")
-    path = workspace.joinpath(*parts)
-    try:
-        if any(is_reparse_point(workspace.joinpath(*parts[:i + 1])) for i in range(len(parts))) \
-                or not path.is_file():
-            return ""
-        return path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
+    if any(is_reparse_point(workspace.joinpath(*parts[:i + 1])) for i in range(len(parts))):
         return ""
+    data = read_inside(workspace, name)     # also refuses a link that appeared since
+    return "" if data is None else io.StringIO(data.decode("utf-8", "replace"), newline=None).read().strip()
 
 
 def cap(text: str, limit: int, note: str) -> str:

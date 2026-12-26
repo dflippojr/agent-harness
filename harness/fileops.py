@@ -477,6 +477,39 @@ def _opened_inside(root: Path, fd: int, path: Path) -> bool:
     return real is not None and _within(root, real)
 
 
+def open_inside(root: Path, name: str) -> int | None:
+    """A read descriptor for the regular file `name` in the folder `root`, or None when there is none, or it is outside.
+    A link may lead to it inside `root`; what counts is where the opened file is, not what the path showed before."""
+    try:
+        root_r = resolve_path(root)
+        path = resolve_path(root_r / name)
+        if not _within(root_r, path):
+            return None
+        fd = os.open(path, os.O_RDONLY | _O_BINARY | _O_NOFOLLOW | _O_NONBLOCK)
+    except (OSError, ValueError):
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode) and _opened_inside(root_r, fd, path):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def read_inside(root: Path, name: str) -> bytes | None:
+    """The content of the file `open_inside` finds, or None."""
+    fd = open_inside(root, name)
+    if fd is None:
+        return None
+    try:
+        return _read_all(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _read_all(fd: int) -> bytes:
     chunks = []
     while True:

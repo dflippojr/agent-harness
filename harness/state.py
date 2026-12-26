@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
+from .fileops import open_inside
 from .tools import ToolError
 
 STATE_SCHEMA = {
@@ -150,10 +152,13 @@ def _rev_parse_head(root: Path) -> str | None:
 def _file_digest(root: Path, rel: str) -> str | None:
     path = root / rel
     try:
-        if not path.is_file():
+        if path.is_symlink():       # git tracks where it points
+            return hashlib.sha256(b"link " + os.fsencode(os.readlink(path))).hexdigest()
+        fd = open_inside(root, rel)
+        if fd is None:
             return None
         digest = hashlib.sha256()
-        with path.open("rb") as fh:
+        with os.fdopen(fd, "rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 digest.update(chunk)
         return digest.hexdigest()
