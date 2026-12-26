@@ -659,6 +659,17 @@ class CoreStore(_Store):
 CORE_STORES = ("credentials", "sessions", "accounts", "apps", "usage")
 
 
+def bootstrap(conn: sqlite3.Connection) -> None:
+    """Bring a pre-versioning (or empty) database to the frozen baseline; idempotent, so it also repairs."""
+    conn.executescript(SCHEMA)
+    conn.executescript(APP_SETTINGS_SCHEMA)
+    for table, column, definition in LEGACY_COLUMNS:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    conn.execute(f"PRAGMA user_version = {BASELINE_VERSION}")
+
+
 class Database:
     """The core's one SQLite file (#992): the writer thread, the pooled readers, transactions, migrations and the
     `meta` table, with each core store as an attribute (`db.credentials`, `db.sessions`, `db.accounts`, `db.apps`,
@@ -672,9 +683,10 @@ class Database:
         self._closed = False
         self._wconn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         try:
-            # Refuse a database from a newer harness before anything writes to it.
+            # Refuse a database from a newer harness, or from one with other steps, before anything writes to it.
             version = migrations_mod.user_version(self.conn)
             migrations_mod.check_not_too_new(version, steps)
+            migrations_mod.check_same_steps(self.conn, version, steps)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -682,10 +694,12 @@ class Database:
             # still gets a snapshot before any numbered step. Only a fresh, empty database skips the backup.
             had_tables = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
             if version < BASELINE_VERSION:
-                self._bootstrap()
+                bootstrap(self.conn)
             backup = version >= BASELINE_VERSION or had_tables is not None
             migrations_mod.apply_pending(self.conn, path, steps, backup=backup)
-        except BaseException:
+        except BaseException as e:
+            if isinstance(e, (migrations_mod.SchemaTooNewError, migrations_mod.SchemaMismatchError)):
+                migrations_mod.keep_wal(self._wconn, path)  # refused: every byte stays
             self._wconn.close()
             raise
         self._ensure_search_index_columns()
@@ -847,16 +861,6 @@ class Database:
                 loop.call_soon_threadsafe(deliver, job, context=context)
         self._submit(self._run_tx, fn, args, kwargs).add_done_callback(committed)
         return await finish_then_cancel(done)
-
-    def _bootstrap(self) -> None:
-        """Bring a pre-versioning (or empty) database to the frozen baseline; idempotent, so it also repairs."""
-        self.conn.executescript(SCHEMA)
-        self.conn.executescript(APP_SETTINGS_SCHEMA)
-        for table, column, definition in LEGACY_COLUMNS:
-            existing = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
-            if column not in existing:
-                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-        self.conn.execute(f"PRAGMA user_version = {BASELINE_VERSION}")
 
     def close(self) -> None:
         if self._closed:

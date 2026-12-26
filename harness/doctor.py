@@ -65,8 +65,10 @@ SCHEMA_CHECK = "Database schema"
 
 
 def check_schema_version(r: Report, cfg) -> None:
-    """Compare the database's `user_version` with the migrations this code ships. Read-only; never migrates."""
+    """Compare each store's `user_version` and steps with the migrations this code ships: the main store, Stables' and
+    every App's. Read-only; never migrates."""
     import sqlite3
+    from contextlib import closing
 
     from . import migrations
 
@@ -79,22 +81,33 @@ def check_schema_version(r: Report, cfg) -> None:
     except Exception as e:  # a broken NNNN_*.py can raise anything at import; report it, don't abort the doctor run
         r.fail(SCHEMA_CHECK, f"could not load migrations: {type(e).__name__}: {e}")
         return
-    try:
-        latest = migrations.latest_version(steps)
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    latest, failed = migrations.latest_version(steps), r.failed
+
+    def version(store: Path, name: str) -> int | None:
+        """The store's version; None once its problem is reported."""
         try:
-            current = migrations.user_version(conn)
-        finally:
-            conn.close()
-    except (sqlite3.Error, migrations.MigrationError) as e:
-        r.fail(SCHEMA_CHECK, f"{path}: {e}")
+            with closing(sqlite3.connect(f"{store.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+                current = migrations.user_version(conn)
+                migrations.check_not_too_new(current, steps)
+                migrations.check_same_steps(conn, current, steps)
+                return current
+        except (migrations.SchemaTooNewError, migrations.SchemaMismatchError) as e:
+            r.fail(SCHEMA_CHECK, f"{name}{e}")
+        except (sqlite3.Error, migrations.MigrationError) as e:
+            r.fail(SCHEMA_CHECK, f"{store}: {e}")
+        return None
+    current = version(path, "")
+    apps = [(store.parent.name, version(store, f"store of {store.parent.name}: "))
+            for store in sorted((path.parent / "apps").glob(f"*/{path.name}"))]  # Stables' and each App's
+    if r.failed > failed or current is None:
         return
-    if current > latest:
-        r.fail(SCHEMA_CHECK, migrations.too_new_message(current, latest))
-    elif current < latest:
-        r.warn(SCHEMA_CHECK, f"v{current}, will migrate to v{latest} on the next daemon start")
+    behind = ", ".join(f"{app}: v{v}" for app, v in apps if v is not None and v < latest)
+    also = (f"; {len(apps)} App store{'s' if len(apps) > 1 else ''} too" if apps else "") + (
+        f", these migrate when they are next opened: {behind}" if behind else "")
+    if current < latest:
+        r.warn(SCHEMA_CHECK, f"v{current}, will migrate to v{latest} on the next daemon start{also}")
     else:
-        r.ok(SCHEMA_CHECK, f"v{current} (current)")
+        r.ok(SCHEMA_CHECK, f"v{current} (current){also}")
 
 
 def check_github_token(r: Report, cfg) -> None:

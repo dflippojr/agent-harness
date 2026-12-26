@@ -113,10 +113,9 @@ def test_a_store_with_other_steps_is_refused_and_left_as_it_was(tmp_path, wrote,
     path = folder / "harness.sqlite3"
     _store(path, wrote)
     before = _digests(folder)
-    with pytest.raises(RuntimeError) as refused:
+    with pytest.raises(migrations.SchemaMismatchError) as refused:
         Database(path, migrations=reads)
     assert _digests(folder) == before and set(before) == {path.name}, f"changed, then: {refused.value}"
-    assert type(refused.value).__name__ == "SchemaMismatchError"
     said = str(refused.value)
     assert names in said and f"v{wrote[-1][0]}" in said and "docs/migrations.md" in said
 
@@ -145,7 +144,7 @@ def test_a_refused_app_store_keeps_its_wal_through_the_start(tmp_path, app_id):
     _killed(folder / APP_STORE_FILE, tmp_path / "made" / APP_STORE_FILE, _up_to(THEIRS_FIRST, 67), shm=False)
     before = _digests(folder)
     with closing(Database(data / "harness.sqlite3")) as main:
-        with pytest.raises(RuntimeError, match="already has column approvals.used_at"):
+        with pytest.raises(migrations.SchemaMismatchError, match="already has column approvals.used_at"):
             with closing(SessionStores(main, data / "apps")) as stores:
                 stores.sessions.get_session("s-1")
     assert _digests(folder) == before

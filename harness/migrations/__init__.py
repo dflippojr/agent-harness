@@ -9,11 +9,13 @@ See docs/migrations.md.
 """
 from __future__ import annotations
 
+import functools
 import importlib
 import pkgutil
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -37,6 +39,9 @@ class StorageRewrite:
         self.migrate(conn)
 
 
+# The last step from before dflippojr/agent-harness-server split from this repository. The steps after it are one list
+# that both keep (docs/migrations.md), which `check_same_steps` holds a store to.
+LAST_STEP_BEFORE_SPLIT = 64
 _MODULE_NAME = re.compile(r"^(\d+)_\w+$")
 _VALID_NAME = re.compile(r"^\d{4}_[a-z0-9_]+$")
 
@@ -47,6 +52,10 @@ class MigrationError(RuntimeError):
 
 class SchemaTooNewError(RuntimeError):
     """The database was migrated by a newer harness than this code."""
+
+
+class SchemaMismatchError(RuntimeError):
+    """The database does not hold what this code's steps up to its version make: other steps had the same numbers."""
 
 
 def validate(steps: Iterable[Step]) -> list[Step]:
@@ -102,6 +111,62 @@ def check_not_too_new(current: int, steps: Sequence[Step]) -> None:
     latest = latest_version(steps)
     if current > latest:
         raise SchemaTooNewError(too_new_message(current, latest))
+
+
+def keep_wal(conn: sqlite3.Connection, path: Path) -> None:
+    """Closing the last connection to a store folds the WAL that a killed daemon left into the main file. After this,
+    closing `conn` leaves both as they are. Nothing changes for a store without one, which closes with no file beside it.
+    (A read-only connection would leave two there, and can't open a store with an interrupted write to roll back.)"""
+    wal = Path(f"{path}-wal")
+    if wal.is_file() and wal.stat().st_size:
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+
+
+def _parts(conn: sqlite3.Connection) -> frozenset[str]:
+    """The names of a store's tables, columns, indexes and triggers. No column of a virtual table: listing those loads
+    the search index, which can be damaged and is built again after the open."""
+    parts = {f"{kind} {name}" for kind, name in conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+    return frozenset(parts | {f"column {table}.{column}" for table, column in conn.execute(
+        "SELECT t.name, c.name FROM sqlite_master t, pragma_table_info(t.name) c "
+        "WHERE t.type = 'table' AND t.sql NOT LIKE 'CREATE VIRTUAL%'")})
+
+
+@functools.lru_cache(maxsize=8)
+def _parts_since_split(steps: tuple[Step, ...], current: int) -> tuple[frozenset[str], frozenset[str]]:
+    """What the steps after the split add to a store: those up to `current`, and those after it. From a run of all of
+    them on an empty store in memory."""
+    from ..db import bootstrap  # it imports this package
+
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        bootstrap(conn)
+        at_split = at_current = frozenset[str]()
+        for number, up in steps:
+            up(conn)
+            if number == LAST_STEP_BEFORE_SPLIT:
+                at_split = _parts(conn)
+            if number == current:
+                at_current = _parts(conn)
+        return at_current - at_split, _parts(conn) - at_current
+
+
+def check_same_steps(conn: sqlite3.Connection, current: int, steps: Sequence[Step]) -> None:
+    """Raise unless the store at version `current` holds what the steps after the split up to there add, and nothing yet
+    of what the steps after `current` add (they would fail on it halfway). The version alone does not tell when this
+    repository and agent-harness-server gave one number to two steps. It compares the names of tables, columns, indexes
+    and triggers, not what they are made of. Reads only; `current` is not above the last of `steps`."""
+    if current <= LAST_STEP_BEFORE_SPLIT:
+        return
+    added, still_to_add = _parts_since_split(tuple(steps), current)
+    found = _parts(conn)
+    wrong = [f"{what} {', '.join(sorted(parts))}{where}" for what, parts, where in (
+        ("lacks", added - found, ""),
+        ("already has", still_to_add & found, ", which only a later step adds")) if parts]
+    if wrong:
+        raise SchemaMismatchError(
+            f"database is at schema v{current} but {' and '.join(wrong)}: its steps are not this code's, although the "
+            "numbers are the same. It was left as it was; open it with the harness that wrote it "
+            '(docs/migrations.md, "One list of steps for two repositories")')
 
 
 def backup_path(db_path: Path, version: int) -> Path:

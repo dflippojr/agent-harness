@@ -46,6 +46,7 @@ from typing import Any, Callable
 from .db import Database, merge_newest_first
 from .session_store import SessionStore, approval_link_digest
 from .fileops import remove_tree
+from .migrations import keep_wal
 from .sqlite_backup import backup_sqlite
 
 log = logging.getLogger(__name__)
@@ -934,6 +935,7 @@ class SessionStores:
             except sqlite3.OperationalError:  # created but never migrated: no sessions yet
                 continue
             finally:
+                keep_wal(conn, path)  # it may be a store that its open refuses
                 conn.close()
             with self._lock:
                 for r in sessions:
@@ -1112,6 +1114,7 @@ class SessionStores:
         except sqlite3.OperationalError:  # created but never migrated
             return []
         finally:
+            keep_wal(conn, self.store_path(app_id))
             conn.close()
 
     def _move(self, app_id: str, sids: list[str]) -> None:

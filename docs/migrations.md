@@ -11,18 +11,63 @@ brings it up to date on every start, before the daemon serves anything (issue #2
 2. **Numbered steps**: every `harness/migrations/NNNN_<name>.py` above the current version runs in order,
    each in its own `BEGIN IMMEDIATE` ... `COMMIT` together with its `user_version` bump.
 3. **Too new**: if `user_version` is higher than the newest step this code knows, the daemon refuses to start
-   (`SchemaTooNewError`) without writing to the file. Upgrade the harness or restore a backup
-   (`python -m harness_modules.backup.restore`, see INSTALL.md "Backups and restore").
+   (`SchemaTooNewError`) without writing to the file or folding a leftover WAL into it. Upgrade the harness or restore
+   a backup (`python -m harness_modules.backup.restore`, see INSTALL.md "Backups and restore").
+4. **Other steps under the same numbers**: the daemon refuses to start (`SchemaMismatchError`), without writing to the
+   file, as under 3, if the store lacks a table, column, index or trigger that this code's steps after 0064 up to the
+   store's version add, or if it already has one that only a later step adds. The message names it. See
+   [One list of steps for two repositories](#one-list-of-steps-for-two-repositories).
 
-`python -m harness.doctor` reports the version read-only: OK when current, WARN when behind (it migrates on
-the next start), FAIL when too new.
+`python -m harness.doctor` reports the versions read-only: OK when the main store is current, WARN when it is behind (it
+migrates on the next start), FAIL when any store, Stables' and the Apps' included, is too new or has other steps.
+
+<a id="one-list-of-steps-for-two-repositories"></a>
+## One list of steps for two repositories
+
+dflippojr/agent-harness-server and this repository open each other's stores, so they share one list of steps: **a number
+means the same step in both**, with the same name and the same effect on a store.
+
+The next step:
+
+1. Look at `harness/migrations/` on the main branch of **both** repositories, and at their open pull requests. The next
+   number is one above the highest you find.
+2. If the other repository has a step that this one lacks, carry that one over first, with its number and name.
+3. Add your step here and open the same change in the other repository. Release neither without the other: until both
+   have it, a store that took the step is refused by the side without it.
+4. In that change, copy your step unchanged into the other repository's `tests/fixtures/agent_harness_steps/`. Its tests
+   compare the copies with its own steps: number, name and effect.
+
+A released step is never edited in a way that changes a store. If two steps get the same number all the same, the check
+at the start (point 4 of the list above) refuses the store here. That check compares the names of tables, columns,
+indexes and triggers. It can't see a different type, default or index definition under the same name, nor a step that
+changes only rows.
+
+### A store that is refused for its steps
+
+The store keeps every byte. If a daemon that was killed left a `-wal` file beside it, that stays too, and at most a
+`-shm` file is added. The daemon stops at the first store it refuses; `python -m harness.doctor` names every one. Start
+the harness that wrote the store, or restore a backup from before that harness opened it. If the store is Stables' or an
+App's, the main store may already have taken this version's steps before the daemon stopped; its `pre-migration`
+snapshot leads back.
+
+- **`already has column approvals.used_at`, at v66, v67 or v68**: the first step 0066 of agent-harness-server added this
+  column, which comes with step 0069 here. Open the store with a current agent-harness-server: its step 0069 brings such
+  a store up to date, and from then on it opens here too. This also holds for a store that an earlier version of this
+  repository left at v68 with `duplicate column name: used_at`.
+- **Any other name**: the two repositories gave one number to two steps. Neither can open the other's store until one of
+  the steps gets a new number.
+
+The one exception is an App's store that still needs the one-time move of its files ([Per-App stores](#per-app-stores)):
+the files are moved, and such a WAL is folded in, before the store is refused. Nothing is lost, and the harness with the
+right steps finishes the move.
 
 ## Adding a schema migration
 
 - Add a new file `harness/migrations/NNNN_<short_name>.py`: four digits, the next number after the highest
-  existing one (the first is `0046`), lowercase name. Numbers must be gap-free and unique; the loader fails
-  fast on duplicates, gaps, or a module without `up`, so CI catches two PRs that picked the same number.
-  If another PR merged first with your number, renumber yours.
+  existing one in this repository and in agent-harness-server
+  ([why](#one-list-of-steps-for-two-repositories); the first is `0046`), lowercase name. Numbers must be gap-free and
+  unique; the loader fails fast on duplicates, gaps, or a module without `up`, so CI catches two PRs here that picked
+  the same number. If another PR merged first with your number, renumber yours.
 - Expose one function:
 
   ```python
