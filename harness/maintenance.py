@@ -106,6 +106,7 @@ class Maintenance:
         self.app_sweep = None                    # async (now) -> report: erases expired and revoked App data
         self.status_extras: dict = {}            # name -> () -> dict: what a module adds to usage() (backup)
         self._lock = asyncio.Lock()
+        runner.hand_back = self._hand_back
 
     def start(self) -> None:
         if self._task is None and self.cfg.cleanup.interval_minutes > 0:
@@ -396,11 +397,12 @@ class Maintenance:
                 raise
             remove_tree(path)
 
-    def _hand_back(self, path: Path, root: Path) -> bool:
-        """`chown -R` the tree at `path` to the daemon user in a throwaway sandbox container, as bakeoff's
-        `give_back` does. False when there is nothing to hand back: not a Linux host, a tree the daemon already owns,
-        or a path that isn't inside `root` (which never reaches Docker). Raises PermissionError when the hand-back
-        itself fails, Docker missing included."""
+    def _hand_back(self, path: Path, root: Path, only: str = "") -> bool:
+        """`chown -R` the tree at `path` (or `only` that entry of it) to the daemon user in a throwaway sandbox
+        container, as bakeoff's `give_back` does. The mount is `path` either way: the sandbox can't swap that for a
+        link, but it can swap `only`, which then leads nowhere outside the container. False when there is nothing to
+        hand back: not a Linux host, a tree the daemon already owns, or a path that isn't inside `root` (which never
+        reaches Docker). Raises PermissionError when the hand-back itself fails, Docker missing included."""
         ids = _daemon_ids()
         if ids is None or storage.is_reparse_point(root):
             return False
@@ -409,7 +411,7 @@ class Maintenance:
         except storage.ContainmentError:
             log.warning("refusing to hand back %s: path escapes the account root", path.name)
             return False
-        if resolved == storage.resolve_path(root) or "," in str(resolved) or not _owned_by_other(resolved, ids[0]):
+        if resolved == storage.resolve_path(root) or "," in str(resolved) or not _owned_by_other(resolved / only, ids[0]):
             return False  # never the root itself; a comma would end --mount's source= field
         uid, gid = ids
         sb = self.cfg.sandbox
@@ -422,7 +424,8 @@ class Maintenance:
                 "--label", f"agent-harness.session={name}", "--label", f"{INSTALL_LABEL}={install_identity(self.cfg.data_dir)}",
                 "--network", "none",
                 "--memory", str(sb.memory), "--cpus", str(sb.cpus), "--pids-limit", str(sb.pids),
-                "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}", "/w"]
+                "--mount", f"type=bind,source={resolved},target=/w", sb.image, "chown", "-R", f"{uid}:{gid}",
+                f"/w/{only}" if only else "/w"]
         try:
             done = _docker(args, HAND_BACK_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:

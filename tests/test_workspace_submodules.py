@@ -135,6 +135,25 @@ def test_refresh_origin_leaves_a_submodule_alone(case):
 
 
 @needs_host_git
+@pytest.mark.parametrize("absorbed", [False, True], ids=["own-git-dir", "in-git-modules"])
+def test_taking_a_login_out_leaves_a_submodule_alone(case, absorbed):
+    address = "https://alice:madeup-t0ken@example.com/o/r"
+    if absorbed:
+        sh(case.ws, "submodule", "absorbgitdirs", "lib")
+        assert (case.lib / ".git").is_file()
+        sh(case.lib, "config", "remote.origin.url", address)
+    sh(case.ws, "config", "remote.origin.url", address)
+    settings = sh(case.lib, "config", "--local", "--list")
+    case.marker.unlink(missing_ok=True)
+    projects.drop_login(case.ws, address)
+    assert not case.marker.exists()
+    assert sh(case.ws, "config", "remote.origin.url") == "https://example.com/o/r"
+    assert sh(case.lib, "config", "--local", "--list") == settings.replace("alice:madeup-t0ken@", "")
+    assert projects.refresh_origin(case.project, case.ws) == ""
+    assert not case.marker.exists()
+
+
+@needs_host_git
 def test_the_member_refresh_leaves_a_submodule_alone(case):
     error = clone.isolated_refresh_origin(case.ws, case.source, case.root)
     assert not case.marker.exists()
@@ -1196,6 +1215,7 @@ NOT_IN_A_WORKSPACE = {
     ("harness_modules/memory_library/service.py", "_refresh"): "the memory library's own clone",
     ("harness_modules/memory_library/service.py", "_git"): "the memory library's own clone",
     ("macrunner/harness_runner.py", "op_git_clone"): "runs inside the session's sandbox",
+    ("harness/tools.py", "git_clone"): "runs inside the session's sandbox",
     ("harness/policy.py", "_git_command"): "takes a command apart, starts nothing",
 }
 # The functions of `harness.projects` that work on the owner's source repository, where git runs as given.
