@@ -1371,7 +1371,7 @@
       },
       "ApprovalDecidedEventData": {
         "additionalProperties": false,
-        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.\n`cancelled`: nobody decided it, and it was closed because its call was asked again; `note` says so.",
+        "description": "An approval was decided: `status` is `approved` or `denied`; `expired` marks one denied for waiting too long.\n`cancelled`: nobody decided it, and it was closed because its call was asked again or the hosted CLI's turn is over;\n`note` says which.",
         "properties": {
           "expired": {
             "title": "Expired",

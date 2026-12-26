@@ -417,6 +417,17 @@ def test_a_value_never_reads_like_the_line_about_an_unknown_command():
         assert UNKNOWN_COMMAND not in _fields(card) and _fields(card)[0].startswith("Command: ")
 
 
+def test_a_card_shows_the_spaces_around_a_path(manager):
+    """In each place where a path stands."""
+    space = "\u27e8U+0020\u27e9"
+    card = _card(manager, _file(_change("b.py "), _change(" c.py", move_path="d e.py  "), grantRoot="/srv/data "))
+    shown = [line for line in _fields(card["detail"]) if not line.startswith("Diff")]
+    assert shown == [f"Allows writes for the rest of the session under: /srv/data{space}", f"Update: b.py{space}",
+                     f"Update: {space}c.py", f"Moved to: d e.py{space * 2}"]
+    assert _fields(_command(command=" ls ", cwd="/workspace/a ").description) == [
+        "Command:  ls ", f"Folder: /workspace/a{space}"]
+
+
 CONTEXT = {"networkApprovalContext": {"host": "one.example", "protocol": "https"}}
 
 

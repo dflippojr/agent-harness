@@ -30,6 +30,7 @@ Windows refuses every host git operation on a workspace for now (`require_host_g
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -43,6 +44,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
+from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
@@ -166,13 +168,16 @@ def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: 
          env: dict | None = None, cwd: str | None = None, lossless: bool = False) -> GitResult:
     """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
     `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back."""
-    proc = subprocess.run(
-        ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
-        capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
-        errors=None if lossless else "replace",
-        timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
+            capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
+            errors=None if lossless else "replace",
+            timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd,
+        )
+    except subprocess.TimeoutExpired as e:  # its text is the whole command
+        raise subprocess.TimeoutExpired([without_login(arg, arg) for arg in ("git", *git_args)], e.timeout) from None
     out, err = proc.stdout, proc.stderr
     if lossless:
         out, err = out.decode("utf-8", "surrogateescape"), err.decode("utf-8", "replace")
@@ -1446,6 +1451,43 @@ def is_url(repo: str) -> bool:
     return "://" in repo or repo.startswith("git@")
 
 
+_SHOWN_LOGIN = re.compile(r"""(?<=://)[^\s/?#'"]*@""")
+
+
+def _login_and_host(repo: str) -> tuple[str, str]:
+    """The `user:password@` of a repository URL and the host after it; two empty strings for an address without one."""
+    rest = repo.partition("://")[2]
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    at = authority.rfind("@")
+    if at < 0:
+        # A "/", "?" or "#" in a password that nobody percent-encoded ends the authority early: `user:pass/word@host`.
+        port = authority.partition(":")[2]
+        if port and not port.isdigit() and not authority.startswith("["):
+            at = rest.rfind("@")
+    if at < 0:
+        return "", ""
+    return rest[:at + 1], re.split(r"[/?#]", rest[at + 1:], maxsplit=1)[0]
+
+
+def without_login(text: str, repo: str) -> str:
+    """`text` as events, errors, logs and answers may show it: without the login of the repository address `repo`,
+    and without any other in a URL. Host, owner and repository stay. Pass the address as both to show the address.
+
+    Git leaves a login out of most of its messages, not of all: it names the user it wants a password for, which is
+    where a token often is. Call this before cutting a text, which could split an address. The name `git` by itself
+    holds no secret and stays, as in `git@host:owner/repo` and `ssh://git@host/owner/repo`.
+    """
+    login, host = _login_and_host(repo)
+    if login:
+        name = re.sub(r":\d*$", "", host)  # ssh names the host without the port, and an IPv6 one without its brackets
+        user = login[:-1].partition(":")[0] + "@"
+        for known in (login, unquote(login), user, unquote(user)):  # the whole login first: `user:user@` ends in `user@`
+            for shown in (name, name.strip("[]")):
+                if known != "git@":
+                    text = text.replace(known + shown, shown)
+    return _SHOWN_LOGIN.sub(lambda m: m[0] if m[0] == "git@" else "", text)
+
+
 def branch_name(sid: str) -> str:
     return f"agent/{sid}"
 
@@ -1481,7 +1523,7 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
             shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
         if project.base_branch and "Remote branch" in result.text and "not found" in result.text:
             raise GitError(f"base branch {project.base_branch} was deleted or is inaccessible")
-        raise GitError(f"could not clone {src}: {result.text[-1500:]}")
+        raise GitError(f"could not clone {without_login(src, src)}: {without_login(result.text, src)[-1500:]}")
     base_branch = git(workspace, "rev-parse", "--abbrev-ref", "HEAD", read_only=True).out.strip()
     base_commit = git(workspace, "rev-parse", "HEAD", read_only=True).out.strip()
     branch = branch_name(sid)
@@ -1501,7 +1543,7 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
     refspec = (f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if base_branch
                else "+refs/heads/*:refs/remotes/origin/*")
     result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
-    return "" if result.code == 0 else result.text[-500:]
+    return "" if result.code == 0 else without_login(result.text, project.repo)[-500:]
 
 
 def snapshot(workspace: Path, message: str) -> bool:
@@ -1555,10 +1597,10 @@ def push(project: Project, workspace: Path, branch: str, source_ref: str | None 
     result = git(workspace, "push", "--quiet", "--no-verify", "--", project.repo,
                  f"{commit}:refs/heads/{branch}", timeout=300, check=False)
     if result.code != 0:
-        raise GitError(f"push failed: {result.text[-1500:]}")
+        raise GitError(f"push failed: {without_login(result.text, project.repo)[-1500:]}")
     # A push by URL updates no tracking ref; record it so cleanup and the secret scan see what was published.
     git(workspace, "update-ref", f"refs/remotes/origin/{branch}", commit)
-    return f"pushed {branch} to {project.repo}"
+    return f"pushed {branch} to {without_login(project.repo, project.repo)}"
 
 
 def _delete_branch(src: Path, branch: str) -> None:

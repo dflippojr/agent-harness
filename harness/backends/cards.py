@@ -41,4 +41,7 @@ def about_call(approval: dict, tool: str, args: dict) -> bool:
         # unknown, and that is another target than a known one.
         since = {"environment", "from_item", *(["port"] if in_former_form(approval) else [])}
         args = {key: value for key, value in args.items() if key in stored or key not in since}
+    if tool == "Bash":  # its description is text the model writes about the command, in other words each time
+        stored, args = ({key: value for key, value in side.items()
+                         if key != "description" or not isinstance(value, str)} for side in (stored, args))
     return canonical_args(stored) == canonical_args(args)
