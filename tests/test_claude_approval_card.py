@@ -22,6 +22,7 @@ from test_daemon import make_cfg
 BASH = {"command": "make test", "timeout": 60000}
 SAYS = "About this request, written by the model"
 WROTE = "Description, written by the model"
+SPACE = "\u27e8U+0020\u27e9"  # a space at either end of a path
 
 
 def _claude(tool: str, args: object, request_id: str = "r-1", call_id: str = "toolu-1", **request) -> PermissionRequest:
@@ -350,6 +351,27 @@ def test_a_path_cannot_leave_its_quotes_or_fill_the_reason():
     assert len(long) < 200 and long.startswith('the path is "/etc/x') and long.endswith('x/end"')
     assert [_claude("Write", args).target for args in ({}, {"file_path": ""}, {"file_path": 7})] == ["", "", ""]
     assert _claude("Bash", BASH).target == ""
+
+
+@pytest.mark.parametrize(("path", "shown"), [
+    ("b.py ", f"b.py{SPACE}"), (" b.py", f"{SPACE}b.py"), ("  a b.py  ", f"{SPACE * 2}a b.py{SPACE * 2}"),
+    ("b.py \n", f"b.py{SPACE}\u23ce"), ("b.py\t ", f"b.py\u21e5   {SPACE}"), ("  ", SPACE * 2),
+    ("a b.py", "a b.py"), ("b.py\u27e8U+0020\u27e9", "b.py\u27e8U+27E8\u27e9U+0020\u27e8U+27E9\u27e9")])
+@pytest.mark.parametrize(("tool", "key", "label"), [
+    ("Read", "file_path", "File"), ("Glob", "path", "Folder"), ("Grep", "path", "Searched in"), ("LS", "path", "Folder"),
+    ("Edit", "file_path", "File"), ("Write", "file_path", "File"), ("MultiEdit", "file_path", "File"),
+    ("NotebookEdit", "notebook_path", "Notebook")])
+def test_a_card_shows_the_spaces_around_a_path(tool, key, label, path, shown):
+    assert f"{label}: {shown}" in _fields(_claude(tool, {key: path}).description)
+
+
+def test_a_card_shows_the_spaces_beside_a_line_break_in_a_path():
+    assert _claude("LS", {"path": "a \n b\n"}).description.endswith(
+        f"Folder (2 lines):\n    a{SPACE}\n    {SPACE}b\u23ce")
+
+
+def test_spaces_around_other_text_are_shown_as_they_are():
+    assert _fields(_claude("Bash", {"command": " ls "}).description) == ["Tool: Bash", "Command:  ls "]
 
 
 @pytest.mark.parametrize(("approve", "answer"), [

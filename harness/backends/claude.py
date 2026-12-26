@@ -27,7 +27,7 @@ from ..cli_backends import (EMPTY_MCP_CONFIG, HARDENING, WORKSPACE, CliBackendEr
                             provider_run, split_note, workspace_args)
 from ..mcp_server import TOKEN_ENV, mcp_config
 from ..workspace_guidance import GUIDANCE_LIMIT, cap, read_workspace_file
-from .card_text import as_json, field, quoted, statement, tool_card, with_direction
+from .card_text import as_json, field, path_field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Event, PermissionRequest, RateLimits, Session, ToolCall, ToolResult, obj,
                      result_of, text_of)
 
@@ -83,7 +83,8 @@ def _call_fields(tool: str, args: dict) -> str:
     for key, label in CARD_FIELDS[tool].items():
         value = args.get(key)
         if isinstance(value, (bool, int, float) if key in CARD_VALUES else str):
-            card.append(field(label, value if isinstance(value, str) else json.dumps(value)))
+            write = path_field if key == CARD_PATHS.get(tool) else field
+            card.append(write(label, value if isinstance(value, str) else json.dumps(value)))
             del rest[key]
     says = rest.pop("description") if tool == "Bash" and isinstance(rest.get("description"), str) else None
     if rest:
