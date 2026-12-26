@@ -684,9 +684,7 @@ class Database:
         self._wconn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         try:
             # Refuse a database from a newer harness, or from one with other steps, before anything writes to it.
-            version = migrations_mod.user_version(self.conn)
-            migrations_mod.check_not_too_new(version, steps)
-            migrations_mod.check_same_steps(self.conn, version, steps)
+            version = migrations_mod.check_store(self.conn, steps)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")

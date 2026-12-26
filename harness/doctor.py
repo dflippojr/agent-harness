@@ -87,10 +87,7 @@ def check_schema_version(r: Report, cfg) -> None:
         """The store's version; None once its problem is reported."""
         try:
             with closing(sqlite3.connect(f"{store.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-                current = migrations.user_version(conn)
-                migrations.check_not_too_new(current, steps)
-                migrations.check_same_steps(conn, current, steps)
-                return current
+                return migrations.check_store(conn, steps)
         except (migrations.SchemaTooNewError, migrations.SchemaMismatchError) as e:
             r.fail(SCHEMA_CHECK, f"{name}{e}")
         except (sqlite3.Error, migrations.MigrationError) as e:

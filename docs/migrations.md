@@ -40,20 +40,24 @@ The next step:
 A released step is never edited in a way that changes a store. If two steps get the same number all the same, the check
 at the start (point 4 of the list above) refuses the store here. That check compares the names of tables, columns,
 indexes and triggers. It can't see a different type, default or index definition under the same name, nor a step that
-changes only rows.
+changes only rows, nor that a step which only removes something was not taken: if a number drops an index here and adds a
+column there, their store opens here. No released step only removes something.
 
 ### A store that is refused for its steps
 
 The store keeps every byte. If a daemon that was killed left a `-wal` file beside it, that stays too, and at most a
-`-shm` file is added. The daemon stops at the first store it refuses; `python -m harness.doctor` names every one. Start
-the harness that wrote the store, or restore a backup from before that harness opened it. If the store is Stables' or an
-App's, the main store may already have taken this version's steps before the daemon stopped; its `pre-migration`
-snapshot leads back.
+`-shm` file is added. `python -m harness.doctor` names every such store. The start opens the main store, Stables' store
+and the store of each App with sessions, and the daemon stops at the first of these that it refuses. The store of an App
+without sessions does not stop it: that one is refused when the App is first used. Start the harness that wrote the
+store, or restore a backup from before that harness opened it. If the store is Stables' or an App's, the main store may
+already have taken this version's steps before the daemon stopped; its `pre-migration` snapshot leads back.
 
 - **`already has column approvals.used_at`, at v66, v67 or v68**: the first step 0066 of agent-harness-server added this
-  column, which comes with step 0069 here. Open the store with a current agent-harness-server: its step 0069 brings such
-  a store up to date, and from then on it opens here too. This also holds for a store that an earlier version of this
-  repository left at v68 with `duplicate column name: used_at`.
+  column, which comes with step 0069 here. Start a current agent-harness-server on the data: its step 0069 brings such a
+  store up to date, and from then on it opens here too. Its start does not open the store of an App without sessions
+  either, so run the doctor of this repository again afterwards. A store that it still names needs its App used once on
+  agent-harness-server. All this also holds for a store that an earlier version of this repository left at v68 with
+  `duplicate column name: used_at`.
 - **Any other name**: the two repositories gave one number to two steps. Neither can open the other's store until one of
   the steps gets a new number.
 

@@ -150,15 +150,14 @@ def _parts_since_split(steps: tuple[Step, ...], current: int) -> tuple[frozenset
         return at_current - at_split, _parts(conn) - at_current
 
 
-def check_same_steps(conn: sqlite3.Connection, current: int, steps: Sequence[Step]) -> None:
-    """Raise unless the store at version `current` holds what the steps after the split up to there add, and nothing yet
-    of what the steps after `current` add (they would fail on it halfway). The version alone does not tell when this
-    repository and agent-harness-server gave one number to two steps. It compares the names of tables, columns, indexes
-    and triggers, not what they are made of. Reads only; `current` is not above the last of `steps`."""
+def check_same_steps(current: int, found: frozenset[str], steps: Sequence[Step]) -> None:
+    """Raise unless a store at version `current` with the parts `found` holds what the steps after the split up to there
+    add, and nothing yet of what the steps after `current` add (they would fail on it halfway). The version alone does
+    not tell when this repository and agent-harness-server gave one number to two steps. It compares the names of tables,
+    columns, indexes and triggers, not what they are made of. `current` is not above the last of `steps`."""
     if current <= LAST_STEP_BEFORE_SPLIT:
         return
     added, still_to_add = _parts_since_split(tuple(steps), current)
-    found = _parts(conn)
     wrong = [f"{what} {', '.join(sorted(parts))}{where}" for what, parts, where in (
         ("lacks", added - found, ""),
         ("already has", still_to_add & found, ", which only a later step adds")) if parts]
@@ -167,6 +166,24 @@ def check_same_steps(conn: sqlite3.Connection, current: int, steps: Sequence[Ste
             f"database is at schema v{current} but {' and '.join(wrong)}: its steps are not this code's, although the "
             "numbers are the same. It was left as it was; open it with the harness that wrote it "
             '(docs/migrations.md, "One list of steps for two repositories")')
+
+
+def check_store(conn: sqlite3.Connection, steps: Sequence[Step]) -> int:
+    """The store's version. Raises if a newer harness or other steps wrote it. Reads only.
+
+    One read transaction holds the version and the parts together: another start may migrate the store meanwhile, and its
+    parts from after a step would not fit its version from before. It ends before the comparison, so that no other start
+    waits for it."""
+    conn.execute("BEGIN")
+    try:
+        current = user_version(conn)
+        check_not_too_new(current, steps)
+        found = _parts(conn) if current > LAST_STEP_BEFORE_SPLIT else frozenset[str]()
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    check_same_steps(current, found, steps)
+    return current
 
 
 def backup_path(db_path: Path, version: int) -> Path:
