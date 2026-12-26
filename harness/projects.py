@@ -1024,11 +1024,20 @@ def _under_refs(name: str) -> bool:
     return name.startswith("refs/") and not _NO_REF_NAME.search(name)
 
 
+def _shown_name(name: str) -> str:
+    """A refused ref name for an error: its start, and an address in it without the login, which the cut could split
+    so that `without_login` no longer sees it."""
+    before, at, after = name.rpartition("@")
+    if ":" in before:
+        before = "/".join([*before.partition(":")[0].split("/")[:-1], "..."])
+    return repr(f"{before}{at}{after}"[:100])
+
+
 def branch_ref(branch: str) -> str:
     """`refs/heads/<branch>`; GitError when that is no ref name."""
     ref = f"refs/heads/{branch}"
     if not _under_refs(ref):
-        raise GitError(f"refusing git branch name {branch[:100]!r}")
+        raise GitError(f"refusing git branch name {_shown_name(branch)}")
     return ref
 
 
@@ -1064,11 +1073,11 @@ def _check_ref_state(state: _RefState) -> None:
             raise GitError(f"refusing git state {name}: a symbolic ref")
     for name in _packed_refs(state.files.get("packed-refs", b"")):
         if not _under_refs(name):
-            raise GitError(f"refusing git ref name {name[:100]!r} in packed-refs")
+            raise GitError(f"refusing git ref name {_shown_name(name)} in packed-refs")
     for name, value in state.refs.items():
         target = _symbolic(value)
         if target is not None and not _under_refs(target):
-            raise GitError(f"refusing git ref {name[:100]!r}: it leads to {target[:100]!r}, which is no ref name")
+            raise GitError(f"refusing git ref {_shown_name(name)}: it leads to {_shown_name(target)}, which is no ref name")
 
 
 def _check_git_folder(index_dir: Path, metadata: Path) -> None:
