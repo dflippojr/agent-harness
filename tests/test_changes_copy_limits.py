@@ -508,6 +508,7 @@ def test_the_views_of_a_session_take_one_thread(slow_views):
         # Those who asked while the first was read share one that began after they asked, whatever comes of it.
         assert len(begun) == 3 and {str(each) for each in said[2:]} == {"the third"}
         assert not isinstance(said[0], Exception) and not isinstance(said[1], Exception)
+        assert [each["number"] for each in said[:2]] == [1, 2]
         assert (await m.changes(one))["number"] == 4
         assert m._next_views == {}
     asyncio.run(ask())
