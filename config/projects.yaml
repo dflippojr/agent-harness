@@ -3,7 +3,9 @@
 # repo:        a local path or URL. Each session clones it and works on branch agent/<session>. For a local path
 #              the branch is copied back into that repo after every run, and the phone's Review card squash-merges
 #              it into the base branch or discards it. A URL repo is only read; Review pushes the branch (with the
-#              tower's git credentials, never the sandbox's).
+#              tower's git credentials, never the sandbox's). A login in the URL (https://user:token@host/...) is used
+#              for the daemon's own clone, fetch and push only: the workspace's `origin` has the URL without it, so a
+#              `git fetch` that the agent runs itself on a private repository fails.
 # base_branch: branch sessions start from (default: the repo's current branch).
 # homelab:     true gives the homelab tools (config/harness.yaml `homelab`).
 # quota_mb:    workspace disk quota override (default: cleanup.workspace_quota_mb, or the runner's quota).

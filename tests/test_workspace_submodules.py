@@ -135,6 +135,25 @@ def test_refresh_origin_leaves_a_submodule_alone(case):
 
 
 @needs_host_git
+@pytest.mark.parametrize("absorbed", [False, True], ids=["own-git-dir", "in-git-modules"])
+def test_taking_a_login_out_leaves_a_submodule_alone(case, absorbed):
+    address = "https://alice:madeup-t0ken@example.com/o/r"
+    if absorbed:
+        sh(case.ws, "submodule", "absorbgitdirs", "lib")
+        assert (case.lib / ".git").is_file()
+        sh(case.lib, "config", "remote.origin.url", address)
+    sh(case.ws, "config", "remote.origin.url", address)
+    settings = sh(case.lib, "config", "--local", "--list")
+    case.marker.unlink(missing_ok=True)
+    projects.drop_login(case.ws, address)
+    assert not case.marker.exists()
+    assert sh(case.ws, "config", "remote.origin.url") == "https://example.com/o/r"
+    assert sh(case.lib, "config", "--local", "--list") == settings.replace("alice:madeup-t0ken@", "")
+    assert projects.refresh_origin(case.project, case.ws) == ""
+    assert not case.marker.exists()
+
+
+@needs_host_git
 def test_the_member_refresh_leaves_a_submodule_alone(case):
     error = clone.isolated_refresh_origin(case.ws, case.source, case.root)
     assert not case.marker.exists()
