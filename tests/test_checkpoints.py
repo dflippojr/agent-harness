@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import checkpointer, checkpoints, storage
+from harness import checkpointer, checkpoints, projects, storage
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 
@@ -456,6 +456,32 @@ def test_rewind_that_fails_midway_puts_everything_back(tmp_path, monkeypatch):
         monkeypatch.setattr(Path, "unlink", unlink)                      # unlocked: the same rewind goes through
         await m.rewind(sid, 1)
         assert not (ws / "extra.txt").exists() and m.db.sessions.get_session(sid)["turn_seq"] == 1
+
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_rewind_changes_nothing_when_git_cannot_read_the_branch(tmp_path, monkeypatch):
+    async def body():
+        m, sid, ws, state = await later_work(tmp_path)
+        before, real = state(), projects._run
+        branch = f"refs/heads/{m.db.sessions.get_session(sid)['branch']}"
+
+        def killed(args, *rest, **options):         # as when the computer runs out of memory
+            if "rev-parse" in args and any(branch in arg for arg in args):
+                return projects.GitResult(-9, "", "")
+            return real(args, *rest, **options)
+
+        def failing_restore(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(projects, "_run", killed)
+        monkeypatch.setattr(checkpoints.Store, "restore", failing_restore)
+        with pytest.raises(HarnessError):
+            await m.rewind(sid, 1)
+        monkeypatch.undo()
+        assert state() == before and not m.operations and not m.unsettled
+        assert (await m.rewind(sid, 1))["turn_seq"] == 1
+        await m.stop()
 
     asyncio.run(body())
 

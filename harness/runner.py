@@ -3064,7 +3064,7 @@ class Runner(HostedRuns):
             saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
             published = projects.publish_local(project, ws, s["branch"])
             return {**saved, "published": published, "head": projects.head(ws)[:12],
-                    "commits": projects.commits_ahead(ws, s["base_commit"])}
+                    **projects.saved_commits(ws, s["base_commit"])}
 
         try:
             if s["target"] != "tower":
@@ -3085,6 +3085,9 @@ class Runner(HostedRuns):
         if not_saved:
             await self.bus.aemit(sid, "error", {
                 "message": f"the session branch was saved without some files: {not_saved}"})
+        unlisted = info.pop("commits_error", "")
+        if unlisted:
+            await self.bus.aemit(sid, "error", {"message": f"the session branch was saved, but {unlisted}"})
 
         def branch_saved() -> None:
             reviewed = next((e["data"] for e in reversed(self.db.sessions.events(sid)) if e["type"] == "review"), None)

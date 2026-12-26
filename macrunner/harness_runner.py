@@ -476,7 +476,7 @@ class Executor:
         saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
         published = projects.publish_local(project, ws, p["branch"])
         return {**saved, "published": published, "head": projects.head(ws)[:12],
-                "commits": projects.commits_ahead(ws, p["base_commit"])}
+                **projects.saved_commits(ws, p["base_commit"])}
 
     def op_changes(self, p: dict):
         ws = self.workspace(p["session"])
@@ -537,6 +537,8 @@ class Executor:
         return {"head": ""}
 
     def op_cleanup_workspace(self, p: dict):
+        """Remove a session's workspace unless it holds unpushed commits. When git can't tell, its GitError goes to
+        the Server, which reports it as the reason that the workspace was kept."""
         ws, sid = self.workspace(p["session"]), p["session"]
         if not ws.exists():
             self.drop_tmpdir(sid)
@@ -547,9 +549,7 @@ class Executor:
                 projects.snapshot(ws, f"Uncommitted work before cleanup (session {sid})")
                 projects.publish_local(project, ws, p["branch"])
             elif p.get("review") in ("pushed", "discarded"):
-                unpushed = projects.git(ws, "log", "--oneline", f"origin/{p['branch']}..HEAD", check=False,
-                                        read_only=True)
-                if unpushed.code != 0 or unpushed.out.strip():
+                if projects.commits_ahead(ws, f"refs/remotes/origin/{p['branch']}"):
                     return {"removed": False, "reason": "branch has commits that weren't pushed"}
             elif projects.commits_ahead(ws, p["base_commit"]):
                 return {"removed": False, "reason": "branch was never pushed"}

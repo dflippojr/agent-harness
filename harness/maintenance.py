@@ -354,15 +354,15 @@ class Maintenance:
                 projects.publish_local(project, ws, s["branch"])
             except projects.GitError as e:
                 return f"could not save the branch: {e}"
+            except subprocess.TimeoutExpired:
+                return "could not save the branch: git ran into the time limit"
             return ""
         try:
             if s["review"] in ("pushed", "discarded"):
-                unpushed = projects.git(ws, "log", "--oneline", f"origin/{s['branch']}..HEAD", check=False,
-                                        read_only=True)
-                return ("" if unpushed.code == 0 and not unpushed.out.strip()
-                        else "branch has commits that weren't pushed")
+                unpushed = projects.commits_ahead(ws, f"refs/remotes/origin/{s['branch']}")
+                return "branch has commits that weren't pushed" if unpushed else ""
             return "" if not projects.commits_ahead(ws, s["base_commit"]) else "branch was never pushed"
-        except projects.GitError as e:  # the branch can't be checked (on Windows, say): keep the workspace
+        except projects.GitError as e:  # git can't tell (or refuses, on Windows): keep the workspace
             return f"could not check the branch: {e}"
 
     def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:

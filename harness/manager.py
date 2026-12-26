@@ -137,8 +137,8 @@ def _secret_fix_summary(drafted: int, already: int, rewrite: int, pushed: int) -
         parts.append(f"Asked the agent to remove {_plural(rewrite, 'finding')} from the branch's earlier commits; "
                      "Push stays blocked until no commit since the base contains them.")
     if pushed:
-        parts.append(f"{_plural(pushed, 'finding')} {'is' if pushed == 1 else 'are'} in commits already on the "
-                     "remote branch: removing them would need a force-push, which the harness does not do, so "
+        parts.append(f"{_plural(pushed, 'finding')} {'is' if pushed == 1 else 'are'} in commits that are, or may "
+                     "be, on the remote branch already: removing them would need a force-push, which the harness does not do, so "
                      "dismiss them with a reason (and rotate the credential).")
     return " ".join(parts) or "There are no open findings to fix."
 

@@ -485,12 +485,19 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
 
 
 def git_state(workspace: Path, branch: str) -> dict | None:
-    """What `reset_branch` changes, for `put_git_state` to undo: HEAD, the index, and the branch's tip."""
+    """What `reset_branch` changes, for `put_git_state` to undo: HEAD, the index, and the branch's tip, '' when there is
+    no such branch. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
+    missing: a rewind can still leave such a branch behind."""
     if not (workspace / ".git").exists():
         return None
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
-    tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"{projects.branch_ref(branch)}^{{commit}}",
-                       check=False, read_only=True).out.strip() if branch else ""
+    tip = ""
+    if branch:
+        read = projects.git(workspace, "rev-parse", "-q", "--verify", projects.branch_ref(branch), check=False,
+                            read_only=True)
+        if read.code != 0 and (read.code != 1 or read.err.strip()):     # 1 without a message: no such branch
+            raise GitError(f"git could not read the session branch (exit code {read.code})")
+        tip = read.out.strip()
     head = projects.read_state_file(metadata, "HEAD") or b""
     projects.head_names(head)           # `put_git_state` writes back no other
     return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip}
