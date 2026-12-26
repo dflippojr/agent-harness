@@ -1211,6 +1211,7 @@ NOT_IN_A_WORKSPACE = {
     ("harness_modules/memory_library/service.py", "_refresh"): "the memory library's own clone",
     ("harness_modules/memory_library/service.py", "_git"): "the memory library's own clone",
     ("macrunner/harness_runner.py", "op_git_clone"): "runs inside the session's sandbox",
+    ("harness/tools.py", "git_clone"): "runs inside the session's sandbox",
     ("harness/policy.py", "_git_command"): "takes a command apart, starts nothing",
 }
 # The functions of `harness.projects` that work on the owner's source repository, where git runs as given.

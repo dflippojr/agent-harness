@@ -1471,6 +1471,39 @@ class FileOps:
             raise ToolError(self._changed(shown))
         return staged
 
+    def move_in(self, source: Path, p: Path) -> None:
+        """Move the finished folder `source`, which lies outside the workspace on its file system, to `p` (from
+        resolve) in one step: `p` holds all of it or none. `p` must be missing or an empty folder. Missing
+        directories above it are made.
+
+        The directories down to `p` are opened one below the other, never through a link, and must still be where `p`
+        names them just before the move (_same_dirs), so a link or another folder put there after `p` was resolved is
+        refused. A directory moved after that last look takes the folder with it, but not out of the workspace:
+        what runs in there can't rename across its mount."""
+        shown = self.rel(p)
+        moved = f"{shown} changed in the meantime: a folder on the way is gone, or is a link or a file now"
+        parts = p.relative_to(self.root).parts
+        dfd = _open_dir(self.root, moved)
+        try:
+            opened = [os.fstat(dfd)]
+            for part in parts[:-1]:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=dfd)
+                dfd, above = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd), dfd
+                os.close(above)
+                opened.append(os.fstat(dfd))
+            if not _same_dirs(self.root, parts[:-1], opened):
+                raise ToolError(moved)
+            os.rename(source, parts[-1], dst_dir_fd=dfd)   # replaces an empty folder, never a link or a full one
+        except OSError as e:
+            if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                raise ToolError(f"destination already exists and is not empty: {shown}") from None
+            if e.errno in _LINK_ERRNOS or e.errno in (errno.ENOTDIR, errno.ENOENT):
+                raise ToolError(moved) from None
+            raise ToolError(f"could not move the finished folder to {shown}: {e.strerror}") from e
+        finally:
+            os.close(dfd)
+
     def read_state(self, p: Path, shown: str) -> tuple[bytes | None, dict]:
         """One read of the file at `p` (from target) for an approval card: its bytes (None when missing) and its
         file_state, taken from the same descriptor. ToolError unless it is UTF-8 text a card can show exactly."""
