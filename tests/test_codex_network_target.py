@@ -69,6 +69,21 @@ async def asking(m: Manager, record: dict, recovered: bool = False):
         await asyncio.gather(task, return_exceptions=True)
 
 
+def test_a_request_that_gets_no_card_in_time_fails_the_wait_for_it(manager, monkeypatch):
+    """A slow machine can hold a request back before its card exists: the test must not go on as if it had one."""
+    monkeypatch.setenv("HARNESS_TEST_TIMEOUT_SCALE", "0.02")
+
+    async def held(*_args):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager.runner.policy_checks, "decide", held)
+
+    async def body():
+        async with asking(manager, request(TARGET)):
+            pass
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was neither answered nor waiting on a person"):
+        asyncio.run(body())
+
+
 def test_a_network_request_gives_an_approval_and_notifications_that_name_its_target(manager):
     m = manager
 

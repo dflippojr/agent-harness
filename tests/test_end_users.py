@@ -87,6 +87,16 @@ def _linked_when(monkeypatch, marker: Path):
     backend_state._eu_cache.clear()
 
 
+def _answer_once_ended(monkeypatch, logins: EndUserLogins, timeout: float = 20):
+    """The answer to a code is made only once the sign-in it was for has ended, as on a slow machine."""
+    view = logins._view
+
+    def late_view(attempt):
+        assert wait_for(lambda: attempt.state != "submitted", timeout), "the sign-in never ended"
+        return view(attempt)
+    monkeypatch.setattr(logins, "_view", late_view)
+
+
 def _app(client, name="planner"):
     app = client.post("/keys", json={"name": name, "kind": "app", "scopes": ["sessions"]}).json()
     return app, {"Authorization": f"Bearer {app['key']}"}
@@ -309,13 +319,8 @@ def test_the_claude_popup_flow_url_out_code_in_once_then_linked(tmp_path, monkey
     manager = _manager(tmp_path)
     manager.end_user_logins = EndUserLogins(manager.cfg, command=command_for("claude"))
     _linked_when(monkeypatch, marker)
-    if ended_first:  # the answer to the code is made only once the sign-in it was for has ended
-        view = manager.end_user_logins._view
-
-        def late_view(attempt):
-            assert wait_for(lambda: attempt.state != "submitted"), "the sign-in never ended"
-            return view(attempt)
-        monkeypatch.setattr(manager.end_user_logins, "_view", late_view)
+    if ended_first:
+        _answer_once_ended(monkeypatch, manager.end_user_logins)
     caplog.set_level(logging.DEBUG)
     with TestClient(create_app(manager)) as client:
         app, headers = _app(client)
@@ -431,6 +436,7 @@ def test_the_codex_device_flow_returns_only_a_url_and_a_user_code_and_completes(
         body = started.json()
         assert body["verification_url"] == "https://auth.openai.com/codex/device"
         assert body["user_code"] == "ABCD-12345" and body["needs_code"] is False
+        time.sleep(1.5)  # a slow machine, on purpose
         assert client.get(url, headers=headers).json()["linked"] is False
         assert client.post(f"{url}/{body['attempt_id']}/code", headers=headers,
                            json={"code": CANARY}).status_code == 409  # nothing comes back
@@ -699,7 +705,8 @@ def test_unlink_deletes_the_volume_with_the_real_cli_logout(tmp_path):
 
 @pytest.mark.docker
 @needs_docker
-def test_the_pinned_claude_binary_takes_the_pasted_code_on_stdin(tmp_path):
+@pytest.mark.parametrize("ended_first", [False, True], ids=["as it comes", "sign-in ends first"])
+def test_the_pinned_claude_binary_takes_the_pasted_code_on_stdin(tmp_path, monkeypatch, ended_first):
     """The real `claude auth login` in a network-less throwaway container: URL out, a canary code in once. No
     provider is reached and no account is touched; the code is refused, which is all an offline login can do."""
     app = f"t365-{uuid.uuid4().hex[:10]}"
@@ -707,6 +714,8 @@ def test_the_pinned_claude_binary_takes_the_pasted_code_on_stdin(tmp_path):
     cfg.backends["claude"] = BackendConfig(enabled=True, image=IMAGE, network="none", proxy="http://127.0.0.1:9")
     volume = cli_domains.end_user_volume("claude", app, "dana")
     logins = EndUserLogins(cfg)
+    if ended_first:
+        _answer_once_ended(monkeypatch, logins, 60)
     try:
         async def flow():
             started = await logins.start(app, "dana", "claude")
