@@ -456,9 +456,24 @@ The memory library keeps its own git clone (`memory_library.clone_dir`). Agents 
 the module's write path (approved `memory_edit`/`memory_write`, or the Settings profile editor); edits made directly in
 the clone are never discarded or committed automatically.
 
+Uncommitted changes, and commits made by hand that the clone's upstream doesn't have, are kept, and they stop every
+write until the clone is in order again. The error names the files or the commits' hashes. Reads go on. In the clone:
+
+- **Uncommitted changes:** commit and push them, or move the files out of the clone.
+- **Commits made by hand:** push them (`git pull --rebase`, then `git push`). Or keep them on another branch and take
+  them off this one: `git branch <name>`, then `git reset --keep @{u}`.
+- **The remote's history was rewritten** (a force-push, for example to remove something): do **not** push from the
+  clone, which could bring the removed commits back. Bring it to the remote's state: `git fetch`, then
+  `git reset --keep @{u}`. That takes every commit that the remote doesn't have off the branch, so first save any work
+  of your own, for example with `git format-patch`. The error says so when git's log of the upstream still shows the
+  rewrite; check for one yourself before you push commits that you don't recognize.
+
+The module records the commits it makes, in the clone. When a push fails, it drops its own commit again, at the latest
+with the next write. A commit without a record counts as made by hand. So a failed write that a version without this
+record left in the clone stops the first write after the update. Push that commit or take it off the branch, once.
+
 A refresh reports one of `ok`, `dirty` (uncommitted or untracked files), `diverged` (local commits and new remote
 commits) or `failed`. `GET /memory` returns `refresh_state`, `changed_paths` (names only), `refresh_failures` and
 `last_success`. `/metrics` exposes `harness_memory_library_refresh_ok`, `..._refresh_state`, `..._refresh_failures`,
 `..._changed_paths` and `..._last_success_age_seconds`. With notifications on, three failed refreshes in a row send
-one ntfy alert per episode, which clears when a refresh succeeds. Writes are refused while the clone has uncommitted
-changes.
+one ntfy alert per episode, which clears when a refresh succeeds.
