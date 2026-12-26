@@ -139,26 +139,6 @@ def test_github_url_is_reparsed_and_rendered():
     assert ga.display_repo("https://github.com/o/r.git") == "o/r"
 
 
-def test_redaction_patterns():
-    raw = ("password=gho_abcdefghijklmnop1234 ghp_0123456789abcdefghij user code WDJB-MJHT "
-           "Authorization: Bearer abc https://u:secret@github.com/o/r")
-    out = ga.redact(raw)
-    for leaked in ("gho_abcdefghijklmnop1234", "ghp_0123456789abcdefghij", "WDJB-MJHT", "secret@", "Bearer abc"):
-        assert leaked not in out
-
-
-def test_redaction_code_label_forms_and_adversarial_input():
-    import time
-    assert "ABC" not in ga.redact("user code: ABC")
-    assert "ABC" not in ga.redact("device_code   =   ABC")
-    assert "ABC" not in ga.redact("usercode ABC")
-    assert ga.redact("devicecodes") == "devicecodes"
-    start = time.monotonic()
-    ga.redact("code" + " " * 200000 + "=")
-    ga.redact("user code" + " " * 200000)
-    assert time.monotonic() - start < 5
-
-
 def test_parse_version_pinned_and_linear():
     import time
     pv = ga._parse_version

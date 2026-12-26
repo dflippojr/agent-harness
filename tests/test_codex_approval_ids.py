@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
 
 import pytest
 
+from harness import pattern_search
 from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
 from harness.backends.events import PermissionRequest
 from harness.manager import Manager
+from harness.policy import UNDECIDED
 from test_daemon import make_cfg
+from waits import scaled
 
 RULES = [{"tool": "exec_command", "action": "ask", "reason": "runs a command"}]
 
@@ -60,21 +64,49 @@ def _session(m: Manager, backend: str) -> str:
 
 
 async def _ask(m: Manager, sid: str, cli, event: PermissionRequest, recovered: bool = False) -> asyncio.Task:
-    """The runner handling one request, once it is answered or waits on a person."""
-    waiting = set(m.runner.approval_events)
+    """The runner handling one request, once it is answered or waits on a person. On a slow machine neither may happen
+    in time, or the policy may run out of its own time and refuse the request: both fail here and say so, since the
+    caller would take them for a card or for a rule's answer."""
+    asked = f"the {event.tool} request {event.request_id}"
+    waiting, seen = set(m.runner.approval_events), len(m.db.sessions.events(sid))
     task = asyncio.create_task(m.runner._permission_request(sid, cli, event, recovered=recovered))
-    for _ in range(500):
-        if task.done() or set(m.runner.approval_events) - waiting:
-            break
+    deadline = time.monotonic() + scaled(5)
+    while not (task.done() or set(m.runner.approval_events) - waiting):
+        if time.monotonic() > deadline:
+            await _drop(task)
+            raise AssertionError(f"{asked} was neither answered nor waiting on a person after {scaled(5):g} s")
         await asyncio.sleep(0.01)
     if task.done():
         task.result()  # a failure of the runner is the test's
+        for reason in [e["data"]["reason"] for e in m.db.sessions.events(sid)[seen:] if e["type"] == "tool_call"]:
+            assert not reason.startswith(UNDECIDED), f"{asked} was refused with no card: {reason}"
     return task
 
 
 async def _drop(task: asyncio.Task) -> None:
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+def test_a_request_that_gets_no_card_in_time_fails_the_wait_for_it(manager, monkeypatch):
+    """A slow machine can hold a request back before its card exists: that is not a request that waits on a person."""
+    monkeypatch.setenv("HARNESS_TEST_TIMEOUT_SCALE", "0.02")
+
+    async def held(*_args):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager.runner.policy_checks, "decide", held)
+    event = _permission(CodexTranslator(), _request(COMMAND_APPROVAL, command="ls"))
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was neither answered nor waiting on a person"):
+        asyncio.run(_ask(manager, _session(manager, "codex"), FakeCli(), event))
+
+
+def test_a_request_the_policy_had_no_time_for_fails_the_wait_for_it(manager, monkeypatch):
+    """The program refuses a call whose rules it cannot decide within its time limit. No card was shown for it, and no
+    rule refused it: the machine was too slow for the test."""
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.0)
+    event = _permission(CodexTranslator(), _request(COMMAND_APPROVAL, command="ls"))
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was refused .* could not be decided"):
+        asyncio.run(_ask(manager, _session(manager, "codex"), FakeCli(), event))
 
 
 def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tmp_path):
@@ -85,17 +117,10 @@ def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tm
                                   "updated_at": 1.0, "context": [], "run": {}})
     record = _request(COMMAND_APPROVAL, command="make deploy", cwd="/workspace")
 
-    async def ask(event: PermissionRequest, cli: FakeCli) -> None:
-        await m.runner._permission_request(sid, cli, event, recovered=False)
-
     async def body():
         # The first app-server process asks; the owner approves.
         first, cli1 = _permission(CodexTranslator(), record), FakeCli()
-        task = asyncio.create_task(ask(first, cli1))
-        for _ in range(500):
-            if m.db.sessions.pending_approvals(sid):
-                break
-            await asyncio.sleep(0.01)
+        task = await _ask(m, sid, cli1, first)
         [approval] = m.db.sessions.pending_approvals(sid)
         m.decide(sid, approval["id"], approve=True)
         await asyncio.wait_for(task, 5)
@@ -104,17 +129,12 @@ def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tm
         # A later process asks about the same command under the same JSON-RPC id, again with no item: it is asked
         # anew, not allowed on the earlier decision.
         second, cli2 = _permission(CodexTranslator(), record), FakeCli()
-        task = asyncio.create_task(ask(second, cli2))
-        for _ in range(500):
-            if cli2.answers or m.db.sessions.pending_approvals(sid):
-                break
-            await asyncio.sleep(0.01)
+        task = await _ask(m, sid, cli2, second)
         assert cli2.answers == [], "the second run was answered on the first run's decision"
         assert len(m.db.sessions.pending_approvals(sid)) == 1
         ids = [a["tool_call_id"] for a in m.db.sessions.approvals(sid)]
         assert len(set(ids)) == 2 and not set(ids) & {"", "7"}, ids
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await _drop(task)
 
     try:
         asyncio.run(body())

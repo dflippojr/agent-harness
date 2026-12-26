@@ -1,5 +1,5 @@
 {
-  "build_id": "0.1.3",
+  "build_id": "0.1.4",
   "snippet_languages": {
     "python": {
       "label": "Python",
@@ -925,7 +925,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:88",
+      "where": "public/pages/session.mjs:89",
       "pattern": "/sessions/[^/?]+",
       "sample": "/sessions/x",
       "methods": [
@@ -934,7 +934,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:147",
+      "where": "public/pages/session.mjs:148",
       "pattern": "/sessions/[^/?]+/cancel",
       "sample": "/sessions/x/cancel",
       "methods": [
@@ -943,7 +943,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:154",
+      "where": "public/pages/session.mjs:155",
       "pattern": "/backends",
       "sample": "/backends",
       "methods": [
@@ -952,7 +952,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:154",
+      "where": "public/pages/session.mjs:155",
       "pattern": "/models",
       "sample": "/models",
       "methods": [
@@ -961,7 +961,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:168",
+      "where": "public/pages/session.mjs:169",
       "pattern": "/sessions/[^/?]+/cancel",
       "sample": "/sessions/x/cancel",
       "methods": [
@@ -970,7 +970,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:171",
+      "where": "public/pages/session.mjs:172",
       "pattern": "/sessions/[^/?]+/checkpoints",
       "sample": "/sessions/x/checkpoints",
       "methods": [
@@ -979,7 +979,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:177",
+      "where": "public/pages/session.mjs:178",
       "pattern": "/sessions/[^/?]+/checkpoints/[^/?]+/fork",
       "sample": "/sessions/x/checkpoints/x/fork",
       "methods": [
@@ -988,7 +988,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:196",
+      "where": "public/pages/session.mjs:197",
       "pattern": "/sessions/[^/?]+/rerun",
       "sample": "/sessions/x/rerun",
       "methods": [
@@ -997,7 +997,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:203",
+      "where": "public/pages/session.mjs:204",
       "pattern": "/sessions/[^/?]+/taint/clear",
       "sample": "/sessions/x/taint/clear",
       "methods": [
@@ -1006,7 +1006,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:265",
+      "where": "public/pages/session.mjs:266",
       "pattern": "/sessions/[^/?]+/messages",
       "sample": "/sessions/x/messages",
       "methods": [
@@ -1015,7 +1015,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:451",
+      "where": "public/pages/session.mjs:469",
       "pattern": "/sessions/[^/?]+/approvals/[^/?]+",
       "sample": "/sessions/x/approvals/x",
       "methods": [
@@ -1024,7 +1024,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:716",
+      "where": "public/pages/session.mjs:770",
       "pattern": "/sessions/[^/?]+/checkpoints/[^/?]+/[^/?]+",
       "sample": "/sessions/x/checkpoints/x/x",
       "methods": [
@@ -1033,7 +1033,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:868",
+      "where": "public/pages/session.mjs:922",
       "pattern": "/sessions/[^/?]+/approvals",
       "sample": "/sessions/x/approvals",
       "methods": [
@@ -1042,7 +1042,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:879",
+      "where": "public/pages/session.mjs:933",
       "pattern": "/sessions/[^/?]+",
       "sample": "/sessions/x",
       "methods": [
@@ -1051,7 +1051,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:912",
+      "where": "public/pages/session.mjs:966",
       "pattern": "/sessions/[^/?]+/messages",
       "sample": "/sessions/x/messages",
       "methods": [
@@ -1060,7 +1060,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:932",
+      "where": "public/pages/session.mjs:986",
       "pattern": "/sessions/[^/?]+/review/[^/?]+",
       "sample": "/sessions/x/review/x",
       "methods": [
@@ -1069,7 +1069,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:980",
+      "where": "public/pages/session.mjs:1034",
       "pattern": "/sessions/[^/?]+/changes",
       "sample": "/sessions/x/changes",
       "methods": [
@@ -1078,7 +1078,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:993",
+      "where": "public/pages/session.mjs:1047",
       "pattern": "/sessions/[^/?]+/review\\-comments",
       "sample": "/sessions/x/review-comments",
       "methods": [
@@ -1087,7 +1087,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:1028",
+      "where": "public/pages/session.mjs:1082",
       "pattern": "/sessions/[^/?]+/secret\\-findings/fix",
       "sample": "/sessions/x/secret-findings/fix",
       "methods": [
@@ -1096,7 +1096,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:1042",
+      "where": "public/pages/session.mjs:1096",
       "pattern": "/sessions/[^/?]+/secret\\-findings/[^/?]+/dismiss",
       "sample": "/sessions/x/secret-findings/x/dismiss",
       "methods": [
@@ -1105,7 +1105,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:1120",
+      "where": "public/pages/session.mjs:1174",
       "pattern": "/sessions/[^/?]+/review\\-comments",
       "sample": "/sessions/x/review-comments",
       "methods": [
@@ -1114,7 +1114,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:1170",
+      "where": "public/pages/session.mjs:1224",
       "pattern": "/sessions/[^/?]+/review\\-comments/[^/?]+",
       "sample": "/sessions/x/review-comments/x",
       "methods": [
@@ -1123,7 +1123,7 @@
       "app_surface": false
     },
     {
-      "where": "public/pages/session.mjs:1178",
+      "where": "public/pages/session.mjs:1232",
       "pattern": "/sessions/[^/?]+/review\\-comments/send",
       "sample": "/sessions/x/review-comments/send",
       "methods": [
@@ -1204,6 +1204,14 @@
     {
       "where": "public/lib/appearance.mjs:114",
       "sample": "/icon-192.png"
+    },
+    {
+      "where": "public/lib/approval-card.mjs:106",
+      "sample": "/"
+    },
+    {
+      "where": "public/lib/approval-card.mjs:106",
+      "sample": "/workspace/x"
     },
     {
       "where": "public/lib/cards.mjs:53",
@@ -1710,107 +1718,107 @@
       "sample": "/sessions/x/transcript"
     },
     {
-      "where": "public/pages/session.mjs:88",
+      "where": "public/pages/session.mjs:89",
       "sample": "/sessions/x"
     },
     {
-      "where": "public/pages/session.mjs:147",
+      "where": "public/pages/session.mjs:148",
       "sample": "/sessions/x/cancel"
     },
     {
-      "where": "public/pages/session.mjs:154",
+      "where": "public/pages/session.mjs:155",
       "sample": "/backends"
     },
     {
-      "where": "public/pages/session.mjs:154",
+      "where": "public/pages/session.mjs:155",
       "sample": "/models"
     },
     {
-      "where": "public/pages/session.mjs:168",
+      "where": "public/pages/session.mjs:169",
       "sample": "/sessions/x/cancel"
     },
     {
-      "where": "public/pages/session.mjs:171",
+      "where": "public/pages/session.mjs:172",
       "sample": "/sessions/x/checkpoints"
     },
     {
-      "where": "public/pages/session.mjs:177",
+      "where": "public/pages/session.mjs:178",
       "sample": "/sessions/x/checkpoints/x/fork"
     },
     {
-      "where": "public/pages/session.mjs:196",
+      "where": "public/pages/session.mjs:197",
       "sample": "/sessions/x/rerun"
     },
     {
-      "where": "public/pages/session.mjs:203",
+      "where": "public/pages/session.mjs:204",
       "sample": "/sessions/x/taint/clear"
     },
     {
-      "where": "public/pages/session.mjs:205",
+      "where": "public/pages/session.mjs:206",
       "sample": "/sessions/x/transcript"
     },
     {
-      "where": "public/pages/session.mjs:265",
+      "where": "public/pages/session.mjs:266",
       "sample": "/sessions/x/messages"
     },
     {
-      "where": "public/pages/session.mjs:451",
+      "where": "public/pages/session.mjs:469",
       "sample": "/sessions/x/approvals/x"
     },
     {
-      "where": "public/pages/session.mjs:716",
+      "where": "public/pages/session.mjs:770",
       "sample": "/sessions/x/checkpoints/x/x"
     },
     {
-      "where": "public/pages/session.mjs:837",
+      "where": "public/pages/session.mjs:891",
       "sample": "/sessions/x/events"
     },
     {
-      "where": "public/pages/session.mjs:868",
+      "where": "public/pages/session.mjs:922",
       "sample": "/sessions/x/approvals"
     },
     {
-      "where": "public/pages/session.mjs:879",
+      "where": "public/pages/session.mjs:933",
       "sample": "/sessions/x"
     },
     {
-      "where": "public/pages/session.mjs:912",
+      "where": "public/pages/session.mjs:966",
       "sample": "/sessions/x/messages"
     },
     {
-      "where": "public/pages/session.mjs:932",
+      "where": "public/pages/session.mjs:986",
       "sample": "/sessions/x/review/x"
     },
     {
-      "where": "public/pages/session.mjs:980",
+      "where": "public/pages/session.mjs:1034",
       "sample": "/sessions/x/changes"
     },
     {
-      "where": "public/pages/session.mjs:993",
+      "where": "public/pages/session.mjs:1047",
       "sample": "/sessions/x/review-comments"
     },
     {
-      "where": "public/pages/session.mjs:1028",
+      "where": "public/pages/session.mjs:1082",
       "sample": "/sessions/x/secret-findings/fix"
     },
     {
-      "where": "public/pages/session.mjs:1042",
+      "where": "public/pages/session.mjs:1096",
       "sample": "/sessions/x/secret-findings/x/dismiss"
     },
     {
-      "where": "public/pages/session.mjs:1053",
+      "where": "public/pages/session.mjs:1107",
       "sample": "/"
     },
     {
-      "where": "public/pages/session.mjs:1120",
+      "where": "public/pages/session.mjs:1174",
       "sample": "/sessions/x/review-comments"
     },
     {
-      "where": "public/pages/session.mjs:1170",
+      "where": "public/pages/session.mjs:1224",
       "sample": "/sessions/x/review-comments/x"
     },
     {
-      "where": "public/pages/session.mjs:1178",
+      "where": "public/pages/session.mjs:1232",
       "sample": "/sessions/x/review-comments/send"
     },
     {
@@ -1862,5 +1870,5 @@
       "sample": "/projects"
     }
   ],
-  "sources": 45
+  "sources": 46
 }
