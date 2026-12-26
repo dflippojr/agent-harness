@@ -530,3 +530,53 @@ def test_the_next_run_of_a_session_starts_without_the_login(tmp_path, host, proj
     workspace = tmp_path
     asyncio.run(body())
     assert seen == [[]]
+
+
+@needs_host_git
+def test_submodules_in_folders_and_in_submodules_lose_the_login(tmp_path):
+    address = f"https://alice:{TOKEN}@example.com/o/r.git"
+    workspace = tmp_path / "ws"
+    project = Project(name="proj", repo=str(make_repo(tmp_path / "src")))
+    projects.prepare(project, workspace, "login11")
+    config(workspace, "remote.origin.url", address)
+    modules = workspace / ".git" / "modules"
+    for path in ("libs/a", "libs/a/modules/inner"):
+        subprocess.run(["git", "init", "-q", "--bare", str(modules / path)], check=True)
+        config(modules / path, "remote.origin.url", address)
+    (modules / "a-file").write_bytes(b"")
+    assert projects.refresh_origin(project, workspace) == ""
+    assert files_with_the_login(workspace) == []
+
+
+@needs_host_git
+def test_a_run_does_not_start_when_a_submodule_can_not_be_checked(tmp_path):
+    workspace = tmp_path / "ws"
+    project = Project(name="proj", repo=str(make_repo(tmp_path / "src")))
+    projects.prepare(project, workspace, "login12")
+    (workspace / ".git" / "modules").mkdir()
+    (workspace / ".git" / "modules" / "lib").symlink_to(tmp_path)
+    assert projects.refresh_origin(project, workspace) == ""  # no login anywhere: nothing to look for
+    config(workspace, "remote.origin.url", f"https://alice:{TOKEN}@example.com/o/r.git")
+    with pytest.raises(projects.GitError, match="could not take the repository's login out") as e:
+        projects.refresh_origin(project, workspace)
+    assert "modules/lib" in str(e.value) and TOKEN not in str(e.value)
+
+
+@needs_host_git
+def test_a_login_written_in_pieces_stops_the_run(tmp_path):
+    """Nobody but a hand edit writes it like this; git reads it as the address with the login."""
+    workspace = tmp_path / "ws"
+    project = Project(name="proj", repo=str(make_repo(tmp_path / "src")))
+    projects.prepare(project, workspace, "login13")
+    saved = workspace / ".git" / "config"
+    saved.write_text(saved.read_text(encoding="utf-8").replace(
+        project.repo, f'https://alice:"{TOKEN}"@example.com/o/r.git'), encoding="utf-8")
+    with pytest.raises(projects.GitError, match="origin still holds one"):
+        projects.refresh_origin(project, workspace)
+
+
+@needs_host_git
+def test_a_workspace_without_a_repository_is_reported_as_before(tmp_path):
+    (tmp_path / "ws").mkdir()
+    project = Project(name="proj", repo=f"https://alice:{TOKEN}@example.com/o/r.git")
+    assert "is not a git repository" in projects.refresh_origin(project, tmp_path / "ws")
