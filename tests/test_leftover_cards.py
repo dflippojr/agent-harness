@@ -18,7 +18,7 @@ from test_approval_asked_again import eager as eager  # the fixture
 from test_claude_approval_card import _claude
 from test_codex_approval_card import COMMAND, _command, _restart
 from test_codex_approval_ids import FakeCli, _ask, _drop, _session
-from test_daemon import wait_status
+from test_daemon import make_cfg, wait_status
 from test_phase8 import _claude_manager
 
 OVER = "The turn is over, so nothing waits for this decision any more."
@@ -70,6 +70,73 @@ def test_a_declined_request_closes_the_former_card_of_its_call(eager):
         await _drop(task)
 
     asyncio.run(body())
+
+
+def _kept(m: Manager, sid: str) -> list[str]:
+    return m.db.sessions.get_session(sid)["run"]["unanswered_approvals"]
+
+
+async def _former_card_closed(m: Manager, sid: str, cli: FakeCli) -> None:
+    """A restart leaves a card in the former form, and a declined request closes it."""
+    _insert(m, sid, "a-old", "earlier", "exec_command", COMMAND, "make test")
+    await _restart(m, sid)
+    await _ask(m, sid, cli, _command(2, **COMMAND, **ENV, **UNKNOWN), recovered=True)
+    assert cli.answers == [(2, "deny")] and _statuses(m, sid) == ["cancelled"] and _kept(m, sid) == ["a-old"]
+
+
+def test_a_person_decides_the_call_when_the_server_stops_before_its_new_card_is_stored(eager, monkeypatch):
+    m, sid, cli = eager, _session(eager, "codex"), FakeCli()
+    checks, asked = m.runner.policy_checks, asyncio.Event()
+    decide = checks.decide
+
+    async def never(*_args):
+        asked.set()
+        await asyncio.Event().wait()
+
+    async def body():
+        await _former_card_closed(m, sid, cli)
+        monkeypatch.setattr(checks, "decide", never)
+        event = _command(3, **COMMAND, **ENV)
+        task = asyncio.create_task(m.runner._permission_request(sid, cli, event, recovered=True))
+        await asyncio.wait_for(asked.wait(), 5)
+        await _drop(task)
+        monkeypatch.setattr(checks, "decide", decide)
+        await _restart_again(m, sid)
+        task = await _ask(m, sid, cli, _command(4, **COMMAND, **ENV), recovered=True)
+        assert cli.answers == [(2, "deny")] and _statuses(m, sid) == ["cancelled", "pending"]
+        await _drop(task)
+
+    asyncio.run(body())
+
+
+def test_a_former_card_is_forgotten_once_its_new_card_is_stored(eager):
+    m, sid, cli = eager, _session(eager, "codex"), FakeCli()
+
+    async def body():
+        await _former_card_closed(m, sid, cli)
+        task = await _ask(m, sid, cli, _command(3, **COMMAND, **ENV), recovered=True)
+        new = m.db.sessions.approvals(sid)[-1]["id"]
+        assert _kept(m, sid) == [new]
+        m.decide(sid, new, approve=True)
+        await asyncio.wait_for(task, 5)
+        assert cli.answers == [(2, "deny"), (3, "allow")] and _kept(m, sid) == []
+
+    asyncio.run(body())
+
+
+def test_a_former_card_is_forgotten_once_the_policy_refused_its_call(tmp_path):
+    m = Manager(make_cfg(tmp_path, rules=[{"tool": "exec_command", "action": "deny", "reason": "read only"}]))
+    sid, cli = _session(m, "codex"), FakeCli()
+
+    async def body():
+        await _former_card_closed(m, sid, cli)
+        await _ask(m, sid, cli, _command(3, **COMMAND, **ENV), recovered=True)
+        assert cli.answers == [(2, "deny"), (3, "deny")] and _kept(m, sid) == []
+
+    try:
+        asyncio.run(body())
+    finally:
+        m.db.close()
 
 
 def test_a_declined_request_leaves_a_card_that_a_later_request_can_match(eager):
@@ -277,6 +344,37 @@ def test_a_denial_holds_when_another_call_comes_first(eager, monkeypatch, tool, 
     asyncio.run(body())
 
 
+def test_open_cards_of_a_harness_tool_are_not_replaced(eager, monkeypatch):
+    """Two cards with the tool's own preview for equal calls: a request binds to neither, and says nothing about them."""
+    m, sid, cli = eager, _session(eager, "claude"), FakeCli()
+    monkeypatch.setattr(m.runner, "mcp_tool_schemas", lambda _sid: [{"function": {"name": "web_search"}}])
+    tool, args = "mcp__harness__web_search", {"query": "q"}
+    for n in (1, 2):
+        _insert(m, sid, f"a-{n}", f"earlier-{n}", tool, args, "its preview")
+
+    async def body():
+        await _restart(m, sid)
+        await _drop(await _ask(m, sid, cli, _claude(tool, args, "r-2", "toolu-2"), recovered=True))
+        assert _statuses(m, sid)[:2] == ["pending", "pending"] and _closed(m, sid) == []
+
+    asyncio.run(body())
+
+
+def test_a_used_approval_says_nothing_about_the_same_call_asked_again(eager):
+    """The call ran on it, so the request is a new one, handled as any other."""
+    m, sid, cli = eager, _session(eager, "claude"), FakeCli()
+    event = _bash("Run the tests")
+    _insert(m, sid, "a-old", event.call_id, event.tool, event.args, event.description)
+    m.db.sessions.decide_approval("a-old", "approved")
+    assert m.db.sessions.use_approval(sid, "a-old")
+
+    async def body():
+        await _drop(await _ask(m, sid, cli, event))
+        assert cli.answers == [("r-2", "allow")]
+
+    asyncio.run(body())
+
+
 def test_a_denial_that_answered_its_request_is_history_after_a_restart(eager):
     m, sid, cli = eager, _session(eager, "claude"), FakeCli()
     _open(m, sid, "a-old", _bash("Run the tests"))
@@ -291,8 +389,9 @@ def test_a_denial_that_answered_its_request_is_history_after_a_restart(eager):
     asyncio.run(body())
 
 
-def test_a_denial_that_the_cli_never_heard_is_kept(eager):
-    """The server stops while it answers."""
+@pytest.mark.parametrize("words", ["Run the tests", "Try the tests"], ids=["same words", "other words"])
+def test_a_denial_that_the_cli_never_heard_is_kept(eager, words):
+    """The server stops while it answers a request with the same description or another."""
     m, sid = eager, _session(eager, "claude")
     _open(m, sid, "a-old", _bash("Run the tests"))
 
@@ -303,10 +402,10 @@ def test_a_denial_that_the_cli_never_heard_is_kept(eager):
     async def body():
         await _restart(m, sid, "denied")
         with pytest.raises(ConnectionError):
-            await _ask(m, sid, Gone(), _bash("Run the tests"), recovered=True)
+            await _ask(m, sid, Gone(), _bash(words), recovered=True)
         await _restart_again(m, sid)
         cli = FakeCli()
-        await _drop(await _ask(m, sid, cli, _bash("Run the tests", "r-3"), recovered=True))
+        await _drop(await _ask(m, sid, cli, _bash(words, "r-3"), recovered=True))
         assert cli.answers == [("r-3", "deny")]
 
     asyncio.run(body())

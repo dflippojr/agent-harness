@@ -365,6 +365,11 @@ def test_a_card_shows_the_spaces_around_a_path(tool, key, label, path, shown):
     assert f"{label}: {shown}" in _fields(_claude(tool, {key: path}).description)
 
 
+def test_a_card_shows_the_spaces_beside_a_line_break_in_a_path():
+    assert _claude("LS", {"path": "a \n b\n"}).description.endswith(
+        f"Folder (2 lines):\n    a{SPACE}\n    {SPACE}b\u23ce")
+
+
 def test_spaces_around_other_text_are_shown_as_they_are():
     assert _fields(_claude("Bash", {"command": " ls "}).description) == ["Tool: Bash", "Command:  ls "]
 
