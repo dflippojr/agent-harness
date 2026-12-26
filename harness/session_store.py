@@ -132,14 +132,15 @@ class SessionStore(CoreStore):
     def adopt_unnamed_run(self, sid: str, /) -> bool:
         """Give session `sid`'s run an id if it was saved before runs had them, and cancel its pending approvals,
         which were recorded with no run and so can never be decided for it (approval_for_exact_call): its calls are
-        asked again. One writer transaction. True when the run had no id."""
+        asked again. A hosted session parked on such a card goes back to `queued`: its CLI may resume without repeating
+        the request, and nothing else would unpark it. (A native run repeats its call.) True when the run had no id."""
         current = self.get_session(sid)
         if current is None or (current.get("run") or {}).get("run_id"):
             return False
         self.patch_run(sid, run_id=uuid.uuid4().hex)
-        with self.lock:
-            self.conn.execute("UPDATE approvals SET status = 'cancelled', decided_at = ? "
-                              "WHERE session_id = ? AND status = 'pending' AND run_id = ''", (time.time(), sid))
+        self._cancel_pending_approvals(sid)
+        if current["status"] == "waiting_approval" and (current.get("backend") or "local") != "local":
+            self.update_session(sid, status="queued")
         return True
 
     @_writes

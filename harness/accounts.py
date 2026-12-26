@@ -17,7 +17,7 @@ from . import audit_context
 from .manager import HarnessError
 from .principal import (AUDIT_RETENTION_DAYS, DEFAULT_DISK_QUOTA_BYTES, DEFAULT_MAX_QUEUED,
                         DEFAULT_MAX_RUNNING, OWNER_USER_ID)
-from .storage import account_usage_bytes, ensure_user_dirs, user_root
+from .storage import ensure_user_dirs, usage_view, user_root
 
 LOGIN_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
 NAME_MAX = 80
@@ -234,7 +234,7 @@ class AccountService:
         user_id = row["user_id"]
         running = self._db().sessions.count_sessions(user_id, "running")
         queued = self._db().sessions.count_sessions(user_id, "queued")
-        used = account_usage_bytes(self._cfg(), user_id) if include_usage else 0
+        used = usage_view(self._cfg(), user_id, int(row["disk_quota_bytes"]))[0] if include_usage else 0
         return {
             "user_id": user_id,
             "account_hint": account_hint(user_id),
@@ -258,8 +258,8 @@ class AccountService:
 
     def member_usage(self, user_id: str) -> dict:
         account = self._require(user_id) if user_id != OWNER_USER_ID else None
-        used = account_usage_bytes(self._cfg(), user_id)
         limit = int(account["disk_quota_bytes"]) if account else 0
+        used, _ = usage_view(self._cfg(), user_id, limit)
         return {
             "user_id": user_id,
             "disk_used_bytes": used,

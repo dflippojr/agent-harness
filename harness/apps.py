@@ -654,10 +654,10 @@ async def backends(request: Request):
 
 
 def _member_me(m, key: dict, ident) -> dict:
-    from .storage import account_usage_bytes, quota_message
+    from .storage import usage_view
     account = m.db.accounts.account_by_id(key["user_id"])
-    used = account_usage_bytes(m.cfg, key["user_id"]) if account else 0
     limit = int(account["disk_quota_bytes"]) if account else 0
+    used, note = usage_view(m.cfg, key["user_id"], limit) if account else (0, "")
     return {
         "role": "member", "user_id": key["user_id"], "login": ident.login if ident else None,
         "name": key.get("name") or "",
@@ -668,7 +668,7 @@ def _member_me(m, key: dict, ident) -> dict:
             "accounts": False,
         },
         "usage": {"disk_used_bytes": used, "disk_quota_bytes": limit,
-                  "disk_note": quota_message(used, limit) if limit else "",
+                  "disk_note": note if limit else "",
                   "running": m.db.sessions.count_sessions(key["user_id"], "running"),
                   "queued": m.db.sessions.count_sessions(key["user_id"], "queued"),
                   "account_hint": key["user_id"][2:10] if key["user_id"].startswith("u-") else key["user_id"][:8]},
@@ -725,7 +725,7 @@ async def api_create_project(body: dict, request: Request):
     if ident.role == "member":
         if github:
             _refuse_cross_site(request)
-        return m.create_member_project(ident.user_id, name, description, repo, github=github)
+        return await m.acreate_member_project(ident.user_id, name, description, repo, github=github)
     if github:
         raise HarnessError(400, "GitHub sign-in is for household member projects; owner projects keep their "
                                 "existing credential path")

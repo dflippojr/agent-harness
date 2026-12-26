@@ -39,13 +39,19 @@ It preserves both mode-0600 config files and restarts the updated launchd agent.
 harness new "Fix the failing test" --project my-mac-project
 harness list
 harness watch <session-id>
-harness approve <session-id> [approval-id]
+harness approve <session-id>                 # shows the open card, asks, and approves that card only
+harness approve <session-id> <approval-id>   # asks nothing; a script needs this form
+harness deny <session-id> [approval-id]
 
 harness projects add ~/Projects/my-repo
 harness runner status
 harness runner restart
 harness runner logs --follow
 ```
+
+At a card's question only `y` or `yes`, typed alone, approves; `n` or `no` denies, `s` or Enter leaves the card open, and
+after anything else, pasted text included, the question comes again. `new`, `watch` and `send --watch` ask only when input
+and output are both a terminal; otherwise they say once that `harness approve <session-id>` answers the card.
 
 The CLI also manages the server, so Stables is optional. Every owner setting and action Web offers has a
 command; [management-parity.md](management-parity.md) maps each Web action to its owner API endpoint and command:

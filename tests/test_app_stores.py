@@ -300,6 +300,18 @@ def test_an_app_session_create_that_rolls_back_leaves_no_trace_in_the_index(tmp_
     assert session_ids(tmp_path / "apps" / "k-aaaa" / APP_STORE_FILE) == {"a1"}
 
 
+def test_a_parked_app_session_whose_run_gets_its_id_is_queued_in_the_index_too(tmp_path):
+    """The first start after an update puts it back to `queued`: lookups by status and the counts must see that."""
+    stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
+    stores.sessions.insert_session(_session("a1", "k-aaaa", status="waiting_approval", backend="claude", run={}))
+    assert stores.sessions.adopt_unnamed_run("a1")
+    assert stores.sessions.get_session("a1")["status"] == "queued"
+    assert [s["id"] for s in stores.sessions.sessions_with_status("queued")] == ["a1"]
+    assert stores.sessions.count_sessions("owner", "queued") == 1
+    assert stores.sessions.count_sessions("owner", "waiting_approval") == 0
+    assert not stores.sessions.adopt_unnamed_run("a1")  # it has its id now
+
+
 def test_a_status_write_that_rolls_back_leaves_the_index_as_committed(tmp_path):
     stores = SessionStores(Database(tmp_path / "harness.sqlite3"), tmp_path / "apps")
     stores.sessions.insert_session(_session("a1", "k-aaaa", status="queued"))

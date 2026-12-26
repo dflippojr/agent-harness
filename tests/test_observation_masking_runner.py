@@ -363,3 +363,165 @@ def test_hosted_backend_sessions_never_reach_masking(tmp_path):
         assert calls == [sid]
         await m.stop()
     asyncio.run(body())
+
+
+def _notes(m: Manager, sid: str) -> list[str]:
+    """What the model reads for each tool result, once a pass has masked what it can."""
+    async def turn():
+        s = m.db.sessions.get_session(sid)
+        await m.runner.refresh_artifact_availability(s)  # as before each turn
+        assert m.runner.artifact_tool_available(s)
+        await m.runner._maybe_compact(s)
+    asyncio.run(turn())
+    return [c["content"] for c in m.db.sessions.get_session(sid)["context"] if c["role"] == "tool"]
+
+
+def _idle(tmp_path) -> tuple[Manager, str]:
+    m = Manager(make_cfg(tmp_path, context_tokens=200_000))
+    m._spawn = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    return m, m.create("task")["id"]
+
+
+ONE, TWO = "first " * 5000, "second " * 5000
+
+
+def test_each_masked_result_names_its_own_output_when_an_id_repeats(tmp_path):
+    m, sid = _idle(tmp_path)
+    try:
+        for output in (ONE, TWO):
+            asyncio.run(_seed_result(m, sid, 0, output))
+        _finish_turn(m, sid)
+        notes = _notes(m, sid)
+        assert all(note.startswith(compaction.RECEIPT_PREFIX) for note in notes)
+        assert [_digest(output) in note for output, note in zip((ONE, TWO), notes, strict=True)] == [True, True]
+        assert m.db.sessions.read_artifact(sid, _digest(ONE), 0, 6) == ("first ", False)
+        # A pass after the first was masked: its note stays, and the next result still gets its own.
+        asyncio.run(_seed_result(m, sid, 0, "third " * 5000))
+        _finish_turn(m, sid)
+        again = _notes(m, sid)
+        assert again[:2] == notes and _digest("third " * 5000) in again[2]
+    finally:
+        m.db.close()
+
+
+def test_a_failed_result_is_not_masked_for_a_later_success_with_its_id(tmp_path):
+    m, sid = _idle(tmp_path)
+    try:
+        c = call("read_file", 0, path="big.txt")
+        s = m.db.sessions.get_session(sid)
+        m.db.sessions.update_session(sid, context=[*s["context"], {"role": "assistant", "content": None,
+                                                                   "tool_calls": [c]}])
+        asyncio.run(m.runner._record_result(sid, c, "read_file", ONE, ok=False))
+        asyncio.run(_seed_result(m, sid, 0, TWO))
+        _finish_turn(m, sid)
+        failed, read = _notes(m, sid)
+        assert failed == ONE and _digest(TWO) in read
+    finally:
+        m.db.close()
+
+
+def test_a_result_that_a_rewind_took_back_is_not_named_for_the_one_that_stays(tmp_path):
+    """The event log keeps both."""
+    m, sid = _idle(tmp_path)
+    try:
+        asyncio.run(_seed_result(m, sid, 0, ONE))
+        _finish_turn(m, sid)
+        kept = m.db.sessions.get_session(sid)["context"]
+        m.db.sessions.add_checkpoint(sid, 1, "a" * 40, "", "")
+        asyncio.run(_seed_result(m, sid, 0, TWO))
+        m.db.for_session(sid).write(m.runner.checkpointer.commit_rewind, sid, 1, (kept, {}))
+        [note] = _notes(m, sid)
+        assert _digest(ONE) in note
+        third = "third " * 5000
+        asyncio.run(_seed_result(m, sid, 0, third))
+        _finish_turn(m, sid)
+        assert [_digest(text) in note for text, note in zip((ONE, third), _notes(m, sid), strict=True)] == [True, True]
+    finally:
+        m.db.close()
+
+
+def test_a_result_that_a_later_rewind_brings_back_is_named_again(tmp_path):
+    """Back to the first checkpoint, then forward to the second, back once more, and on from there."""
+    m, sid = _idle(tmp_path)
+    try:
+        saved = {}
+        for turn, output in enumerate((ONE, TWO), start=1):
+            asyncio.run(_seed_result(m, sid, 0, output))
+            _finish_turn(m, sid)
+            saved[turn] = m.db.sessions.get_session(sid)["context"]
+            m.db.sessions.add_checkpoint(sid, turn, str(turn) * 40, "", "")
+
+        def rewind(turn):
+            m.db.for_session(sid).write(m.runner.checkpointer.commit_rewind, sid, turn, (saved[turn], {}))
+        for turns, outputs in (((1, 2), (ONE, TWO)), ((1,), (ONE,)), ((2, 1, 2), (ONE, TWO))):
+            for turn in turns:
+                rewind(turn)
+            notes = _notes(m, sid)
+            assert [_digest(text) in note for text, note in zip(outputs, notes, strict=True)] == [True] * len(notes)
+        third = "third " * 5000
+        rewind(1)
+        asyncio.run(_seed_result(m, sid, 0, third))
+        _finish_turn(m, sid)
+        assert [_digest(text) in note for text, note in zip((ONE, third), _notes(m, sid), strict=True)] == [True, True]
+    finally:
+        m.db.close()
+
+
+def test_a_result_stays_when_the_log_no_longer_tells_which_one_it_is(tmp_path):
+    """The checkpoint that a rewind went back to is gone, so either result of the id could be the one that stays."""
+    m, sid = _idle(tmp_path)
+    try:
+        asyncio.run(_seed_result(m, sid, 0, ONE))
+        asyncio.run(_seed_result(m, sid, 1, ONE))
+        _finish_turn(m, sid)
+        kept = m.db.sessions.get_session(sid)["context"]
+        m.db.sessions.add_checkpoint(sid, 1, "a" * 40, "", "")
+        asyncio.run(_seed_result(m, sid, 0, TWO))
+        m.db.for_session(sid).write(m.runner.checkpointer.commit_rewind, sid, 1, (kept, {}))
+        m.db.sessions.delete_checkpoints(sid, [1])
+        repeated, single = _notes(m, sid)
+        assert repeated == ONE[:20000] and _digest(ONE) in single
+    finally:
+        m.db.close()
+
+
+def test_a_result_from_before_a_fork_does_not_get_the_outcome_of_a_later_one(tmp_path):
+    """A fork's log starts at the fork, so what it inherited has no outcome and stays as it is."""
+    m, sid = _idle(tmp_path)
+    try:
+        c = call("read_file", 0, path="big.txt")
+        s = m.db.sessions.get_session(sid)
+        m.db.sessions.update_session(sid, context=[
+            *s["context"], {"role": "assistant", "content": None, "tool_calls": [c]},
+            {"role": "tool", "tool_call_id": c["id"], "content": ONE}])
+        asyncio.run(_seed_result(m, sid, 0, TWO))
+        _finish_turn(m, sid)
+        inherited, own = _notes(m, sid)
+        assert inherited == ONE and _digest(TWO) in own
+    finally:
+        m.db.close()
+
+
+def test_an_inherited_result_does_not_get_the_output_that_a_rewind_removed(tmp_path):
+    """In a fork, an id that is in the log once can still belong to a result from before the fork."""
+    m, sid = _idle(tmp_path)
+    try:
+        c = call("read_file", 0, path="big.txt")
+        s = m.db.sessions.get_session(sid)
+        m.db.sessions.update_session(sid, context=[
+            *s["context"], {"role": "assistant", "content": None, "tool_calls": [c]},
+            {"role": "tool", "tool_call_id": c["id"], "content": ONE}])
+        m.db.sessions.add_checkpoint(sid, 1, "a" * 40, "", "")
+        m.runner.bus.emit(sid, "forked", {"parent": "s-parent", "turn": 1})
+        _finish_turn(m, sid)
+        kept = m.db.sessions.get_session(sid)["context"]
+        asyncio.run(_seed_result(m, sid, 0, TWO))
+        m.db.for_session(sid).write(m.runner.checkpointer.commit_rewind, sid, 1, (kept, {}))
+        m.db.sessions.delete_checkpoints(sid, [1])
+        assert _notes(m, sid) == [ONE]
+        asyncio.run(_seed_result(m, sid, 0, TWO))  # what comes after the rewind is certain again
+        _finish_turn(m, sid)
+        inherited, own = _notes(m, sid)
+        assert inherited == ONE and _digest(TWO) in own
+    finally:
+        m.db.close()
