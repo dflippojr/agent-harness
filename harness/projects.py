@@ -1494,6 +1494,9 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
         "-c", "core.fsmonitor=",
         "-c", "core.useBuiltinFSMonitor=false",
         "-c", f"core.hooksPath={hooks.as_posix()}",
+        # No tidying after a fetch or merge: it would rewrite the workspace's objects folder, and one in the background
+        # would still use the throwaway git dir when that is removed.
+        "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
         "-c", "core.pager=cat",
         "-c", "core.editor=true",
         "-c", "commit.gpgSign=false",
@@ -1616,22 +1619,35 @@ def _add_all(work_tree: Path, flags: list[str], env: dict, timeout: float) -> tu
             return result, []
         inside = tuple(f"{path}/" for path in hidden)
         there += [path.removesuffix("/") for path in result.out.split("\0") if path.startswith(inside)]
+    there = _breaks_first(there)
     result = GitResult(0, "", "")
     for options, paths in ((("--force-remove",), gone), (("--add", "--remove", "--replace"), there)):
         if paths and result.code == 0:
             result = run("update-index", *options, "-z", "--stdin", paths=paths)
     if result.code != 0 or "Ignoring path " not in result.err:
         return result, []
-    refused = _refused_names(result.err, {path.count("\n") for path in there})
-    return result, [path for path in there if _readable(path) in refused and os.path.lexists(work_tree / path)]
+    return result, [path for path in _refused_names(result.err, there) if os.path.lexists(work_tree / path)]
 
 
-def _refused_names(err: str, breaks: set[int]) -> set[str]:
-    """The paths `update-index` says it ignored, one line each, or more when a name holds line breaks: `breaks` are
-    the numbers of them that can occur."""
-    lines, start = err.split("\n"), "Ignoring path "
-    return {"\n".join(lines[at:at + count + 1])[len(start):]
-            for at, line in enumerate(lines) if line.startswith(start) for count in breaks}
+def _breaks_first(paths: list[str]) -> list[str]:
+    """The order in which `_refused_names` needs `update-index` to be given its paths: names with line breaks first, and
+    of two that begin alike the longer one first."""
+    return sorted((path for path in paths if "\n" in path), reverse=True) + [path for path in paths if "\n" not in path]
+
+
+def _refused_names(err: str, given: list[str]) -> list[str]:
+    """The paths of `given`, in that order (`_breaks_first`), that `update-index` says it ignored. It writes each on a
+    line of its own, unquoted, so a name with a line break takes several, the first of which can look like another
+    name's. Such a name comes first here, and each path is compared with the next message only."""
+    refused, at, start = [], 0, "Ignoring path "
+    for path in given:
+        while at < len(err) and not err.startswith(start, at):      # a warning
+            at = err.find("\n", at) + 1 or len(err)
+        said = f"{start}{_readable(path)}\n"
+        if err.startswith(said, at):
+            refused.append(path)
+            at += len(said)
+    return refused
 
 
 def _is_folder(path: Path) -> bool:
