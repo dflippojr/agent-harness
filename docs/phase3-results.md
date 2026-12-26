@@ -22,6 +22,17 @@ Built 2026-09-14 against the always-on Qwen3.6-35B-A3B server (64K context), mem
   push; `git push` in the sandbox is denied for these projects.
 - Every run starts with a host-side `git fetch origin`, so `origin/<base>` is current if the user asks the agent to
   catch up.
+- **A login in the project's address** (`https://user:token@host/owner/repo`) is used by the daemon (or the Mac
+  Runner) for its own clone, fetch and push, and is not in the workspace: `origin` there is the address without it.
+  - What stops working: a `git fetch`, `git pull` or `git submodule update` that the agent runs itself against such a
+    private repository, also with network access approved. `origin/<base>` is as fresh as the start of the run; send a
+    message to start another run and refresh it.
+  - A workspace from before this change loses the login at the start of its next run: in `origin`, and wherever else
+    its git config or a submodule's repeats it. Only those addresses change. If the login can't be removed, the run
+    fails and says so.
+  - A remote that the agent added itself with a different login stays as it is, and so does the text of files in the
+    work tree. Replace a token that was in such an older workspace.
+  - A Mac Runner needs the update too: it makes the workspaces on the Mac.
 - At the end of every run the daemon commits anything left uncommitted ("Uncommitted work at the end of a run") and,
   for a **local** source, fetches the branch into that repo as `agent/<session>`. The work is then reviewable there
   and survives workspace cleanup.

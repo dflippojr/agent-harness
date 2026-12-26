@@ -1824,9 +1824,13 @@ class Runner(HostedRuns):
 
     async def _setup_repo(self, s: dict) -> None:
         project = self.project_for(s)
-        if not project or not project.repo or s["workspace_removed"]:
+        if s["workspace_removed"]:
             return
         ws = Path(s["workspace"])
+        if not project or not project.repo:
+            if s["base_commit"] and s["target"] == "tower":  # the project is gone; its clone and `origin` are not
+                await asyncio.to_thread(projects.drop_login, ws)
+            return
         remote = s["target"] != "tower"
         member = session_user_id(s) != OWNER_USER_ID
         if member and remote:
