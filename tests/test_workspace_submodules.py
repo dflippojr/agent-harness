@@ -10,9 +10,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from host_git import needs_host_git
@@ -574,10 +576,125 @@ def test_a_line_that_is_not_understood_is_an_error(tmp_path, monkeypatch, line):
 
 
 def test_refused_names_are_read_from_what_git_says():
-    paths = ["git~1", "a/git~1", "two\nlines/git~1", "Ignoring path x", "fine", "x"]
-    said = "".join(f"Ignoring path {path}\n" for path in paths[:4]) + "warning: in the working copy of 'fine'\n"
-    refused = projects._refused_names(said, {path.count("\n") for path in paths})
-    assert [path for path in paths if path in refused] == paths[:4]
+    given = projects._breaks_first(["fine", "git~1", "x", "a/git~1", "x\ny", "two\nlines/git~1", "x\ny/git~1", "y",
+                                    "x\nIgnoring path y/git~1", "z/git~1"])
+    refused = [path for path in given if path.endswith("git~1")]
+    said = "".join(f"warning: about line endings\nIgnoring path {path}\n" for path in refused)
+    assert projects._refused_names(said, given) == refused and len(refused) == 6
+    assert projects._refused_names(said.replace("warning: about line endings\n", ""), given) == refused
+    assert projects._refused_names(said, ["not there"]) == []
+
+
+@needs_host_git
+def test_a_name_that_begins_like_another_is_told_apart(tmp_path):
+    ws = make_repo(tmp_path / "ws")
+    for name in ("x", "x\ny/git~1", "x\nz"):
+        (ws / name).parent.mkdir(exist_ok=True)
+        (ws / name).write_text("1\n", encoding="utf-8")
+    with pytest.raises(projects.NotSaved) as caught:
+        projects.snapshot(ws, "work")
+    assert f"left out: {'x' + chr(10) + 'y/git~1'!r}. Rename" in str(caught.value)
+    assert sh(ws, "ls-tree", "-z", "--name-only", "HEAD").split("\0") == ["f", "x", "x\nz", ""]
+
+
+@needs_host_git
+def test_a_file_that_came_back_is_not_called_refused(tmp_path, monkeypatch):
+    ws, real = make_repo(tmp_path / "ws"), projects._run
+    for name in ("came back", "git~1", "stays"):
+        (ws / name).write_text("1\n", encoding="utf-8")
+
+    def run(args, **kwargs):
+        storing = "--add" in args
+        if storing:
+            (ws / "came back").unlink()
+        result = real(args, **kwargs)
+        if storing:
+            (ws / "came back").write_text("2\n", encoding="utf-8")
+        return result
+    monkeypatch.setattr(projects, "_run", run)
+    with pytest.raises(projects.NotSaved, match="git~1") as caught:
+        projects.snapshot(ws, "work")
+    assert "came back" not in str(caught.value) and "stays" not in str(caught.value)
+
+
+MANY_NAMES = """
+import resource, sys
+from pathlib import Path
+from harness import projects
+resource.setrlimit(resource.RLIMIT_AS, (768 << 20,) * 2)
+ws = Path(sys.argv[1])
+try:
+    projects.snapshot(ws, "work")
+except projects.NotSaved as e:
+    print(e)
+"""
+
+
+@needs_host_git
+def test_many_refused_names_and_line_breaks_take_little_memory_and_time(tmp_path):
+    """In a process of its own, with a limit on both."""
+    ws = make_repo(tmp_path / "ws")
+    for number in range(200):
+        (ws / ("x" + "\n" * number)).write_text("1\n", encoding="utf-8")
+    for number in range(4000):
+        (ws / f"d{number}").mkdir()
+        (ws / f"d{number}" / "git~1").write_text("1\n", encoding="utf-8")
+    done = subprocess.run([sys.executable, "-c", MANY_NAMES, str(ws)], capture_output=True, text=True, timeout=60,
+                          cwd=Path(projects.__file__).parents[1], check=False)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert "and 3990 more" in done.stdout
+    assert len(sh(ws, "ls-tree", "--name-only", "-z", "HEAD").split("\0")) == 202
+
+
+# ---------------------------------------------------------------- git's own tidying
+
+TIDY_CALLS = {
+    "snapshot": lambda case: projects.snapshot(case.ws, "work"),
+    "refresh": lambda case: projects.refresh_origin(case.project, case.ws),
+    "member refresh": lambda case: clone.isolated_refresh_origin(case.ws, case.source, case.root),
+    "publish": lambda case: projects.publish_local(case.project, case.ws, "agent/s1"),
+    "merge": lambda case: projects.git(case.ws, "merge", "--quiet", "refs/heads/next"),
+    "commit-tree": lambda case: projects.git(case.ws, "commit-tree", "-m", "x", "HEAD^{tree}"),
+    "update-ref": lambda case: projects.git(case.ws, "update-ref", "refs/heads/x", "HEAD"),
+    "reset": lambda case: projects.git(case.ws, "reset", "-q", "HEAD"),
+}
+
+
+@needs_host_git
+@pytest.mark.parametrize("background", ["true", "false"])
+@pytest.mark.parametrize("call", TIDY_CALLS)
+def test_a_host_call_starts_no_tidying(tmp_path, monkeypatch, call, background):
+    """Whatever the owner's or the workspace's own settings say."""
+    source, ws = make_repo(tmp_path / "source"), tmp_path / "ws"
+    case = SimpleNamespace(root=tmp_path, source=source, ws=ws, project=Project(name="p", repo=str(source)))
+    projects.prepare(case.project, ws, "s1")
+    sh(ws, "update-ref", "refs/heads/next", sh(ws, "commit-tree", "-m", "next", "-p", "HEAD", "HEAD^{tree}"))
+    (source / "f").write_text("2\n", encoding="utf-8")
+    sh(source, "commit", "-q", "-a", "-m", "two")
+    (ws / "new").write_text("1\n", encoding="utf-8")
+    loose = ws / ".git" / "objects" / "17"      # where git counts to guess how many there are
+    loose.mkdir(exist_ok=True)
+    for number in range(40):
+        (loose / f"{number:038x}").touch()
+    config, trace = tmp_path / "gitconfig", tmp_path / "trace"
+    trace.mkdir()
+    for file in (config, ws / ".git" / "config"):
+        for key, value in (("gc.auto", "1"), ("maintenance.auto", "true"), ("gc.autoDetach", background),
+                           ("maintenance.autoDetach", background), ("fetch.writeCommitGraph", "true"),
+                           ("gc.writeCommitGraph", "true")):
+            sh(ws, "config", "--file", str(file), key, value)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    TIDY_CALLS[call](case)
+    events = [json.loads(line) for file in trace.iterdir() for line in file.read_text(encoding="utf-8").splitlines()]
+    started = [(event["sid"], event["argv"]) for event in events if event["event"] == "start"]
+    # What a push starts in the owner's repository is that one's own affair.
+    owners = tuple(sid for sid, argv in started if "receive-pack" in " ".join(argv))
+    assert started and bool(owners) is (call == "publish")
+    assert [argv for sid, argv in started if not sid.startswith(owners or "-")
+            and {"gc", "maintenance", "repack", "prune", "commit-graph"} & set(argv)] == []
+    assert not (ws / ".git" / "objects" / "info" / "commit-graphs").exists()
+    assert len(list(loose.iterdir())) == 40
 
 
 # ---------------------------------------------------------------- the snapshot's commit
