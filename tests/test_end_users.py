@@ -33,7 +33,8 @@ CANARY = "CANARY-code-7f3a9c1e2b4d#state-5d6e7f"
 OWNER_TOKEN = "owner-token-must-never-reach-an-end-user"
 
 # A stub of `claude auth login` (prints the URL and waits for the pasted code on stdin, as the pinned binary does:
-# checked against it offline) and of `codex login --device-auth` (prints a URL and a user code, takes nothing back).
+# checked against it offline) and of `codex login --device-auth` (prints a URL and a user code, takes nothing back;
+# here the person has signed in on the provider's site once the test writes a line to it).
 STUB_LOGIN = r'''import pathlib, sys, time
 mode, marker, expected = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
 if mode == "claude":
@@ -50,7 +51,8 @@ if mode == "claude":
 elif mode == "codex":
     print("Open https://auth.openai.com/codex/device and enter the code", flush=True)
     print("\x1b[1mABCD-12345\x1b[0m", flush=True)
-    time.sleep(float(expected))
+    if not sys.stdin.readline():                             # the test ended before the person signed in
+        raise SystemExit(1)
     marker.write_text("linked")
 else:  # hang: a sign-in nobody finishes
     print("https://example.invalid/login", flush=True)
@@ -426,7 +428,7 @@ def test_a_login_whose_time_runs_out_is_marked_expired_and_killed(tmp_path):
 def test_the_codex_device_flow_returns_only_a_url_and_a_user_code_and_completes(tmp_path, monkeypatch, stub):
     _, marker, command_for = stub
     manager = _manager(tmp_path)
-    manager.end_user_logins = EndUserLogins(manager.cfg, command=command_for("codex", expected="1"))
+    manager.end_user_logins = EndUserLogins(manager.cfg, command=command_for("codex"))
     _linked_when(monkeypatch, marker)
     with TestClient(create_app(manager)) as client:
         app, headers = _app(client)
@@ -436,10 +438,12 @@ def test_the_codex_device_flow_returns_only_a_url_and_a_user_code_and_completes(
         body = started.json()
         assert body["verification_url"] == "https://auth.openai.com/codex/device"
         assert body["user_code"] == "ABCD-12345" and body["needs_code"] is False
-        time.sleep(1.5)  # a slow machine, on purpose
         assert client.get(url, headers=headers).json()["linked"] is False
         assert client.post(f"{url}/{body['attempt_id']}/code", headers=headers,
                            json={"code": CANARY}).status_code == 409  # nothing comes back
+        person = manager.end_user_logins._attempts[body["attempt_id"]].process.stdin
+        person.write("signed in\n")
+        person.flush()
         assert wait_for(lambda: client.get(url, headers=headers).json()["linked"], 10)
         # Cursor is out; an unknown backend and a malformed id are refused.
         assert client.post("/api/v1/end-users/dana/logins/cursor", headers=headers).status_code == 400
@@ -721,7 +725,8 @@ def test_the_pinned_claude_binary_takes_the_pasted_code_on_stdin(tmp_path, monke
             started = await logins.start(app, "dana", "claude")
             assert started["verification_url"].startswith("https://") and started["needs_code"] is True
             sent = await logins.submit_code(app, "dana", "claude", started["attempt_id"], CANARY)
-            assert sent["state"] == "submitted"
+            # Offline the code is refused, and that may have ended the sign-in by the time the answer is made.
+            assert sent["state"] in ("submitted", "failed")
             proc = logins._attempts[started["attempt_id"]].process
             await asyncio.to_thread(proc.wait, 60)
             assert wait_for(lambda: logins.attempt_state(app, "dana", "claude")["state"] in ("failed", "completed"), 10)
