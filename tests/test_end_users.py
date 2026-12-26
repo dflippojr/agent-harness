@@ -303,11 +303,19 @@ def test_host_volume_read_guard_allows_unrelated_identifiers():
 
 # --- the Claude popup flow (stub) --------------------------------------------------------------------------------
 
-def test_the_claude_popup_flow_url_out_code_in_once_then_linked(tmp_path, monkeypatch, caplog, stub):
+@pytest.mark.parametrize("ended_first", [False, True], ids=["as it comes", "sign-in ends first"])
+def test_the_claude_popup_flow_url_out_code_in_once_then_linked(tmp_path, monkeypatch, caplog, stub, ended_first):
     _, marker, command_for = stub
     manager = _manager(tmp_path)
     manager.end_user_logins = EndUserLogins(manager.cfg, command=command_for("claude"))
     _linked_when(monkeypatch, marker)
+    if ended_first:  # the answer to the code is made only once the sign-in it was for has ended
+        view = manager.end_user_logins._view
+
+        def late_view(attempt):
+            assert wait_for(lambda: attempt.state != "submitted"), "the sign-in never ended"
+            return view(attempt)
+        monkeypatch.setattr(manager.end_user_logins, "_view", late_view)
     caplog.set_level(logging.DEBUG)
     with TestClient(create_app(manager)) as client:
         app, headers = _app(client)

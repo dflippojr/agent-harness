@@ -11,6 +11,7 @@ import itertools
 
 import pytest
 
+from harness import pattern_search
 from harness.backends.codex import COMMAND_APPROVAL, FILE_APPROVAL, CodexTranslator
 from harness.backends.events import PermissionRequest
 from harness.manager import Manager
@@ -75,6 +76,27 @@ async def _ask(m: Manager, sid: str, cli, event: PermissionRequest, recovered: b
 async def _drop(task: asyncio.Task) -> None:
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+
+
+def test_a_request_that_gets_no_card_in_time_fails_the_wait_for_it(manager, monkeypatch):
+    """A slow machine can hold a request back before its card exists: that is not a request that waits on a person."""
+    monkeypatch.setenv("HARNESS_TEST_TIMEOUT_SCALE", "0.02")
+
+    async def held(*_args):
+        await asyncio.Event().wait()
+    monkeypatch.setattr(manager.runner.policy_checks, "decide", held)
+    event = _permission(CodexTranslator(), _request(COMMAND_APPROVAL, command="ls"))
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was neither answered nor waiting on a person"):
+        asyncio.run(_ask(manager, _session(manager, "codex"), FakeCli(), event))
+
+
+def test_a_request_the_policy_had_no_time_for_fails_the_wait_for_it(manager, monkeypatch):
+    """The program refuses a call whose rules it cannot decide within its time limit. No card was shown for it, and no
+    rule refused it: the machine was too slow for the test."""
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", 0.0)
+    event = _permission(CodexTranslator(), _request(COMMAND_APPROVAL, command="ls"))
+    with pytest.raises(AssertionError, match=r"exec_command request 7 was refused .* could not be decided"):
+        asyncio.run(_ask(manager, _session(manager, "codex"), FakeCli(), event))
 
 
 def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tmp_path):
