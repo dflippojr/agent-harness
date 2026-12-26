@@ -59,6 +59,7 @@ class CliLimitError(Exception):
 
 # On `run`: the ids of the approvals whose request the CLI has no answer to yet, for a restart (`_note_unanswered`).
 UNANSWERED = "unanswered_approvals"
+LEFT_OVER = "Nobody decided it in time and nothing waits for it, so the run goes on without it."
 DEVICE_KEY = "device_key"  # `_backend_credential` source: a device key's session on a built-in backend (#786)
 
 
@@ -130,6 +131,7 @@ class HostedRuns:
         cli_route_ready: Callable
         gpu_poll_seconds: float
         _recovery_unanswered: dict[str, set[str]]
+        _read_clis: dict[str, Any]
         _cli_sessions: dict[str, Transport]
         _backend_slots: dict[str, asyncio.Semaphore]
         _held_slots: dict[str, _HeldSlot]
@@ -405,16 +407,48 @@ class HostedRuns:
 
     async def _pump_cli(self, sid: str, cli, credential: dict, use_api_key: bool, recovered: bool) -> None:
         """Feed the CLI's records through its translator to the applier until the run is complete."""
-        while True:
-            self._check_cli_credential(credential, use_api_key)
-            await self._send_cli_inbox(sid, cli)
-            record = await cli.receive(timeout=0.05)
-            if record is None:
-                continue
-            for event in cli.translator.translate(record):
-                if await self._apply(sid, cli, event, recovered):
-                    await self._end_run(sid)
-                    return
+        self._read_clis[sid] = cli
+        try:
+            while True:
+                self._check_cli_credential(credential, use_api_key)
+                await self._send_cli_inbox(sid, cli)
+                record = await cli.receive(timeout=0.05)
+                if record is None:
+                    continue
+                for event in cli.translator.translate(record):
+                    if await self._apply(sid, cli, event, recovered):
+                        await self._end_run(sid)
+                        return
+        finally:
+            self._read_clis.pop(sid, None)
+
+    def _left_over(self, sid: str, aid: str) -> bool | None:
+        """Whether nothing waits for this pending approval, as far as the Server can know; None when the next look will
+        tell. A request waits for a card only while the CLI process that made it runs, so a card is left over when
+        - it is from before a restart, and no request has taken it since (`_recovery_unanswered`);
+        - the CLI works again and the Server reads it (`_pump_cli`): before that it had no chance to ask;
+        - the Server has read all that the CLI has said, so no request for the card is on its way.
+        In any other case the card counts as waited for. What is unread while the run waits on a person for another
+        request (its slot is released then) stays unread, so that is such a case; otherwise it is read in a moment."""
+        cli = self._read_clis.get(sid)
+        if cli is None or aid not in self._recovery_unanswered.get(sid, set()):
+            return False
+        if not cli.unread:
+            return True
+        held = self._held_slots.get(sid)
+        return False if held is not None and not held.held else None
+
+    def _close_left_over(self, sid: str, approval: dict) -> None:
+        """Close a left-over card (`_left_over`) at its deadline; a decision that landed first stands. The session no
+        longer reads as waiting for it, so its time counts again. Nothing is allowed by this: if its call comes back, a
+        person decides it (`_earlier_cards`). A blocking write: no request may take the card between look and close."""
+        def close() -> None:
+            if not self._close_open(sid, [approval], LEFT_OVER):
+                return
+            status = self._hosted_status(sid)
+            if self._live(sid)["status"] == "waiting_approval" and status != "waiting_approval":
+                self._status_writer(sid, status, {})()
+        self.db.for_session(sid).write(close)
 
     async def _cli_limit_reached(self, sid: str, backend_name: str, limit: CliLimitError,
                                  use_api_key: bool) -> None:
@@ -621,10 +655,15 @@ class HostedRuns:
         s = self._live(sid)
         existing = (self.db.sessions.approval_for_exact_call(sid, call_id, name, args)
                     if reusable_decision(name, args) else None)
-        if existing is not None and (existing["used_at"] is not None or not self._reads(existing, card)):
-            existing = None  # it already let this call run, or showed something else: this request is another one
+        if existing is not None and (existing["used_at"] is not None or existing["status"] == "cancelled"
+                                     or not self._reads(existing, card)):
+            existing = None  # it let this call run, closed undecided, or showed something else: this one is another
         if existing is None and recovered and s["status"] == "waiting_approval":
             existing = self._recovery_approval(sid, name, args, card)
+            if existing is not None and existing["status"] == "cancelled":
+                # Closed at its deadline: it decides nothing, but `_earlier_cards` still has to find it.
+                self._recovery_unanswered[sid].add(existing["id"])
+                existing = None
         if existing is None:
             earlier = self._earlier_cards(sid, call_id, name, args, card)
             existing = (self._still_denied(earlier, call_id, name, args)
@@ -632,6 +671,7 @@ class HostedRuns:
             if existing is None:
                 return
         if existing["status"] == "pending":
+            self._recovery_unanswered.get(sid, set()).discard(existing["id"])  # before any await: it is waited for now
             await self._await_approval_status(sid)
             self._keep_unanswered(sid, existing["id"])
             held = self._held_slots.get(sid)
@@ -664,8 +704,7 @@ class HostedRuns:
         kept = (s["run"] or {}).get(UNANSWERED) or [] if s is not None else []
         if kept:
             ids |= {approval["id"] for approval in self.db.sessions.approvals(sid)
-                    if approval["id"] in kept and (approval["status"] == "denied" or (
-                        approval["status"] == "cancelled" and in_former_form(approval)))}
+                    if approval["id"] in kept and approval["status"] in ("denied", "cancelled")}
         self._recovery_unanswered[sid] = ids
         if sorted(ids) != sorted(kept):
             self.db.sessions.patch_run(sid, **{UNANSWERED: sorted(ids)})
@@ -717,19 +756,20 @@ class HostedRuns:
     def _earlier_cards(self, sid: str, call_id: str, name: str, args: dict, card: str | None) -> list[dict]:
         """The run's approvals about this call that do not answer the request (`_cards_about`). A denial among them still
         holds (`_still_denied`), and beside any other only a person decides the request (`_ask_cli_policy`). One of them
-        in the former form is used up by this request."""
+        that is closed or in the former form is used up by this request."""
         found = self._cards_about(sid, call_id, name, args)
-        if card is None:  # a harness tool: its card is its own and says nothing here, but a denial holds
-            found = [approval for approval in found if approval["status"] == "denied"]
-        if used := self._still_denied(found, call_id, name, args) or self._former(found):
+        if card is None:  # a harness tool: its card is its own and says nothing here, but how it ended does
+            found = [approval for approval in found if approval["status"] in ("denied", "cancelled")]
+        if used := self._still_denied(found, call_id, name, args) or self._used_up(found):
             # In memory only: a restart still needs it until the request has its answer or its new card.
             self._recovery_unanswered.get(sid, set()).discard(used["id"])
         return found
 
     @staticmethod
-    def _former(earlier: Sequence[dict]) -> dict | None:
-        """The card in the former form that one request about its call uses up."""
-        return next((approval for approval in earlier if in_former_form(approval)), None)
+    def _used_up(earlier: Sequence[dict]) -> dict | None:
+        """The card that one request about its call uses up: closed at its deadline, or in the former form."""
+        return next((approval for approval in earlier if approval["status"] == "cancelled" or in_former_form(approval)),
+                    None)
 
     def _cards_about(self, sid: str, call_id: str, name: str, args: dict) -> list[dict]:
         """The run's approvals about this call, whatever their cards showed: of the same call id, or left unanswered by a
@@ -785,8 +825,8 @@ class HostedRuns:
         existing = await self._new_cli_approval(s, cli, request_id, request, name, args, call_id, earlier)
         if existing is None:
             await self._close_refused(s["id"], earlier)
-            if former := self._former(earlier):
-                self._forget_unanswered(s["id"], former["id"])
+            if used := self._used_up(earlier):
+                self._forget_unanswered(s["id"], used["id"])
         return existing
 
     async def _new_cli_approval(self, s: dict, cli, request_id, request: dict, name: str, args: dict, call_id: str,
@@ -843,8 +883,8 @@ class HostedRuns:
                 return denied
             new = self._persist_ask(sid, existing, {"status": "pending", "smart": {}})
             self._close_replaced(sid, now, "Asked again on a new card.")
-            if former := self._former(now):
-                self._forget_unanswered(sid, former["id"])
+            if used := self._used_up(now):
+                self._forget_unanswered(sid, used["id"])
             return new
         return await self.db.for_session(sid).awrite(replace)
 

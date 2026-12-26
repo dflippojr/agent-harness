@@ -490,7 +490,8 @@ STATIC_ADMIN: list[SettingSpec] = [
          "Sessions", 200000, *_cfg_attr("max_completion_tokens", int), 1000, 2_000_000,
          ("budgets", "max_completion_tokens")),
     _float("sessions.approval_timeout_seconds", "Approval deadline (seconds)",
-           "Deny a pending approval nobody decided after this long and end its run. 0 never expires one.",
+           "Deny a pending approval nobody decided after this long and end its run. One that a restart left open and "
+           "nothing waits for is closed, and the run goes on. 0 never expires one.",
            "Sessions", 86400, *_cfg_attr("approval_timeout_seconds", float), 0, 30 * 86400,
            ("budgets", "approval_timeout_seconds"), live_apply=apply_deadline),
     _float("sessions.max_run_seconds", "Member and App run time (seconds)",

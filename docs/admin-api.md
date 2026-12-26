@@ -311,7 +311,9 @@ or a hosted backend slot until one ends). Apps have the same two caps: `GET /api
 shows what is set, what applies and what counts against it; `PUT` with `max_running` and/or `max_queued` sets them
 (a field left out keeps its value, `null` restores the `budgets.app_max_*` default). A session waiting on an approval
 gives its hosted backend slot (and the GPU) to others and takes it back after the decision. Pending approvals are
-denied after `budgets.approval_timeout_seconds` and their run ends (`stop_reason` `approval_expired`); members' and
+denied after `budgets.approval_timeout_seconds` and their run ends (`stop_reason` `approval_expired`). One that a restart
+left open in a hosted session, and that nothing waits for any more, is closed then instead (`cancelled`, with a note) and
+the run goes on ([`phase8a-design.md`](phase8a-design.md), "The deadline of a card"). Members' and
 Apps' runs end after `budgets.max_run_seconds` spent running (`budget_time`). The owner's own runs have no time
 budget. Every local-model run ends at `budgets.stuck_stop_after` identical failing tool calls (`stuck_repeat`, a
 nudge in the result from `budgets.stuck_nudge_after`) or `budgets.stuck_invalid_after` invalid calls in a row

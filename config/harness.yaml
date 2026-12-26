@@ -177,7 +177,8 @@ cleanup:
 budgets:
   max_turns: 80
   max_completion_tokens: 200000
-  approval_timeout_seconds: 86400  # deny an approval nobody decided after this long, and end its run (0 = never)
+  approval_timeout_seconds: 86400  # deny an approval nobody decided after this long, and end its run (0 = never); one
+                                   # that a restart left open and nothing waits for is closed, and the run goes on
   max_run_seconds: 3600            # a member's or an App's run ends after this long running (0 = no limit)
   app_max_running: 2               # per App, unless the owner set its own caps (PUT /apps/{id}/limits)
   app_max_queued: 4                # queued or parked; past it the App gets 429 app_queue_full
