@@ -243,6 +243,8 @@ def _open_parts(root: _StateDir, parts: tuple[str, ...], what: str):
                 raise GitError(f"refusing git {what} through a link")
             try:
                 current = current.subdir(part)
+            except PermissionError as e:  # the sandbox's user owns it, say
+                raise GitError(f"permission denied for git {what} {'/'.join(parts)}") from e
             except (OSError, GitError) as e:  # a link swapped in after the check
                 raise GitError(f"refusing git {what} through a link") from e
             opened.append(current)
@@ -1535,7 +1537,7 @@ def _login_pattern(addresses: list[str]) -> re.Pattern | None:
             user = login[:-1].partition(":")[0] + "@"
             if ":" in login:
                 whole.add(login)
-            if user not in ("@", "git@"):  # the name `git` holds no secret, see `without_login`
+            if user != "git@":  # the name `git` holds no secret, see `without_login`
                 users.add((user, host))
         if len(whole | users) > 2 * _LOGINS:
             raise LoginStays(f"the addresses of origin hold more than {_LOGINS} different logins")
@@ -1585,12 +1587,23 @@ def _drop_from_config(git_dir: _StateDir, login: re.Pattern) -> None:
         with suppress(PermissionError):  # made read-only by the agent; if it isn't ours, the caller hands it back
             os.chmod(git_dir.fd, stat.S_IMODE(folder) | stat.S_IWUSR)
     try:
-        with _entry_lock(git_dir, "config", time.monotonic() + _REF_LOCK_WAIT) as lock:
+        with _entry_lock(git_dir, "config", time.monotonic() + _lock_wait(git_dir)) as lock:
             mode = os.stat(git_dir._at("config"), dir_fd=git_dir.fd, follow_symlinks=False).st_mode
             os.chmod(lock.fd, stat.S_IMODE(mode) & 0o777)
             lock.commit(cleaned())
     except _RefConflict:  # git holds this lock for an instant, so a killed git left it: don't wait for ever
         git_dir.write_bytes("config", cleaned())
+
+
+def _lock_wait(git_dir: _StateDir) -> float:
+    """How long to wait for a lock on `config`: until it is `_REF_LOCK_WAIT` old. Many that a killed git left are then
+    waited for once, together, and old ones not at all."""
+    try:
+        made = os.stat(git_dir._at("config.lock"), dir_fd=git_dir.fd, follow_symlinks=False).st_mtime
+    except FileNotFoundError:
+        return _REF_LOCK_WAIT
+    age = time.time() - made
+    return _REF_LOCK_WAIT - age if 0 <= age < _REF_LOCK_WAIT else 0
 
 
 def _drop_from_modules(directory: _StateDir, login: re.Pattern, deadline: float, depth: int = 0) -> None:
@@ -1633,8 +1646,8 @@ def drop_login(workspace: Path, repo: str = "") -> None:
     change; commits, branches, files and remotes stay (`_login_pattern`).
 
     Raises LoginStays when a login is there and can't be removed, or when the configuration can't be checked, so that
-    no run starts with it. A git dir that the host refuses as a whole does that only when `repo` has a login: host git
-    reports it otherwise.
+    no run starts with it. A git dir that the host refuses as a whole (a link, say; not one it has no permission for)
+    does that only when `repo` has a login: host git reports it otherwise.
     """
     if not os.path.lexists(workspace / ".git"):
         return
@@ -1642,9 +1655,10 @@ def drop_login(workspace: Path, repo: str = "") -> None:
     try:
         metadata = _resolve_workspace_git(workspace)[1]
     except (GitError, OSError) as e:
-        if _saved_address(repo) == repo:
+        denied = isinstance(e, PermissionError) or isinstance(e.__cause__, PermissionError)
+        if not denied and _saved_address(repo) == repo:
             return
-        raise LoginStays(without_login(str(e), repo), isinstance(e, PermissionError)) from None
+        raise LoginStays(without_login(str(e), repo), denied) from None
     try:
         with _StateDir.open(metadata) as git_dir:
             if git_dir.kind("config") == _MISSING:
