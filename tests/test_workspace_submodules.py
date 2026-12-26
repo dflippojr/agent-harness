@@ -267,6 +267,23 @@ def test_a_missing_object_is_fetched_from_nowhere(tmp_path, monkeypatch, key):
 
 
 @needs_host_git
+@pytest.mark.parametrize("key", ["partialclonefilter", "promisor"])
+def test_no_setting_that_names_where_missing_objects_are_reaches_git(tmp_path, monkeypatch, key):
+    """The first lock, without the second one: a git that doesn't know the variable asks nobody either."""
+    ws, asked = make_repo(tmp_path / "ws"), tmp_path / "asked"
+    blob = sh(ws, "rev-parse", "HEAD:f")
+    (ws / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    make_repo(tmp_path / "address")
+    address = f"file://{tmp_path / 'address'}"      # git takes no name that starts with `/`
+    sh(ws, "config", f"remote.{address}.{key}", {"partialclonefilter": "blob:none", "promisor": "true"}[key])
+    (ws / "f").write_text("2\n", encoding="utf-8")
+    monkeypatch.setattr(projects, "NO_LAZY_FETCH", {})
+    monkeypatch.setenv("GIT_TRACE", str(asked))
+    assert projects.git(ws, "diff", check=False, read_only=True).code != 0
+    assert "fetch" not in asked.read_text(encoding="utf-8")
+
+
+@needs_host_git
 @pytest.mark.parametrize("env", [None, projects._isolate_env, clone.isolated_clone_env])
 def test_git_itself_is_told_to_fetch_no_missing_object(tmp_path, env):
     """The second lock: here git reads the repository's own config, which names a remote to ask."""
@@ -471,6 +488,98 @@ def test_whatever_the_index_holds_and_whatever_lies_there_is_staged_as_git_add_d
     assert wrong == []
 
 
+# What an owner can set for `git status` to print otherwise.
+STATUS_SETTINGS = {
+    "status.showStash": "true", "status.branch": "true", "status.aheadBehind": "true", "status.short": "true",
+    "status.renames": "copies", "status.relativePaths": "true", "status.showUntrackedFiles": "no",
+    "status.displayCommentPrefix": "true", "column.ui": "always", "column.status": "always", "color.ui": "always",
+    "color.status": "always", "core.quotePath": "true", "advice.statusHints": "true",
+}
+
+
+@needs_host_git
+@pytest.mark.parametrize("settings", [[key] for key in STATUS_SETTINGS] + [list(STATUS_SETTINGS)],
+                         ids=lambda settings: settings[0] if len(settings) == 1 else "all")
+def test_no_setting_of_the_owners_changes_what_is_staged(tmp_path, monkeypatch, settings):
+    config = tmp_path / "gitconfig"
+    config.write_text("", encoding="utf-8")
+    ws = make_repo(tmp_path / "ws")
+    (ws / ".gitignore").write_text("ignored\n1\n", encoding="utf-8")
+    (ws / "moved").write_text("some text\n" * 9, encoding="utf-8")
+    sh(ws, "add", "-A")
+    sh(ws, "commit", "-q", "-m", "two")
+    sh(ws, "update-ref", "refs/remotes/origin/main", "HEAD~1")
+    for key, value in (("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main")):
+        sh(ws, "config", key, value)
+    (ws / "f").write_text("stashed\n", encoding="utf-8")
+    sh(ws, "stash", "-q")
+    (ws / "moved").rename(ws / "é b")
+    (ws / "1").write_text("ignored\n", encoding="utf-8")       # the stash's line is `# stash 1`
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    for key in settings:
+        sh(ws, "config", "--global", key, STATUS_SETTINGS[key])
+    assert projects.snapshot(ws, "work") is True
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    assert sh(ws, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "HEAD").splitlines() == [
+        ".gitignore", "f", "é b"]
+
+
+@needs_host_git
+def test_a_new_file_alone_is_saved_whatever_the_owner_wants_to_see(tmp_path, monkeypatch):
+    config = tmp_path / "gitconfig"
+    config.write_text("[status]\n\tshowUntrackedFiles = no\n", encoding="utf-8")
+    ws = make_repo(tmp_path / "ws")
+    (ws / "new").write_text("1\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    assert projects.snapshot(ws, "work") is True
+    assert sh(ws, "ls-tree", "-r", "--name-only", "HEAD").split() == ["f", "new"]
+
+
+@needs_host_git
+def test_a_folder_named_like_the_number_of_stashes_is_saved(tmp_path, monkeypatch):
+    config = tmp_path / "gitconfig"
+    config.write_text("[status]\n\tshowStash = true\n", encoding="utf-8")
+    ws = make_repo(tmp_path / "ws")
+    (ws / "f").write_text("stashed\n", encoding="utf-8")
+    sh(ws, "stash", "-q")
+    (ws / "1").mkdir()
+    (ws / "1" / "a").write_text("1\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    assert projects.snapshot(ws, "work") is True
+    assert sh(ws, "ls-tree", "-r", "--name-only", "HEAD").split() == ["1/a", "f"]
+
+
+@needs_host_git
+@pytest.mark.parametrize("line", ["# stash 1", "! 1"])
+def test_a_line_about_something_else_stages_nothing(tmp_path, monkeypatch, line):
+    ws, real = make_repo(tmp_path / "ws"), projects._run
+    (ws / "1").mkdir()
+
+    def run(args, **kwargs):
+        result = real(args, **kwargs)
+        return projects.GitResult(0, f"{line}\0", "") if "--porcelain=v2" in args else result
+    monkeypatch.setattr(projects, "_run", run)
+    projects.git(ws, "add", "-A")
+    assert [entry.split("\t")[1] for entry in index_of(ws)] == ["f"]
+
+
+@needs_host_git
+@pytest.mark.parametrize("line", ["2 R. N... 100644 100644 100644 a a R100 1", "1 .M N... 1", "u UU 1", "3 1", "x", "#1"])
+def test_a_line_that_is_not_understood_is_an_error(tmp_path, monkeypatch, line):
+    ws, real = make_repo(tmp_path / "ws"), projects._run
+    monkeypatch.setattr(projects, "_run", lambda args, **kwargs: projects.GitResult(0, f"{line}\0", "")
+                        if "--porcelain=v2" in args else real(args, **kwargs))
+    with pytest.raises(projects.GitError, match="list of changed files"):
+        projects.git(ws, "add", "-A")
+
+
+def test_refused_names_are_read_from_what_git_says():
+    paths = ["git~1", "a/git~1", "two\nlines/git~1", "Ignoring path x", "fine", "x"]
+    said = "".join(f"Ignoring path {path}\n" for path in paths[:4]) + "warning: in the working copy of 'fine'\n"
+    refused = projects._refused_names(said, {path.count("\n") for path in paths})
+    assert [path for path in paths if path in refused] == paths[:4]
+
+
 # ---------------------------------------------------------------- the snapshot's commit
 
 def last_commit(ws: Path) -> list[str]:
@@ -556,6 +665,29 @@ def test_a_branch_that_moved_during_the_commit_stays(case, monkeypatch):
     with pytest.raises(projects.GitError, match="changed during this operation"):
         projects.snapshot(case.ws, "work")
     assert [sh(case.ws, "rev-parse", "HEAD")] == moved
+
+
+@needs_host_git
+@pytest.mark.parametrize("unborn_branch", [False, True])
+def test_the_commit_only_follows_the_commit_it_was_made_for(tmp_path, monkeypatch, unborn_branch):
+    """The branch moves in the host's own copy, between reading it and writing it: the old value is named."""
+    ws = tmp_path / "ws"
+    (unborn if unborn_branch else make_repo)(ws)
+    (ws / "new").write_text("1\n", encoding="utf-8")
+    real, moved = projects._run, []
+
+    def run(args, **kwargs):
+        if "update-ref" in args and not moved:
+            flags = args[:args.index("update-ref")]
+            flags = flags[:-4] if flags[-4] == "-c" else flags
+            moved.append(real([*flags, "commit-tree", "-m", "another", real([*flags, "write-tree"], **kwargs).out.strip()],
+                              **kwargs).out.strip())
+            real([*flags, "update-ref", "HEAD", moved[0]], **kwargs)
+        return real(args, **kwargs)
+    monkeypatch.setattr(projects, "_run", run)
+    with pytest.raises(projects.GitError, match="update-ref failed"):
+        projects.snapshot(ws, "work")
+    assert moved
 
 
 @needs_host_git
@@ -908,7 +1040,8 @@ def test_an_alternate_is_not_asked_for_its_refs(case):
     ("fetch", "--recurse-submodules"), ("push", "--recurse-submodules=on-demand", "x"),
     ("ls-files", "--recurse-submodules"), ("status", "--ignore-submodules=none"), ("status", "--ignore-submodules"),
     ("diff", "--submodule=log"), ("log", "--submodule"), ("merge", "--no-ff", "x"), ("checkout", "--no-quiet"),
-    ("add", "-A"),
+    ("checkout", "-m", "x"), ("checkout", "-qm", "x"), ("checkout", "--merge", "x"),
+    ("checkout", "--conflict=diff3", "x"), ("add", "-A"),
 ])
 def test_a_command_that_would_go_into_submodules_is_refused(args):
     with pytest.raises(ValueError):
@@ -921,7 +1054,7 @@ def test_the_options_stand_after_the_callers_own():
     at = args.index("status", args.index("--literal-pathspecs"))
     assert args[:5] == ["-c", "submodule.recurse=true", "-C", "status", "--literal-pathspecs"]
     assert args.index("submodule.recurse=false") > args.index("submodule.recurse=true")
-    assert args[at:] == ["status", "--ignore-submodules=dirty", "-z"]
+    assert args[at:] == ["status", "--ignore-submodules=dirty", "--no-show-stash", "-z"]
     # What follows `--` is a path or a pattern, never an option.
     assert projects.workspace_args(["diff", "--", "--submodule=log"])[-1] == "--submodule=log"
 
