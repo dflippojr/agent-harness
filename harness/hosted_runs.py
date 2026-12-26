@@ -678,7 +678,7 @@ class HostedRuns:
             self.db.sessions.patch_run(sid, **{UNANSWERED: sorted([*kept, aid])})
 
     def _forget_unanswered(self, sid: str, aid: str) -> None:
-        """A request was answered by this approval, or by the card in its place: no later restart keeps it."""
+        """The CLI has the answer that this approval gave, or a new card took its place: no later restart keeps it."""
         s = self.db.sessions.get_session(sid)
         kept = (s["run"] or {}).get(UNANSWERED) or [] if s is not None else []
         if aid in kept:
@@ -721,13 +721,15 @@ class HostedRuns:
         found = self._cards_about(sid, call_id, name, args)
         if card is None:  # a harness tool: its card is its own and says nothing here, but a denial holds
             found = [approval for approval in found if approval["status"] == "denied"]
-        denied = self._still_denied(found, call_id, name, args)
-        former = next((approval for approval in found if in_former_form(approval)), None)
-        if used := denied or former:
+        if used := self._still_denied(found, call_id, name, args) or self._former(found):
+            # In memory only: a restart still needs it until the request has its answer or its new card.
             self._recovery_unanswered.get(sid, set()).discard(used["id"])
-            if used is not denied:
-                self._forget_unanswered(sid, used["id"])
         return found
+
+    @staticmethod
+    def _former(earlier: Sequence[dict]) -> dict | None:
+        """The card in the former form that one request about its call uses up."""
+        return next((approval for approval in earlier if in_former_form(approval)), None)
 
     def _cards_about(self, sid: str, call_id: str, name: str, args: dict) -> list[dict]:
         """The run's approvals about this call, whatever their cards showed: of the same call id, or left unanswered by a
@@ -735,7 +737,7 @@ class HostedRuns:
         unanswered = self._recovery_unanswered.get(sid, set())
         run_id = (self._live(sid)["run"] or {}).get("run_id") or ""
         return [approval for approval in self.db.sessions.approvals(sid)
-                if (approval["id"] in unanswered or (run_id and call_id and approval["tool_call_id"] == call_id))
+                if (approval["id"] in unanswered or (run_id and approval["tool_call_id"] == call_id))
                 and approval["id"] not in self.approval_events and approval["used_at"] is None
                 and (approval.get("run_id") or "") == run_id and about_call(approval, name, args)]
 
@@ -783,6 +785,8 @@ class HostedRuns:
         existing = await self._new_cli_approval(s, cli, request_id, request, name, args, call_id, earlier)
         if existing is None:
             await self._close_refused(s["id"], earlier)
+            if former := self._former(earlier):
+                self._forget_unanswered(s["id"], former["id"])
         return existing
 
     async def _new_cli_approval(self, s: dict, cli, request_id, request: dict, name: str, args: dict, call_id: str,
@@ -839,6 +843,8 @@ class HostedRuns:
                 return denied
             new = self._persist_ask(sid, existing, {"status": "pending", "smart": {}})
             self._close_replaced(sid, now, "Asked again on a new card.")
+            if former := self._former(now):
+                self._forget_unanswered(sid, former["id"])
             return new
         return await self.db.for_session(sid).awrite(replace)
 

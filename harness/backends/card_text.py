@@ -78,8 +78,8 @@ def field(label: str, value: str) -> str:
 
 
 def path_field(label: str, value: str) -> str:
-    """The same for a path. A space at either end is part of the name and shows as nothing, so it is written out by its
-    number, as a hidden character is."""
+    """The same for a path. A space at either end, or beside a line break, is part of the name and shows as nothing, so
+    it is written out by its number, as a hidden character is."""
     return _field(label, value, _shown_path)
 
 
@@ -88,6 +88,10 @@ def _shown(text: str) -> str:
 
 
 def _shown_path(text: str) -> str:
+    return "\n".join(map(_shown_path_line, text.split("\n")))
+
+
+def _shown_path_line(text: str) -> str:
     end = len(text.rstrip())
     start = min(len(text) - len(text.lstrip()), end)
     before, after = (SPACE.join(map(_shown, part.split(" "))) for part in (text[:start], text[end:]))
