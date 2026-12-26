@@ -339,7 +339,8 @@ def test_the_claude_popup_flow_url_out_code_in_once_then_linked(tmp_path, monkey
         assert client.post(code_url, headers=headers, json={"code": 5}).status_code == 400
         assert client.post(code_url, headers=headers, content=b"{" + CANARY.encode()).status_code == 400
         sent = client.post(code_url, headers=headers, json={"code": CANARY})
-        assert sent.status_code == 200 and sent.json()["state"] == "submitted"
+        # The sign-in runs beside the answer, and may have ended by the time the answer is made.
+        assert sent.status_code == 200 and sent.json()["state"] in ("submitted", "completed")
         assert CANARY not in sent.text
         assert wait_for(lambda: client.get(url, headers=headers).json()["linked"])
         assert wait_for(lambda: client.get(url, headers=headers).json()["attempt"]["state"] == "completed")
