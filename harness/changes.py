@@ -104,7 +104,7 @@ def find_repos(root: Path, depth: int = 2) -> list[Path]:
     if depth == 0:
         return found
     try:
-        children = sorted(p for p in root.iterdir() if p.is_dir() and p.name not in SKIP)
+        children = sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and p.name not in SKIP)
     except OSError:
         return found
     for child in children:
