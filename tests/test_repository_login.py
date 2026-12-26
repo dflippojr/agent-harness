@@ -331,3 +331,202 @@ def test_an_answer_from_a_runner_is_shown_without_the_login():
         assert pushed == {"message": "pushed agent/x to https://example.com/o/r.git", "head": "abc"}
         assert await ask(hub, "size", ok=True, value=7) == 7
     asyncio.run(body())
+
+
+# ---------------------------------------------------------------- the workspace itself, which the agent can read
+
+def files_with_the_login(root: Path, *others: str) -> list[str]:
+    """The files under `root` that hold the made-up login, or its user name in an address, or one of `others`."""
+    marks = [mark.encode() for mark in (TOKEN, "alice:", "alice@", *others)]
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*")
+                  if path.is_file() and any(mark in path.read_bytes() for mark in marks))
+
+
+def config(workspace: Path, *args: str) -> str:
+    return sh(workspace, "config", *args)
+
+
+@needs_host_git
+@pytest.mark.parametrize("base_only", [False, True])
+def test_a_new_workspace_does_not_hold_the_login(tmp_path, host, base_only):
+    project = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
+    workspace = tmp_path / "ws"
+    info = projects.prepare(project, workspace, "login04", base_only=base_only)
+    assert files_with_the_login(workspace) == []
+    assert config(workspace, "remote.origin.url") == f"http://{host}/o/r.git"
+    assert (workspace / "app.py").is_file() and sh(workspace, "branch", "--show-current") == info["branch"]
+    # The Server still fetches, and that leaves nothing behind either (FETCH_HEAD, reflogs).
+    bare = tmp_path / "www" / "o" / "r.git"
+    seed = tmp_path / "www" / "o" / "r.git-seed"
+    sh(seed, "commit", "-q", "--allow-empty", "-m", "two")
+    sh(seed, "push", "-q", str(bare), "main")
+    sh(bare, "update-server-info")
+    assert projects.refresh_origin(project, workspace, info["base_branch"] if base_only else "") == ""
+    assert sh(workspace, "rev-parse", "origin/main") == sh(bare, "rev-parse", "main") != info["base_commit"]
+    assert files_with_the_login(workspace) == []
+
+
+@needs_host_git
+def test_a_clone_that_is_cut_off_leaves_no_login_on_disk(tmp_path, host, monkeypatch):
+    real = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        done = real(cmd, *args, **kwargs)
+        if "clone" in cmd:
+            assert done.returncode == 0
+            raise subprocess.TimeoutExpired(cmd, 600)
+        return done
+
+    monkeypatch.setattr(projects.subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        projects.prepare(Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git"), tmp_path / "ws", "login05")
+    assert (tmp_path / "ws" / ".git" / "config").is_file()
+    assert files_with_the_login(tmp_path / "ws") == []
+
+
+def used_workspace(tmp_path: Path, address: str) -> Path:
+    """A workspace as earlier versions left it, `address` with its login as `origin`, with an agent's work in it."""
+    workspace = tmp_path / "ws"
+    projects.prepare(Project(name="proj", repo=address), workspace, "login06")
+    config(workspace, "remote.origin.url", address)
+    config(workspace, "user.email", "alice@127.0.0.1")  # no address of a repository
+    sh(workspace, "submodule", "--quiet", "add", "../r.git", "lib")  # git takes the login over from `origin`
+    sh(workspace, "commit", "-qam", "agent work")
+    sh(workspace, "branch", "side")
+    sh(workspace, "remote", "add", "copy", address.replace("r.git", "other.git"))
+    sh(workspace, "remote", "add", "own", "https://bob:his-0wn@example.com/x/y.git")
+    sh(workspace, "remote", "add", "plain", "https://example.com/x/z.git")
+    sh(workspace, "fetch", "-q", address)
+    (workspace / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+    (workspace / "new.txt").write_text("not committed\n", encoding="utf-8")
+    return workspace
+
+
+def work_in(workspace: Path) -> list[str]:
+    return [sh(workspace, "for-each-ref", "refs/heads"), sh(workspace, "rev-parse", "HEAD"),
+            sh(workspace, "branch", "--show-current"), sh(workspace, "status", "--porcelain"),
+            sh(workspace, "ls-files", "--stage"), (workspace / "app.py").read_text(encoding="utf-8"),
+            (workspace / "new.txt").read_text(encoding="utf-8"), config(workspace, "--get-regexp", "^(user|branch)[.]")]
+
+
+@needs_host_git
+@pytest.mark.parametrize("address_now, works", [
+    ("http://alice:{token}@{host}/o/r.git", True),
+    ("http://alice:an0ther@{host}/o/r.git", False),  # the project's login changed since
+    ("http://{host}/o/r.git", False),                # its address has none any more
+    ("http://127.0.0.1:1/moved/r.git", False),       # the repository moved
+])
+def test_an_existing_workspace_loses_the_login_and_keeps_its_work(tmp_path, host, address_now, works):
+    workspace = used_workspace(tmp_path, f"http://alice:{TOKEN}@{host}/o/r.git")
+    assert {".git/config", ".git/modules/lib/config"} <= set(files_with_the_login(workspace))
+    before, mode = work_in(workspace), (workspace / ".git" / "config").stat().st_mode
+
+    project = Project(name="proj", repo=address_now.format(token=TOKEN, host=host))
+    assert (projects.refresh_origin(project, workspace) == "") is works
+    config(workspace, "user.email", "agent@agent-harness.local")  # else found below
+    assert files_with_the_login(workspace, "an0ther") == []
+    config(workspace, "user.email", "alice@127.0.0.1")
+
+    assert work_in(workspace) == before
+    assert (workspace / ".git" / "config").stat().st_mode == mode
+    assert sh(workspace, "remote").split() == ["copy", "origin", "own", "plain"]
+    assert [config(workspace, f"remote.{name}.url") for name in ("origin", "copy", "own", "plain")] == [
+        f"http://{host}/o/r.git", f"http://{host}/o/other.git",
+        "https://bob:his-0wn@example.com/x/y.git",  # the agent's own remote, with a login that isn't the project's
+        "https://example.com/x/z.git"]
+    assert config(workspace, "submodule.lib.url") == f"http://{host}/o/r.git"
+    assert config(workspace / "lib", "remote.origin.url") == f"http://{host}/o/r.git"
+
+
+@needs_host_git
+@pytest.mark.parametrize("login", ["alice:p#w;x@", 'alice:p"w\\x@', "t0ken@", "alice:p@w@"])
+def test_the_login_goes_however_git_wrote_it(tmp_path, login):
+    source = make_repo(tmp_path / "src")
+    workspace = tmp_path / "ws"
+    projects.prepare(Project(name="proj", repo=str(source)), workspace, "login07")
+    address = f"https://{login}example.com/o/r.git"
+    for key in ("remote.origin.url", "remote.origin.pushurl", "branch.main.remote", f"url.{address}.insteadOf"):
+        config(workspace, key, address)
+    config(workspace, "--add", "remote.origin.url", address + "2")
+    assert projects.refresh_origin(Project(name="proj", repo=str(source)), workspace) == ""
+    listed = config(workspace, "--list")
+    assert login not in listed and login[:5] not in listed
+    assert config(workspace, "--get-all", "remote.origin.url").split() == [
+        "https://example.com/o/r.git", "https://example.com/o/r.git2"]
+
+
+@needs_host_git
+@pytest.mark.parametrize("address", ["https://example.com/o/r.git", "ssh://git@example.com/o/r.git",
+                                     "git@example.com:o/r.git", "/srv/a@b/r.git"])
+def test_an_address_without_a_login_stays_as_it_is(tmp_path, address):
+    source = make_repo(tmp_path / "src")
+    workspace = tmp_path / "ws"
+    project = Project(name="proj", repo=str(source))
+    projects.prepare(project, workspace, "login08")
+    assert config(workspace, "remote.origin.url") == str(source)
+    config(workspace, "remote.origin.url", address)
+    saved = workspace / ".git" / "config"
+    before = (saved.read_bytes(), saved.stat().st_ino)
+    assert projects.refresh_origin(project, workspace) == ""
+    assert (saved.read_bytes(), saved.stat().st_ino) == before
+
+
+@needs_host_git
+def test_a_lock_that_a_killed_git_left_does_not_keep_the_login(tmp_path, host, monkeypatch):
+    address = f"http://alice:{TOKEN}@{host}/o/r.git"
+    workspace = tmp_path / "ws"
+    projects.prepare(Project(name="proj", repo=address), workspace, "login09")
+    config(workspace, "remote.origin.url", address)
+    (workspace / ".git" / "config.lock").write_bytes(b"")
+    monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
+    assert projects.refresh_origin(Project(name="proj", repo=address), workspace) == ""
+    assert files_with_the_login(workspace) == []
+
+
+@needs_host_git
+def test_a_config_that_is_a_link_is_not_written_through(tmp_path, host):
+    address = f"http://alice:{TOKEN}@{host}/o/r.git"
+    workspace = tmp_path / "ws"
+    projects.prepare(Project(name="proj", repo=address), workspace, "login10")
+    config(workspace, "remote.origin.url", address)
+    outside = tmp_path / "outside"
+    (workspace / ".git" / "config").rename(outside)
+    (workspace / ".git" / "config").symlink_to(outside)
+    before = outside.read_bytes()
+    with pytest.raises(projects.GitError, match="config") as e:  # the run doesn't start with the login in reach
+        projects.refresh_origin(Project(name="proj", repo=address), workspace)
+    assert outside.read_bytes() == before and TOKEN not in str(e.value)
+
+
+@needs_host_git
+@pytest.mark.parametrize("project_stays", [True, False])
+def test_the_next_run_of_a_session_starts_without_the_login(tmp_path, host, project_stays):
+    address = f"http://alice:{TOKEN}@{host}/o/r.git"
+    cfg = make_cfg(tmp_path)
+    cfg.projects["proj"] = Project(name="proj", repo=address)
+    seen: list[list[str]] = []
+
+    def look(_messages):
+        seen.append(files_with_the_login(workspace))
+        return Completion(content="done")
+
+    m = Manager(cfg, chat=Script([Completion(content="done"), look]))
+
+    async def body():
+        nonlocal workspace
+        await m.start()
+        try:
+            sid = m.create("look around", project="proj")["id"]
+            workspace = Path((await wait_status(m, sid, "done", "failed"))["workspace"])
+            assert files_with_the_login(workspace) == []
+            config(workspace, "remote.origin.url", address)  # as an earlier version left it
+            if not project_stays:
+                del cfg.projects["proj"]
+            await m.send(sid, "go on")
+            assert (await wait_status(m, sid, "done", "failed"))["status"] == "done"
+        finally:
+            await m.stop()
+
+    workspace = tmp_path
+    asyncio.run(body())
+    assert seen == [[]]
