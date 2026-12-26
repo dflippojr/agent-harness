@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects
-from .projects import GitError
+from .projects import GITLINK, GitError, index_entries
 
 log = logging.getLogger("harness.checkpoints")
 
@@ -45,7 +45,6 @@ REF_PREFIX = "refs/harness/checkpoints"
 UNDO_PREFIX = "refs/harness/rewind-undo"     # the workspace as it was before a rewind, while that rewind runs
 STAGE_PREFIX = "refs/harness/staged"         # a new checkpoint until its database record commits
 REPLACED_PREFIX = "refs/harness/replaced"    # a rewound-past checkpoint a new one of its turn replaces, until then
-GITLINK = 0o160000           # index mode of a nested repository
 _INDEX_LOCKS: dict[str, threading.Lock] = {}     # one snapshot at a time per store: they share its index file
 
 
@@ -57,25 +56,6 @@ class Plan:
     dirs: list[str]          # nested repositories to remove whole
     extra: list[str]         # files to remove
     changed: list[str]       # files to write
-
-
-def index_entries(raw: bytes):
-    """(mode, file bytes, path) of each entry of a git index, read from the file itself rather than another git
-    process. Only the version 2/3 layout git writes by default is parsed; another version yields nothing."""
-    if len(raw) < 12 or raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
-        return
-    version, count, pos = int.from_bytes(raw[4:8], "big"), int.from_bytes(raw[8:12], "big"), 12
-    for _ in range(count):       # fixed 62-byte header (+2 extended flags), the path, NUL padding to 8 bytes
-        if pos + 62 > len(raw):
-            return
-        mode, size = int.from_bytes(raw[pos + 24:pos + 28], "big"), int.from_bytes(raw[pos + 36:pos + 40], "big")
-        flags = int.from_bytes(raw[pos + 60:pos + 62], "big")
-        start = pos + 62 + (2 if version == 3 and flags & 0x4000 else 0)
-        end = raw.find(b"\0", start)
-        if end < 0:
-            return
-        yield mode, size, raw[start:end].decode("utf-8", "surrogateescape")
-        pos += ((end - pos) // 8 + 1) * 8
 
 
 def index_stats(raw: bytes) -> tuple[int, int]:
@@ -119,7 +99,7 @@ class Store:
         flags = ["-c", "core.autocrlf=false", "-c", "core.fsmonitor=", "-c", "core.longpaths=true",
                  "-c", "core.quotepath=off", "-c", "core.safecrlf=false", "-c", "gc.auto=0"]
         return projects._run(flags + list(args), check=check, input_=input_, env=env,
-                             cwd=str(workspace) if workspace is not None else None)
+                             cwd=str(workspace) if workspace is not None else None, own_index=index)
 
     def init(self) -> None:
         if (self.repo / "HEAD").exists():
@@ -178,14 +158,15 @@ class Store:
     def _tree_kept(self, workspace: Path) -> str:
         """The workspace's tree, staged into the store's own index, which survives between snapshots so `git add`
         re-hashes only the files whose size or time changed. It is thrown away and rebuilt from nothing when it
-        cannot be trusted: a failed or interrupted git call, or a tracked file that is now ignored (a fresh index
-        never holds one)."""
+        cannot be trusted: a failed or interrupted git call (one may have left a nested repository's entry), or a
+        tracked file that is now ignored (a fresh index never holds one)."""
         index = self.base / "index"
         for stale in self.base.glob("index.*"):      # leftovers of a nested build or an interrupted git
             stale.unlink(missing_ok=True)
         reused = index.is_file()
         try:
-            if reused and self._git(workspace, index, "ls-files", "-c", "-i", "--exclude-standard", "-z").out:
+            if reused and (projects.holds_submodule(index) or
+                           self._git(workspace, index, "ls-files", "-c", "-i", "--exclude-standard", "-z").out):
                 index.unlink()
             tree, self.files, self.bytes, _ = self._build(workspace, index)
             return tree

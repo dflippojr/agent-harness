@@ -273,9 +273,10 @@ class Workspace:
         rel = self.rel(target)
         branch_args = ["--branch", branch] if branch else []
         if source is not None:
+            from .projects import workspace_args
             code, out, err = await run_cmd(
-                ["git", "-c", "core.autocrlf=false", "clone", "--no-hardlinks", *branch_args, "--",
-                 str(source), str(target)], timeout=600)
+                ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", *branch_args, "--",
+                                         str(source), str(target)])], timeout=600)
             output = out + err
         elif self.public_clone_only:
             await self._clone_public(url, target, branch_args)

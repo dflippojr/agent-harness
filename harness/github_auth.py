@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .projects import workspace_args
+
 NAMESPACE_VERSION = 1
 NAMESPACE_PREFIX = f"agent-harness/v{NAMESPACE_VERSION}"
 PREFLIGHT_NAMESPACE = f"{NAMESPACE_PREFIX}/preflight"
@@ -402,8 +404,9 @@ _REPO_CONFIG_ALLOW = re.compile(
 
 def check_repo_config(git: str, repo: Path, env: dict[str, str], expected_origin: str, hooks_dir: Path) -> None:
     """Refuse a managed repository whose local config could rewrite URLs, inject helpers, or run programs."""
+    args = workspace_args(["-c", "core.fsmonitor=false", "-C", str(repo), "config", "--local", "--null", "--list"])
     r = subprocess.run(
-        [git, "-c", "core.fsmonitor=false", "-C", str(repo), "config", "--local", "--null", "--list"],
+        [git, *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30,
         stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

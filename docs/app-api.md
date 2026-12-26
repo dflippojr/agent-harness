@@ -903,6 +903,19 @@ deep; a checked-out submodule nested deeper makes the scan `unavailable` too. Pu
 a submodule's pointer, not its commits, so content that is not in the workspace (a submodule that is not checked out)
 is not scanned with it.
 
+The harness's own Git commands in a workspace leave submodules alone. They compare, commit and push a submodule's
+pointer, start no Git inside a submodule, and use none of its settings, hooks or filters; a fetch doesn't fetch
+submodules. Only the Changes view and the scan read a submodule's content, as described above. For work inside a
+submodule this means:
+
+- Commit it in the submodule first. The commit the harness makes of uncommitted work (after a run, before a review and
+  before a cleanup) holds the submodule's new pointer, never uncommitted or untracked files inside it. When those are
+  the only change, there is nothing to commit.
+- With `ignore = all` in `.gitmodules`, a moved pointer that is the only change is not committed. Together with another
+  change it is.
+- The list of modified files a local model gets after a context reset names a submodule once its pointer has moved,
+  whatever its `ignore` setting, and not for uncommitted files inside it.
+
 Merge refuses any submodule pointer change. When a submodule's pointer differs between the base and the commit Merge
 would apply, or changes in any commit since the base (even one a later commit puts back), Merge returns **409**
 `secret_scan_submodule_pointer` (`details: {submodules}`, paths from the repository), whether or not the submodule is

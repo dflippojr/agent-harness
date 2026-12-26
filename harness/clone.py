@@ -19,7 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .fileops import remove_tree
 from .principal import PUBLIC_CLONE_HOSTS
-from .projects import GitError, GitResult, isolated_git_dir
+from .projects import GitError, GitResult, isolated_git_dir, workspace_args
 from .storage import ContainmentError, require_contained
 
 _LOCAL_SCHEME = re.compile(r"^(file|git|ssh|git\+ssh|rsync)$", re.I)
@@ -158,7 +158,7 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
     from .fileops import dir_size
 
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        [cmd[0], *workspace_args(cmd[1:])], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", errors="replace", env=env if env is not None else isolated_clone_env(),
         stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -300,7 +300,8 @@ def isolated_prepare(workspace: Path, source: Path | str, sid: str, root: Path,
 
 def _isolated_git(workspace: Path, *args: str, timeout: int = 60) -> str:
     r = subprocess.run(
-        ["git", "-c", f"safe.directory={workspace.as_posix()}", *_NO_HELPERS, "-C", str(workspace), *args],
+        ["git", *workspace_args(["-c", f"safe.directory={workspace.as_posix()}", *_NO_HELPERS, "-C", str(workspace),
+                                 *args])],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         env=isolated_clone_env(), stdin=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

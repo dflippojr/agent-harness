@@ -24,6 +24,13 @@ and index a checkpoint rewind puts back (`put_state_file`). The agent's git may 
 no harness lock orders it: a read-only host call writes nothing back, and a writing one changes only the refs its own
 git command changed, under git's lock files, never one the agent moved meanwhile (`_write_back`).
 Platforms without descriptor-relative calls refuse.
+
+Git calls in a workspace leave submodules alone. For some commands git starts a second git inside each checked-out
+submodule, and that one reads the submodule's own config, which the isolation here doesn't cover. `workspace_args`
+decides for every command that none is started: `_run` and the other places that start git on the host pass their
+arguments through it, and it refuses a command it doesn't list. The submodule's pointer is still compared and
+committed. `harness.changes` reads a submodule's content with isolated calls of its own (`git(..., within=...)`).
+
 Windows refuses every host git operation on a workspace for now (`require_host_git`, #973).
 """
 
@@ -48,6 +55,8 @@ from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
+    from collections.abc import Sequence
+
     from .config import Project
 
 AGENT_NAME = "Agent (agent-harness)"
@@ -164,13 +173,106 @@ def _safe_config_key(key: str) -> bool:
     return False
 
 
+GITLINK = 0o160000           # index mode of a submodule or another nested repository
+
+
+def index_entries(raw: bytes):
+    """(mode, file bytes, path) of each entry of a git index, read from the file itself rather than another git
+    process. Only the version 2/3 layout git writes by default is parsed; another version yields nothing."""
+    if len(raw) < 12 or raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
+        return
+    version, count, pos = int.from_bytes(raw[4:8], "big"), int.from_bytes(raw[8:12], "big"), 12
+    for _ in range(count):       # fixed 62-byte header (+2 extended flags), the path, NUL padding to 8 bytes
+        if pos + 62 > len(raw):
+            return
+        mode, size = int.from_bytes(raw[pos + 24:pos + 28], "big"), int.from_bytes(raw[pos + 36:pos + 40], "big")
+        flags = int.from_bytes(raw[pos + 60:pos + 62], "big")
+        start = pos + 62 + (2 if version == 3 and flags & 0x4000 else 0)
+        end = raw.find(b"\0", start)
+        if end < 0:
+            return
+        yield mode, size, raw[start:end].decode("utf-8", "surrogateescape")
+        pos += ((end - pos) // 8 + 1) * 8
+
+
+# Settings that keep git out of submodules, for every host command in a workspace. They stand after the caller's own
+# `-c` options and beat every config file. The last one is for another repository the workspace borrows objects from:
+# git would start `git for-each-ref` there, and `true` lists nothing instead.
+_NO_SUBMODULES = (
+    "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false", "-c", "push.recurseSubmodules=no",
+    "-c", "diff.ignoreSubmodules=dirty", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false",
+    "-c", "core.alternateRefsCommand=true",
+)
+_POINTER_ONLY = ("--ignore-submodules=dirty",)   # compares a submodule's pointer, not the files in it
+# Every git command the host may run in a workspace, with the options it needs beside `_NO_SUBMODULES` because
+# `.gitmodules` or the command's default beats the setting. Before adding one, check that it starts no git inside a
+# submodule (tests/test_workspace_submodules.py). `add` is a case of its own: see `workspace_args`.
+_WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
+    "status": _POINTER_ONLY, "diff": _POINTER_ONLY, "log": _POINTER_ONLY, "show": _POINTER_ONLY,
+    "fetch": ("--recurse-submodules=no",), "push": ("--recurse-submodules=no",),
+    "clone": ("--no-recurse-submodules",), "checkout": ("--no-recurse-submodules",),
+    "reset": ("--no-recurse-submodules",), "read-tree": ("--no-recurse-submodules",),
+    **dict.fromkeys((
+        "add", "cat-file", "checkout-index", "commit", "commit-tree", "config", "diff-tree", "for-each-ref", "gc",
+        "hash-object", "init", "ls-files", "ls-tree", "merge", "merge-base", "mktree", "pack-refs", "reflog", "remote",
+        "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref", "write-tree"), ()),
+}
+_VALUE_OPTIONS = ("-c", "-C", "--git-dir", "--work-tree")   # git's own options whose value is the next argument
+# Options that would send git into submodules again, whatever stands before them.
+_INTO_SUBMODULES = re.compile(r"--(recurse-submodules(?!=no$)|ignore-submodules(?!=dirty$)|submodule(?!=short$))(=|$)")
+
+
+def holds_submodule(index: Path) -> bool:
+    """Whether index file `index` has an entry for a nested repository. One in a layout `index_entries` can't read
+    counts as having one; a missing one has none."""
+    try:
+        raw = index.read_bytes()
+    except FileNotFoundError:
+        return False
+    if raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
+        return True
+    # The bytes of the mode first: few indexes hold them, and reading the entries takes longer.
+    return GITLINK.to_bytes(4, "big") in raw and any(mode == GITLINK for mode, _, _ in index_entries(raw))
+
+
+def workspace_args(git_args: Sequence[str], own_index: Path | None = None) -> list[str]:
+    """`git_args` (all that follows `git`) for a host command in a workspace, or in a clone made from one, so that
+    it starts no git inside a submodule. The one place that decides this: whatever starts git there passes its
+    arguments through here, and a command that isn't in `_WORKSPACE_COMMANDS` is refused (ValueError).
+
+    `git add` starts `git status` inside each submodule its index lists, and has no option against it. It is allowed
+    only on `own_index`, an index file that is the caller's alone and lists none; `git` replaces an `add -A` on a
+    workspace's own index (`_add_all`).
+    """
+    args = list(git_args)
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        at += 2 if args[at] in _VALUE_OPTIONS else 1
+    command = args[at] if at < len(args) else ""
+    if command not in _WORKSPACE_COMMANDS:
+        raise ValueError(f"git {command or '(no command)'} isn't one of the host's git commands in a workspace")
+    rest = args[at + 1:]
+    options = rest[:rest.index("--")] if "--" in rest else rest
+    for option in options:
+        if _INTO_SUBMODULES.match(option):
+            raise ValueError(f"git {command} {option} would go into submodules")
+    if command == "add" and (own_index is None or holds_submodule(own_index)):
+        raise ValueError("git add needs an index of the caller's own that lists no submodule")
+    return [*args[:at], *_NO_SUBMODULES, command, *_WORKSPACE_COMMANDS[command], *rest]
+
+
 def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: str | None = None,
-         env: dict | None = None, cwd: str | None = None, lossless: bool = False) -> GitResult:
+         env: dict | None = None, cwd: str | None = None, lossless: bool = False, trusted: bool = False,
+         own_index: Path | None = None) -> GitResult:
     """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
-    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back."""
+    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back, and `input_` is encoded the same way.
+    `trusted`: the command is for the owner's source repository, so it runs as given; any other goes through
+    `workspace_args`, which `own_index` is for."""
+    command = list(git_args) if trusted else workspace_args(git_args, own_index)
     try:
         proc = subprocess.run(
-            ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
+            ["git", *command],
+            input=input_.encode("utf-8", "surrogateescape") if lossless and input_ is not None else input_,
             capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
             errors=None if lossless else "replace",
             timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
@@ -1317,28 +1419,55 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         cmd = ["-c", "core.quotepath=off"]
         if repo is not None:
             cmd += ["-c", f"safe.directory={Path(repo).as_posix()}", "-C", str(repo)]
-        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
+        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless,
+                    trusted=repo is not None)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
     if index is not None and not read_only:
         raise GitError("a scratch index is for read-only git commands only")
     shared = _SHARED_READS.get() if read_only else None
+    add_all = args == ("add", "-A") and index is None
     try:
         if shared is not None:
             flags, env = shared.enter(Path(repo), within)
             result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
-                          env=_with_index(env, index), lossless=lossless)
+                          env=_with_index(env, index), lossless=lossless, own_index=index)
         else:
             with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
                     (flags, env, _tmp):
-                result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
-                              env=_with_index(env, index), lossless=lossless)
+                result = _add_all(flags, env, timeout) if add_all else \
+                    _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                         env=_with_index(env, index), lossless=lossless, own_index=index)
     except GitError as e:
         if check:
             raise
         return GitResult(1, "", str(e))
     if check and result.code != 0:
         raise GitError(f"git {' '.join(args[:3])} failed: {result.text[-1500:]}")
+    return result
+
+
+def _add_all(flags: list[str], env: dict, timeout: float) -> GitResult:
+    """`git add -A` on a workspace's own index, without git's look inside each submodule (`workspace_args`): the
+    changed and new paths come from `git status`, and `git update-index`, which only reads a submodule's HEAD, puts
+    them into the index. A path that is gone leaves it first, so a file can take a folder's place and the reverse."""
+    listed = _run([*flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+                  timeout=timeout, check=False, env=env, lossless=True)
+    if listed.code != 0:
+        return listed
+    gone, there = [], []
+    for entry in filter(None, listed.out.split("\0")):
+        code, path = entry[:2], entry[3:]
+        if code[1] == " ":
+            continue  # staged, and the file is still as staged
+        # In an unmerged path's code (`UD`, `DD`) the D is a side of the merge, not the file.
+        deleted = code[1] == "D" and code not in ("UD", "DD")
+        (gone if deleted else there).append(path[:-1] if path.endswith("/") else path)  # `dir/`: a nested repository
+    result = GitResult(0, "", "")
+    for options, paths in ((("--force-remove",), gone), (("--add", "--remove", "--replace"), there)):
+        if paths and result.code == 0:
+            result = _run([*flags, "update-index", *options, "-z", "--stdin"], timeout=timeout, check=False, env=env,
+                          input_="".join(f"{path}\0" for path in paths), lossless=True)
     return result
 
 
@@ -1546,11 +1675,37 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
     return "" if result.code == 0 else without_login(result.text, project.repo)[-500:]
 
 
+def _ignored_submodules(workspace: Path) -> set[str]:
+    """The paths of the submodules that `.gitmodules` marks `ignore = all`: git shows no change of theirs that isn't
+    staged. The host's `status` shows it, since the option it needs beats `.gitmodules`."""
+    modules = workspace / ".gitmodules"
+    if modules.is_symlink() or not modules.is_file():
+        return set()
+    listed = git(None, "config", "--file", str(modules), "--null", "--get-regexp", r"^submodule\..*\.(path|ignore)$",
+                 check=False, timeout=30, lossless=True).out
+    values: dict[str, dict[str, str]] = {"path": {}, "ignore": {}}
+    for item in filter(None, listed.split("\0")):
+        key, _, value = item.partition("\n")
+        name, _, field = key.rpartition(".")
+        values[field][name] = value
+    return {path for name, path in values["path"].items() if values["ignore"].get(name) == "all"}
+
+
+def _uncommitted(workspace: Path) -> bool:
+    """Whether the workspace has something to commit. Work inside a submodule that isn't committed there is nothing:
+    the commit holds a submodule's pointer only."""
+    listed = git(workspace, "status", "--porcelain=v1", "-z", "--no-renames", read_only=True, lossless=True).out
+    entries = [(entry[:2], entry[3:]) for entry in listed.split("\0") if entry]
+    if any(code not in (" M", " D") for code, _ in entries):
+        return True
+    return bool(entries) and not {path for _, path in entries} <= _ignored_submodules(workspace)
+
+
 def snapshot(workspace: Path, message: str) -> bool:
     """Commit anything the agent left uncommitted, so the branch holds all of its work. Returns True if it did."""
     if not (workspace / ".git").exists():
         return False
-    if not git(workspace, "status", "--porcelain", read_only=True).out.strip():
+    if not _uncommitted(workspace):
         return False
     git(workspace, "add", "-A")
     git(workspace, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}",
