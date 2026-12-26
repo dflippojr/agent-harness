@@ -246,6 +246,11 @@ class JsonlProcess:
         except OSError as e:
             raise CliBackendError(f"could not write to {self.label}: {e}") from e
 
+    @property
+    def unread(self) -> bool:
+        """Whether the CLI has said something that `receive` has not returned yet."""
+        return not self._events.empty()
+
     async def _read(self, timeout: float | None = None) -> dict | None:
         """The next record, or None when none came within `timeout`. A process that ended, or wrote something that is
         not a JSON object, fails the run."""

@@ -49,8 +49,15 @@ class _Out:
 
     def metric(self, name: str, kind: str, help_: str, samples: list[tuple[dict, float]]) -> None:
         self.lines += [f"# HELP {name} {help_}", f"# TYPE {name} {kind}"]
-        for labels, value in samples:
-            label = ",".join(f'{k}="{_esc(v)}"' for k, v in labels.items())
+        rendered = [(",".join(f'{k}="{_esc(v)}"' for k, v in labels.items()), value) for labels, value in samples]
+        if kind == "counter":
+            # Rows that SQL grouped apart can end up with the same labels (`internal_error: <text>` is cut at its colon).
+            # Prometheus keeps one sample per label set and drops the others, so add them up (#1299).
+            totals: dict[str, float] = {}
+            for label, value in rendered:
+                totals[label] = totals.get(label, 0) + value
+            rendered = list(totals.items())
+        for label, value in rendered:
             self.lines.append(f"{name}{{{label}}} {_num(value)}" if label else f"{name} {_num(value)}")
 
 
