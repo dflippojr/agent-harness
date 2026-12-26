@@ -246,6 +246,8 @@ class Manager:
         # by what runs under it: an asyncio lock is not re-entrant. Active context managers/waiters retain their lock;
         # idle erased namespaces retain no cache entry.
         self.erase_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # By account, held while it creates a project (`acreate_member_project`).
+        self.project_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # Operations that need an idle session throughout (rewind, fork, review), by session: claimed in one write
         # with the idle check, released when they end. In memory, so a daemon restart clears a stale claim.
         self.operations: dict[str, str] = {}
@@ -2733,11 +2735,21 @@ class Manager:
                                "app_queue_full")
 
     def _enforce_member_quota(self, account: dict, action: str) -> None:
-        from .storage import account_usage_bytes, quota_message
-        used = account_usage_bytes(self.cfg, account["user_id"])
+        from .storage import quota_message
+        used = self._account_disk_used(account["user_id"], action)
         limit = int(account["disk_quota_bytes"])
         if used >= limit:
             raise HarnessError(507, f"cannot start a {action}: {quota_message(used, limit)}")
+
+    def _account_disk_used(self, user_id: str, action: str, *, settled: bool = False) -> int:
+        """What the account uses of its quota. When that can't be measured, `action` is refused: it could be over.
+        `settled` tries twice, where a refusal also removes something."""
+        from .storage import AccountUsageError, account_usage_bytes, settled_usage_bytes
+        try:
+            return (settled_usage_bytes if settled else account_usage_bytes)(self.cfg, user_id)
+        except AccountUsageError as e:
+            log.warning("account %s: %s refused: %s (%s)", user_id, action, e, e.__cause__)
+            raise HarnessError(503, f"cannot start a {action}: {e}") from None
 
     def revoke_member_streams(self, user_id: str) -> None:
         """Close follow=true SSE generators for this account (rebind or disable)."""
@@ -2784,6 +2796,12 @@ class Manager:
         if waiting:
             await asyncio.gather(*waiting, return_exceptions=True)
 
+    async def acreate_member_project(self, user_id: str, *args, **kwargs) -> dict:
+        """`create_member_project` beside the event loop, since a clone takes long. One at a time for each account: two
+        with the same name would share a folder."""
+        async with self.project_locks.setdefault(user_id, asyncio.Lock()):
+            return await self._settled_thread(self.create_member_project, user_id, *args, **kwargs)
+
     def create_member_project(self, user_id: str, name: str, description: str = "", repo: str = "",
                               github: bool = False) -> dict:
         from . import catalog, storage
@@ -2809,6 +2827,17 @@ class Manager:
         project = catalog.get_project(self.cfg, self.db, user_id, slug)
         return catalog.public_project(project)
 
+    def _keep_clone_within(self, user_id: str, dest: Path, limit: int) -> None:
+        """After a clone: remove it again when the account is over its quota with it, or can't be measured."""
+        from .storage import quota_message
+        try:
+            used = self._account_disk_used(user_id, "project", settled=True)
+            if used > limit:
+                raise HarnessError(507, f"cannot start a project: {quota_message(used, limit)}")
+        except HarnessError:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+
     def _clone_member_github(self, user_id: str, slug: str, account: dict, repo: str) -> tuple[str, str]:
         """Issue #63: clone with the member's own GitHub connection (only when that member is connected)."""
         from . import catalog, storage
@@ -2821,15 +2850,12 @@ class Manager:
         dest = catalog.member_managed_repo(self.cfg, user_id, slug)
         root = storage.repos_dir(self.cfg, user_id)
         limit = int(account["disk_quota_bytes"])
-        remaining = limit - storage.account_usage_bytes(self.cfg, user_id)
+        remaining = limit - self._account_disk_used(user_id, "project")
         try:
             source_url = self.github_auth.clone(user_id, canonical, dest, root, max_bytes=remaining)
         except GitHubAuthError as e:
             raise HarnessError(e.status, str(e), code=e.code) from None
-        used = storage.account_usage_bytes(self.cfg, user_id)
-        if used > limit:
-            shutil.rmtree(dest, ignore_errors=True)
-            raise HarnessError(507, f"cannot start a project: {storage.quota_message(used, limit)}")
+        self._keep_clone_within(user_id, dest, limit)
         return str(dest), source_url
 
     def _clone_member_repo(self, user_id: str, slug: str, account: dict, repo: str) -> tuple[str, str]:
@@ -2843,7 +2869,7 @@ class Manager:
             raise HarnessError(400, str(e)) from e
         dest = catalog.member_managed_repo(self.cfg, user_id, slug)
         root = storage.repos_dir(self.cfg, user_id)
-        used = storage.account_usage_bytes(self.cfg, user_id)
+        used = self._account_disk_used(user_id, "project")
         limit = int(account["disk_quota_bytes"])
         remaining = limit - used
         try:
@@ -2855,8 +2881,5 @@ class Manager:
             raise HarnessError(e.status if hasattr(e, "status") else 400, str(e)) from e
         except clone.CloneRefused as e:
             raise HarnessError(400, str(e)) from e
-        used = storage.account_usage_bytes(self.cfg, user_id)
-        if used > limit:
-            shutil.rmtree(dest, ignore_errors=True)
-            raise HarnessError(507, f"cannot start a project: {storage.quota_message(used, limit)}")
+        self._keep_clone_within(user_id, dest, limit)
         return str(dest), source_url

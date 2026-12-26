@@ -8,10 +8,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import Any
 import re
+import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -47,6 +50,14 @@ _APPROVAL_TEXT_ESCAPES = str.maketrans({
     "\\": r"\\", "\r": r"\r", "\v": r"\v", "\f": r"\f", "\t": r"\t", "\b": r"\b",
     "\u2028": r"\u2028", "\u2029": r"\u2029",
 })
+
+
+# An agent's text outside a card: control characters written out, line breaks and tabs left as they are.
+_CONTROL_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(32), *range(127, 160)) if chr(c) not in "\n\t"}
+ANSWERS = {"y": "approve", "yes": "approve", "n": "deny", "no": "deny", "s": "skip", "skip": "skip", "": "skip"}
+PASTE_PAUSE = 0.2  # seconds without input after which a paste has ended
+PASTE_LIMIT = 2  # and how long to wait for that, so that nobody who keeps typing is kept from the question
+WRAPPED = "  > "  # starts each row that continues the one before it on an approval card
 
 
 def configure(path: Path | str = DEFAULT_CONFIG) -> dict:
@@ -200,6 +211,14 @@ _SAFE_TO_RESEND = frozenset({"GET", "HEAD"})
 _NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout)
 
 
+class ServerRefused(SystemExit):
+    """The server answered with an error. It ends the command unless it is caught."""
+
+    def __init__(self, status: int, detail) -> None:
+        super().__init__(f"error {status}: {detail}")
+        self.status, self.detail = status, detail
+
+
 def api(method: str, path: str, retries: int = 30, *, prefix: str = ADMIN_PREFIX, **kwargs) -> dict | list | str:
     kwargs["headers"] = _headers(kwargs.get("headers"))
     verb = method.upper()
@@ -224,7 +243,7 @@ def api(method: str, path: str, retries: int = 30, *, prefix: str = ADMIN_PREFIX
                 detail = f"{detail}; run `harness update`"
         except ValueError:
             detail = resp.text
-        sys.exit(f"error {resp.status_code}: {detail}")
+        raise ServerRefused(resp.status_code, detail)
     return resp.json() if resp.headers.get("content-type", "").startswith("application/json") else resp.text
 
 
@@ -245,6 +264,11 @@ def _written_out(text: str) -> str:
                    for c in text.translate(_APPROVAL_TEXT_ESCAPES))
 
 
+def _shown(text) -> str:
+    """An agent's text for the terminal, which must not act on it: a control sequence could hide what comes later."""
+    return str(text).replace("\r\n", "\n").translate(_CONTROL_ESCAPES)
+
+
 def indent(text: str, max_lines: int | None, *, literal_lines: bool = False) -> str:
     """Indent output; approval details keep LF rows and visibly escape literal control characters.
 
@@ -255,6 +279,8 @@ def indent(text: str, max_lines: int | None, *, literal_lines: bool = False) -> 
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
     if literal_lines:
         lines = [_written_out(line) for line in lines]
+    else:
+        lines = [_shown(line) for line in lines]
     return "\n".join("    " + line for line in lines)
 
 
@@ -289,7 +315,7 @@ def _print_delta(d: dict, streamed: dict) -> None:
     if d["kind"] == "content" and streamed["reasoning"] and not streamed["content"]:
         print(RESET + "\n", end="")
     streamed[d["kind"]] = True
-    print(d["text"], end="", flush=True)
+    print(_shown(d["text"]), end="", flush=True)
 
 
 def _print_assistant(d: dict, streamed: dict) -> str:
@@ -297,10 +323,11 @@ def _print_assistant(d: dict, streamed: dict) -> str:
     if any(streamed.values()):
         print(RESET)
     elif d["content"].strip():
-        print(f"{CYAN}assistant:{RESET} {d['content'].strip()}")
+        print(f"{CYAN}assistant:{RESET} {_shown(d['content'].strip())}")
     streamed.update(content=False, reasoning=False)
     for call in d["tool_calls"]:
-        print(f"  {CYAN}→ {call['function']['name']}{RESET} {call['function']['arguments'][:300]}")
+        print(f"  {CYAN}→ {_shown(call['function']['name'])}{RESET} "
+              f"{_shown(call['function']['arguments'][:300])}")
     tps = f", {d['gen_tps']} tok/s" if d.get("gen_tps") else ""
     print(f"  {DIM}[{d['prompt_tokens']} prompt / {d['completion_tokens']} completion tokens{tps}]{RESET}")
     return d["content"].strip()
@@ -312,18 +339,18 @@ def _print_retry(d: dict, streamed: dict) -> None:
     if d.get("discard_partial") and any(streamed.values()):
         print(f"{RESET}\n{DIM}(partial reply discarded){RESET}")
         streamed.update(content=False, reasoning=False)
-    print(f"{RED}llm_retry: {d.get('error')}{RESET}")
+    print(f"{RED}llm_retry: {_shown(d.get('error'))}{RESET}")
 
 
 def _print_event(t: str, d: dict, args) -> None:
     """Events that only print: no loop state depends on them."""
     if t == "user_message":
-        print(f"{BOLD}user:{RESET} {d['content']}")
+        print(f"{BOLD}user:{RESET} {_shown(d['content'])}")
     elif t == "tool_call" and d["decision"] != "allow":
-        print(f"  {YELLOW}policy {d['decision']}: {d['reason']}{RESET}")
+        print(f"  {YELLOW}policy {d['decision']}: {_shown(d['reason'])}{RESET}")
     elif t == "tool_result":
         color = GREEN if d["ok"] else RED
-        print(f"  {color}← {d['name']}{RESET} {DIM}({d['seconds']}s){RESET}")
+        print(f"  {color}← {_shown(d['name'])}{RESET} {DIM}({d['seconds']}s){RESET}")
         print(DIM + indent(d["output"], None if args.full else 12) + RESET)
     elif t == "compaction":
         if d.get("tier") == "mask":
@@ -337,10 +364,10 @@ def _print_event(t: str, d: dict, args) -> None:
         else:
             print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
     elif t == "error":
-        print(f"{RED}{t}: {d.get('message') or d.get('error')}{RESET}")
+        print(f"{RED}{t}: {_shown(d.get('message') or d.get('error'))}{RESET}")
     elif t == "stuck":
         what = (f"{d.get('count')} invalid tool calls in a row" if d.get("reason") == "stuck_invalid"
-                else f"{d.get('tool')} failed {d.get('count')} times with the same arguments")
+                else f"{_shown(d.get('tool'))} failed {d.get('count')} times with the same arguments")
         print(f"{RED}Run stopped: {what}{RESET}")
     elif t == "model_waking":
         print(f"{YELLOW}model is asleep; waking it (about {d['expected_seconds']} s)...{RESET}")
@@ -350,42 +377,165 @@ def _print_event(t: str, d: dict, args) -> None:
         print(f"{YELLOW}daemon restarted; session resumed{RESET}")
 
 
+def _columns(char: str) -> int:
+    """The columns a terminal gives `char`: two where terminals differ, so a card is never taller than counted. Python's
+    table can be older than the terminal's, and symbols became wide since, so only ASCII and letters count as one."""
+    if unicodedata.combining(char):
+        return 0
+    width = unicodedata.east_asian_width(char)
+    return 1 if width in ("Na", "H") or (width == "N" and unicodedata.category(char)[0] == "L") else 2
+
+
+def _wrap(text: str, columns: int) -> list[str]:
+    """The rows of `text` on a terminal this wide, each one that continues a line marked with WRAPPED: text that spaces
+    push to the start of a row can't pass for a line of ours. The last column stays free, as some terminals wrap there."""
+    room = max(columns - 1, len(WRAPPED) + 2)
+    rows = []
+    for line in text.split("\n"):
+        row, used = [], 0
+        for char in line:
+            wide = _columns(char)
+            if used + wide > room:
+                rows.append("".join(row))
+                row, used = [WRAPPED], len(WRAPPED)
+            row.append(char)
+            used += wide
+        rows.append("".join(row))
+    return rows
+
+
+def _question(approval_id: str) -> str:
+    return f"approve {approval_id}? [y]es / [n]o / [s]kip: "
+
+
 def _print_approval_request(d: dict) -> None:
-    print(f"\n{YELLOW}{BOLD}approval needed [{d['id']}]{RESET}{YELLOW}: "
-          f"{_written_out(d['tool'])} — {_written_out(d['reason'])}{RESET}")
-    print(indent(json.dumps(d["args"], indent=2), 40))
+    """The whole request, since the question that follows is about all of it. When its first line has scrolled away by
+    then, the last one says again what is asked, as much of it as fits above the question."""
+    size = shutil.get_terminal_size()
+    asks = _at_terminal()  # piped output keeps its lines whole
+
+    def headline(title: str, rows: list[str]) -> None:
+        text = "\n".join(rows)
+        if text.startswith(title):
+            text = f"{BOLD}{title}{RESET}{YELLOW}{text[len(title):]}"
+        print(f"{YELLOW}{text}{RESET}")
+    asked = f": {_written_out(d['tool'])} — {_written_out(d['reason'])}"
+    card = indent(json.dumps(d["args"], indent=2), None)
     if d.get("detail"):
-        print(indent(d["detail"], 80, literal_lines=True))
+        card += "\n" + indent(d["detail"], None, literal_lines=True)
+    first, last = f"approval needed [{d['id']}]", f"end of approval [{d['id']}]"
+    head, body = _wrap(first + asked, size.columns), _wrap(card, size.columns)
+    print()
+    headline(first, head if asks else [first + asked])
+    print("\n".join(body) if asks else card)
+    left = size.lines - len(_wrap(_question(d["id"]) + "y", size.columns))
+    if len(head) + len(body) > left:
+        end = _wrap(last + asked, size.columns)
+        if len(end) > left:
+            end = [*end[:max(1, left - 1)], WRAPPED + "..."]
+        headline(last, end if asks else [last + asked])
 
 
 def _terminal_exit(d: dict, sid: str, last_content: str) -> int | None:
     """The exit code once the session has really ended, else None."""
-    print(f"{DIM}status: {d['status']}{(' (' + d['stop_reason'] + ')') if d.get('stop_reason') else ''}{RESET}")
+    print(f"{DIM}status: {d['status']}{(' (' + _shown(d['stop_reason']) + ')') if d.get('stop_reason') else ''}{RESET}")
     # Replayed history can contain earlier runs' endings; only stop if the session is still ended.
     if d["status"] not in TERMINAL or api("GET", f"/sessions/{sid}")["status"] not in TERMINAL:
         return None
     if d.get("answer") and d["answer"].strip() != last_content:
-        print(f"\n{GREEN}{BOLD}answer:{RESET}\n{d['answer'].strip()}")
+        print(f"\n{GREEN}{BOLD}answer:{RESET}\n{_shown(d['answer'].strip())}")
     return 0 if d["status"] == "done" else 1
 
 
-def _decide_approval(sid: str, approval_id: str) -> None:
-    answer = input(f"{YELLOW}approve {approval_id}? [y]es / [n]o / [s]kip: {RESET}").strip().lower()
-    if answer.startswith("y"):
-        api("POST", f"/sessions/{sid}/approvals/{approval_id}", json={"decision": "approve"})
-    elif answer.startswith("n"):
-        note = input("note for the agent (optional): ")
-        api("POST", f"/sessions/{sid}/approvals/{approval_id}", json={"decision": "deny", "note": note})
-    else:
+def _drop_typed_ahead() -> None:
+    """Throw away what was typed so far, with the rest of a paste that is still coming: it answers something else, such
+    as a question that an agent put in its reply. Only a terminal's; a pipe or a script answers in advance on purpose."""
+    sys.stdout.flush()  # the whole card is out before anything counts
+    _drop_pasted()
+
+
+def _drop_pasted() -> bool:
+    """Throw away what comes from the terminal until PASTE_PAUSE brings nothing more, for PASTE_LIMIT at most. Whether
+    there was any: behind an answer it means pasted text, since a person's answer is one line."""
+    if not sys.stdin.isatty():
+        return False
+    more, end = False, time.monotonic() + PASTE_LIMIT
+    if sys.platform == "win32":
+        import msvcrt
+        quiet = time.monotonic() + PASTE_PAUSE
+        while time.monotonic() < min(quiet, end):
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+                more, quiet = True, time.monotonic() + PASTE_PAUSE
+            else:
+                time.sleep(0.01)
+        return more
+    import select
+    import termios
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    keys = termios.tcgetattr(fd)
+    keys[3] &= ~termios.ICANON  # else a last line that has no line end yet stays unseen
+    keys[6][termios.VMIN], keys[6][termios.VTIME] = 1, 0
+    keys[6][termios.VSUSP] = bytes([os.fpathconf(fd, "PC_VDISABLE") & 0xff])  # no Ctrl-Z that leaves these settings
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, keys)
+        while time.monotonic() < end and select.select([fd], [], [], PASTE_PAUSE)[0] and os.read(fd, 4096):
+            more = True
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+    return more
+
+
+def _answer(approval_id: str) -> str:
+    """`approve`, `deny` or `skip`. Only a line that is one of ANSWERS counts, and a yes only when it came alone; after
+    anything else the question comes again."""
+    while True:
+        _drop_typed_ahead()
+        try:
+            answer = ANSWERS.get(input(f"{YELLOW}{_question(approval_id)}{RESET}").strip().lower())
+        except EOFError:
+            return "skip"
+        if answer in ("deny", "skip"):
+            return answer
+        if not _drop_pasted() and answer:
+            return answer
+        print(f"{DIM}that is no answer, so nothing was decided; type y, n or s and Enter{RESET}")
+
+
+def _decide_approval(sid: str, approval_id: str, note: str = "") -> dict | None:
+    """Ask about this card and send the answer, with `note` for a yes. The decided approval, or None when the answer
+    decided nothing."""
+    answer = _answer(approval_id)
+    if answer == "skip":
         print(f"{DIM}left pending; approve later with: approve {sid} {approval_id}{RESET}")
+        return None
+    body = {"decision": answer}
+    if answer == "deny":
+        body["note"] = input("note for the agent (optional): ")
+    elif note:
+        body["note"] = note
+    try:
+        decided: Any = api("POST", f"/sessions/{sid}/approvals/{approval_id}", json=body)
+        return decided
+    except ServerRefused as e:
+        if e.status != 409:
+            raise
+        print(f"{YELLOW}your answer to {approval_id} was not used: {_shown(e.detail)}{RESET}")
+        return None
 
 
 def _approval_pending(sid: str, approval_id: str) -> bool:
     return approval_id in {a["id"] for a in api("GET", f"/sessions/{sid}/approvals")}
 
 
+def _at_terminal() -> bool:
+    """Whether the person who types is the one who sees the card: input and output are both a terminal."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def _wants_prompt(prompt_for, t: str, args) -> bool:
-    return bool(prompt_for) and t in ("approval_requested", "status") and sys.stdin.isatty() and not args.no_prompt
+    return bool(prompt_for) and t in ("approval_requested", "status") and not args.no_prompt
 
 
 def _note_queue(d: dict, position):
@@ -433,14 +583,19 @@ def _consume_stream(sid: str, args, state: dict) -> tuple[int | None, bool]:
             return code, False
         if _wants_prompt(state["prompt_for"], e["type"], args):
             if _approval_pending(sid, state["prompt_for"]):
-                return None, True  # leave the stream to ask, then reconnect from `after`
+                if _at_terminal():
+                    return None, True  # leave the stream to ask, then reconnect from `after`
+                if not state["told"]:
+                    print("a tool call waits for approval, which is asked here only when input and output are a "
+                          f"terminal; answer it with: harness approve {sid}", file=sys.stderr)
+                    state["told"] = True
             state["prompt_for"] = None
     return None, False
 
 
 def watch(sid: str, args, after: int = 0) -> int:
     state = {"streamed": {"content": False, "reasoning": False}, "position": None, "last_content": "",
-             "prompt_for": None, "after": after, "empty": 0}
+             "prompt_for": None, "after": after, "empty": 0, "told": False}
     while True:
         state["prompt_for"] = None
         state["empty"] += 1  # reset by the first event the connection brings
@@ -749,7 +904,9 @@ def _build_parser() -> argparse.ArgumentParser:
     for name in ("approve", "deny"):
         sp = sub.add_parser(name, help=f"{name} a pending tool call")
         sp.add_argument("session")
-        sp.add_argument("approval", nargs="?", default="pending")
+        sp.add_argument("approval", nargs="?", default="pending",
+                        help="the approval's id; without it, " + ("the open one is shown and you are asked"
+                                                                 if name == "approve" else "the only open one"))
         sp.add_argument("--note", default="")
     sub.add_parser("list", help="list sessions")
     sub.add_parser("queue", help="GPU queue")
@@ -868,7 +1025,7 @@ def _cmd_watch(args) -> int:
 def _cmd_list(args) -> int:
     for s in api("GET", "/sessions"):
         when = time.strftime("%m-%d %H:%M", time.localtime(s["created_at"]))
-        print(f"{s['id']}  {when}  {s['status']:<16} {s['project']:<10} {s['title']}")
+        print(f"{s['id']}  {when}  {s['status']:<16} {s['project']:<10} {_shown(s['title'])}")
     return 0
 
 
@@ -878,7 +1035,7 @@ def _cmd_show(args) -> int:
 
 
 def _cmd_transcript(args) -> int:
-    print(api("GET", f"/sessions/{args.session}/transcript"))
+    print(_shown(api("GET", f"/sessions/{args.session}/transcript")))
     return 0
 
 
@@ -897,7 +1054,28 @@ def _cmd_send(args) -> int:
     return 0
 
 
+def _approve_open_card(args) -> int:
+    """`approve` without an id: show the open card, ask, and send the answer with that card's id. 0 only when it is
+    approved."""
+    if not _at_terminal():
+        sys.exit("without an approval id, approve shows the open card and asks, which needs a terminal. With the id it "
+                 f"asks nothing: harness approve {args.session} <approval-id> "
+                 f"(harness sessions approvals {args.session} lists them)")
+    cards: Any = api("GET", f"/sessions/{args.session}/approvals")
+    if len(cards) != 1:
+        sys.exit(f"{len(cards)} pending approvals; pass an approval id "
+                 f"(harness sessions approvals {args.session} lists them)")
+    _print_approval_request(cards[0])
+    decided = _decide_approval(args.session, cards[0]["id"], args.note)
+    if decided is None:
+        return 1
+    print(f"{decided['id']} {decided['status']}")
+    return 0 if decided["status"] == "approved" else 1
+
+
 def _cmd_decide(args) -> int:
+    if args.cmd == "approve" and args.approval == "pending":
+        return _approve_open_card(args)
     a = api("POST", f"/sessions/{args.session}/approvals/{args.approval}",
             json={"decision": args.cmd, "note": args.note})
     print(f"{a['id']} {a['status']}")

@@ -364,10 +364,10 @@ class Runner(HostedRuns):
         user_id = session_user_id(s)
         limit = None
         if user_id != OWNER_USER_ID:
-            from .storage import account_usage_bytes
+            from .storage import settled_usage_bytes
             account = await asyncio.to_thread(self.db.accounts.account_by_id, user_id)
             limit = AccountLimit(int(account["disk_quota_bytes"]) if account is not None else 0,
-                                 functools.partial(account_usage_bytes, self.cfg, user_id))
+                                 functools.partial(settled_usage_bytes, self.cfg, user_id))
         return DiskLimits(quota_bytes=self.quota_mb(s) * 2**20,
                           min_free_bytes=int(self.cfg.cleanup.min_free_gb * 2**30), account=limit)
 
@@ -779,15 +779,21 @@ class Runner(HostedRuns):
             self.db.for_session(sid).write(persist_ask)
         return existing
 
-    def _member_clone_budget(self, user_id: str) -> int | None:
-        """Bytes a member clone may still write. None means uncapped (owner)."""
+    def _member_clone_budget(self, user_id: str, *, settled: bool = False) -> int | None:
+        """Bytes a member clone may still write. None means uncapped (owner). 0 when the account can't be measured:
+        this must not fail, since ending a run builds its workspace too, and `_over_quota` stops the run. `settled`
+        tries twice, where no room would end the run; it blocks, so run that in a thread."""
         if user_id == OWNER_USER_ID:
             return None
         account = self.db.accounts.account_by_id(user_id)
         if account is None:
             return 0
-        from .storage import account_usage_bytes
-        return max(0, int(account["disk_quota_bytes"]) - account_usage_bytes(self.cfg, user_id))
+        from .storage import AccountUsageError, account_usage_bytes, settled_usage_bytes
+        measure = settled_usage_bytes if settled else account_usage_bytes
+        try:
+            return max(0, int(account["disk_quota_bytes"]) - measure(self.cfg, user_id))
+        except AccountUsageError:
+            return 0
 
     def _status_writer(self, sid: str, status: str, fields: dict):
         def set_status() -> None:
@@ -1807,10 +1813,16 @@ class Runner(HostedRuns):
         self.db.sessions.patch_run(sid, workspace_mb=mb)  # the row as it is after the await, not the copy read before it
         user_id = session_user_id(s)
         if user_id != OWNER_USER_ID:
-            from .storage import account_usage_bytes, quota_message
+            from .storage import AccountUsageError, quota_message, settled_usage_bytes
             account = self.db.accounts.account_by_id(user_id)
             if account is not None:
-                used = await asyncio.to_thread(account_usage_bytes, self.cfg, user_id)
+                try:
+                    used = await asyncio.to_thread(settled_usage_bytes, self.cfg, user_id)
+                except AccountUsageError as e:  # it could be over: no quota would stop it
+                    log.warning("session %s stopped: %s (%s)", sid, e, e.__cause__)
+                    await self.bus.aemit(sid, "error", {"message": f"The run was stopped: {e}."})
+                    await self.aset_status(sid, "failed", stop_reason="account_usage_unknown")
+                    return True
                 limit = int(account["disk_quota_bytes"])
                 if used >= limit:
                     message = (f"{quota_message(used, limit)}, so the run was stopped. Delete unused files "
@@ -1880,10 +1892,9 @@ class Runner(HostedRuns):
             uid = session_user_id(s)
             root = storage.workspaces_dir(self.cfg, uid)
             await self._github_refresh(s, project)
+            budget = await asyncio.to_thread(self._member_clone_budget, uid, settled=True)
             try:
-                return await asyncio.to_thread(
-                    clone.isolated_prepare, ws, project.repo, s["id"], root,
-                    self._member_clone_budget(uid))
+                return await asyncio.to_thread(clone.isolated_prepare, ws, project.repo, s["id"], root, budget)
             except clone.QuotaExceeded as e:
                 raise projects.GitError(str(e)) from e
         if base_only:
@@ -1918,7 +1929,7 @@ class Runner(HostedRuns):
             from .fileops import dir_size
             uid = session_user_id(s)
             await self._github_refresh(s, project)
-            remaining = self._member_clone_budget(uid)
+            remaining = await asyncio.to_thread(self._member_clone_budget, uid, settled=True)
             cap = None if remaining is None else remaining + dir_size(ws)
             return await asyncio.to_thread(
                 clone.isolated_refresh_origin, ws, project.repo, storage.user_root(self.cfg, uid), cap)
@@ -2749,7 +2760,7 @@ class Runner(HostedRuns):
         before = compaction.estimate_tokens(s["context"], cpt) + overhead
         context, artifacts, masked_chars, outcomes = s["context"], {}, 0, None
         if self.artifact_tool_available(s):  # a receipt tells the model to call read_artifact
-            outcomes = self._tool_outcomes(sid)  # loaded once a pass: trim reuses them
+            outcomes = self._tool_outcomes(sid, s["context"])  # loaded once a pass: trim reuses them
             if compaction.mask_due(before, n, self.cfg.mask_batch_at, self.cfg.elide_at):
                 masked, found, saved = self._mask_used_results(s, outcomes)
                 if compaction.mask_batch_worthwhile(saved / cpt, before, n, self.cfg.mask_batch_at, self.cfg.elide_at):
@@ -2792,7 +2803,8 @@ class Runner(HostedRuns):
         before = compaction.estimate_tokens(s["context"], cpt) + overhead
         context = s["context"]
         if self.cfg.mask_batch_at and self.artifact_tool_available(s):  # results a batch hasn't reached yet go first
-            context, artifacts, masked_chars = self._mask_used_results(s, self._tool_outcomes(s["id"]))
+            context, artifacts, masked_chars = self._mask_used_results(
+                s, self._tool_outcomes(s["id"], s["context"]))
             await self._store_masked(s["id"], context, artifacts, masked_chars, cpt)
         return await self._elide_and_summarize(s, context, before, cpt, overhead, overflow=True)
 
@@ -2833,30 +2845,29 @@ class Runner(HostedRuns):
         sid = s["id"]
         keep_chars = int(self.cfg.keep_recent * self.cfg.models[s["model"]].context_tokens * cpt)
         if outcomes is None:
-            outcomes = self._tool_outcomes(sid)
+            outcomes = self._tool_outcomes(sid, context)
         context, saved = compaction.trim(context, self.cfg.trim, keep_chars, outcomes)
         if saved > 0:
             await self.db.for_session(sid).awrite(lambda: self.bus.emit(sid, "compaction", {
                 "tier": "trim", "tokens_saved": int(saved / cpt), "characters_saved": saved}))
         return context
 
-    def _tool_outcomes(self, sid: str) -> dict:
-        """tool_call_id -> its tool_result event data, for this session's history."""
-        return {e["data"].get("id"): e["data"] for e in self.db.sessions.events(sid) if e["type"] == "tool_result"}
+    def _tool_outcomes(self, sid: str, context: list) -> dict[int, dict]:
+        """Index of each tool result in `context` -> its tool_result event data (compaction.own_outcomes). Masking and
+        trim keep the indexes."""
+        seqs = {c["turn"]: c["event_seq"] for c in self.db.sessions.checkpoints(sid, hidden=None)}
+        return compaction.own_outcomes(context, self.db.sessions.events(sid), seqs)
 
-    def _mask_used_results(self, s: dict, outcomes: dict) -> tuple[list, dict, int]:
+    def _mask_used_results(self, s: dict, outcomes: dict[int, dict]) -> tuple[list, dict, int]:
         """Replace this session's used, oversized tool results with receipts (see compaction.mask_used_results).
-        `outcomes` is _tool_outcomes for the session."""
-        sid = s["id"]
+        `outcomes` is _tool_outcomes for the session's context."""
         full_outputs = {}
-        masked = {m.get("tool_call_id") for m in s["context"]
-                  if m.get("role") == "tool" and (m.get("content") or "").startswith(compaction.RECEIPT_PREFIX)}
-        for call_id, outcome in outcomes.items():
+        for i, outcome in outcomes.items():
             artifact_id = outcome.get("artifact_id")
-            if artifact_id and call_id not in masked:
-                recovered = self.db.sessions.full_artifact(sid, artifact_id)
+            if artifact_id and not (s["context"][i].get("content") or "").startswith(compaction.RECEIPT_PREFIX):
+                recovered = self.db.sessions.full_artifact(s["id"], artifact_id)
                 if recovered is not None:
-                    full_outputs[call_id] = recovered
+                    full_outputs[i] = recovered
         return compaction.mask_used_results(s["context"], outcomes, self.cfg.mask_min_chars, full_outputs)
 
     async def _summarize_context(self, s: dict, context: list, split: tuple[int, int], data: dict, before: int,

@@ -167,6 +167,13 @@ def test_a_path_through_dotdot_matches_nothing():
     assert tools(out)[2] == compaction.SUPERSEDED.format(path="b/c.txt")
 
 
+def test_a_read_is_not_taken_for_a_later_call_that_repeats_its_id():
+    a, b = "content of a\n" * 20, "content of b\n" * 20
+    out, _ = trim(session(turn(1, "read_file", a, path="a.txt"), turn(1, "read_file", b, path="b.txt"),
+                          turn(2, "read_file", b, path="b.txt")), only(superseded_reads=True))
+    assert tools(out)[:3] == [a, compaction.SUPERSEDED.format(path="b.txt"), b]  # nothing read a.txt again
+
+
 def test_repeated_identical_outputs_collapse_to_the_newest_copy():
     status = "On branch main\n" + "modified: src/file_%d.py\n" * 20
     small = "ok"

@@ -13,21 +13,35 @@ that would resolve outside the account root. Quota measurement never follows lin
 from __future__ import annotations
 
 import functools
+import logging
 import os
+import time
 import unicodedata
 from pathlib import Path
 
-from .fileops import dir_size, resolve_path
+from .fileops import ToolError, dir_size, resolve_path
 from .principal import OWNER_USER_ID
+
+log = logging.getLogger(__name__)
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND = 2, 3
+USAGE_RETRY_SECONDS = 0.5  # before a failed measurement of an account is tried once more
 MAX_PATH = 260  # UTF-16 units with the closing NUL, where Windows' long paths are off
 
 
 class ContainmentError(ValueError):
     """A path is outside the allowed account root, or is a link that could escape it."""
+
+
+class AccountUsageError(ToolError):
+    """An account's folder can't be looked at, so nobody knows how much of its disk quota is used. The text goes to
+    the account's own person, so it names no path."""
+
+    def __init__(self) -> None:
+        super().__init__("this account's disk use can't be measured, because the server can't open the account's "
+                         "folder. Ask the owner of the server to check it")
 
 
 def user_root(cfg, user_id: str) -> Path:
@@ -112,13 +126,9 @@ def _get_file_attributes():
     return fn
 
 
-def is_reparse_point(path: Path) -> bool:
-    """True for symlinks and Windows junctions / mount points / other reparse points, and where the look at the path
-    fails. A missing file is none; a path too long for Windows may be reported as missing, so it doesn't count as that."""
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
+def _is_link(path: Path) -> bool:
+    """`is_reparse_point`, raising OSError where the look at the path fails."""
+    if path.is_symlink():
         return True
     if os.name != "nt":
         return False
@@ -126,12 +136,24 @@ def is_reparse_point(path: Path) -> bool:
         import ctypes
         text = str(path)
         attrs = _get_file_attributes()(text)
-        if attrs == INVALID_FILE_ATTRIBUTES:
-            return (ctypes.get_last_error() not in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
-                    or len(text.encode("utf-16-le", "surrogatepass")) // 2 >= MAX_PATH)
-        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        error = ctypes.get_last_error() if attrs == INVALID_FILE_ATTRIBUTES else 0
     except (AttributeError, OSError, ValueError):
         return False  # no way to look at all: as links, all folders would count as empty in account_usage_bytes
+    if attrs != INVALID_FILE_ATTRIBUTES:
+        return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+    if (error in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND)
+            and len(text.encode("utf-16-le", "surrogatepass")) // 2 < MAX_PATH):
+        return False
+    raise OSError(f"the look at {text} failed (Windows error {error})")
+
+
+def is_reparse_point(path: Path) -> bool:
+    """True for symlinks and Windows junctions / mount points / other reparse points, and where the look at the path
+    fails. A missing file is none; a path too long for Windows may be reported as missing, so it doesn't count as that."""
+    try:
+        return _is_link(path)
+    except OSError:
+        return True
 
 
 def _norm_key(path: Path) -> str:
@@ -257,23 +279,67 @@ def ensure_user_dirs(cfg, user_id: str) -> Path:
     return root
 
 
+def _is_open(path: Path) -> bool:
+    """Whether there is a folder at `path`: not for a missing one or a link. AccountUsageError for one that can't be
+    looked at, listed or entered, which dir_size takes for an empty one."""
+    try:
+        if _is_link(path):
+            return False
+        with os.scandir(path):
+            pass
+        os.stat(os.path.join(path, os.curdir))  # one that is listed can still refuse a look at what is in it
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as e:
+        raise AccountUsageError() from e
+    return True
+
+
+def _tree_bytes(path: Path) -> int:
+    """Size of the folder `path` that the server keeps for an account. A folder inside it that can't be read is left
+    out: the account's own programs can make one."""
+    return dir_size(path) if _is_open(path) else 0
+
+
 def account_usage_bytes(cfg, user_id: str) -> int:
-    """Aggregate size of the member root (or owner data dir trees that count toward a quota).
+    """Aggregate size of the member root (or owner data dir trees that count toward a quota). AccountUsageError when
+    a folder can't be looked at: its size is unknown, not 0.
 
     Does not follow symlinks/junctions. Owner accounts are not quota-capped in v1; this still
     reports the measured size for display.
     """
     if user_id == OWNER_USER_ID:
-        total = 0
-        for path in (workspaces_dir(cfg, user_id), transcripts_dir(cfg, user_id),
-                     artifacts_dir(cfg, user_id), repos_dir(cfg, user_id), checkpoints_dir(cfg, user_id)):
-            if path.is_dir() and not is_reparse_point(path):
-                total += dir_size(path)
-        return total
+        return sum(_tree_bytes(path) for path in (
+            workspaces_dir(cfg, user_id), transcripts_dir(cfg, user_id), artifacts_dir(cfg, user_id),
+            repos_dir(cfg, user_id), checkpoints_dir(cfg, user_id)))
     root = user_root(cfg, user_id)
-    if not root.is_dir() or is_reparse_point(root):
+    if not _is_open(root):
         return 0
+    for path in (workspaces_dir(cfg, user_id), transcripts_dir(cfg, user_id), artifacts_dir(cfg, user_id),
+                 repos_dir(cfg, user_id), checkpoints_dir(cfg, user_id)):
+        _is_open(path)
     return dir_size(root)
+
+
+def settled_usage_bytes(cfg, user_id: str) -> int:
+    """`account_usage_bytes` for where a failure stops or removes something: one that passes on its own must not, so it
+    is tried once more after a short wait. Blocking: run it in a thread."""
+    try:
+        return account_usage_bytes(cfg, user_id)
+    except AccountUsageError:
+        time.sleep(USAGE_RETRY_SECONDS)
+        return account_usage_bytes(cfg, user_id)
+
+
+def usage_view(cfg, user_id: str, limit: int) -> tuple[int, str]:
+    """An account's disk use and the note on it, to show: (0, why) when it can't be measured, since a page that shows
+    the account must open all the same."""
+    try:
+        used = account_usage_bytes(cfg, user_id)
+    except AccountUsageError as e:
+        log.warning("account %s: %s (%s)", user_id, e, e.__cause__)
+        return 0, str(e)
+    return used, quota_message(used, limit)
 
 
 def quota_message(used: int, limit: int) -> str:

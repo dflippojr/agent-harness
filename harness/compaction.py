@@ -15,6 +15,8 @@ import copy
 import hashlib
 import json
 import re
+from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 
 SUMMARY_TAG = "[Context summary]"
@@ -87,26 +89,97 @@ def last_turn_start(messages: list[dict]) -> int:
 RECEIPT_PREFIX = "[Observation receipt]"
 
 
+def _answered(messages: list[dict]) -> dict[int, dict]:
+    """Index of each tool result -> the function of the call it answers. The model writes the ids and can repeat one,
+    also within a reply: as in runner.unresolved_calls, a result answers one call of the reply before it."""
+    out: dict[int, dict] = {}
+    waiting: list[dict] = []
+    for i, message in enumerate(messages):
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            waiting = list(message["tool_calls"])
+        elif message.get("role") == "tool":
+            call = next((c for c in waiting if c.get("id") == message.get("tool_call_id")), None)
+            if call is not None:
+                waiting = [c for c in waiting if c is not call]
+                out[i] = call.get("function") or {}
+    return out
+
+
+def _live_results(events: list[dict], checkpoint_seqs: dict[int, int]) -> dict[str, list[dict]]:
+    """Call id -> the data of the tool_result events whose results the session still has, newest first. The log keeps
+    everything, so each rewind goes back to what was live at the last event its checkpoint covers (`checkpoint_seqs`,
+    by turn), also one that goes forward again. Where that checkpoint is gone or was made anew, only an id that the log
+    holds once until then is certain, and in a fork none is: a result it inherited has no event and can share the id."""
+    live: tuple | None = None  # the newest live result: (call id, data, the live one before it)
+    seqs: list[int] = []
+    states: list[tuple | None] = []  # `live` after the event with the seq at the same index
+    logged: list[tuple[str, dict]] = []
+    fork = False
+    for event in events:
+        data = event["data"]
+        if event["type"] == "tool_result":
+            logged.append((data.get("id"), data))
+            live = (*logged[-1], live)
+        elif event["type"] == "forked":
+            fork = True
+        elif event["type"] == "rewound":
+            covered = checkpoint_seqs.get(data.get("turn"))
+            if covered is not None and covered < event["seq"]:
+                at = bisect_right(seqs, covered)
+                live = states[at - 1] if at else None
+            else:
+                count = Counter(call_id for call_id, _ in logged)
+                live = None
+                for call_id, known in logged:
+                    if count[call_id] == 1 and not fork:
+                        live = (call_id, known, live)
+        else:
+            continue
+        seqs.append(event["seq"])
+        states.append(live)
+    by_id: dict[str, list[dict]] = {}
+    while live is not None:
+        call_id, data, live = live
+        by_id.setdefault(call_id, []).append(data)
+    return by_id
+
+
+def own_outcomes(messages: list[dict], events: list[dict], checkpoint_seqs: dict[int, int]) -> dict[int, dict]:
+    """Index of each tool result in the context -> the data of its own tool_result event. Ids can repeat, so the live
+    results of one id are paired from the newest back: a summary drops the oldest from the context, and what a fork
+    inherited is older than its log. A result without an entry has no known outcome."""
+    left = {call_id: iter(results) for call_id, results in _live_results(events, checkpoint_seqs).items()}
+    out: dict[int, dict] = {}
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "tool":
+            data = next(left.get(messages[i].get("tool_call_id") or "", iter(())), None)
+            if data is not None:
+                out[i] = data
+    return out
+
+
+def _of(by: dict, i: int, message: dict):
+    """What `by` holds for the tool result at index `i`: by that index, or by call id where no id repeats."""
+    return by[i] if i in by else by.get(message.get("tool_call_id"))
+
+
 def mask_used_results(messages: list[dict], outcomes: dict, minimum: int,
-                      full_outputs: dict[str, str] | None = None) -> tuple[list[dict], dict[str, str], int]:
-    """Replace old successful tool results with receipts and return (context, artifacts, chars_saved)."""
+                      full_outputs: dict | None = None) -> tuple[list[dict], dict[str, str], int]:
+    """Replace old successful tool results with receipts and return (context, artifacts, chars_saved). `outcomes` and
+    `full_outputs` are by message index (`own_outcomes`) or by call id (`_of`)."""
     out = copy.deepcopy(messages)
-    call_info = {}
-    for message in out:
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls") or []:
-                fn = call.get("function") or {}
-                call_info[call.get("id")] = (fn.get("name", ""), fn.get("arguments", "{}"))
+    answered = _answered(out)
     artifacts: dict[str, str] = {}
     saved = 0
     cutoff = last_turn_start(out)
     for i, message in enumerate(out):
         if i >= cutoff or message.get("role") != "tool":
             continue
-        call_id = message.get("tool_call_id")
-        outcome = outcomes.get(call_id, {})
-        name, args = call_info.get(call_id, (outcome.get("name", ""), "{}"))
-        content = (full_outputs or {}).get(call_id, message.get("content") or "")
+        outcome = _of(outcomes, i, message) or {}
+        call = answered.get(i, {"name": outcome.get("name", "")})
+        name, args = call.get("name", ""), call.get("arguments", "{}")
+        full = _of(full_outputs or {}, i, message)
+        content = (message.get("content") or "") if full is None else full
         if (outcome.get("ok") is not True or name == "read_artifact" or len(content) < minimum
                 or (message.get("content") or "").startswith(RECEIPT_PREFIX)):  # already masked on an earlier turn
             continue
@@ -264,17 +337,15 @@ def _norm_path(path) -> str:
     return ("/" if text.startswith("/") else "") + "/".join(parts) or "."
 
 
-def _calls(messages: list[dict]) -> dict:
-    """tool_call_id -> (tool name, parsed arguments)."""
+def _calls(messages: list[dict]) -> dict[int, tuple[str, dict]]:
+    """Index of each tool result -> its call's (tool name, parsed arguments)."""
     out = {}
-    for m in messages:
-        for call in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
-            fn = call.get("function") or {}
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except (TypeError, ValueError):
-                args = {}
-            out[call.get("id")] = (fn.get("name", ""), args if isinstance(args, dict) else {})
+    for i, fn in _answered(messages).items():
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (TypeError, ValueError):
+            args = {}
+        out[i] = (fn.get("name", ""), args if isinstance(args, dict) else {})
     return out
 
 
@@ -290,12 +361,11 @@ def _superseded(messages: list[dict], calls: dict, outcomes: dict) -> set[int]:
         m = messages[i]
         if m.get("role") != "tool":
             continue
-        call_id = m.get("tool_call_id")
-        name, args = calls.get(call_id, ("", {}))
+        name, args = calls.get(i, ("", {}))
         path = _norm_path(args.get("path"))
         if not path:
             continue
-        succeeded = (outcomes.get(call_id) or {}).get("ok") is True
+        succeeded = (_of(outcomes, i, m) or {}).get("ok") is True
         if name in FILE_WRITE_TOOLS and succeeded:
             changed.add(path)
         elif name == "read_file":
@@ -321,8 +391,8 @@ def _cleaned(text: str, name: str, rules: TrimRules) -> str:
 def trim(messages: list[dict], rules: TrimRules, keep_chars: int,
          outcomes: dict | None = None) -> tuple[list[dict], int]:
     """Tier 0. Returns (new messages, characters saved). The system prompt, the task and the tail recent_start keeps
-    are never touched, nor are receipts (masking owns those) or results the model has not read yet. `outcomes` maps
-    tool_call_id to its tool_result event data; a write that failed does not make a read stale."""
+    are never touched, nor are receipts (masking owns those) or results the model has not read yet. `outcomes` holds
+    each result's tool_result event data, as for mask_used_results; a write that failed does not make a read stale."""
     out = copy.deepcopy(messages)
     if not rules.any:
         return out, 0
@@ -338,7 +408,7 @@ def trim(messages: list[dict], rules: TrimRules, keep_chars: int,
         text = m.get("content") or ""
         if m.get("role") != "tool" or text.startswith(RECEIPT_PREFIX):
             continue
-        name, args = calls.get(m.get("tool_call_id"), ("", {}))
+        name, args = calls.get(i, ("", {}))
         if i in stale and i < cutoff:
             new = SUPERSEDED.format(path=_norm_path(args.get("path")))
         else:

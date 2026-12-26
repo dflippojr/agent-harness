@@ -330,6 +330,37 @@ def test_api_non_idempotent_request_retries_connect_phase_errors(monkeypatch, me
     assert len(attempts) == 3
 
 
+@pytest.mark.parametrize("status, ends", [(409, False), (404, True), (500, True)])
+def test_only_a_decided_card_lets_the_command_go_on_after_a_refusal(monkeypatch, capsys, status, ends):
+    monkeypatch.setattr(cli.httpx, "request", lambda *a, **k: Resp(status=status, payload={"detail": "why\x1b[2J"}))
+    monkeypatch.setattr(cli.sys, "stdin", types.SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    if ends:
+        with pytest.raises(SystemExit, match=f"error {status}: why"):
+            cli._decide_approval("s1", "a1")
+    else:
+        assert cli._decide_approval("s1", "a1") is None
+        assert "your answer to a1 was not used: why\\x1b[2J" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cards", [[], [{"id": "a1"}, {"id": "a2"}]])
+def test_approve_without_an_id_needs_exactly_one_open_card(monkeypatch, calls, cards):
+    calls.responses[("GET", "/sessions/s1/approvals")] = cards
+    for stream in (cli.sys.stdin, cli.sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    args = cli._build_parser().parse_args(["approve", "s1"])
+    with pytest.raises(SystemExit, match=f"{len(cards)} pending approvals; pass an approval id"):
+        cli._cmd_decide(args)
+    assert [c[0] for c in calls] == ["GET"]
+
+
+def test_deny_without_an_id_asks_nothing(calls, capsys):
+    calls.responses[("POST", "/sessions/s1/approvals/pending")] = {"id": "a1", "status": "denied"}
+    assert cli._cmd_decide(cli._build_parser().parse_args(["deny", "s1", "--note", "no"])) == 0
+    assert calls == [("POST", "/sessions/s1/approvals/pending", {"decision": "deny", "note": "no"})]
+    assert capsys.readouterr().out == "a1 denied\n"
+
+
 def test_api_post_connect_errors_still_give_up_as_unreachable(monkeypatch):
     attempts = _scripted_request(monkeypatch, [httpx.ConnectError("x")] * 5)
     with pytest.raises(SystemExit, match="daemon not reachable at http://d"):
@@ -516,6 +547,9 @@ def test_watch_interactive_approval_prompts_then_reconnects(monkeypatch, calls, 
                           ev("delta", 6, kind="content", text="never seen")])
     stream.script.append([ev("status", 6, status="done")])
     monkeypatch.setattr(cli.sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    for name in ("_drop_typed_ahead", "_drop_pasted"):  # there is no real terminal
+        monkeypatch.setattr(cli, name, lambda: False, raising=False)
     inputs = iter([answer, *notes])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     assert cli.watch("s1", args_ns(no_prompt=False)) == 0
@@ -531,12 +565,30 @@ def test_watch_interactive_approval_prompts_then_reconnects(monkeypatch, calls, 
         assert "left pending; approve later with: approve s1 a1" in out
 
 
+@pytest.mark.parametrize("asks_in, shows_in, no_prompt, told", [
+    (True, False, False, 1), (False, True, False, 1), (False, False, False, 1), (False, False, True, 0),
+    (True, True, True, 0)])
+def test_watch_without_a_terminal_says_once_where_to_answer(monkeypatch, calls, stream, capsys, asks_in, shows_in,
+                                                            no_prompt, told):
+    calls.responses[("GET", "/sessions/s1/approvals")] = [{"id": "a1"}, {"id": "a2"}]
+    calls.responses[("GET", "/sessions/s1")] = {"status": "done"}
+    stream.script.append([ev("approval_requested", 1, id="a1", tool="t", reason="r", args={}),
+                          ev("approval_requested", 2, id="a2", tool="t", reason="r", args={}),
+                          ev("status", 3, status="done")])
+    monkeypatch.setattr(cli.sys, "stdin", types.SimpleNamespace(isatty=lambda: asks_in))
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: shows_in)
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("must not prompt"))
+    assert cli.watch("s1", args_ns(no_prompt=no_prompt)) == 0
+    assert capsys.readouterr().err.count("harness approve s1") == told
+
+
 def test_watch_interactive_skips_prompt_when_already_decided(monkeypatch, calls, stream):
     calls.responses[("GET", "/sessions/s1/approvals")] = []
     calls.responses[("GET", "/sessions/s1")] = {"status": "done"}
     stream.script.append([ev("approval_requested", 1, id="a1", tool="t", reason="r", args={}),
                           ev("status", 2, status="done")])
     monkeypatch.setattr(cli.sys, "stdin", types.SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("must not prompt"))
     assert cli.watch("s1", args_ns(no_prompt=False)) == 0
 

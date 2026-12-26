@@ -187,7 +187,7 @@ def test_the_config_file_names_the_daemon_and_the_environment_wins(harness, daem
     assert (cli.BASE, cli.TOKEN) == (daemon.url, daemon.token)
 
 
-def test_new_list_show_transcript_approve_deny_and_send_watch(harness, daemon):
+def test_new_list_show_transcript_approve_deny_and_send_watch(harness, daemon, monkeypatch):
     code, out = harness("new", TWO_APPROVALS, "--project", "ui", "--detach")
     sid = session_id(out)
     assert code == 0 and out.startswith(f"session {sid} (ui, ")
@@ -199,7 +199,20 @@ def test_new_list_show_transcript_approve_deny_and_send_watch(harness, daemon):
     assert code == 0 and json.loads(out)["id"] == sid
     code, out = harness("transcript", sid)
     assert code == 0 and TWO_APPROVALS in out
-    assert harness("approve", sid) == (0, f"{first['id']} approved\n")
+    with pytest.raises(SystemExit, match="harness approve"):   # no terminal here to show the card and ask
+        harness("approve", sid)
+    assert [a["id"] for a in daemon.get(f"/sessions/{sid}/approvals")] == [first["id"]]
+    with monkeypatch.context() as at_a_terminal:
+        for stream in (sys.stdin, sys.stdout):
+            at_a_terminal.setattr(stream, "isatty", lambda: True, raising=False)
+        for name in ("_drop_typed_ahead", "_drop_pasted"):
+            at_a_terminal.setattr(cli, name, lambda: False)
+        at_a_terminal.setattr("builtins.input", lambda _question: "y")
+        code, out = harness("approve", sid)
+    assert code == 0 and out.endswith(f"\n{first['id']} approved\n")
+    card = out.replace("\n" + cli.WRAPPED, "")
+    assert f"approval needed [{first['id']}]: read_file — protected file (fake-model UI testing)" in card
+    assert '"path": "protected/a.json"' in card
     second = next(a for a in daemon.wait_approval(sid) if a["id"] != first["id"])
     assert harness("deny", sid, second["id"], "--note", "not this one") == (0, f"{second['id']} denied\n")
     daemon.wait_status(sid, "done")

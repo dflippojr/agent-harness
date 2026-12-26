@@ -69,14 +69,13 @@ _BY_SESSION = frozenset({
     "delete_review_comments", "insert_event", "events", "has_tool_result", "pushed_heads", "last_event_seq",
     "session_card_bits", "approval_for_exact_call", "use_approval", "approvals", "insert_app_tool_call",
     "get_app_tool_call", "app_tool_calls", "finish_app_tool_call", "patch_run", "unset_run", "bump_run",
-    "adopt_unnamed_run",
 })
 # The by-session calls above that write. An erased App session's id leaves the index, so they would land in the main
 # store (the owner's): they are refused for it instead.
 _SESSION_WRITES = frozenset({
     "add_checkpoint", "show_checkpoints_through", "delete_checkpoints", "put_artifact", "add_review_comment",
     "add_secret_dismissal", "delete_review_comments", "insert_event", "insert_app_tool_call", "finish_app_tool_call",
-    "patch_run", "unset_run", "bump_run", "adopt_unnamed_run", "use_approval",
+    "patch_run", "unset_run", "bump_run", "use_approval",
 })
 # Session columns the in-memory index of App sessions mirrors.
 _INDEXED = ("app_id", "owner_id", "kind", "status")
@@ -103,7 +102,8 @@ _STORE_HOME: dict[str, str | None] = {"credentials": "main", "sessions": None, "
                                      "usage": "main"}
 # SessionStores' own session methods that keep its index current (sessions and approvals): an App's route runs these
 # rather than its store's.
-_INDEXING = frozenset({"insert_session", "update_session", "delete_session", "insert_approval"})
+_INDEXING = frozenset({"insert_session", "update_session", "delete_session", "insert_approval",
+                       "adopt_unnamed_run"})
 # SessionStore's own methods: what a routing proxy (`<wrapper>.sessions`) hands out.
 _SESSION_METHODS = frozenset(n for n, v in vars(SessionStore).items() if callable(v) and not n.startswith("_"))
 # SessionStore methods about one App's own rows that take no session id (#992 stage 6): its end users, idempotency keys
@@ -325,7 +325,8 @@ class SessionStores:
     """The main Database plus one lazily opened store per App, behind the Database interface.
 
     Session calls route by session id through an in-memory index of App sessions (id -> App, owner, kind, status),
-    read from the App stores at startup and kept current by `insert_session`, `update_session` and `delete_session`.
+    read from the App stores at startup and kept current by `insert_session`, `update_session`, `delete_session` and
+    `adopt_unnamed_run`.
     Ids not in the index belong to Web's store (`self.web`; the main store until `migrate_web_store` has moved the
     owner's and members' sessions there), which is not indexed: it is open for the daemon's life. The index never
     runs ahead of what has committed: a new session routes to its App from the insert on (so the transaction creating
@@ -616,6 +617,21 @@ class SessionStores:
                 db.after_commit(lambda: self._record_error(app_id, reason))
         with self._using(app_id, write=True) as db:
             db.write(update, db)
+
+    def adopt_unnamed_run(self, sid: str) -> bool:
+        """SessionStore's, which may put the session back to `queued`: the index follows."""
+        self._refuse_erased(sid)
+        app_id = self.app_of(sid)
+        if not app_id:
+            return self.web.sessions.adopt_unnamed_run(sid)
+
+        def adopt(db: Database) -> bool:
+            adopted = db.sessions.adopt_unnamed_run(sid)
+            if adopted:
+                self._stage(db, sid)
+            return adopted
+        with self._using(app_id, write=True) as db:
+            return db.write(adopt, db)
 
     def _record_error(self, app_id: str, reason: str) -> None:
         """Count a failed session of App `app_id` in the main store, with the kind of error: its stop reason up to the

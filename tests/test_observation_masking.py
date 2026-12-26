@@ -1,4 +1,5 @@
 import hashlib
+import random
 
 import pytest
 
@@ -91,6 +92,76 @@ def test_receipts_are_not_masked_again():
     # Even with a tiny threshold a receipt is never wrapped in a second receipt.
     again, artifacts, _ = compaction.mask_used_results(once, {"c1": {"ok": True}}, 1)
     assert again == once and not artifacts
+
+
+def _call(tool_id, path):
+    return {"id": tool_id, "function": {"name": "read_file", "arguments": f'{{"path":"{path}"}}'}}
+
+
+@pytest.mark.parametrize("one_reply", [True, False], ids=["one reply", "two replies"])
+def test_each_note_names_its_own_call_when_an_id_repeats(one_reply):
+    """The model writes the ids and can repeat one, also within a reply: a result answers one call."""
+    first, second = {"role": "tool", "tool_call_id": "c1", "content": "a" * 2000}, {
+        "role": "tool", "tool_call_id": "c1", "content": "b" * 2000}
+    calls = [_call("c1", "a.txt"), _call("c1", "b.txt")]
+    reply = {"role": "assistant", "content": None}
+    messages = ([{**reply, "tool_calls": calls}, first, second] if one_reply else
+                [{**reply, "tool_calls": calls[:1]}, first, {**reply, "tool_calls": calls[1:]}, second])
+    masked, artifacts, _ = compaction.mask_used_results(
+        [*messages, {"role": "assistant", "content": "done"}], {"c1": {"ok": True}}, 2000)
+    notes = [m["content"] for m in masked if m["role"] == "tool"]
+    for note, path, content in zip(notes, ("a.txt", "b.txt"), ("a" * 2000, "b" * 2000), strict=True):
+        assert path in note and hashlib.sha256(content.encode()).hexdigest() in note
+    assert len(artifacts) == 2
+
+
+def _history(rng: random.Random, fork: bool, prune: bool) -> tuple[list[dict], list[dict], dict[int, int]]:
+    """A session's context, log and checkpoints after random steps, as the runner and the checkpointer change them. Each
+    result's content is its own number, which its event names too; one inherited by a fork has no event."""
+    context, events, seqs, saved, turn, number = [], [], {}, {}, 0, 0
+
+    def log(kind, **data):
+        events.append({"seq": len(events) + 1, "type": kind, "data": data})
+    for _ in range(3 if fork else 0):
+        number += 1
+        context = [*context, {"role": "tool", "tool_call_id": rng.choice("xyz"), "content": str(number)}]
+    if fork:
+        seqs[1], saved[1], turn = 0, context, 1
+        log("forked", parent="p", turn=1)
+    for _ in range(rng.randrange(2, 16)):
+        step = rng.choice(["result", "result", "checkpoint", "checkpoint", "rewind", "rewind", "summary", "prune"])
+        if step == "result":
+            number += 1
+            call_id = rng.choice("xyz")
+            context = [*context, {"role": "tool", "tool_call_id": call_id, "content": str(number)}]
+            log("tool_result", id=call_id, number=str(number))
+        elif step == "checkpoint":
+            seqs = {t: seq for t, seq in seqs.items() if t <= turn}  # a new turn replaces the ones rewound past
+            turn += 1
+            seqs[turn], saved[turn] = len(events), context
+        elif step == "rewind" and seqs:
+            turn = rng.choice(sorted(seqs))
+            context = saved[turn]
+            log("rewound", turn=turn)
+        elif step == "summary":
+            context = context[rng.randrange(2):]
+        elif step == "prune" and prune and seqs:
+            del seqs[rng.choice(sorted(seqs))]
+    return context, events, seqs
+
+
+@pytest.mark.parametrize("prune", [False, True], ids=["all checkpoints", "checkpoints pruned"])
+@pytest.mark.parametrize("fork", [False, True], ids=["own", "fork"])
+def test_a_result_gets_its_own_outcome_or_none_through_any_history(fork, prune):
+    rng = random.Random(1)
+    for _ in range(4000):
+        context, events, seqs = _history(rng, fork, prune)
+        outcomes = compaction.own_outcomes(context, events, seqs)
+        found = {i: outcomes[i]["number"] for i in outcomes}
+        logged = {e["data"].get("number") for e in events}
+        own = {i: m["content"] for i, m in enumerate(context) if m["content"] in logged}
+        assert found.items() <= own.items(), (context, events, seqs)
+        assert prune or found == own, (context, events, seqs)  # with every checkpoint there, each one is found
 
 
 def test_artifact_cap_scoping_and_ranges(tmp_path):

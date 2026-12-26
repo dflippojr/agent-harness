@@ -578,14 +578,14 @@ async def me(request: Request):
     member = ident.role == "member"
     usage = {}
     if member and ident.allowed:
-        from .storage import account_usage_bytes, quota_message
+        from .storage import usage_view
         account = m.db.accounts.account_by_id(ident.user_id)
         if account:
-            used = account_usage_bytes(cfg, ident.user_id)
+            used, note = usage_view(cfg, ident.user_id, int(account["disk_quota_bytes"]))
             usage = {
                 "disk_used_bytes": used,
                 "disk_quota_bytes": int(account["disk_quota_bytes"]),
-                "disk_note": quota_message(used, int(account["disk_quota_bytes"])),
+                "disk_note": note,
                 "max_running": int(account["max_running"]),
                 "max_queued": int(account["max_queued"]),
                 "running": m.db.sessions.count_sessions(ident.user_id, "running"),
@@ -656,8 +656,8 @@ async def create_project(body: CreateProject, request: Request):
     if ident.role == "member":
         if body.github:
             _require_same_origin(request, m)
-        return m.create_member_project(ident.user_id, body.name, body.description, body.repo,
-                                       github=body.github)
+        return await m.acreate_member_project(ident.user_id, body.name, body.description, body.repo,
+                                              github=body.github)
     if body.github:
         raise HarnessError(400, "GitHub sign-in is for household member projects; owner projects keep their "
                                 "existing credential path")
