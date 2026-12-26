@@ -30,8 +30,8 @@ Built 2026-09-14 against the always-on Qwen3.6-35B-A3B server (64K context), mem
   - A workspace from before this change loses the login at the start of its next run: in `origin`, and wherever else
     its git config or a submodule's repeats it. Only those addresses change. If the login can't be removed, the run
     fails and says so.
-  - A remote that the agent added itself with a different login stays as it is, and so does the text of files in the
-    work tree.
+  - A remote that the agent added itself with a different login stays as it is, and so do the files in the work tree,
+    a repository that the agent cloned there included. An ssh user name (`ssh://name@host/...`) is no login and stays.
   - A Mac Runner needs the update too: it makes the workspaces on the Mac.
 - At the end of every run the daemon commits anything left uncommitted ("Uncommitted work at the end of a run") and,
   for a **local** source, fetches the branch into that repo as `agent/<session>`. The work is then reviewable there

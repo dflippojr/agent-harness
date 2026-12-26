@@ -261,6 +261,8 @@ class Runner(HostedRuns):
         self.cfg = cfg
         self.hub = hub if hub is not None else NoRunnerHub()
         self.github_auth = None  # MemberGitHub, set by the Manager (issue #63)
+        # Maintenance._hand_back, set by it: gives files of the root sandbox back to the daemon user
+        self.hand_back: Callable[[Path, Path, str], bool] | None = None
         self.member_keys = None  # MemberKeys, set by the Manager (issue #393)
         self.warmer = warmer or NoWarmer()
         self.db = db
@@ -1829,7 +1831,7 @@ class Runner(HostedRuns):
         ws = Path(s["workspace"])
         if not project or not project.repo:
             if s["base_commit"] and s["target"] == "tower":  # the project is gone; its clone and `origin` are not
-                await asyncio.to_thread(projects.drop_login, ws)
+                await self._with_own_git_dir(s, projects.drop_login, ws)
             return
         remote = s["target"] != "tower"
         member = session_user_id(s) != OWNER_USER_ID
@@ -1891,7 +1893,24 @@ class Runner(HostedRuns):
             cap = None if remaining is None else remaining + dir_size(ws)
             return await asyncio.to_thread(
                 clone.isolated_refresh_origin, ws, project.repo, storage.user_root(self.cfg, uid), cap)
-        return await asyncio.to_thread(projects.refresh_origin, project, ws, base)
+        return await self._with_own_git_dir(s, projects.refresh_origin, project, ws, base)
+
+    async def _with_own_git_dir(self, s: dict, work, *args):
+        """`work(*args)` in a thread. The sandbox runs as root, so a submodule that the agent added belongs to root, and
+        the host can't take a login out of its config: then hand `.git` back to the daemon user and try once more."""
+        try:
+            return await asyncio.to_thread(work, *args)
+        except projects.LoginStays as e:
+            if not e.denied or self.hand_back is None:
+                raise
+            from . import storage
+            root = storage.session_dirs(self.cfg, s)["workspaces"]
+            try:
+                if not await asyncio.to_thread(self.hand_back, Path(s["workspace"]), root, ".git"):
+                    raise
+            except OSError as failed:
+                raise projects.LoginStays(failed, advice="send a message to try again") from None
+        return await asyncio.to_thread(work, *args)
 
     async def _github_refresh(self, s: dict, project) -> None:
         """Issue #63: update a member's managed copy from their private GitHub origin, host-side and credentialed.

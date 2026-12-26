@@ -516,11 +516,11 @@ class _StateDir:
             raise GitError(f"refusing git state {name}: not a regular file")
         return fd
 
-    def read_bytes(self, name: str, offset: int = 0) -> bytes:
-        """The content of regular file `name` from `offset` on, never through a link."""
+    def read_bytes(self, name: str, offset: int = 0, most: int = -1) -> bytes:
+        """The content of regular file `name` from `offset` on (`most` bytes of it, if given), never through a link."""
         with os.fdopen(self.open_read(name), "rb") as handle:
             handle.seek(offset)
-            return handle.read()
+            return handle.read(most)
 
     def append(self, name: str, data: bytes) -> None:
         """Append `data` to regular file `name`, created if missing. One write in append mode, so a line another
@@ -1497,43 +1497,93 @@ def without_login(text: str, repo: str) -> str:
 
 # ---------------------------------------------------------------- the login of the project's address, out of a workspace
 
-def _config_without(text: str, addresses: list[str]) -> str:
-    """git config file `text` without the logins of `addresses`: a whole login goes from every URL, a user name alone
-    from the URLs on its own host. Any other login stays: a remote that the agent added with one still works.
+# Far beyond any ordinary workspace: the agent writes these files, and the run waits for the clean-up.
+_CONFIG_BYTES = 2**20
+_LOGINS = 20  # different ones in the addresses of `origin`
+_MODULE_DEPTH = 64  # folders below `.git/modules`
+_LOGIN_SECONDS = 30.0  # for the whole workspace
+_SSH_USER = re.compile(r"(?:ssh|git\+ssh|ssh\+git)://[^\s/?#:@]*@(?![^/?#]*@)")
 
-    An edit of the text, so it also reaches a URL in a key (`url.<address>.insteadOf`) or a comment, moves nothing
-    else, and puts no login into the arguments of a `git config`."""
-    for address in addresses:
-        login, host = _login_and_host(address)
-        user = login[:-1].partition(":")[0] + "@"
-        own_host = f"(?={re.escape(host)}(?![\\w.:-]))"
-        for known, where in ((login, "" if ":" in login else own_host), (user, own_host)):
-            if login and known != "git@":  # the name `git` holds no secret, see `without_login`
-                quoted = known.replace("\\", "\\\\").replace('"', '\\"')  # as git writes it into a config file
-                text = re.sub(f"://(?:{re.escape(known)}|{re.escape(quoted)}){where}", "://", text)
-    return text
+
+class LoginStays(GitError):
+    """A login could not be taken out of a workspace, so no run may start there. `denied`: for lack of permission, so
+    it can work once the files belong to the daemon user."""
+
+    def __init__(self, reason: object, denied: bool = False,
+                 advice: str = "repair or remove that file in the workspace, or start a new session"):
+        super().__init__(f"the run did not start: could not take the repository's login out of the workspace's git "
+                         f"config: {reason}. The work in the workspace is untouched; {advice}.")
+        self.denied = denied
+
+
+def _saved_address(address: str) -> str:
+    """The repository address `address` as a workspace may hold it: without its login. An ssh user name alone stays:
+    it is no secret, and a fetch needs it."""
+    return address if _SSH_USER.match(address) else without_login(address, address)
+
+
+def _login_pattern(addresses: list[str]) -> re.Pattern | None:
+    """What to replace by `://` in a git config file to take the logins of `addresses` out of it: a whole login in
+    every URL, and its user name alone in a URL on the same host (not for ssh, see `_saved_address`). Any other login
+    stays: a remote that the agent added with one still works. None when there is no login."""
+    whole, users = set(), set()
+    for address in {address for address in addresses if _saved_address(address) != address}:
+        if len(address) > 4096:
+            raise LoginStays("the address of origin is longer than 4096 characters")
+        for inner in re.finditer("://", address):  # `https://proxy/https://user:token@host/...` too
+            login, host = _login_and_host(address[inner.start():])
+            user = login[:-1].partition(":")[0] + "@"
+            if ":" in login:
+                whole.add(login)
+            if user not in ("@", "git@"):  # the name `git` holds no secret, see `without_login`
+                users.add((user, host))
+        if len(whole | users) > 2 * _LOGINS:
+            raise LoginStays(f"the addresses of origin hold more than {_LOGINS} different logins")
+    if not whole and not users:
+        return None
+
+    def spelled(login: str) -> str:  # as it is, and as git writes it into a config file
+        quoted = login.replace("\\", "\\\\").replace('"', '\\"')
+        return f"(?:{re.escape(login)}|{re.escape(quoted)})"
+
+    logins = [spelled(login) for login in sorted(whole, key=len, reverse=True)]  # `a:p@w@` before `a:p@`
+    logins += [f"(?<!ssh://)(?<!ssh\\+git://){spelled(user)}(?={re.escape(host)}(?![\\w.:-]))" for user, host in users]
+    return re.compile(f"://(?:{'|'.join(logins)})")
 
 
 def _origin_with_login(text: str) -> list[str]:
     """The addresses of the remote `origin` in git config file `text` that hold a login."""
     listed = _run(["config", "--file", "-", "--null", "--list"], check=False, env=_isolate_env(), input_=text,
-                  lossless=True).out
-    entries = (item.partition("\n") for item in listed.split("\0"))
+                  lossless=True, timeout=30)
+    if listed.code != 0:  # broken: git reads no address from it, and the agent may repair it if it holds no login
+        if any(_saved_address(word) != word for word in text.split()):
+            raise LoginStays("git can't read .git/config, and there is a login in it")
+        return []
+    entries = (item.partition("\n") for item in listed.out.split("\0"))
     return [value for key, _, value in entries
-            if key in ("remote.origin.url", "remote.origin.pushurl") and without_login(value, value) != value]
+            if key in ("remote.origin.url", "remote.origin.pushurl") and _saved_address(value) != value]
 
 
 def _read_config(git_dir: _StateDir) -> str:
-    return git_dir.read_bytes("config").decode("utf-8", "surrogateescape")
+    data = git_dir.read_bytes("config", most=_CONFIG_BYTES + 1)
+    if len(data) > _CONFIG_BYTES:
+        raise LoginStays(f"a config file is larger than {_CONFIG_BYTES >> 10} KB")
+    return data.decode("utf-8", "surrogateescape")
 
 
-def _drop_from_config(git_dir: _StateDir, addresses: list[str]) -> None:
-    """Rewrite `config` in `git_dir` without the logins of `addresses`, under git's lock; not if it holds none."""
+def _drop_from_config(git_dir: _StateDir, login: re.Pattern) -> None:
+    """Rewrite `config` in `git_dir` without what `login` matches, under git's lock; not if it holds none.
+
+    An edit of the text, so it also reaches a URL in a key (`url.<address>.insteadOf`) or a comment, moves nothing
+    else, and puts no login into the arguments of a `git config`."""
     def cleaned() -> bytes:
-        return _config_without(_read_config(git_dir), addresses).encode("utf-8", "surrogateescape")
+        return login.sub("://", _read_config(git_dir)).encode("utf-8", "surrogateescape")
 
-    if cleaned() == git_dir.read_bytes("config"):
+    if not login.search(_read_config(git_dir)):
         return
+    if git_dir.fd is not None and not (folder := os.fstat(git_dir.fd).st_mode) & stat.S_IWUSR:
+        with suppress(PermissionError):  # made read-only by the agent; if it isn't ours, the caller hands it back
+            os.chmod(git_dir.fd, stat.S_IMODE(folder) | stat.S_IWUSR)
     try:
         with _entry_lock(git_dir, "config", time.monotonic() + _REF_LOCK_WAIT) as lock:
             mode = os.stat(git_dir._at("config"), dir_fd=git_dir.fd, follow_symlinks=False).st_mode
@@ -1543,10 +1593,14 @@ def _drop_from_config(git_dir: _StateDir, addresses: list[str]) -> None:
         git_dir.write_bytes("config", cleaned())
 
 
-def _drop_from_modules(directory: _StateDir, addresses: list[str]) -> None:
+def _drop_from_modules(directory: _StateDir, login: re.Pattern, deadline: float, depth: int = 0) -> None:
     """`_drop_from_config` for the git dir of each submodule below `directory` (`.git/modules`): git resolves a
     relative submodule address against `origin`, login included."""
+    if depth > _MODULE_DEPTH:
+        raise LoginStays(f"folders in .git/modules are nested more than {_MODULE_DEPTH} deep")
     for name in directory.names():
+        if time.monotonic() >= deadline:
+            raise LoginStays(f"it took longer than {_LOGIN_SECONDS:.0f} seconds")
         kind = directory.kind(name)
         if kind == _OTHER:
             raise GitError(f"refusing symlinked or special git state modules/{name}")
@@ -1554,13 +1608,20 @@ def _drop_from_modules(directory: _StateDir, addresses: list[str]) -> None:
             continue
         with directory.subdir(name) as sub:
             if sub.kind("HEAD") == _MISSING:  # the `a` of a submodule `a/b`
-                _drop_from_modules(sub, addresses)
+                _drop_from_modules(sub, login, deadline, depth + 1)
                 continue
-            if sub.kind("modules") == _DIR:
-                with sub.subdir("modules") as nested:
-                    _drop_from_modules(nested, addresses)
+            _drop_from_nested(sub, login, deadline, depth + 1)
             if sub.kind("config") != _MISSING:
-                _drop_from_config(sub, addresses)
+                _drop_from_config(sub, login)
+
+
+def _drop_from_nested(git_dir: _StateDir, login: re.Pattern, deadline: float, depth: int = 0) -> None:
+    kind = git_dir.kind("modules")
+    if kind == _OTHER:
+        raise GitError("refusing symlinked or special git state modules")
+    if kind == _DIR:
+        with git_dir.subdir("modules") as modules:
+            _drop_from_modules(modules, login, deadline, depth)
 
 
 def drop_login(workspace: Path, repo: str = "") -> None:
@@ -1568,34 +1629,39 @@ def drop_login(workspace: Path, repo: str = "") -> None:
 
     For a workspace that an earlier version cloned from an address with a login. That login is the one in `repo`, the
     project's address now, and any in the address of `origin`: the project's may have changed since. Only addresses
-    change; commits, branches, files and remotes stay (`_config_without`).
+    change; commits, branches, files and remotes stay (`_login_pattern`).
 
-    Raises GitError when a login is there and can't be removed, or when `repo` has one and the configuration can't be
-    checked (a link, say), so that no run starts with it.
+    Raises LoginStays when a login is there and can't be removed, or when the configuration can't be checked, so that
+    no run starts with it. A git dir that the host refuses as a whole does that only when `repo` has a login: host git
+    reports it otherwise.
     """
     if not os.path.lexists(workspace / ".git"):
         return
-    found = without_login(repo, repo) != repo
+    deadline = time.monotonic() + _LOGIN_SECONDS
     try:
-        with _StateDir.open(_resolve_workspace_git(workspace)[1]) as git_dir:
+        metadata = _resolve_workspace_git(workspace)[1]
+    except (GitError, OSError) as e:
+        if _saved_address(repo) == repo:
+            return
+        raise LoginStays(without_login(str(e), repo), isinstance(e, PermissionError)) from None
+    try:
+        with _StateDir.open(metadata) as git_dir:
             if git_dir.kind("config") == _MISSING:
                 return
-            origin = _origin_with_login(_read_config(git_dir))
-            found = found or bool(origin)
-            addresses = [address for address in (repo, *origin) if address]
-            if not found:
+            text = _read_config(git_dir)
+            known = _login_pattern([repo])  # known without git's reading of the file, which may be broken
+            login = _login_pattern([repo, *_origin_with_login(known.sub("://", text) if known else text)])
+            if login is None:
                 return
-            if git_dir.kind("modules") == _DIR:
-                with git_dir.subdir("modules") as modules:
-                    _drop_from_modules(modules, addresses)
-            _drop_from_config(git_dir, addresses)  # last: after a failure above, `origin` still names the login
+            _drop_from_nested(git_dir, login, deadline)
+            _drop_from_config(git_dir, login)  # last: after a failure above, `origin` still names the login
             if _origin_with_login(_read_config(git_dir)):
-                raise GitError("the address of origin still holds one")
-    except (GitError, OSError) as e:
-        if found:
-            reason = e.strerror if isinstance(e, OSError) else e
-            raise GitError("could not take the repository's login out of the workspace's git config: "
-                           f"{without_login(str(reason), repo)}") from None
+                raise LoginStays("the address of origin still holds one")
+    except LoginStays:
+        raise
+    except (GitError, OSError, subprocess.SubprocessError) as e:
+        reason = f"{e.strerror} ({e.filename})" if isinstance(e, OSError) else str(e)
+        raise LoginStays(without_login(reason, repo), isinstance(e, PermissionError)) from None
 
 
 def branch_name(sid: str) -> str:
@@ -1630,7 +1696,7 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
         args = ["clone", "--shared" if shared else "--no-hardlinks", "--config", "core.autocrlf=false"]  # LF checkout
     if project.base_branch:
         args += ["--branch", project.base_branch]
-    saved, env = without_login(src, src), None
+    saved, env = _saved_address(src), None
     if saved != src:
         env = os.environ.copy()
         _inject_config(env, [(f"url.{src}.insteadOf", saved)])
@@ -1656,7 +1722,7 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
 
     Fetches from `project.repo`, not the workspace's `origin` URL, which the agent can rewrite and which holds no
     login. With `base_branch`, only that branch is fetched. First takes a login that an earlier version left in the
-    workspace out of it, and raises GitError if that fails (`drop_login`).
+    workspace out of it, and raises LoginStays if that fails (`drop_login`).
     """
     drop_login(workspace, project.repo)
     refspec = (f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if base_branch
