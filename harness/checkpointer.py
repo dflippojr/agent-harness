@@ -5,6 +5,7 @@ so methods return their event payloads and the caller emits them on the event lo
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -395,13 +396,19 @@ class Checkpointer:
     def _fork_clone(parent: dict, ckpt: dict, new_sid: str, workspace: Path) -> dict:
         projects.require_host_git()  # before git init writes the fork's workspace
         parent_ws = Path(parent["workspace"])
-        # Also refuses a parent whose refs lead out of its workspace, before git runs there for the fetch.
         projects.git(parent_ws, "cat-file", "-e", f"{ckpt['head']}^{{commit}}", read_only=True)
-        projects._run(["init", "-q", "-b", "main", str(workspace)], env=projects._isolate_env())
+        # The owner's own hooks and templates are for their repositories, not for an agent's.
+        no_hooks = f"core.hooksPath={os.devnull}"
+        projects._run(["-c", no_hooks, "init", "-q", "--template=", "-b", "main", str(workspace)],
+                      env=projects._isolate_env())
         projects.git(workspace, "config", "core.autocrlf", "false")
-        projects.git(workspace, "fetch", "-q", "--no-tags", str(parent_ws), ckpt["head"], timeout=900)
         branch = projects.branch_name(new_sid)
-        projects.git(workspace, "checkout", "-q", "-b", branch, ckpt["head"])
+        # A push, not a fetch: a fetch would start a git in the parent's workspace that goes by its own git folder.
+        # Git gives the receiving side none of the settings of this one. A shallow parent makes a shallow fork.
+        receive = f"git -c {no_hooks} -c receive.shallowUpdate=true receive-pack"
+        projects.git(parent_ws, "push", "-q", "--no-verify", "--no-follow-tags", f"--receive-pack={receive}", "--",
+                     str(workspace), f"{ckpt['head']}:{projects.branch_ref(branch)}", timeout=900, read_only=True)
+        projects.git(workspace, "checkout", "-q", branch)
         cfg = workspace / ".git" / "config"
         for key, value in (("user.name", projects.AGENT_NAME), ("user.email", projects.AGENT_EMAIL)):
             projects.git(None, "config", "--file", str(cfg), key, value)

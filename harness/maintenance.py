@@ -42,7 +42,7 @@ from .fileops import remove_tree
 from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
-from .runner import ACTIVE, Runner, dir_size
+from .runner import ACTIVE, Runner, dir_size, remote_source
 from .sandbox import (FULL_ID, INSTALL_LABEL, SandboxUnavailable, install_identity, install_owner,
                       remove_egress_network, run_cmd)
 
@@ -342,7 +342,7 @@ class Maintenance:
         project = catalog.get_project(self.cfg, self.db, session_user_id(s), s.get("project") or "")
         try:
             result = await hub.call(s["target"], "cleanup_workspace", {
-                "session": s["id"], "repo": project.repo if project else "", "branch": s["branch"],
+                "session": s["id"], **remote_source(self.db, s, project), "branch": s["branch"],
                 "base_commit": s["base_commit"], "review": s["review"],
                 "saved": self._merged_head(s)}, timeout=300, wait_if_offline=False)
         except RunnerError as e:

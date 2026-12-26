@@ -305,12 +305,13 @@ def test_remote_head_change_refuses_publication(tmp_path, monkeypatch, action, c
 def test_scan_input_caps_return_no_partial_diffs(tmp_path, monkeypatch):
     async def body():
         async with session(tmp_path) as (m, s, ws, src, ex, runner):
+            given = {"session": s["id"], "base_commit": s["base_commit"], "repo": str(src), "base_only": False}
             (ws / "large.txt").write_text("a" * changes.MAX_DIFF_CHARS)
-            data = ex.op_scan_input({"session": s["id"], "base_commit": s["base_commit"]})
+            data = ex.handle("r", "scan_input", given)
             assert data["unavailable"] and "diffs" not in data
             (ws / "large.txt").unlink()
             monkeypatch.setattr(harness_runner, "MAX_SCAN_COMMITS", 0)
-            assert ex.op_scan_input({"session": s["id"], "base_commit": s["base_commit"]})["unavailable"]
+            assert ex.handle("r", "scan_input", given)["unavailable"]
     asyncio.run(body())
 
 
@@ -359,7 +360,9 @@ def test_remote_scan_reads_utf16_text_and_submodule_content_as_the_tower_does(tm
             assert KEY not in json.dumps(data)
             remote = data["secret_scan"]
             assert remote["status"] == "ok"
-            local = secret_scan.Scanner(gitleaks_tools).scan(changes.repo_diffs(ws, s["base_commit"]), sid)
+            with projects.session_workspace(ws, lambda: projects.borrowed(str(src), shared=True)):
+                diffs = changes.repo_diffs(ws, s["base_commit"])
+            local = secret_scan.Scanner(gitleaks_tools).scan(diffs, sid)
             where = [(f["file"], f["line"], f["rule"]) for f in local["findings"]]
             assert where == [("bad.txt", 1, "aws-access-token"), ("notes.txt", 2, "aws-access-token"),
                              ("vendor/lib/config.py", 1, "aws-access-token")]

@@ -131,7 +131,8 @@ def test_bare_source_merge_worktree_uses_the_private_root(tmp_path, shared_tmp, 
         return str(made[-1])
 
     monkeypatch.setattr(projects.tempfile, "mkdtemp", spy)
-    result = projects.merge(project, ws, SID, projects.branch_name(SID), "main", "Change value")
+    with projects.session_workspace(ws, lambda: projects.borrowed(project.repo, shared=True)):
+        result = projects.merge(project, ws, SID, projects.branch_name(SID), "main", "Change value")
     assert result["merged"] is True
     assert made and all(p.is_relative_to(private_root) for p in made)
     assert list(shared_tmp.iterdir()) == []

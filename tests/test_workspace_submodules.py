@@ -1090,6 +1090,7 @@ COMMANDS = {
     "diff-tree": ("-r", "HEAD~1", "HEAD"), "for-each-ref": (), "gc": ("--quiet",), "hash-object": ("-w", "f"),
     "init": ("-q", "other"), "ls-files": ("--stage", "--modified", "--others"), "ls-tree": ("-r", "HEAD"),
     "merge": ("-q", "--ff-only", "HEAD"), "merge-base": ("HEAD", "HEAD~1"), "mktree": (), "pack-refs": ("--all",),
+    "pack-objects": ("-q", "--all", "made"),
     "reflog": ("expire", "--all"), "remote": ("update",), "rev-list": ("--objects", "HEAD"), "rev-parse": ("HEAD",),
     "symbolic-ref": ("HEAD",), "update-index": ("--add", "--remove", "--", "lib", "f"),
     "update-ref": ("refs/heads/x", "HEAD"), "write-tree": (),
@@ -1108,6 +1109,7 @@ NOTHING_TO_DO = {
     "config": ("--get", "core.bare"), "diff-tree": ("-p", "HEAD", "HEAD"), "for-each-ref": ("refs/none",),
     "gc": ("--auto",), "hash-object": ("f",), "init": (), "ls-files": ("--", "none"), "ls-tree": ("HEAD", "none"),
     "merge": ("--ff-only", "HEAD~1"), "merge-base": ("HEAD", "HEAD"), "mktree": (), "pack-refs": (), "reflog": (),
+    "pack-objects": ("-q", "made"),
     "remote": (), "rev-list": ("HEAD..HEAD",), "rev-parse": ("--git-dir",), "symbolic-ref": ("-q", "HEAD"),
     "update-index": ("--refresh", "-q"), "update-ref": ("HEAD", "HEAD"), "write-tree": (),
 }
@@ -1119,7 +1121,8 @@ FAILS = {
     "commit-tree": ("none", "-m", "x"), "config": ("--get", "no.key"), "diff-tree": ("none",),
     "for-each-ref": ("--none",), "gc": ("--none",), "hash-object": ("none",), "init": ("f",),
     "ls-files": ("--error-unmatch", "none"), "ls-tree": ("none",), "merge": ("side",), "merge-base": ("HEAD", "none"),
-    "mktree": ("--none",), "pack-refs": ("--none",), "reflog": ("--none",), "remote": ("show", "none"),
+    "mktree": ("--none",), "pack-objects": ("--none",), "pack-refs": ("--none",), "reflog": ("--none",),
+    "remote": ("show", "none"),
     "rev-list": ("none",), "rev-parse": ("--verify", "none"), "symbolic-ref": ("none",),
     "update-index": ("--refresh",), "update-ref": ("HEAD", "none"), "write-tree": ("--prefix=none/",),
 }
@@ -1219,7 +1222,8 @@ NOT_IN_A_WORKSPACE = {
     ("harness/policy.py", "_git_command"): "takes a command apart, starts nothing",
 }
 # The functions of `harness.projects` that work on the owner's source repository, where git runs as given.
-ON_THE_SOURCE = {"_is_bare", "head", "_delete_branch", "_merge_saved", "_saved_tip", "_squash_commit", "git"}
+ON_THE_SOURCE = {"_is_bare", "head", "_delete_branch", "_merge_saved", "_saved_tip", "_squash_commit", "git", "borrowed",
+                 "_source_objects"}
 
 
 def _callee(node: ast.Call) -> str:

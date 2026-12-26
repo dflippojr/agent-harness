@@ -18,6 +18,7 @@ The sandbox can neither read nor write anything under ~/.agent-harness except th
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import os
@@ -56,6 +57,9 @@ OUTPUT_CAP = 1_000_000      # characters of command output kept (the daemon trim
 SESSION_RE = re.compile(r"^[0-9a-f]{10}$")
 HTTPS_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(:\d+)?/[^\s'\"`$\\]+")
 RID_OPS = frozenset({"shell", "git_clone"})  # the ops that need the request id
+# The ops that run host git on the session's workspace once it is there.
+GIT_OPS = frozenset({"refresh_origin", "save_branch", "changes", "merge", "push", "scan_input", "secret_published",
+                     "cleanup_workspace"})
 STAGING_PREFIX, REMOVING_PREFIX = ".seeding-", ".removing-"  # session directories on their way in and out
 TOOLS_SUFFIX = ".tools"  # <tmp base>/<session id>.tools: the session's Gradle and Maven homes
 # What a session's tools directory gets copied from the owner's read-only build tool homes: (home dir, entries, dir).
@@ -209,6 +213,23 @@ class Executor:
             repo = str(path)
         return Project(repo, params.get("base_branch") or "")
 
+    def borrowing(self, op: str, p: dict):
+        """For host git on session `p["session"]`: which repository its workspace borrows objects from, by the project
+        and the kind of clone that the Server names (`op_prepare`)."""
+        ws, repo = self.workspace(p["session"]), p.get("repo") or ""
+        # Without the source git could not read the workspace, and the Changes view would be empty. A cleanup without a
+        # repository runs no git.
+        unnamed = "base_only" not in p if repo else op != "cleanup_workspace"
+        if unnamed and (ws / ".git" / "objects" / "info" / "alternates").exists():
+            raise OpError("the Server didn't say which repository this workspace borrows objects from: its project is "
+                          "gone, or the Server is older than this runner", "git")
+
+        def borrows() -> tuple[bytes, ...]:
+            if not repo or p.get("base_only", True):
+                return ()
+            return projects.borrowed(self.project(p).repo, shared=True)
+        return projects.session_workspace(ws, borrows)
+
     def disk(self) -> tuple[float, float]:
         self.workspaces.mkdir(parents=True, exist_ok=True)
         usage = shutil.disk_usage(self.workspaces)
@@ -232,6 +253,9 @@ class Executor:
         if fn is None:
             raise OpError(f"unknown op {op!r} (runner version {VERSION}); redeploy the runner")
         try:
+            if op in GIT_OPS:
+                with self.borrowing(op, params):
+                    return fn(params)
             return fn(rid, params) if op in RID_OPS else fn(params)
         except ToolError as e:
             raise OpError(str(e), "tool") from e
@@ -473,9 +497,10 @@ class Executor:
 
     def op_save_branch(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
-        saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
-        published = projects.publish_local(project, ws, p["branch"], last_saved=p.get("saved") or "")
-        return {**saved, "published": bool(published), "head": projects.head(ws)[:12], "saved": published[:12],
+        step = functools.partial(projects.when_there_is_room, iter(projects.ROOM_WAITS))
+        saved = step(projects.save_work, ws, f"Uncommitted work at the end of a run (session {sid})")
+        published = step(lambda: projects.publish_local(project, ws, p["branch"], last_saved=p.get("saved") or ""))
+        return {**saved, "published": bool(published), "head": step(projects.head, ws)[:12], "saved": published[:12],
                 **projects.saved_commits(ws, p["base_commit"])}
 
     def op_changes(self, p: dict):

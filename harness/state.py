@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -123,6 +124,19 @@ def _posix(path: str) -> str:
     return path.replace("\\", "/").strip().strip('"')
 
 
+def _none_without_git(ask):
+    """None from `ask` when host git doesn't read the workspace (`projects.git` raises it), never part of an answer."""
+    @functools.wraps(ask)
+    def asked(*args):
+        from .projects import GitError
+        try:
+            return ask(*args)
+        except GitError:
+            return None
+    return asked
+
+
+@_none_without_git
 def git_porcelain(root: Path) -> list[str] | None:
     """`git status --porcelain` lines at the workspace root, or None if this is not a usable git repo."""
     return _git_lines(root, "status", "--porcelain=v1", "--untracked-files=all")
@@ -166,6 +180,7 @@ def _file_digest(root: Path, rel: str) -> str | None:
         return None
 
 
+@_none_without_git
 def snapshot_git_baseline(root: Path) -> dict | None:
     """HEAD at run start plus content hashes of paths already dirty in the worktree."""
     porcelain = git_porcelain(root)
@@ -195,6 +210,7 @@ def _committed_name_status(root: Path, head: str | None) -> list[str] | None:
     return _git_lines(root, "diff", "--name-status", "-M", f"{empty.out.strip()}..HEAD")
 
 
+@_none_without_git
 def files_modified_since(root: Path, baseline: dict | None) -> list[str] | None:
     """Committed, staged, unstaged, and untracked paths since the run-start baseline, or None if git fails."""
     porcelain = git_porcelain(root)

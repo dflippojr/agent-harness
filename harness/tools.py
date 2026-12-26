@@ -275,10 +275,12 @@ class Workspace:
                 await finish_then_cancel(asyncio.to_thread(remove_tree, outside))
 
     async def _clone_local(self, source: Path, tree: Path, branch_args: list[str]) -> None:
+        """`--dissociate`: of a repository that borrows objects itself, those are copied too."""
         from .projects import NO_LAZY_FETCH, workspace_args
         code, out, err = await run_cmd(
-            ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", *branch_args, "--",
-                                     str(source), str(tree)])], timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN)
+            ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", "--dissociate",
+                                     *branch_args, "--", str(source), str(tree)])],
+            timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN)
         if code != 0:
             raise _clone_failed(code, out + err)
 
