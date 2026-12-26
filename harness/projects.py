@@ -24,6 +24,15 @@ and index a checkpoint rewind puts back (`put_state_file`). The agent's git may 
 no harness lock orders it: a read-only host call writes nothing back, and a writing one changes only the refs its own
 git command changed, under git's lock files, never one the agent moved meanwhile (`_write_back`).
 Platforms without descriptor-relative calls refuse.
+
+Git calls in a workspace leave submodules alone. For some commands git starts a second git inside each checked-out
+submodule, and that one reads the submodule's own config, which the isolation here doesn't cover. `workspace_args`
+decides for every command that none is started: `_run` and the other places that start git on the host pass their
+arguments through it, and it refuses a command it doesn't list. The submodule's pointer is still compared and
+committed. `harness.changes` reads a submodule's content with isolated calls of its own (`git(..., within=...)`).
+
+A host call in a workspace never fetches an object that its repository lacks (`NO_LAZY_FETCH`): it fails.
+
 Windows refuses every host git operation on a workspace for now (`require_host_git`, #973).
 """
 
@@ -48,6 +57,8 @@ from urllib.parse import unquote
 from weakref import WeakValueDictionary
 
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
+    from collections.abc import Sequence
+
     from .config import Project
 
 AGENT_NAME = "Agent (agent-harness)"
@@ -57,12 +68,15 @@ _SAFE_CONFIG_KEYS = {
     "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
     "core.ignorecase", "core.precomposeunicode", "core.protectntfs", "core.protecthfs",
     "core.autocrlf", "core.eol", "core.symlinks", "core.quotepath",
-    "extensions.objectformat", "extensions.preciousobjects", "extensions.partialclone",
+    "extensions.objectformat", "extensions.preciousobjects",
     "user.name", "user.email",
 }
-# No url/pushurl/promisor: host fetch and push name the project's repository from the daemon's record, so a remote
-# URL written into the workspace config never decides where host-side git connects.
-_SAFE_REMOTE_KEYS = {"fetch", "mirror", "prune", "tagopt", "partialclonefilter"}
+# No url/pushurl/promisor/partialclonefilter: host fetch and push name the project's repository from the daemon's
+# record, so a remote URL written into the workspace config never decides where host-side git connects. With either of
+# the last two, git fetches a missing object from that remote, whose name can be an address.
+_SAFE_REMOTE_KEYS = {"fetch", "mirror", "prune", "tagopt"}
+# A second lock on that, for a git that knows it (2.39.5 does): a missing object is an error, never a fetch.
+NO_LAZY_FETCH = {"GIT_NO_LAZY_FETCH": "1"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
@@ -110,6 +124,23 @@ class GitError(Exception):
     def __init__(self, message: str, status: int = 409):
         super().__init__(message)
         self.status = status
+
+
+def _readable(path: str) -> str:
+    """`path` from a lossless git call (`_run`) as a text that can be shown and stored."""
+    return path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+class NotSaved(GitError):
+    """A snapshot left out files whose names git takes into no commit (`git~1`, or a link named `.gitmodules`). All
+    the rest is committed; `committed` is what the snapshot would have returned."""
+
+    def __init__(self, paths: list[str], committed: bool):
+        shown = [repr(_readable(path)) for path in paths[:10]]
+        more = f" and {len(paths) - 10} more" if len(paths) > 10 else ""
+        super().__init__(f"git can't store files of these names, so they were left out: {', '.join(shown)}{more}. "
+                         "Rename or remove them")
+        self.committed = committed
 
 
 def require_host_git() -> None:
@@ -164,13 +195,117 @@ def _safe_config_key(key: str) -> bool:
     return False
 
 
+GITLINK = 0o160000           # index mode of a submodule or another nested repository
+
+
+def index_entries(raw: bytes):
+    """(mode, file bytes, path) of each entry of a git index, read from the file itself rather than another git
+    process. Only the version 2/3 layout git writes by default is parsed; another version yields nothing."""
+    if len(raw) < 12 or raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
+        return
+    version, count, pos = int.from_bytes(raw[4:8], "big"), int.from_bytes(raw[8:12], "big"), 12
+    for _ in range(count):       # fixed 62-byte header (+2 extended flags), the path, NUL padding to 8 bytes
+        if pos + 62 > len(raw):
+            return
+        mode, size = int.from_bytes(raw[pos + 24:pos + 28], "big"), int.from_bytes(raw[pos + 36:pos + 40], "big")
+        flags = int.from_bytes(raw[pos + 60:pos + 62], "big")
+        start = pos + 62 + (2 if version == 3 and flags & 0x4000 else 0)
+        end = raw.find(b"\0", start)
+        if end < 0:
+            return
+        yield mode, size, raw[start:end].decode("utf-8", "surrogateescape")
+        pos += ((end - pos) // 8 + 1) * 8
+
+
+# Settings that keep git out of submodules, for every host command in a workspace. They stand after the caller's own
+# `-c` options and beat every config file. The last one is for another repository the workspace borrows objects from:
+# git would start `git for-each-ref` there, and `true` lists nothing instead.
+_NO_SUBMODULES = (
+    "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false", "-c", "push.recurseSubmodules=no",
+    "-c", "diff.ignoreSubmodules=dirty", "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false",
+    "-c", "core.alternateRefsCommand=true",
+)
+_POINTER_ONLY = ("--ignore-submodules=dirty",)   # compares a submodule's pointer, not the files in it
+# Every git command the host may run in a workspace, with the options it needs beside `_NO_SUBMODULES` because
+# `.gitmodules` or the command's default beats the setting. Before adding one, check that it starts no git inside a
+# submodule, also when it has nothing to do, fails or prints advice (tests/test_workspace_submodules.py). `add` is a
+# case of its own: see `workspace_args`. `commit` isn't here: with nothing to commit it prints a status that looks into
+# submodules whatever the settings and options say (`_commit_index`).
+_WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
+    "status": (*_POINTER_ONLY, "--no-show-stash"),      # a stash adds a line of its own
+    "diff": _POINTER_ONLY, "log": _POINTER_ONLY, "show": _POINTER_ONLY,
+    # On these two the setting is enough by itself: the option is a second lock.
+    "fetch": ("--recurse-submodules=no",), "push": ("--recurse-submodules=no",),
+    # Without -q a checkout ends with a list of the changed files, for which git looks into submodules.
+    "clone": ("--no-recurse-submodules",), "checkout": ("--no-recurse-submodules", "-q"),
+    "reset": ("--no-recurse-submodules",), "read-tree": ("--no-recurse-submodules",),
+    "merge": ("--ff-only",),    # a merge of two lines of work looks into submodules when it can't be done
+    **dict.fromkeys((
+        "add", "cat-file", "checkout-index", "commit-tree", "config", "diff-tree", "for-each-ref", "gc",
+        "hash-object", "init", "ls-files", "ls-tree", "merge-base", "mktree", "pack-refs", "reflog", "remote",
+        "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref", "write-tree"), ()),
+}
+_VALUE_OPTIONS = ("-c", "-C", "--git-dir", "--work-tree")   # git's own options whose value is the next argument
+# Options that would undo the above again, whatever stands before them.
+_INTO_SUBMODULES = re.compile(r"--(recurse-submodules(?!=no$)|ignore-submodules(?!=dirty$)|submodule(?!=short$)|"
+                              r"ff|no-ff|no-quiet)(=|$)")
+# `checkout -m` merges the uncommitted work, and looks into submodules for it.
+_CHECKOUT_MERGE = re.compile(r"-[^-]*m|--m|--conflict")
+
+
+def holds_submodule(index: Path) -> bool:
+    """Whether index file `index` has an entry for a nested repository. One in a layout `index_entries` can't read
+    counts as having one; a missing one has none."""
+    try:
+        raw = index.read_bytes()
+    except FileNotFoundError:
+        return False
+    if raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
+        return True
+    # The bytes of the mode first: few indexes hold them, and reading the entries takes longer.
+    return GITLINK.to_bytes(4, "big") in raw and any(mode == GITLINK for mode, _, _ in index_entries(raw))
+
+
+def workspace_args(git_args: Sequence[str], own_index: Path | None = None) -> list[str]:
+    """`git_args` (all that follows `git`) for a host command in a workspace, or in a clone made from one, so that
+    it starts no git inside a submodule. The one place that decides this: whatever starts git there passes its
+    arguments through here, and a command that isn't in `_WORKSPACE_COMMANDS` is refused (ValueError).
+
+    `git add` starts `git status` inside each submodule its index lists, and has no option against it. It is allowed
+    only on `own_index`, an index file that is the caller's alone and lists none; `git` replaces an `add -A` on a
+    workspace's own index (`_add_all`).
+    """
+    args = list(git_args)
+    at = 0
+    while at < len(args) and args[at].startswith("-"):
+        at += 2 if args[at] in _VALUE_OPTIONS else 1
+    command = args[at] if at < len(args) else ""
+    if command not in _WORKSPACE_COMMANDS:
+        raise ValueError(f"git {command or '(no command)'} isn't one of the host's git commands in a workspace")
+    rest = args[at + 1:]
+    options = rest[:rest.index("--")] if "--" in rest else rest
+    for option in options:
+        if _INTO_SUBMODULES.match(option) or command == "checkout" and _CHECKOUT_MERGE.match(option):
+            raise ValueError(f"git {command} {option} would go into submodules")
+    if command == "add" and (own_index is None or holds_submodule(own_index)):
+        raise ValueError("git add needs an index of the caller's own that lists no submodule")
+    return [*args[:at], *_NO_SUBMODULES, command, *_WORKSPACE_COMMANDS[command], *rest]
+
+
 def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: str | None = None,
-         env: dict | None = None, cwd: str | None = None, lossless: bool = False) -> GitResult:
+         env: dict | None = None, cwd: str | None = None, lossless: bool = False, trusted: bool = False,
+         own_index: Path | None = None) -> GitResult:
     """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
-    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back."""
+    `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back, and `input_` is encoded the same way.
+    `trusted`: the command is for the owner's source repository, so it runs as given; any other goes through
+    `workspace_args`, which `own_index` is for, and fetches no missing object."""
+    command = list(git_args) if trusted else workspace_args(git_args, own_index)
+    if not trusted:
+        env = {**(os.environ if env is None else env), **NO_LAZY_FETCH}
     try:
         proc = subprocess.run(
-            ["git", *git_args], input=input_.encode("utf-8") if lossless and input_ is not None else input_,
+            ["git", *command],
+            input=input_.encode("utf-8", "surrogateescape") if lossless and input_ is not None else input_,
             capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
             errors=None if lossless else "replace",
             timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
@@ -872,13 +1007,77 @@ def _packed_refs(data: bytes) -> dict[str, bytes]:
     return refs
 
 
+# What `git check-ref-format` refuses anywhere in a ref name: control characters, space and ~^:?*[\, `..`, `@{`, an empty
+# component, one that starts with `.` or ends in `.lock`, and a `.` at the end.
+_NO_REF_NAME = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|\Z)|(?:[/.]\Z)")
+
+
 def _under_refs(name: str) -> bool:
-    """Whether `name` is a ref name under refs/: only those are written back. Ref names that git itself would refuse
-    are not written back: a component that is empty, starts with `.` or ends in `.lock`, or a control character."""
-    top, *rest = name.split("/")
-    return (top == "refs" and bool(rest)
-            and not any(not part or part.startswith(".") or part.endswith(".lock") for part in rest)
-            and not any(ord(char) < 32 or ord(char) == 127 for char in name))
+    """Whether `name` is a ref name under refs/ that git itself would take. Anything else is no name to follow, write
+    or write back: git makes the path of a ref's file from its name, so `..` in it would lead out of the git dir."""
+    return name.startswith("refs/") and not _NO_REF_NAME.search(name)
+
+
+def branch_ref(branch: str) -> str:
+    """`refs/heads/<branch>`; GitError when that is no ref name."""
+    ref = f"refs/heads/{branch}"
+    if not _under_refs(ref):
+        raise GitError(f"refusing git branch name {branch[:100]!r}")
+    return ref
+
+
+def _symbolic(value: bytes) -> str | None:
+    """The name a symbolic ref leads to, read as git reads it, or None for any other value."""
+    return os.fsdecode(value[4:].strip()) if value.startswith(b"ref:") else None
+
+
+def head_names(head: bytes) -> tuple[str, str]:
+    """What the content of a HEAD file says: ("", ref) for a branch, (commit id, "") for a detached HEAD. GitError for
+    anything else."""
+    ref = _symbolic(head)
+    if ref is None:
+        commit = (head.split() or [b""])[0].decode("ascii", "replace")
+        if _COMMIT_ID.fullmatch(commit) and head.startswith(commit.encode()):
+            return commit, ""
+    elif ref.startswith("refs/heads/") and _under_refs(ref):
+        return "", ref
+    raise GitError("refusing git HEAD: it holds neither a commit id nor the name of a branch")
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+
+
+def _check_ref_state(state: _RefState) -> None:
+    """Refuse (GitError) a workspace's ref state that names a ref git would not take, before git runs on the copy: a
+    symbolic ref leads git to the file of that name, and it writes there. The target of each symbolic ref is checked,
+    so a chain of them is too."""
+    if "HEAD" in state.files:
+        head_names(state.files["HEAD"])
+    for name in ("ORIG_HEAD", "FETCH_HEAD"):    # git writes a commit id over the first, or where it leads
+        if _symbolic(state.files.get(name, b"")) is not None:
+            raise GitError(f"refusing git state {name}: a symbolic ref")
+    for name in _packed_refs(state.files.get("packed-refs", b"")):
+        if not _under_refs(name):
+            raise GitError(f"refusing git ref name {name[:100]!r} in packed-refs")
+    for name, value in state.refs.items():
+        target = _symbolic(value)
+        if target is not None and not _under_refs(target):
+            raise GitError(f"refusing git ref {name[:100]!r}: it leads to {target[:100]!r}, which is no ref name")
+
+
+def _check_git_folder(index_dir: Path, metadata: Path) -> None:
+    """Refuse (GitError) a link in the workspace's git dir at a place git writes to directly: the index, the objects
+    folder and what is in it. Makes the objects folder if there is none."""
+    try:
+        with _StateDir.open(index_dir) as folder:
+            if folder.kind("index") not in (_FILE, _MISSING):
+                raise GitError("refusing symlinked or special git state index")
+        with _StateDir.open(metadata) as folder, folder.open_or_create_subdir("objects") as objects:
+            for name in objects.names():
+                if objects.kind(name) == _OTHER:
+                    raise GitError(f"refusing symlinked or special git state objects/{name}")
+    except OSError as e:
+        raise GitError(f"could not read the git folder: {e.strerror or e}") from e
 
 
 def _without_packed(data: bytes, drop: set[str]) -> bytes:
@@ -1215,6 +1414,16 @@ def _copy_index(src: Path, dst: Path) -> None:
         raise GitError(f"could not copy the git index: {e.strerror or e}") from e
 
 
+def read_state_file(git_dir: Path, name: str) -> bytes | None:
+    """The content of regular file `name` below canonical git dir `git_dir`, or None when there is none. A link at it
+    or on the way is refused (GitError)."""
+    try:
+        with _StateDir.open(git_dir) as d:
+            return _read_if_file(d, name)
+    except OSError as e:
+        raise GitError(f"could not read git state {name}: {e.strerror or e}") from e
+
+
 def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
     """Replace regular file `name` in canonical git dir `git_dir` with `data`, or remove it when `data` is None.
 
@@ -1285,6 +1494,9 @@ def _isolated_flags(work_tree: Path, tmp: Path, hooks: Path) -> list[str]:
         "-c", "core.fsmonitor=",
         "-c", "core.useBuiltinFSMonitor=false",
         "-c", f"core.hooksPath={hooks.as_posix()}",
+        # No tidying after a fetch or merge: it would rewrite the workspace's objects folder, and one in the background
+        # would still use the throwaway git dir when that is removed.
+        "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.writeCommitGraph=false",
         "-c", "core.pager=cat",
         "-c", "core.editor=true",
         "-c", "commit.gpgSign=false",
@@ -1317,22 +1529,29 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
         cmd = ["-c", "core.quotepath=off"]
         if repo is not None:
             cmd += ["-c", f"safe.directory={Path(repo).as_posix()}", "-C", str(repo)]
-        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless)
+        return _run(cmd + list(args), timeout=timeout, check=check, input_=input_, lossless=lossless,
+                    trusted=repo is not None)
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
     if index is not None and not read_only:
         raise GitError("a scratch index is for read-only git commands only")
     shared = _SHARED_READS.get() if read_only else None
+    add_all = args == ("add", "-A") and index is None
     try:
         if shared is not None:
             flags, env = shared.enter(Path(repo), within)
             result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
-                          env=_with_index(env, index), lossless=lossless)
+                          env=_with_index(env, index), lossless=lossless, own_index=index)
         else:
             with isolated_git_dir(Path(repo), _isolate_env(), within=within, read_only=read_only) as \
                     (flags, env, _tmp):
-                result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
-                              env=_with_index(env, index), lossless=lossless)
+                if add_all:
+                    result, refused = _add_all(Path(repo), flags, env, timeout)
+                    if refused:     # as `git add` does; all the rest is staged, which git leaves undone
+                        result = GitResult(1, "", str(NotSaved(refused, False)))
+                else:
+                    result = _run(flags + list(args), timeout=timeout, check=False, input_=input_,
+                                  env=_with_index(env, index), lossless=lossless, own_index=index)
     except GitError as e:
         if check:
             raise
@@ -1340,6 +1559,129 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
     if check and result.code != 0:
         raise GitError(f"git {' '.join(args[:3])} failed: {result.text[-1500:]}")
     return result
+
+
+def _add_all(work_tree: Path, flags: list[str], env: dict, timeout: float) -> tuple[GitResult, list[str]]:
+    """`git add -A` on a workspace's own index, without git's look inside each submodule (`workspace_args`): the
+    changed and new paths come from `git status`, and one `git update-index`, which only reads a submodule's HEAD, opens
+    the files and puts them into the index. Before it, a path leaves the index when it is gone, or is a folder now and
+    was a file, so either can take the other's place. Returns the result and the paths whose names git refuses, which
+    `update-index` passes over; `git add` would stage nothing then."""
+    def run(*args: str, paths: Sequence[str] = ()) -> GitResult:
+        return _run([*flags, *args], timeout=timeout, check=False, env=env, lossless=True,
+                    input_="".join(f"{path}\0" for path in paths) if paths else None)
+
+    listed = run("status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all")
+    if listed.code != 0:
+        return listed, []
+    submodule, gone, there, hidden = f"{GITLINK:o}", [], [], []
+    for entry in filter(None, listed.out.split("\0")):
+        kind = entry[:2]
+        if kind in ("# ", "! "):
+            continue    # what a setting of the owner's adds (`# stash 1`), and ignored files
+        if kind == "? ":
+            there.append(entry[2:].removesuffix("/"))   # `dir/`: a nested repository
+            continue
+        # `1 <XY> <sub> <modes: HEAD, index, work tree> <2 ids> <path>`, or for a conflict
+        # `u <XY> <sub> <modes: the ancestor's, ours, theirs, work tree> <3 ids> <path>`
+        count = {"1 ": 8, "u ": 10}.get(kind, 0)
+        fields = entry.split(" ", count) if count else []
+        if len(fields) != count + 1 or not count:       # a rename (`2`) is never asked for
+            raise GitError(f"could not read git's list of changed files: {_readable(entry)[:100]!r}")
+        path, status = fields[-1], fields[1]
+        folder = _is_folder(work_tree / path)
+        repository = folder and os.path.lexists(work_tree / path / ".git")
+        if kind == "1 ":
+            if status[1] == ".":
+                continue    # staged, and the file is still as staged
+            if status[1] == "D":
+                gone.append(path)
+                continue
+            if folder and fields[4] != submodule:   # a repository in a file's place
+                gone.append(path)
+            there.append(path)
+            continue
+        sides = [mode for mode in fields[3:6] if mode != "000000"]
+        # In the place of a file, a plain folder's own files are listed as untracked. In the place of a submodule, it
+        # means that one isn't checked out and nobody has decided which pointer counts: `update-index` refuses it as
+        # `git add` does. Like `git add`, go by the first side the conflict left.
+        if not folder or repository or sides[0] == submodule:
+            there.append(path)
+        else:
+            gone.append(path)
+            if submodule in sides:
+                hidden.append(path)
+    if hidden:      # a submodule's entry kept the folder's files off the list; `git add` would need a second run
+        result = run("update-index", "--force-remove", "-z", "--stdin", paths=hidden)
+        if result.code == 0:
+            result = run("ls-files", "--others", "--exclude-standard", "-z")
+        if result.code != 0:
+            return result, []
+        inside = tuple(f"{path}/" for path in hidden)
+        there += [path.removesuffix("/") for path in result.out.split("\0") if path.startswith(inside)]
+    there = _breaks_first(there)
+    result = GitResult(0, "", "")
+    for options, paths in ((("--force-remove",), gone), (("--add", "--remove", "--replace"), there)):
+        if paths and result.code == 0:
+            result = run("update-index", *options, "-z", "--stdin", paths=paths)
+    if result.code != 0 or "Ignoring path " not in result.err:
+        return result, []
+    return result, [path for path in _refused_names(result.err, there) if os.path.lexists(work_tree / path)]
+
+
+def _breaks_first(paths: list[str]) -> list[str]:
+    """The order in which `_refused_names` needs `update-index` to be given its paths: names with line breaks first, and
+    of two that begin alike the longer one first."""
+    return sorted((path for path in paths if "\n" in path), reverse=True) + [path for path in paths if "\n" not in path]
+
+
+def _refused_names(err: str, given: list[str]) -> list[str]:
+    """The paths of `given`, in that order (`_breaks_first`), that `update-index` says it ignored. It writes each on a
+    line of its own, unquoted, so a name with a line break takes several, the first of which can look like another
+    name's. Such a name comes first here, and each path is compared with the next message only."""
+    refused, at, start = [], 0, "Ignoring path "
+    for path in given:
+        while at < len(err) and not err.startswith(start, at):      # a warning
+            at = err.find("\n", at) + 1 or len(err)
+        said = f"{start}{_readable(path)}\n"
+        if err.startswith(said, at):
+            refused.append(path)
+            at += len(said)
+    return refused
+
+
+def _is_folder(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _commit_index(flags: list[str], env: dict, message: str) -> bool:
+    """Commit the index on HEAD's branch as `git commit --no-verify -m` does: its author, message, parent and reflog
+    entry. False when the index holds what HEAD does, and then nothing is written. Built from commands that never look
+    at the work tree, so what changes there meanwhile makes no difference (see `_WORKSPACE_COMMANDS`)."""
+    def run(*args: str, check: bool = True, input_: str | None = None) -> str:
+        result = _run([*flags, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}", *args],
+                      env=env, check=False, input_=input_)
+        if check and result.code != 0:
+            raise GitError(f"git {args[0]} failed: {result.text[-1500:]}")
+        return result.out.strip() if result.code == 0 else ""
+
+    message = message.strip()
+    tree = run("write-tree")
+    parent = run("rev-parse", "--verify", "-q", "HEAD", check=False)     # none on a branch without a commit
+    if parent:
+        before = run("rev-parse", f"{parent}^{{tree}}")
+    else:       # the id of an empty tree, in the repository's own format
+        before = run("hash-object", "-t", "tree", "--stdin", input_="")
+    if tree == before:
+        return False
+    commit = run("commit-tree", *(("-p", parent) if parent else ()), tree, input_=f"{message}\n")
+    # The value HEAD must still have: an empty one means that its branch must not exist yet.
+    entry = f"commit{'' if parent else ' (initial)'}: {message.splitlines()[0]}"
+    run("update-ref", "-m", entry, "HEAD", commit, parent)
+    return True
 
 
 def _with_index(env: dict, index: Path | None) -> dict:
@@ -1425,13 +1767,15 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
         hooks.mkdir(parents=True)
         tmp.mkdir()
         _copy_git_state(metadata, tmp)
-        call = None if read_only else _HostCall(tmp, _RefState.read(tmp))
+        state = _RefState.read(tmp)
+        _check_ref_state(state)
+        _check_git_folder(index_dir, metadata)
+        call = None if read_only else _HostCall(tmp, state)
         _write_isolated_config(tmp / "config", hooks)
         env = dict(base_env)
         _inject_config(env, _allowlisted_config(metadata / "config"))
         env["GIT_INDEX_FILE"] = str(index_dir / "index")
         env["GIT_OBJECT_DIRECTORY"] = str(metadata / "objects")
-        (metadata / "objects").mkdir(parents=True, exist_ok=True)
         if read_only:
             env["GIT_OPTIONAL_LOCKS"] = "0"  # for status; `git diff` ignores it and refreshes the index regardless
             _copy_index(index_dir, base)
@@ -1546,16 +1890,62 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
     return "" if result.code == 0 else without_login(result.text, project.repo)[-500:]
 
 
+def _ignored_submodules(workspace: Path) -> set[str]:
+    """The paths of the submodules that `.gitmodules` marks `ignore = all`: git shows no change of theirs that isn't
+    staged. The host's `status` shows it, since the option it needs beats `.gitmodules`."""
+    modules = workspace / ".gitmodules"
+    if modules.is_symlink() or not modules.is_file():
+        return set()
+    listed = git(None, "config", "--file", str(modules), "--null", "--get-regexp", r"^submodule\..*\.(path|ignore)$",
+                 check=False, timeout=30, lossless=True).out
+    values: dict[str, dict[str, str]] = {"path": {}, "ignore": {}}
+    for item in filter(None, listed.split("\0")):
+        key, _, value = item.partition("\n")
+        name, _, field = key.rpartition(".")
+        values[field][name] = value
+    return {path for name, path in values["path"].items() if values["ignore"].get(name) == "all"}
+
+
+def _uncommitted(workspace: Path) -> bool:
+    """Whether the workspace has something to commit. Work inside a submodule that isn't committed there is nothing:
+    the commit holds a submodule's pointer only."""
+    listed = git(workspace, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
+                 read_only=True, lossless=True).out
+    entries = [(entry[:2], entry[3:]) for entry in listed.split("\0") if entry]
+    if any(code not in (" M", " D") for code, _ in entries):
+        return True
+    paths = {path for _, path in entries}
+    hidden = paths & _ignored_submodules(workspace) if paths else paths
+    if hidden:      # `.gitmodules` can name any path: only a submodule in the index (which is HEAD's here) counts
+        listed = git(workspace, "ls-files", "--stage", "-z", read_only=True, lossless=True).out
+        hidden &= {entry.partition("\t")[2] for entry in listed.split("\0") if entry.startswith(f"{GITLINK:o} ")}
+    return bool(paths - hidden)
+
+
 def snapshot(workspace: Path, message: str) -> bool:
-    """Commit anything the agent left uncommitted, so the branch holds all of its work. Returns True if it did."""
+    """Commit anything the agent left uncommitted, so the branch holds all of its work. Returns True if it did.
+    Raises `NotSaved`, after the commit, when files had to be left out."""
     if not (workspace / ".git").exists():
         return False
-    if not git(workspace, "status", "--porcelain", read_only=True).out.strip():
+    if not _uncommitted(workspace):
         return False
-    git(workspace, "add", "-A")
-    git(workspace, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}",
-        "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", message)
-    return True
+    with isolated_git_dir(workspace, _isolate_env()) as (flags, env, _tmp):
+        staged, refused = _add_all(workspace, flags, env, 600)
+        if staged.code != 0:
+            raise GitError(f"git add -A failed: {staged.text[-1500:]}")
+        committed = _commit_index(flags, env, message)
+    if refused:
+        raise NotSaved(refused, committed)
+    return committed
+
+
+def save_work(workspace: Path, message: str) -> dict:
+    """`snapshot` for the end of a run, where files that git can't store don't hold up the rest: `auto_commit` says
+    whether there was something to commit, and `not_saved`, only when files were left out, which they are."""
+    try:
+        return {"auto_commit": snapshot(workspace, message)}
+    except NotSaved as e:
+        return {"auto_commit": e.committed, "not_saved": str(e)}
 
 
 def head(workspace: Path, trusted: bool = False) -> str:

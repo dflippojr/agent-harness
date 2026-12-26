@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects
-from .projects import GitError
+from .projects import GITLINK, GitError, index_entries
 
 log = logging.getLogger("harness.checkpoints")
 
@@ -45,7 +45,6 @@ REF_PREFIX = "refs/harness/checkpoints"
 UNDO_PREFIX = "refs/harness/rewind-undo"     # the workspace as it was before a rewind, while that rewind runs
 STAGE_PREFIX = "refs/harness/staged"         # a new checkpoint until its database record commits
 REPLACED_PREFIX = "refs/harness/replaced"    # a rewound-past checkpoint a new one of its turn replaces, until then
-GITLINK = 0o160000           # index mode of a nested repository
 _INDEX_LOCKS: dict[str, threading.Lock] = {}     # one snapshot at a time per store: they share its index file
 
 
@@ -57,25 +56,6 @@ class Plan:
     dirs: list[str]          # nested repositories to remove whole
     extra: list[str]         # files to remove
     changed: list[str]       # files to write
-
-
-def index_entries(raw: bytes):
-    """(mode, file bytes, path) of each entry of a git index, read from the file itself rather than another git
-    process. Only the version 2/3 layout git writes by default is parsed; another version yields nothing."""
-    if len(raw) < 12 or raw[:4] != b"DIRC" or int.from_bytes(raw[4:8], "big") not in (2, 3):
-        return
-    version, count, pos = int.from_bytes(raw[4:8], "big"), int.from_bytes(raw[8:12], "big"), 12
-    for _ in range(count):       # fixed 62-byte header (+2 extended flags), the path, NUL padding to 8 bytes
-        if pos + 62 > len(raw):
-            return
-        mode, size = int.from_bytes(raw[pos + 24:pos + 28], "big"), int.from_bytes(raw[pos + 36:pos + 40], "big")
-        flags = int.from_bytes(raw[pos + 60:pos + 62], "big")
-        start = pos + 62 + (2 if version == 3 and flags & 0x4000 else 0)
-        end = raw.find(b"\0", start)
-        if end < 0:
-            return
-        yield mode, size, raw[start:end].decode("utf-8", "surrogateescape")
-        pos += ((end - pos) // 8 + 1) * 8
 
 
 def index_stats(raw: bytes) -> tuple[int, int]:
@@ -119,7 +99,7 @@ class Store:
         flags = ["-c", "core.autocrlf=false", "-c", "core.fsmonitor=", "-c", "core.longpaths=true",
                  "-c", "core.quotepath=off", "-c", "core.safecrlf=false", "-c", "gc.auto=0"]
         return projects._run(flags + list(args), check=check, input_=input_, env=env,
-                             cwd=str(workspace) if workspace is not None else None)
+                             cwd=str(workspace) if workspace is not None else None, own_index=index)
 
     def init(self) -> None:
         if (self.repo / "HEAD").exists():
@@ -178,14 +158,15 @@ class Store:
     def _tree_kept(self, workspace: Path) -> str:
         """The workspace's tree, staged into the store's own index, which survives between snapshots so `git add`
         re-hashes only the files whose size or time changed. It is thrown away and rebuilt from nothing when it
-        cannot be trusted: a failed or interrupted git call, or a tracked file that is now ignored (a fresh index
-        never holds one)."""
+        cannot be trusted: a failed or interrupted git call (one may have left a nested repository's entry), or a
+        tracked file that is now ignored (a fresh index never holds one)."""
         index = self.base / "index"
         for stale in self.base.glob("index.*"):      # leftovers of a nested build or an interrupted git
             stale.unlink(missing_ok=True)
         reused = index.is_file()
         try:
-            if reused and self._git(workspace, index, "ls-files", "-c", "-i", "--exclude-standard", "-z").out:
+            if reused and (projects.holds_submodule(index) or
+                           self._git(workspace, index, "ls-files", "-c", "-i", "--exclude-standard", "-z").out):
                 index.unlink()
             tree, self.files, self.bytes, _ = self._build(workspace, index)
             return tree
@@ -431,7 +412,7 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True).code != 0:
         raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
-        projects.git(workspace, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        projects.git(workspace, "symbolic-ref", "HEAD", projects.branch_ref(branch))
     else:
         projects.git(workspace, "update-ref", "--no-deref", "HEAD", head)
     projects.git(workspace, "reset", "-q", head)         # moves the branch (or detached HEAD) and the index only
@@ -442,11 +423,11 @@ def git_state(workspace: Path, branch: str) -> dict | None:
     if not (workspace / ".git").exists():
         return None
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
-    index = index_dir / "index"
-    tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}",
+    tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"{projects.branch_ref(branch)}^{{commit}}",
                        check=False, read_only=True).out.strip() if branch else ""
-    return {"head": (metadata / "HEAD").read_bytes(), "index": index.read_bytes() if index.is_file() else None,
-            "branch": branch, "tip": tip}
+    head = projects.read_state_file(metadata, "HEAD") or b""
+    projects.head_names(head)           # `put_git_state` writes back no other
+    return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip}
 
 
 def put_git_state(workspace: Path, state: dict | None) -> None:
@@ -457,9 +438,9 @@ def put_git_state(workspace: Path, state: dict | None) -> None:
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
     if state["branch"]:
         if state["tip"]:
-            projects.git(workspace, "update-ref", f"refs/heads/{state['branch']}", state["tip"])
+            projects.git(workspace, "update-ref", projects.branch_ref(state["branch"]), state["tip"])
         else:
-            projects.git(workspace, "update-ref", "-d", f"refs/heads/{state['branch']}", check=False)
+            projects.git(workspace, "update-ref", "-d", projects.branch_ref(state["branch"]), check=False)
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
 
@@ -485,17 +466,13 @@ def _read_head(workspace: Path) -> tuple[str, str] | None:
     caller then asks git."""
     try:
         _, metadata, _ = projects._resolve_workspace_git(workspace)
-        head = (metadata / "HEAD").read_text(encoding="utf-8").strip()
-        if not head.startswith("ref: refs/heads/"):
-            return (head, "") if len(head) in (40, 64) and all(c in "0123456789abcdef" for c in head) else None
-        ref = head[5:]
-        loose = metadata / ref
-        sha = loose.read_text(encoding="utf-8").strip() if loose.is_file() else ""
-        if not sha:
-            packed = metadata / "packed-refs"
-            for line in packed.read_text(encoding="utf-8").splitlines() if packed.is_file() else []:
-                if line.endswith(" " + ref) and not line.startswith(("#", "^")):
-                    sha = line.split(" ", 1)[0]
+        commit, ref = projects.head_names(projects.read_state_file(metadata, "HEAD") or b"")
+        if commit:
+            return commit, ""
+        value = projects.read_state_file(metadata, ref)
+        if value is None:
+            value = projects._packed_refs(projects.read_state_file(metadata, "packed-refs") or b"").get(ref, b"")
+        sha = value.strip().decode("ascii")
         if len(sha) not in (40, 64) or not all(c in "0123456789abcdef" for c in sha):
             return None                                     # unborn, or a symbolic or unusual ref
         return sha, ref[len("refs/heads/"):]

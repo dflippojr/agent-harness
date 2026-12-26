@@ -51,6 +51,10 @@ def during(monkeypatch, command: str, action) -> list:
     return done
 
 
+# The host's own commit (`projects._commit_index`): what the container does before each of its steps.
+at_each_commit_step = pytest.mark.parametrize("step", ["write-tree", "commit-tree", "update-ref"])
+
+
 @pytest.fixture
 def source(tmp_path) -> Path:
     src = tmp_path / "src"
@@ -111,7 +115,8 @@ def test_a_host_fetch_keeps_a_commit_and_tag_made_in_the_container(ws, source, m
 
 
 @needs_host_git
-def test_a_host_commit_keeps_a_tag_and_branch_made_in_the_container(ws, monkeypatch):
+@at_each_commit_step
+def test_a_host_commit_keeps_a_tag_and_branch_made_in_the_container(ws, monkeypatch, step):
     (ws / "app.py").write_bytes(b"VALUE = 2\n")
     old = sh(ws, "rev-parse", "HEAD")
 
@@ -119,7 +124,7 @@ def test_a_host_commit_keeps_a_tag_and_branch_made_in_the_container(ws, monkeypa
         sh(ws, "tag", "container-tag")
         sh(ws, "branch", "container-branch")
 
-    made = during(monkeypatch, "commit", work)
+    made = during(monkeypatch, step, work)
     assert snapshot(ws, "saved by the host") is True
     assert made, "the container's git never ran inside the host call"
     kept = sh(ws, "for-each-ref", "--format=%(objectname) %(refname)", "refs/tags", "refs/heads/container-branch")
@@ -172,9 +177,10 @@ def refs(ws: Path) -> dict[str, str]:
 
 
 @needs_host_git
-def test_a_branch_both_sides_moved_keeps_the_containers_commit_and_reports_it(ws, monkeypatch):
+@at_each_commit_step
+def test_a_branch_both_sides_moved_keeps_the_containers_commit_and_reports_it(ws, monkeypatch, step):
     (ws / "app.py").write_bytes(b"VALUE = 2\n")
-    made = during(monkeypatch, "commit", lambda: sh(ws, "commit", "-q", "--allow-empty", "--only", "-m", "agent") or
+    made = during(monkeypatch, step, lambda: sh(ws, "commit", "-q", "--allow-empty", "--only", "-m", "agent") or
                   sh(ws, "rev-parse", "HEAD"))
     with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH} changed"):
         snapshot(ws, "saved by the host")
@@ -211,8 +217,9 @@ def test_refs_the_container_deleted_moved_or_packed_stay_that_way(ws, monkeypatc
 
 
 @needs_host_git
+@at_each_commit_step
 @pytest.mark.parametrize("reflogs", [True, False])
-def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypatch, reflogs):
+def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypatch, reflogs, step):
     """The index is the workspace's own, so after a checkout there the host's commit holds the other branch's files."""
     if not reflogs:
         sh(ws, "config", "core.logAllRefUpdates", "false")
@@ -223,7 +230,7 @@ def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypa
     commit(ws, "agent")
     before = refs(ws)
     (ws / "app.py").write_bytes(b"VALUE = 2\n")  # the same in both branches, so the checkout carries it along
-    made = during(monkeypatch, "commit", lambda: sh(ws, "checkout", "-q", "other"))
+    made = during(monkeypatch, step, lambda: sh(ws, "checkout", "-q", "other"))
     with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH}: HEAD changed"):
         snapshot(ws, "saved by the host")
     assert made, "the container's git never ran inside the host call"
@@ -759,9 +766,10 @@ def test_a_failed_call_writes_back_its_own_changes_only_if_kept(ws, keep):
 
 @needs_host_git
 def test_a_failed_call_reports_its_own_error_over_a_conflict(ws):
+    host = sh(ws, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "host")
     with pytest.raises(RuntimeError, match="stopped"):
         with projects.isolated_git_dir(ws, projects._isolate_env()) as (flags, env, _):
-            projects._run([*flags, "commit", "-q", "--allow-empty", "-m", "host"], env=env)
+            projects._run([*flags, "update-ref", "HEAD", host], env=env)
             made = commit(ws, "agent")
             raise RuntimeError("stopped")
     assert refs(ws)[BRANCH] == made

@@ -3019,9 +3019,9 @@ class Runner(HostedRuns):
         ws = Path(s["workspace"])
 
         def work() -> dict:
-            committed = projects.snapshot(ws, f"Uncommitted work at the end of a run (session {sid})")
+            saved = projects.save_work(ws, f"Uncommitted work at the end of a run (session {sid})")
             published = projects.publish_local(project, ws, s["branch"])
-            return {"auto_commit": committed, "published": published, "head": projects.head(ws)[:12],
+            return {**saved, "published": published, "head": projects.head(ws)[:12],
                     "commits": projects.commits_ahead(ws, s["base_commit"])}
 
         try:
@@ -3038,6 +3038,10 @@ class Runner(HostedRuns):
         except (projects.GitError, RunnerError) as e:
             await self.bus.aemit(sid, "error", {"message": f"could not save the session branch: {e}"})
             return
+        not_saved = info.pop("not_saved", "")
+        if not_saved:
+            await self.bus.aemit(sid, "error", {
+                "message": f"the session branch was saved without some files: {not_saved}"})
 
         def branch_saved() -> None:
             reviewed = next((e["data"] for e in reversed(self.db.sessions.events(sid)) if e["type"] == "review"), None)

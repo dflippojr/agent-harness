@@ -57,7 +57,7 @@ BATCH_TIMEOUT = 600
 # pattern can match a line one way only.
 COMMIT = re.compile(r"(?m)^\x01commit ([0-9a-f]+)((?: [0-9a-f]+)* ?)\n")
 # The submodule pointer changes of a diff, one `:<modes> <ids> <status>` field and one path field per file.
-RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none")
+RAW = ("--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty")
 # SequenceMatcher without autojunk finds the minimal diff but is quadratic on long, repetitive files.
 EXACT_DIFF_LINES = 5_000
 
