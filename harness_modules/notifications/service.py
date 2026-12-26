@@ -589,7 +589,7 @@ class Notifier:
         approval = self.db.sessions.get_approval(d["id"])
         if approval is None:
             return None
-        if d["status"] == "cancelled":  # nobody decided it: the call was asked again
+        if d["status"] == "cancelled":  # nobody decided it: the note says why it closed
             return {**base, "sequence_id": approval["id"], "title": f"Closed: {title}", "message": d.get("note") or "",
                     "priority": 2, "click": self.link(f"/#/s/{sid}")}
         mark = "✅ Approved" if d["status"] == "approved" else "🚫 Denied"
