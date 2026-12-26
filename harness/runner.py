@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, state as agent_state, stuck, taint, telemetry, tool_profiles
+from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, sandbox as sandbox_mod, state as agent_state, stuck, taint, telemetry, tool_profiles
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -1868,6 +1868,7 @@ class Runner(HostedRuns):
             return await self.hub.call(s["target"], "prepare", {"session": s["id"], "repo": project.repo,
                                                                 "base_branch": project.base_branch,
                                                                 "base_only": base_only}, timeout=900)
+        await self._no_container_running(s)
         if member:
             from . import clone, storage
             uid = session_user_id(s)
@@ -1882,6 +1883,24 @@ class Runner(HostedRuns):
         if base_only:
             return await asyncio.to_thread(projects.prepare, project, ws, s["id"], base_only=True)
         return await asyncio.to_thread(projects.prepare, project, ws, s["id"])
+
+    async def _no_container_running(self, s: dict) -> None:
+        """Refuse the host's clone into the workspace while a container of the session runs, which could write to the
+        clone. A new session has none. One that ran before can: its project got a repository since, and its container
+        outlived the Server or a failed stop. The next run removes that container, as after a refused Merge."""
+        sid = s["id"]
+        if self.cfg.fake_model is not None or not (
+                sid in self._recovered_runs or self.db.sessions.has_tool_result(sid)):
+            return
+        try:
+            found = await sandbox_mod.running_session_containers(sid, install_identity(self.cfg.data_dir))
+        except (SandboxUnavailable, OSError):
+            raise projects.GitError("could not ask Docker whether a container of this session is still running, so its "
+                                    "repository was not cloned; retry when Docker answers", 503) from None
+        if found:
+            self.sandbox(s).mark_left_running()
+            raise projects.GitError("a container of this session is still running, so its repository was not cloned; "
+                                    "it is removed as this run ends, so send the message again", 409)
 
     async def _refresh_origin(self, s: dict, project, ws: Path, remote: bool, member: bool):
         base = (s.get("base_branch") or "") if _app_base_only(s, project) else ""
