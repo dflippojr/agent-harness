@@ -232,7 +232,8 @@ _POINTER_ONLY = ("--ignore-submodules=dirty",)   # compares a submodule's pointe
 # case of its own: see `workspace_args`. `commit` isn't here: with nothing to commit it prints a status that looks into
 # submodules whatever the settings and options say (`_commit_index`).
 _WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
-    "status": _POINTER_ONLY, "diff": _POINTER_ONLY, "log": _POINTER_ONLY, "show": _POINTER_ONLY,
+    "status": (*_POINTER_ONLY, "--no-show-stash"),      # a stash adds a line of its own
+    "diff": _POINTER_ONLY, "log": _POINTER_ONLY, "show": _POINTER_ONLY,
     # On these two the setting is enough by itself: the option is a second lock.
     "fetch": ("--recurse-submodules=no",), "push": ("--recurse-submodules=no",),
     # Without -q a checkout ends with a list of the changed files, for which git looks into submodules.
@@ -248,6 +249,8 @@ _VALUE_OPTIONS = ("-c", "-C", "--git-dir", "--work-tree")   # git's own options 
 # Options that would undo the above again, whatever stands before them.
 _INTO_SUBMODULES = re.compile(r"--(recurse-submodules(?!=no$)|ignore-submodules(?!=dirty$)|submodule(?!=short$)|"
                               r"ff|no-ff|no-quiet)(=|$)")
+# `checkout -m` merges the uncommitted work, and looks into submodules for it.
+_CHECKOUT_MERGE = re.compile(r"-[^-]*m|--m|--conflict")
 
 
 def holds_submodule(index: Path) -> bool:
@@ -282,7 +285,7 @@ def workspace_args(git_args: Sequence[str], own_index: Path | None = None) -> li
     rest = args[at + 1:]
     options = rest[:rest.index("--")] if "--" in rest else rest
     for option in options:
-        if _INTO_SUBMODULES.match(option):
+        if _INTO_SUBMODULES.match(option) or command == "checkout" and _CHECKOUT_MERGE.match(option):
             raise ValueError(f"git {command} {option} would go into submodules")
     if command == "add" and (own_index is None or holds_submodule(own_index)):
         raise ValueError("git add needs an index of the caller's own that lists no submodule")
@@ -1004,13 +1007,77 @@ def _packed_refs(data: bytes) -> dict[str, bytes]:
     return refs
 
 
+# What `git check-ref-format` refuses anywhere in a ref name: control characters, space and ~^:?*[\, `..`, `@{`, an empty
+# component, one that starts with `.` or ends in `.lock`, and a `.` at the end.
+_NO_REF_NAME = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(/|\Z)|[/.]\Z")
+
+
 def _under_refs(name: str) -> bool:
-    """Whether `name` is a ref name under refs/: only those are written back. Ref names that git itself would refuse
-    are not written back: a component that is empty, starts with `.` or ends in `.lock`, or a control character."""
-    top, *rest = name.split("/")
-    return (top == "refs" and bool(rest)
-            and not any(not part or part.startswith(".") or part.endswith(".lock") for part in rest)
-            and not any(ord(char) < 32 or ord(char) == 127 for char in name))
+    """Whether `name` is a ref name under refs/ that git itself would take. Anything else is no name to follow, write
+    or write back: git makes the path of a ref's file from its name, so `..` in it would lead out of the git dir."""
+    return name.startswith("refs/") and not _NO_REF_NAME.search(name)
+
+
+def branch_ref(branch: str) -> str:
+    """`refs/heads/<branch>`; GitError when that is no ref name."""
+    ref = f"refs/heads/{branch}"
+    if not _under_refs(ref):
+        raise GitError(f"refusing git branch name {branch[:100]!r}")
+    return ref
+
+
+def _symbolic(value: bytes) -> str | None:
+    """The name a symbolic ref leads to, read as git reads it, or None for any other value."""
+    return os.fsdecode(value[4:].strip()) if value.startswith(b"ref:") else None
+
+
+def head_names(head: bytes) -> tuple[str, str]:
+    """What the content of a HEAD file says: ("", ref) for a branch, (commit id, "") for a detached HEAD. GitError for
+    anything else."""
+    ref = _symbolic(head)
+    if ref is None:
+        commit = (head.split() or [b""])[0].decode("ascii", "replace")
+        if _COMMIT_ID.fullmatch(commit) and head.startswith(commit.encode()):
+            return commit, ""
+    elif ref.startswith("refs/heads/") and _under_refs(ref):
+        return "", ref
+    raise GitError("refusing git HEAD: it holds neither a commit id nor the name of a branch")
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+
+
+def _check_ref_state(state: _RefState) -> None:
+    """Refuse (GitError) a workspace's ref state that names a ref git would not take, before git runs on the copy: a
+    symbolic ref leads git to the file of that name, and it writes there. The target of each symbolic ref is checked,
+    so a chain of them is too."""
+    if "HEAD" in state.files:
+        head_names(state.files["HEAD"])
+    for name in ("ORIG_HEAD", "FETCH_HEAD"):    # git writes a commit id over the first, or where it leads
+        if _symbolic(state.files.get(name, b"")) is not None:
+            raise GitError(f"refusing git state {name}: a symbolic ref")
+    for name in _packed_refs(state.files.get("packed-refs", b"")):
+        if not _under_refs(name):
+            raise GitError(f"refusing git ref name {name[:100]!r} in packed-refs")
+    for name, value in state.refs.items():
+        target = _symbolic(value)
+        if target is not None and not _under_refs(target):
+            raise GitError(f"refusing git ref {name[:100]!r}: it leads to {target[:100]!r}, which is no ref name")
+
+
+def _check_git_folder(index_dir: Path, metadata: Path) -> None:
+    """Refuse (GitError) a link in the workspace's git dir at a place git writes to directly: the index, the objects
+    folder and what is in it. Makes the objects folder if there is none."""
+    try:
+        with _StateDir.open(index_dir) as folder:
+            if folder.kind("index") not in (_FILE, _MISSING):
+                raise GitError("refusing symlinked or special git state index")
+        with _StateDir.open(metadata) as folder, folder.open_or_create_subdir("objects") as objects:
+            for name in objects.names():
+                if objects.kind(name) == _OTHER:
+                    raise GitError(f"refusing symlinked or special git state objects/{name}")
+    except OSError as e:
+        raise GitError(f"could not read the git folder: {e.strerror or e}") from e
 
 
 def _without_packed(data: bytes, drop: set[str]) -> bytes:
@@ -1347,6 +1414,16 @@ def _copy_index(src: Path, dst: Path) -> None:
         raise GitError(f"could not copy the git index: {e.strerror or e}") from e
 
 
+def read_state_file(git_dir: Path, name: str) -> bytes | None:
+    """The content of regular file `name` below canonical git dir `git_dir`, or None when there is none. A link at it
+    or on the way is refused (GitError)."""
+    try:
+        with _StateDir.open(git_dir) as d:
+            return _read_if_file(d, name)
+    except OSError as e:
+        raise GitError(f"could not read git state {name}: {e.strerror or e}") from e
+
+
 def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
     """Replace regular file `name` in canonical git dir `git_dir` with `data`, or remove it when `data` is None.
 
@@ -1496,17 +1573,22 @@ def _add_all(work_tree: Path, flags: list[str], env: dict, timeout: float) -> tu
         return listed, []
     submodule, gone, there, hidden = f"{GITLINK:o}", [], [], []
     for entry in filter(None, listed.out.split("\0")):
-        kind = entry[0]
-        if kind == "?":
+        kind = entry[:2]
+        if kind in ("# ", "! "):
+            continue    # what a setting of the owner's adds (`# stash 1`), and ignored files
+        if kind == "? ":
             there.append(entry[2:].removesuffix("/"))   # `dir/`: a nested repository
             continue
         # `1 <XY> <sub> <modes: HEAD, index, work tree> <2 ids> <path>`, or for a conflict
         # `u <XY> <sub> <modes: the ancestor's, ours, theirs, work tree> <3 ids> <path>`
-        fields = entry.split(" ", 8 if kind == "1" else 10)
+        count = {"1 ": 8, "u ": 10}.get(kind, 0)
+        fields = entry.split(" ", count) if count else []
+        if len(fields) != count + 1 or not count:       # a rename (`2`) is never asked for
+            raise GitError(f"could not read git's list of changed files: {_readable(entry)[:100]!r}")
         path, status = fields[-1], fields[1]
         folder = _is_folder(work_tree / path)
         repository = folder and os.path.lexists(work_tree / path / ".git")
-        if kind == "1":
+        if kind == "1 ":
             if status[1] == ".":
                 continue    # staged, and the file is still as staged
             if status[1] == "D":
@@ -1540,8 +1622,16 @@ def _add_all(work_tree: Path, flags: list[str], env: dict, timeout: float) -> tu
             result = run("update-index", *options, "-z", "--stdin", paths=paths)
     if result.code != 0 or "Ignoring path " not in result.err:
         return result, []
-    return result, [path for path in there if f"Ignoring path {_readable(path)}\n" in result.err
-                    and os.path.lexists(work_tree / path)]
+    refused = _refused_names(result.err, {path.count("\n") for path in there})
+    return result, [path for path in there if _readable(path) in refused and os.path.lexists(work_tree / path)]
+
+
+def _refused_names(err: str, breaks: set[int]) -> set[str]:
+    """The paths `update-index` says it ignored, one line each, or more when a name holds line breaks: `breaks` are
+    the numbers of them that can occur."""
+    lines, start = err.split("\n"), "Ignoring path "
+    return {"\n".join(lines[at:at + count + 1])[len(start):]
+            for at, line in enumerate(lines) if line.startswith(start) for count in breaks}
 
 
 def _is_folder(path: Path) -> bool:
@@ -1661,13 +1751,15 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
         hooks.mkdir(parents=True)
         tmp.mkdir()
         _copy_git_state(metadata, tmp)
-        call = None if read_only else _HostCall(tmp, _RefState.read(tmp))
+        state = _RefState.read(tmp)
+        _check_ref_state(state)
+        _check_git_folder(index_dir, metadata)
+        call = None if read_only else _HostCall(tmp, state)
         _write_isolated_config(tmp / "config", hooks)
         env = dict(base_env)
         _inject_config(env, _allowlisted_config(metadata / "config"))
         env["GIT_INDEX_FILE"] = str(index_dir / "index")
         env["GIT_OBJECT_DIRECTORY"] = str(metadata / "objects")
-        (metadata / "objects").mkdir(parents=True, exist_ok=True)
         if read_only:
             env["GIT_OPTIONAL_LOCKS"] = "0"  # for status; `git diff` ignores it and refreshes the index regardless
             _copy_index(index_dir, base)
@@ -1801,7 +1893,8 @@ def _ignored_submodules(workspace: Path) -> set[str]:
 def _uncommitted(workspace: Path) -> bool:
     """Whether the workspace has something to commit. Work inside a submodule that isn't committed there is nothing:
     the commit holds a submodule's pointer only."""
-    listed = git(workspace, "status", "--porcelain=v1", "-z", "--no-renames", read_only=True, lossless=True).out
+    listed = git(workspace, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
+                 read_only=True, lossless=True).out
     entries = [(entry[:2], entry[3:]) for entry in listed.split("\0") if entry]
     if any(code not in (" M", " D") for code, _ in entries):
         return True

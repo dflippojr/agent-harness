@@ -412,7 +412,7 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     if projects.git(workspace, "cat-file", "-e", f"{head}^{{commit}}", check=False, read_only=True).code != 0:
         raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
-        projects.git(workspace, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+        projects.git(workspace, "symbolic-ref", "HEAD", projects.branch_ref(branch))
     else:
         projects.git(workspace, "update-ref", "--no-deref", "HEAD", head)
     projects.git(workspace, "reset", "-q", head)         # moves the branch (or detached HEAD) and the index only
@@ -423,11 +423,11 @@ def git_state(workspace: Path, branch: str) -> dict | None:
     if not (workspace / ".git").exists():
         return None
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
-    index = index_dir / "index"
-    tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}",
+    tip = projects.git(workspace, "rev-parse", "-q", "--verify", f"{projects.branch_ref(branch)}^{{commit}}",
                        check=False, read_only=True).out.strip() if branch else ""
-    return {"head": (metadata / "HEAD").read_bytes(), "index": index.read_bytes() if index.is_file() else None,
-            "branch": branch, "tip": tip}
+    head = projects.read_state_file(metadata, "HEAD") or b""
+    projects.head_names(head)           # `put_git_state` writes back no other
+    return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip}
 
 
 def put_git_state(workspace: Path, state: dict | None) -> None:
@@ -438,9 +438,9 @@ def put_git_state(workspace: Path, state: dict | None) -> None:
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
     if state["branch"]:
         if state["tip"]:
-            projects.git(workspace, "update-ref", f"refs/heads/{state['branch']}", state["tip"])
+            projects.git(workspace, "update-ref", projects.branch_ref(state["branch"]), state["tip"])
         else:
-            projects.git(workspace, "update-ref", "-d", f"refs/heads/{state['branch']}", check=False)
+            projects.git(workspace, "update-ref", "-d", projects.branch_ref(state["branch"]), check=False)
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
 
@@ -466,17 +466,13 @@ def _read_head(workspace: Path) -> tuple[str, str] | None:
     caller then asks git."""
     try:
         _, metadata, _ = projects._resolve_workspace_git(workspace)
-        head = (metadata / "HEAD").read_text(encoding="utf-8").strip()
-        if not head.startswith("ref: refs/heads/"):
-            return (head, "") if len(head) in (40, 64) and all(c in "0123456789abcdef" for c in head) else None
-        ref = head[5:]
-        loose = metadata / ref
-        sha = loose.read_text(encoding="utf-8").strip() if loose.is_file() else ""
-        if not sha:
-            packed = metadata / "packed-refs"
-            for line in packed.read_text(encoding="utf-8").splitlines() if packed.is_file() else []:
-                if line.endswith(" " + ref) and not line.startswith(("#", "^")):
-                    sha = line.split(" ", 1)[0]
+        commit, ref = projects.head_names(projects.read_state_file(metadata, "HEAD") or b"")
+        if commit:
+            return commit, ""
+        value = projects.read_state_file(metadata, ref)
+        if value is None:
+            value = projects._packed_refs(projects.read_state_file(metadata, "packed-refs") or b"").get(ref, b"")
+        sha = value.strip().decode("ascii")
         if len(sha) not in (40, 64) or not all(c in "0123456789abcdef" for c in sha):
             return None                                     # unborn, or a symbolic or unusual ref
         return sha, ref[len("refs/heads/"):]
