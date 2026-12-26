@@ -31,7 +31,7 @@ Built 2026-09-14 against the always-on Qwen3.6-35B-A3B server (64K context), mem
     its git config or a submodule's repeats it. Only those addresses change. If the login can't be removed, the run
     fails and says so.
   - A remote that the agent added itself with a different login stays as it is, and so does the text of files in the
-    work tree. Replace a token that was in such an older workspace.
+    work tree.
   - A Mac Runner needs the update too: it makes the workspaces on the Mac.
 - At the end of every run the daemon commits anything left uncommitted ("Uncommitted work at the end of a run") and,
   for a **local** source, fetches the branch into that repo as `agent/<session>`. The work is then reviewable there
