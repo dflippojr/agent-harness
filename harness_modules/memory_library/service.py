@@ -44,6 +44,15 @@ MAX_FILE_CHARS = 200_000
 SPLIT_HINT = "change or write part of the file, then the rest with memory_edit, one section at a time"
 # Never prompt for credentials: a push that needs a login fails instead of hanging the daemon.
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+# The commits this module made, kept in the clone as git notes: the note of each one is the commit's own full hash. A
+# commit made by hand has no such note, whatever its author and message say. One that git copied when the commit was
+# amended or rebased by hand names the old hash, so it doesn't count either.
+RECORD_REF = "refs/notes/agent-harness-memory-library"
+# Git copies the notes of the commits it replays, for the module's own rebase only.
+CARRY_RECORD = ("-c", f"notes.rewriteRef={RECORD_REF}", "-c", "notes.rewrite.rebase=true",
+                "-c", "notes.rewriteMode=overwrite")
+# What `git commit` says first: "[<branch> <hash>] <subject>". The subject comes after the hash.
+COMMITTED = re.compile(r"^\[[^\n]*?\b([0-9a-f]{40})\] ", re.MULTILINE)
 # Added lines matching these get a warning on the approval request. A hint for the reviewer, not a filter.
 SENSITIVE = [
     ("health", r"\b(diagnos\w*|medication|prescri\w+|dosage|mg\b|therap(y|ist)|symptom\w*|disorder|syndrome|"
@@ -203,10 +212,11 @@ class MemoryLibrary:
                 raise ToolError(f"the memory library couldn't be cloned: {self.refresh_error}")
 
     async def _changed_paths(self) -> list[str]:
-        """Paths with uncommitted edits or untracked files in the clone (names only, capped)."""
-        code, out, _ = await self._git("status", "--porcelain", "-z", "--untracked-files=all")
+        """Paths with uncommitted edits or untracked files in the clone (names only, capped). ToolError when git
+        can't tell; its message holds no path of this host, the log has git's own words."""
+        code, out, err = await self._git("status", "--porcelain", "-z", "--untracked-files=all")
         if code != 0:
-            return []
+            raise self._unknown("status", code, err or out, "local changes")
         paths, parts = [], out.split("\x00")
         i = 0
         while i < len(parts):
@@ -219,9 +229,54 @@ class MemoryLibrary:
                 i += 1  # a rename or copy lists the original path next
         return paths[:CHANGED_PATHS_CAP]
 
+    def _unknown(self, command: str, code: int, text: str, what: str) -> ToolError:
+        """The error for a git command that can't tell whether the clone holds `what`."""
+        log.warning("git %s failed in the memory library's clone: %s", command, self._git_text(text))
+        return ToolError(f"git {command} failed in the memory library's clone (exit code {code}), so {what} in it "
+                         "can't be ruled out")
+
+    async def _upstream(self) -> str:
+        """The hash of the upstream's commit; '' when there is none (no upstream, a detached HEAD, an empty
+        library) or git can't tell."""
+        code, out, _ = await self._git("rev-parse", "-q", "--verify", "@{u}^{commit}")
+        return out.strip() if code == 0 else ""
+
+    async def _rewritten(self) -> bool:
+        """Whether the clone still has a commit that the upstream once ended at and no longer holds. Git's log of the
+        upstream tells, also when an earlier fetch brought the new history. False when git can't tell."""
+        code, out, _ = await self._git("merge-base", "--fork-point", "@{u}", "HEAD")
+        if code != 0 or not out.strip():
+            return False
+        code, _, _ = await self._git("merge-base", "--is-ancestor", out.strip(), "@{u}")
+        return code == 1
+
+    async def _local_commits(self, upstream: str) -> list[tuple[str, str]]:
+        """(hash, note in the module's record) of the commits that `upstream` doesn't have, newest first; without an
+        upstream, of those that no remote branch has. ToolError when git can't tell."""
+        code, out, err = await self._git("rev-parse", "-q", "--verify", "HEAD")
+        if code == 1 and not (out + err).strip():
+            return []  # nothing is committed yet
+        if code != 0:
+            raise self._unknown("rev-parse", code, err or out, "commits made by hand")
+        code, out, err = await self._git("log", "-z", "--no-show-signature", "--format=%H%n%N", f"--notes={RECORD_REF}",
+                                         "HEAD", "--not", upstream or "--remotes", "--")
+        if code != 0:
+            raise self._unknown("log", code, err or out, "commits made by hand")
+        entries = (entry.partition("\n") for entry in out.split("\x00") if entry.strip())
+        return [(commit, note.strip()) for commit, _, note in entries]
+
+    async def _record_own(self, commit: str) -> None:
+        """Remember `commit` as the module's own. One that can't be recorded counts as made by hand: it is kept."""
+        code, out, err = await self._git("notes", "--ref", RECORD_REF, "add", "-f", "-m", commit, commit)
+        if code != 0:
+            log.warning("a memory library commit could not be recorded: %s", self._git_text(err or out))
+
     async def _pull_checked(self) -> tuple[str, list[str], int, str, str]:
         """Pull only when the clone is clean and can fast-forward; otherwise name what stands in the way."""
-        paths = await self._changed_paths()
+        try:
+            paths = await self._changed_paths()
+        except ToolError as e:
+            return "failed", [], 1, "", str(e)
         if paths:
             return "dirty", paths, 1, "", (f"the clone has local changes that a pull would not overwrite: "
                                            f"{', '.join(paths[:5])}" + (" ..." if len(paths) > 5 else ""))
@@ -251,7 +306,9 @@ class MemoryLibrary:
                 log.exception("memory library alert failed")
 
     async def _git(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
-        return await run_cmd(["git", "-C", str(self.root), *args], timeout=timeout, env=GIT_ENV)
+        # Only the clone itself answers: git doesn't look for a repository in the folders above it.
+        env = {**GIT_ENV, "GIT_CEILING_DIRECTORIES": str(self.root.resolve().parent)}
+        return await run_cmd(["git", "-C", str(self.root), *args], timeout=timeout, env=env)
 
     def _git_text(self, text: str) -> str:
         """Git's output as errors, logs and answers show it: without a login, then cut."""
@@ -447,11 +504,7 @@ class MemoryLibrary:
             write_bound_within(self.root, rel, approval["binding"], new.encode("utf-8"))
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
-            for step in (("add", "--", rel), ("commit", "-q", "-m", message)):
-                code, out, err = await self._git(*step)
-                if code != 0:
-                    await self._reset()
-                    raise ToolError(f"git {step[0]} failed: {self._git_text(err or out)}")
+            await self._commit(rel, message)
             pushed, detail = await self._push()
             code, head, _ = await self._git("rev-parse", "--short", "HEAD")
             self.last_commit = {"head": head.strip(), "path": rel, "summary": summary, "at": time.time(),
@@ -462,38 +515,108 @@ class MemoryLibrary:
             return f"Saved: {rel} ({summary}), commit {head.strip()}, pushed."
 
     async def _sync_for_write(self) -> None:
-        """Bring the clone to the remote's state, dropping anything local (a push that failed earlier)."""
+        """Bring the clone to the remote's state, dropping what a push of the module that failed earlier left. ToolError
+        when the clone holds anything else: it may be the owner's data."""
         if not (self.root / ".git").is_dir():
             await self._refresh(force=True)
-        paths = await self._changed_paths()
-        if paths:  # edits made outside this module may be the owner's data: never reset them away
-            raise ToolError("the memory library clone has uncommitted changes made outside the approval flow "
-                            f"({', '.join(paths[:5])}), so this change was not saved. Tell the user to commit or "
-                            "move them.")
+            if not (self.root / ".git").is_dir():
+                raise ToolError("the memory library couldn't be cloned, so this change was not saved. Tell the user to "
+                                "check the library's folder and the Server's log.")
         await self._git("fetch", "-q", "origin", timeout=120)
-        await self._reset()
+        try:  # after the fetch, which can take a while: nothing but the reset comes between
+            paths, commits = await self._reset()
+        except ToolError as e:
+            raise ToolError(f"{e}. This change was not saved. Tell the user to check the clone; the Server's log has "
+                            "git's message.") from e
+        if paths:
+            raise ToolError("the memory library clone has uncommitted changes made outside the approval flow "
+                            f"({', '.join(paths[:5])}), so this change was not saved. Tell the user to commit and push "
+                            "them, or to move them out of the clone.")
+        if commits:
+            found = f"the memory library clone has {self._made_by_hand(commits)}"
+            if await self._rewritten():
+                raise ToolError(f"{found}, and the remote's history was rewritten, so this change was not saved. Tell "
+                                "the user not to push from the clone, which could bring removed commits back, but to "
+                                "bring it to the remote's state, after saving any work of their own.")
+            raise ToolError(f"{found}, so this change was not saved. Tell the user to push them, or to move them to "
+                            "another branch.")
         self._refreshed = time.monotonic()
 
-    async def _reset(self) -> None:
-        code, upstream, _ = await self._git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-        target = upstream.strip() if code == 0 and upstream.strip() else "HEAD"
-        await self._git("reset", "-q", "--hard", target)
+    @staticmethod
+    def _made_by_hand(commits: list[str]) -> str:
+        """Names commits by their hashes only: a subject may be about something that agents can't read."""
+        shown = ", ".join(commit[:10] for commit in commits[:5]) + (", ..." if len(commits) > 5 else "")
+        return f"{len(commits)} commit{'s' * (len(commits) > 1)} made outside the approval flow ({shown})"
+
+    async def _commit(self, rel: str, message: str) -> None:
+        """Commit the file `rel`, and nothing else that may be staged, and record the commit as the module's own."""
+        for name, *args in (("add", "--", rel), ("commit", "-m", message, "--", rel)):
+            # The full hash in git's answer: HEAD may already be somebody else's commit.
+            code, out, err = await self._git("-c", "core.abbrev=40", name, *args)
+            if code != 0:
+                kept = await self._undo_write(rel)
+                raise ToolError(f"git {name} failed: {self._git_text(err or out)}{kept}")
+        if made := COMMITTED.search(out):
+            await self._record_own(made[1])
+        else:
+            log.warning("a memory library commit could not be recorded: git did not name it")
+
+    async def _undo_write(self, rel: str = "") -> str:
+        """Reset the clone after a write that failed, unless it has commits made by hand, or changes besides the
+        write's own uncommitted file `rel`, or git can't tell. Then all of it stays, the failed write too, and the
+        answer says so, to add to the error."""
+        kept = "; the clone was left as it is, with this change in it: "
+        try:
+            paths, commits = await self._reset(rel)
+        except ToolError as e:
+            return f"{kept}{e}"
+        if paths:
+            return f"{kept}it has other changes ({', '.join(paths[:5])})"
+        return f"{kept}it has {self._made_by_hand(commits)}" if commits else ""
+
+    async def _reset(self, rel: str = "") -> tuple[list[str], list[str]]:
+        """Drop everything local, unless that would drop something the module didn't make: the changed paths besides
+        `rel` or, when there are none, the commits made by hand. Then nothing is reset, and they are the answer.
+        ToolError when git can't tell. The changes come first: committed meanwhile, they are in the commits."""
+        if paths := [p for p in await self._changed_paths() if p != rel]:
+            return paths, []
+        upstream = await self._upstream()
+        if commits := [commit for commit, note in await self._local_commits(upstream) if note != commit]:
+            return [], commits
+        await self._git("reset", "-q", "--hard", upstream or "HEAD")
         await self._git("clean", "-q", "-fd")
+        return [], []
+
+    async def _pull_rebased(self) -> tuple[int, str, str]:
+        """Replay the local commits on the remote's. The module's own get new hashes, which are recorded."""
+        try:
+            own = {commit for commit, note in await self._local_commits(await self._upstream()) if note == commit}
+        except ToolError:
+            own = set()
+        code, out, err = await self._git(*CARRY_RECORD, "pull", "-q", "--rebase", timeout=180)
+        if code != 0:
+            await self._git("rebase", "--abort")
+        elif own:
+            try:
+                replayed = await self._local_commits(await self._upstream())
+            except ToolError:
+                replayed = []
+            for commit, note in replayed:
+                if note != commit and note in own:
+                    await self._record_own(commit)
+        return code, out, err
 
     async def _push(self) -> tuple[bool, str]:
         code, out, err = await self._git("push", "-q", timeout=180)
         if code == 0:
             return True, ""
         # Someone pushed in between: replay this one commit on top and try once more.
-        code2, out2, err2 = await self._git("pull", "-q", "--rebase", timeout=180)
+        code2, out2, err2 = await self._pull_rebased()
         if code2 != 0:
-            await self._git("rebase", "--abort")
-            await self._reset()
-            return False, self._git_text(err2 or out2 or err or out)
+            return False, self._git_text(err2 or out2 or err or out) + await self._undo_write()
         code, out, err = await self._git("push", "-q", timeout=180)
         if code != 0:
-            await self._reset()
-            return False, self._git_text(err or out)
+            return False, self._git_text(err or out) + await self._undo_write()
         return True, ""
 
     # profile (7c)
@@ -517,11 +640,7 @@ class MemoryLibrary:
             f, rel, _, new = self._proposal("memory_write", args)
             write_text_within(self.root, f, new, preserve_newlines=True)
             message = f"{' '.join(summary.split())[:150]}\n\nSaved from Stables Settings."
-            for step in (("add", "--", rel), ("commit", "-q", "-m", message)):
-                code, out, err = await self._git(*step)
-                if code != 0:
-                    await self._reset()
-                    raise ToolError(f"git {step[0]} failed: {self._git_text(err or out)}")
+            await self._commit(rel, message)
             pushed, detail = await self._push()
             code, head, _ = await self._git("rev-parse", "--short", "HEAD")
             self.last_commit = {"head": head.strip(), "path": rel, "summary": " ".join(summary.split())[:150],
