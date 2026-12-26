@@ -179,6 +179,30 @@ def test_a_store_with_the_first_0066_opens_once_agent_harness_server_brought_it_
         ("a-denied", None), ("a-open", None), ("a-used", 30.0)]
 
 
+def _other_start_after_the_version_read(monkeypatch, path: Path) -> list[int]:
+    """The next read of the version is followed at once by a whole other start on `path`. Returns the versions it left."""
+    read, left = migrations.user_version, []
+
+    def user_version(conn: sqlite3.Connection) -> int:
+        current = read(conn)
+        monkeypatch.setattr(migrations, "user_version", read)
+        Database(path).close()
+        left.append(_version(path))
+        return current
+    monkeypatch.setattr(migrations, "user_version", user_version)
+    return left
+
+
+@pytest.mark.parametrize("version", [67, 68])
+def test_a_store_that_another_start_migrates_meanwhile_opens(tmp_path, monkeypatch, version):
+    """Its version from before the other start does not fit its schema from after it."""
+    path = tmp_path / "harness.sqlite3"
+    _store(path, _up_to(OURS, version))
+    left = _other_start_after_the_version_read(monkeypatch, path)
+    Database(path).close()
+    assert left == [LATEST] and _version(path) == LATEST
+
+
 # the doctor -----------------------------------------------------------------------------------------------------------
 def _doctor(path: Path, capsys) -> tuple[doctor.Report, str]:
     report = doctor.Report()
@@ -208,3 +232,12 @@ def test_the_doctor_looks_at_every_store(tmp_path, capsys):
     report, said = _doctor(main, capsys)
     assert report.failed == 1 and f"store of {WEB_APP_ID}: database is at schema v67" in said
     assert "already has column approvals.used_at" in said
+
+
+@pytest.mark.parametrize("version", [67, 68])
+def test_the_doctor_accepts_a_store_that_a_start_migrates_meanwhile(tmp_path, monkeypatch, capsys, version):
+    path = tmp_path / "harness.sqlite3"
+    _store(path, _up_to(OURS, version))
+    left = _other_start_after_the_version_read(monkeypatch, path)
+    report, said = _doctor(path, capsys)
+    assert left == [LATEST] and report.failed == 0, said
