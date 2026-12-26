@@ -7,6 +7,8 @@ import base64
 import functools
 import http.server
 import json
+import os
+import stat
 import subprocess
 import threading
 from pathlib import Path
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from harness import local_owner, projects
+from harness import local_owner, maintenance, projects
 from harness.api import create_app
 from harness.config import Project, RunnerConfig
 from harness.llm import Completion
@@ -580,3 +582,195 @@ def test_a_workspace_without_a_repository_is_reported_as_before(tmp_path):
     (tmp_path / "ws").mkdir()
     project = Project(name="proj", repo=f"https://alice:{TOKEN}@example.com/o/r.git")
     assert "is not a git repository" in projects.refresh_origin(project, tmp_path / "ws")
+
+
+# ---------------------------------------------------------------- what an agent can leave in the way of the clean-up
+
+ADDRESS = f"https://alice:{TOKEN}@example.com/o/r.git"
+
+
+@pytest.fixture
+def workspace(tmp_path) -> Path:
+    """A workspace of the login-free project `tmp_path / "src"`; a test puts an old login into it."""
+    projects.prepare(local_project(tmp_path), tmp_path / "ws", "login20")
+    return tmp_path / "ws"
+
+
+def local_project(tmp_path: Path) -> Project:
+    source = tmp_path / "src"
+    return Project(name="proj", repo=str(source if source.exists() else make_repo(source)))
+
+
+def add_module(workspace: Path, name: str = "lib") -> Path:
+    module = workspace / ".git" / "modules" / name
+    subprocess.run(["git", "init", "-q", "--bare", str(module)], check=True)
+    config(module, "remote.origin.url", ADDRESS)
+    return module
+
+
+@needs_host_git
+def test_a_session_whose_submodule_belongs_to_the_container_user_goes_on(tmp_path, host, monkeypatch):
+    """The sandbox runs as root, so a submodule the agent added is root's. Stands in for it here: a folder without
+    write permission, which only the hand-back container (a fake `docker`) can change."""
+    cfg = make_cfg(tmp_path)
+    cfg.projects["proj"] = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
+    m = Manager(cfg, chat=Script([Completion(content="done")]))
+    real_chmod, docker, up = os.chmod, [], []
+
+    def chmod(path, *args, **kwargs):
+        if isinstance(path, int) and stat.S_ISDIR(os.fstat(path).st_mode):
+            raise PermissionError(1, "Operation not permitted")
+        real_chmod(path, *args, **kwargs)
+
+    def run_docker(args, _timeout):
+        if args[0] == "run":
+            docker.append(args)
+            if up:
+                real_chmod(module, 0o755)
+        return subprocess.CompletedProcess(args, 0 if up else 1, "", "docker is down")
+
+    async def body():
+        nonlocal module
+        await m.start()
+        try:
+            sid = m.create("look around", project="proj")["id"]
+            workspace = Path((await wait_status(m, sid, "done", "failed"))["workspace"])
+            module = add_module(workspace)
+            module.chmod(0o555)
+            monkeypatch.setattr(os, "chmod", chmod)
+            monkeypatch.setattr(maintenance, "_daemon_ids", lambda: (os.getuid() + 1, 7))
+            monkeypatch.setattr(maintenance, "_docker", run_docker)
+            for status in ("failed", "done"):
+                await m.send(sid, "go on")
+                s = await wait_status(m, sid, "done", "failed")
+                assert s["status"] == status
+                if status == "failed":  # it says what to do, and the next try finds everything as it was
+                    assert "docker is down" in s["stop_reason"] and "send a message to try again" in s["stop_reason"]
+                    assert TOKEN not in s["stop_reason"]
+                    up.append(True)
+            assert files_with_the_login(workspace) == []
+            # The mount is the workspace, which the agent can't swap for a link; only its `.git` changes owner.
+            assert f"type=bind,source={workspace.resolve()},target=/w" in docker[-1]
+            assert docker[-1][-4:] == ["chown", "-R", f"{os.getuid() + 1}:7", "/w/.git"] and len(docker) == 2
+        finally:
+            await m.stop()
+
+    module = tmp_path
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_a_folder_without_write_permission_does_not_keep_the_login(tmp_path, workspace):
+    add_module(workspace).chmod(0o555)
+    config(workspace, "remote.origin.url", ADDRESS)
+    assert projects.refresh_origin(local_project(tmp_path), workspace) == ""
+    assert files_with_the_login(workspace) == []
+
+
+def refused(tmp_path: Path, workspace: Path, reason: str, repo: str = "") -> None:
+    project = Project(name="proj", repo=repo) if repo else local_project(tmp_path)
+    with pytest.raises(projects.GitError, match=reason) as e:
+        projects.refresh_origin(project, workspace)
+    assert "start a new session" in str(e.value) and TOKEN not in str(e.value)
+
+
+@needs_host_git
+def test_many_addresses_with_one_login_are_cleaned_and_many_logins_are_refused(tmp_path, workspace):
+    saved = workspace / ".git" / "config"
+    before = saved.read_text(encoding="utf-8")
+    saved.write_text(before + '[remote "origin"]\n' + "".join(f"\turl = {ADDRESS}{n}\n" for n in range(4000)),
+                     encoding="utf-8")
+    assert projects.refresh_origin(local_project(tmp_path), workspace) == ""
+    assert files_with_the_login(workspace) == []
+    saved.write_text(before + '[remote "origin"]\n' + "".join(
+        f"\turl = https://u{n}:{TOKEN}@example.com/r\n" for n in range(4000)), encoding="utf-8")
+    refused(tmp_path, workspace, "different logins")
+
+
+@needs_host_git
+def test_the_clean_up_has_a_time_limit(tmp_path, workspace, monkeypatch):
+    add_module(workspace)
+    config(workspace, "remote.origin.url", ADDRESS)
+    monkeypatch.setattr(projects, "_LOGIN_SECONDS", 0, raising=False)
+    refused(tmp_path, workspace, "took longer")
+
+
+@needs_host_git
+@pytest.mark.parametrize("where", ["", "modules/lib"])
+def test_a_huge_config_is_refused(tmp_path, workspace, where):
+    add_module(workspace)
+    config(workspace, "remote.origin.url", ADDRESS)
+    os.truncate(workspace / ".git" / where / "config", 2 * 2**20)  # sparse: it takes no space on disk
+    refused(tmp_path, workspace, "larger than")
+
+
+@needs_host_git
+def test_a_linked_modules_folder_is_refused(tmp_path, workspace):
+    add_module(workspace)
+    config(workspace, "remote.origin.url", ADDRESS)
+    (workspace / ".git" / "modules").rename(workspace / "elsewhere")
+    (workspace / ".git" / "modules").symlink_to(workspace / "elsewhere")
+    refused(tmp_path, workspace, "modules")
+
+
+@needs_host_git
+def test_a_config_that_git_can_not_read_is_not_taken_for_clean(tmp_path, workspace):
+    saved = workspace / ".git" / "config"
+    broken = "[bro ken\n" + saved.read_text(encoding="utf-8")
+    saved.write_text(broken, encoding="utf-8")
+    projects.drop_login(workspace)  # no login in it: the run starts, and the agent can repair it
+    assert saved.read_text(encoding="utf-8") == broken
+    saved.write_text(broken + f"\turl = {ADDRESS}\n", encoding="utf-8")
+    refused(tmp_path, workspace, "git can't read")
+    projects.drop_login(workspace, ADDRESS)  # the project's own login is known without git
+    assert files_with_the_login(workspace) == []
+
+
+@needs_host_git
+def test_an_address_inside_an_address_loses_its_login(tmp_path, workspace):
+    config(workspace, "remote.origin.url", f"https://proxy.example/{ADDRESS}")
+    assert projects.refresh_origin(local_project(tmp_path), workspace) == ""
+    assert config(workspace, "remote.origin.url") == "https://proxy.example/https://example.com/o/r.git"
+
+
+@needs_host_git
+def test_folders_nested_too_deep_are_refused(tmp_path, workspace):
+    config(workspace, "remote.origin.url", ADDRESS)
+    (workspace / ".git" / "modules" / "/".join("d" * 100)).mkdir(parents=True)
+    refused(tmp_path, workspace, "nested")
+
+
+@needs_host_git
+def test_an_ssh_user_name_stays(tmp_path, host, monkeypatch):
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")  # should the rule below not match, nothing connects
+    address = "ssh://alice@example.com/o/r.git"
+    (tmp_path / "gitconfig").write_text(
+        f'[url "{(tmp_path / "www").as_posix()}/"]\n\tinsteadOf = ssh://alice@example.com/\n', encoding="utf-8")
+    project = Project(name="proj", repo=address)
+    projects.prepare(project, tmp_path / "ws", "login21")
+    config(tmp_path / "ws", "remote.web.url", f"http://alice:{TOKEN}@example.com/o/r.git")
+    assert config(tmp_path / "ws", "remote.origin.url") == address
+    projects.drop_login(tmp_path / "ws", f"http://alice:{TOKEN}@example.com/o/r.git")
+    assert config(tmp_path / "ws", "remote.origin.url") == address
+    assert config(tmp_path / "ws", "remote.web.url") == "http://example.com/o/r.git"
+
+
+@needs_host_git
+def test_a_link_is_not_followed_when_the_config_is_read(tmp_path, workspace):
+    """The file behind it holds no login, so only the refusal to follow the link can stop this."""
+    outside = tmp_path / "outside"
+    (workspace / ".git" / "config").rename(outside)
+    (workspace / ".git" / "config").symlink_to(outside)
+    refused(tmp_path, workspace, "config", repo=ADDRESS)
+
+
+@needs_host_git
+def test_a_user_name_alone_goes_only_from_its_own_host(tmp_path, workspace):
+    config(workspace, "remote.origin.url", ADDRESS)
+    for name, url in (("same", "https://alice@example.com/x"), ("other", "https://alice@other.example/x"),
+                      ("longer", "https://alice@example.com.other.example/x"), ("port", "https://alice@example.com:8443/x")):
+        config(workspace, f"remote.{name}.url", url)
+    assert projects.refresh_origin(local_project(tmp_path), workspace) == ""
+    assert [config(workspace, f"remote.{name}.url") for name in ("same", "other", "longer", "port")] == [
+        "https://example.com/x", "https://alice@other.example/x", "https://alice@example.com.other.example/x",
+        "https://alice@example.com:8443/x"]
