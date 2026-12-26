@@ -787,6 +787,26 @@ def test_member_push_publishes_the_scanned_commit(tmp_path, fake):
 
 
 @needs_host_git
+def test_member_push_that_github_refuses_tells_what_was_saved(tmp_path, fake, monkeypatch):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        from harness import projects
+        s, project, ws, row = _member_session(client, m, fake, ids, "s-refused")
+        (ws / "feature.txt").write_text("feature\n", encoding="utf-8")
+        projects.snapshot(ws, "scanned work")
+        scanned = projects.head(ws)
+
+        def refuse(*_a):
+            raise GitHubAuthError("refused", 409)
+        monkeypatch.setattr(m.github_auth, "push", refuse)
+        with pytest.raises(projects.GitError) as e:
+            asyncio.run(m._push_member_github(s, project, ws, row, scanned))
+        assert e.value.saved == scanned == _git(Path(row["repo"]), "rev-parse", s["branch"]).strip()
+    finally:
+        close(client)
+
+
+@needs_host_git
 def test_member_push_refuses_when_the_workspace_is_not_a_repository(tmp_path, fake):
     import shutil
     client, m, ids = setup(tmp_path, fake)

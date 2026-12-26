@@ -68,7 +68,11 @@ Allowlist: plex-webhook, prometheus, grafana, cadvisor, ntfy, harness-demo. Port
 - Hourly (first pass 2 minutes after start): remove stopped containers of sessions finished more than 24 h ago
   (a follow-up message recreates one; anything installed in the old one is lost), delete workspaces of sessions
   finished more than 14 days ago, and delete workspace directories with no session. Before deleting a local-repo
-  workspace the branch is saved to the source again; a URL-repo workspace with unpushed commits is kept and reported.
+  workspace the branch is saved to the source again, never over commits it doesn't contain. A workspace that holds work
+  found nowhere else stays: commits of any local branch or stash that weren't pushed or saved, uncommitted files, the
+  same in a repository or a linked worktree inside it, or when git can't tell. Files that git ignores, such as build
+  output, don't keep one. The Server's log names each workspace that stays, with the reason; Discard in review removes
+  it by hand.
   A removed workspace makes the session read-only (continue with "Run again").
 - Workspace quota 5 GB (per-project `quota_mb`): checked after `run_shell`, `git_clone`, and `write_file`, at most
   every 30 s until the workspace is past 80% of quota. Growing past the quota stops the run (`quota_exceeded`);

@@ -4,8 +4,10 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
 - removes the stopped containers of finished sessions after `container_idle_hours` (a follow-up message creates a
   fresh one; anything installed inside the old container is gone), and containers whose session no longer exists;
 - deletes the workspaces of finished sessions after `workspace_retention_days`. The branch of a local git project
-  was already saved into the source repository at the end of each run, so only the checkout goes. A URL project
-  with commits that were never pushed is kept;
+  was already saved into the source repository at the end of each run, so only the checkout goes. A workspace with work
+  that exists only there is kept (`projects.reason_to_keep`): commits of HEAD, a local branch or a stash that weren't
+  pushed or saved, uncommitted files, the same in a repository inside it, or when that can't be told. Files that git
+  ignores don't count. The log names it with the reason; Discard in review removes it;
 - deletes workspace directories that belong to no session;
 - keeps and reports a workspace it can't remove instead of aborting the sweep, and reports a pass that fails (a missing
   docker executable, say) in `errors` while the other passes run (#1066). On a Linux host the root sandbox
@@ -102,6 +104,7 @@ class Maintenance:
         self.image_archive = image_archive
         self._task: asyncio.Task | None = None
         self.last_report: dict = {}
+        self._kept: dict[str, str] = {}     # session: why the last clean-up kept its workspace
         self.operations: dict[str, str] = {}    # the manager's sessions held by a rewind, fork or review
         self.app_sweep = None                    # async (now) -> report: erases expired and revoked App data
         self.status_extras: dict = {}            # name -> () -> dict: what a module adds to usage() (backup)
@@ -158,6 +161,7 @@ class Maintenance:
                 await self._pass("containers", self._containers(now, report), report)
                 await self._pass("workspaces", asyncio.to_thread(self._workspaces, now, report), report)
                 await self._pass("remote workspaces", self._remote_workspaces(now, report), report)
+                self._log_kept(report["kept"])
                 if any(report[k] for k in ("containers_removed", "workspaces_removed", "orphans_removed",
                                            "apps_erased", "sessions_expired")):
                     log.info("cleanup: %s", {k: len(v) for k, v in report.items() if isinstance(v, list)})
@@ -168,6 +172,15 @@ class Maintenance:
                     "containers_removed", "workspaces_removed", "orphans_removed", "apps_erased")),
                     kept=len(report["kept"]), expired=len(report["sessions_expired"]))
             return self.last_report
+
+    def _log_kept(self, kept: list[dict]) -> None:
+        """Name each kept workspace with its reason in the log, once until the reason changes: the report that the API
+        returns holds counts only."""
+        reasons = {entry["session"]: str(entry["reason"])[:500] for entry in kept}
+        for sid, reason in reasons.items():
+            if self._kept.get(sid) != reason:
+                log.warning("cleanup kept workspace %s: %r", sid, reason)
+        self._kept = reasons
 
     @staticmethod
     async def _pass(name: str, work, report: dict) -> None:
@@ -260,7 +273,6 @@ class Maintenance:
                 try:  # one workspace that can't be removed must not abort the sweep (#1066)
                     self._clean_workspace(path, now, retention, report, root)
                 except OSError as e:
-                    log.warning("cleanup kept workspace %s: %s: %s", path.name, type(e).__name__, e)
                     report["kept"].append({"session": path.name,
                                            "reason": f"could not remove the workspace: {type(e).__name__}: {e}"})
 
@@ -276,7 +288,11 @@ class Maintenance:
         with self._claim(s["id"], now, retention) as s:
             if s is None:  # it moved on since the first read: a message, another operation or a removal
                 return
-            reason = self.unsaved_work(s)
+            try:
+                reason = self.unsaved_work(s)
+            except Exception as e:  # noqa: BLE001 - an odd repository keeps its own workspace and no other
+                log.exception("could not check workspace %s", s["id"])
+                reason = f"could not check it: {type(e).__name__}"
             if reason:
                 report["kept"].append({"session": s["id"], "reason": reason})
                 return
@@ -327,7 +343,8 @@ class Maintenance:
         try:
             result = await hub.call(s["target"], "cleanup_workspace", {
                 "session": s["id"], "repo": project.repo if project else "", "branch": s["branch"],
-                "base_commit": s["base_commit"], "review": s["review"]}, timeout=300, wait_if_offline=False)
+                "base_commit": s["base_commit"], "review": s["review"],
+                "saved": self._merged_head(s)}, timeout=300, wait_if_offline=False)
         except RunnerError as e:
             report["kept"].append({"session": s["id"], "reason": str(e)})
             return
@@ -345,25 +362,14 @@ class Maintenance:
         from . import catalog
         from .principal import session_user_id
         project = catalog.get_project(self.cfg, self.db, session_user_id(s), s.get("project") or "")
-        ws = Path(s["workspace"])
-        if not project or not project.repo or not s["base_commit"] or not (ws / ".git").exists():
+        return projects.reason_to_keep(project, Path(s["workspace"]), s["id"], s["branch"], s["base_commit"],
+                                       self._merged_head(s))
+
+    def _merged_head(self, s: dict) -> str:
+        """The start of the commit that was merged, '' for a session that isn't."""
+        if s["review"] != "merged":
             return ""
-        if projects.source_path(project) is not None:
-            try:  # local source: make sure the branch there is current before the checkout goes
-                projects.snapshot(ws, f"Uncommitted work before cleanup (session {s['id']})")
-                projects.publish_local(project, ws, s["branch"])
-            except projects.GitError as e:
-                return f"could not save the branch: {e}"
-            except subprocess.TimeoutExpired:
-                return "could not save the branch: git ran into the time limit"
-            return ""
-        try:
-            if s["review"] in ("pushed", "discarded"):
-                unpushed = projects.commits_ahead(ws, f"refs/remotes/origin/{s['branch']}")
-                return "branch has commits that weren't pushed" if unpushed else ""
-            return "" if not projects.commits_ahead(ws, s["base_commit"]) else "branch was never pushed"
-        except projects.GitError as e:  # git can't tell (or refuses, on Windows): keep the workspace
-            return f"could not check the branch: {e}"
+        return next((e["data"]["head"] for e in reversed(self.db.sessions.events(s["id"])) if e["type"] == "review"), "")
 
     def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:
         """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root, so nothing

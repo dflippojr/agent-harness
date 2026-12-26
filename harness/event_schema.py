@@ -111,8 +111,10 @@ class RunFinishedEventData(TypedDict):
 
 @with_config(STRICT)
 class ErrorEventData(TypedDict):
-    """Something failed. A run's failure also carries `code`, `provider` and `retryable`."""
+    """Something failed. A run's failure also carries `code`, `provider` and `retryable`; a review's failure `saved`,
+    the commit, when the session branch was saved before it."""
     message: str
+    saved: NotRequired[str]
     code: NotRequired[str]
     provider: NotRequired[str]
     retryable: NotRequired[bool]
@@ -416,11 +418,13 @@ class WorkspaceReadyEventData(TypedDict):
 @with_config(STRICT)
 class BranchSavedEventData(TypedDict):
     """The session branch was saved at the end of a run: `commits` lists its commits ahead of the base, one line
-    each."""
+    each. `head` is where the workspace was, `saved` the commit of the branch in the project's repository ('' when it
+    isn't copied there; an older runner doesn't send it)."""
     branch: str
     auto_commit: bool
     published: bool
     head: str
+    saved: NotRequired[str]
     commits: list[str]
 
 

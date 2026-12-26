@@ -487,6 +487,32 @@ def test_rewind_changes_nothing_when_git_cannot_read_the_branch(tmp_path, monkey
 
 
 @needs_host_git
+def test_rewind_that_fails_puts_the_files_back_when_the_branch_cannot_be(tmp_path, monkeypatch):
+    async def body():
+        m, sid, ws, state = await later_work(tmp_path)
+        tip, index = sh(ws, "rev-parse", "HEAD"), (ws / ".git" / "index").read_bytes()
+        before = state()
+        (ws / ".git" / "objects" / tip[:2] / tip[2:]).unlink()          # git refuses to put the branch back at it
+        real, calls = checkpoints.Store.restore, []
+
+        def restore(self, *args):
+            calls.append(args)
+            failures = real(self, *args)
+            return failures if len(calls) > 1 else ["disk full"]        # the rewind's own, then the one that undoes it
+        monkeypatch.setattr(checkpoints.Store, "restore", restore)
+        with pytest.raises(HarnessError) as e:
+            await m.rewind(sid, 1)
+        assert e.value.status == 500 and "could not be put back" in str(e.value)
+        assert {p.name: p.read_text() for p in ws.iterdir() if p.is_file()} == \
+            {name: text for name, text in before[0].items() if "/" not in name}
+        assert (ws / ".git" / "index").read_bytes() == index
+        assert sid in m.unsettled                                       # a later rewind settles it, as before
+        await m.stop()
+
+    asyncio.run(body())
+
+
+@needs_host_git
 def test_rewind_whose_record_fails_puts_the_files_back(tmp_path, monkeypatch):
     async def body():
         m, sid, ws, state = await later_work(tmp_path)

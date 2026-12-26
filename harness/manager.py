@@ -2008,7 +2008,8 @@ class Manager:
         try:
             state, detail, head = await self._review_local(sid, s, project, ws, action)
         except projects.GitError as e:
-            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
+            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}",
+                                                **({"saved": e.saved[:12]} if e.saved else {})})
             raise HarnessError(e.status, str(e)) from e
 
         def record_review() -> None:
@@ -2025,7 +2026,8 @@ class Manager:
             scanned = await self._scanned_head(sid, s, project, ws, action)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
-                                             s["title"], source_ref=scanned)
+                                             s["title"], source_ref=scanned,
+                                             last_saved=projects.saved_head(self.db.sessions.events(sid)))
             return ("merged" if result["merged"] else ""), result["message"], scanned
         if action == "push":
             github = self._member_github_project(s, project)
@@ -2111,12 +2113,15 @@ class Manager:
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref)
+        saved = await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref,
+                                           last_saved=projects.saved_head(self.db.sessions.events(s["id"])))
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
                                            storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
         except GitHubAuthError as e:
-            raise projects.GitError(str(e), e.status) from None
+            failed = projects.GitError(str(e), e.status)
+            failed.saved = saved
+            raise failed from None
 
     async def _review_remote(self, sid: str, s: dict, project, action: str) -> dict:
         if action not in ("merge", "push", "discard"):
@@ -2125,11 +2130,15 @@ class Manager:
         if action in ("merge", "push"):
             data = await self._remote_scan_input(s, net=action == "merge")
             await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
-            params["expect_head"] = data["head"]
+            params |= {"expect_head": data["head"], "saved": projects.saved_head(self.db.sessions.events(sid))}
+        saved = {}
         try:
             result = await self.remote(s, action, params, timeout=600)
+            if result.get("error") and action == "merge":       # it failed after the branch was saved
+                saved = {"saved": str(result.get("saved") or "")[:12]}
+                raise HarnessError(409, str(result["error"]))
         except HarnessError as e:
-            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
+            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}", **saved})
             raise
         if action == "merge":
             state, detail = ("merged" if result["merged"] else ""), result["message"]

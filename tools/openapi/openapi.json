@@ -2428,7 +2428,7 @@
       },
       "BranchSavedEventData": {
         "additionalProperties": false,
-        "description": "The session branch was saved at the end of a run: `commits` lists its commits ahead of the base, one line\neach.",
+        "description": "The session branch was saved at the end of a run: `commits` lists its commits ahead of the base, one line\neach. `head` is where the workspace was, `saved` the commit of the branch in the project's repository ('' when it\nisn't copied there; an older runner doesn't send it).",
         "properties": {
           "auto_commit": {
             "title": "Auto Commit",
@@ -2452,6 +2452,10 @@
           "published": {
             "title": "Published",
             "type": "boolean"
+          },
+          "saved": {
+            "title": "Saved",
+            "type": "string"
           }
         },
         "required": [
@@ -4060,7 +4064,7 @@
       },
       "ErrorEventData": {
         "additionalProperties": false,
-        "description": "Something failed. A run's failure also carries `code`, `provider` and `retryable`.",
+        "description": "Something failed. A run's failure also carries `code`, `provider` and `retryable`; a review's failure `saved`,\nthe commit, when the session branch was saved before it.",
         "properties": {
           "code": {
             "title": "Code",
@@ -4077,6 +4081,10 @@
           "retryable": {
             "title": "Retryable",
             "type": "boolean"
+          },
+          "saved": {
+            "title": "Saved",
+            "type": "string"
           }
         },
         "required": [

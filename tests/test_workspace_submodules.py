@@ -1219,7 +1219,7 @@ NOT_IN_A_WORKSPACE = {
     ("harness/policy.py", "_git_command"): "takes a command apart, starts nothing",
 }
 # The functions of `harness.projects` that work on the owner's source repository, where git runs as given.
-ON_THE_SOURCE = {"_is_bare", "head", "_delete_branch", "merge", "_squash_commit", "git"}
+ON_THE_SOURCE = {"_is_bare", "head", "_delete_branch", "_merge_saved", "_saved_tip", "_squash_commit", "git"}
 
 
 def _callee(node: ast.Call) -> str:

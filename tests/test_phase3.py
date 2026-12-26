@@ -75,7 +75,8 @@ def test_files_git_cannot_store_are_named_at_the_end_of_a_run_and_stop_a_merge(t
         await m.runner.save_branch(sid)
         (error,) = events(m, sid, "error")
         assert "saved without some files" in error["message"] and "'git~1'" in error["message"]
-        assert set(events(m, sid, "branch_saved")[-1]) == {"branch", "auto_commit", "published", "head", "commits"}
+        assert set(events(m, sid, "branch_saved")[-1]) == \
+            {"branch", "auto_commit", "published", "head", "saved", "commits"}
         assert sh(src, "show", f"agent/{sid}:more") == "1"
         with pytest.raises(HarnessError, match="git~1"):
             await m.review(sid, "merge")
@@ -121,6 +122,55 @@ def test_session_branch_saved_and_squash_merged(tmp_path):
         assert sh(src, "log", "-1", "--format=%s") == "bump the value"
         assert sh(src, "branch", "--list", branch) == ""
         assert events(m, sid, "review")[-1]["state"] == "merged"
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_a_rewritten_branch_is_merged_but_not_over_a_commit_added_in_the_source(tmp_path):
+    src = make_repo(tmp_path / "src")
+
+    async def body():
+        m = Manager(project_cfg(tmp_path, str(src)), chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump the value", project="proj")["id"])
+        sid, ws, branch = s["id"], Path(s["workspace"]), s["branch"]
+        saved = sh(src, "rev-parse", branch)
+        (ws / "app.py").write_text("VALUE = 3\n")
+        sh(ws, "commit", "-q", "-a", "--amend", "-m", "rewritten")
+        theirs = sh(src, "commit-tree", f"{saved}^{{tree}}", "-p", saved, "-m", "a person's commit")
+        sh(src, "update-ref", f"refs/heads/{branch}", theirs)
+        with pytest.raises(HarnessError, match="has commits that this session's branch doesn't have"):
+            await m.review(sid, "merge")
+        assert sh(src, "rev-parse", branch) == theirs and (src / "app.py").read_text() == "VALUE = 1\n"
+        sh(src, "update-ref", f"refs/heads/{branch}", saved)
+        assert (await m.review(sid, "merge"))["review"] == "merged"
+        assert (src / "app.py").read_text() == "VALUE = 3\n"
+        await m.stop()
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_a_merge_that_ends_in_conflicts_records_what_it_saved(tmp_path):
+    src = make_repo(tmp_path / "src")
+
+    async def body():
+        m = Manager(project_cfg(tmp_path, str(src)), chat=edit_steps())
+        await m.start(maintenance=False)
+        s = await finished(m, m.create("bump the value", project="proj")["id"])
+        sid, ws, branch = s["id"], Path(s["workspace"]), s["branch"]
+        (src / "app.py").write_text("VALUE = 5\n")
+        sh(src, "commit", "-q", "-a", "-m", "meanwhile")
+        sh(ws, "commit", "-q", "--amend", "-m", "rewritten")
+        with pytest.raises(HarnessError, match="merge conflicts in app.py"):
+            await m.review(sid, "merge")
+        assert events(m, sid, "error")[-1]["saved"] == sh(src, "rev-parse", branch)[:12] == sh(ws, "rev-parse", "HEAD")[:12]
+        sh(ws, "fetch", "-q", "origin")
+        sh(ws, "rebase", "-q", "-X", "theirs", "origin/main")
+        await m.runner.save_branch(sid)
+        assert sh(src, "rev-parse", branch) == sh(ws, "rev-parse", "HEAD") and len(events(m, sid, "error")) == 1
+        assert (await m.review(sid, "merge"))["review"] == "merged"
+        assert (src / "app.py").read_text() == "VALUE = 2\n"
         await m.stop()
     asyncio.run(body())
 
