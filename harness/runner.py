@@ -3059,9 +3059,10 @@ class Runner(HostedRuns):
             else:
                 info = await asyncio.to_thread(work)
         except (projects.GitError, RunnerError) as e:
-            await self.bus.aemit(sid, "error", {"message": f"could not save the session branch: {e}"})
+            await self.bus.aemit(sid, "error", {
+                "message": f"could not save the session branch: {projects.without_login(str(e), project.repo)}"})
             return
-        not_saved = info.pop("not_saved", "")
+        not_saved = projects.without_login(info.pop("not_saved", ""), project.repo)
         if not_saved:
             await self.bus.aemit(sid, "error", {
                 "message": f"the session branch was saved without some files: {not_saved}"})
