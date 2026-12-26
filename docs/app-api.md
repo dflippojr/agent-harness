@@ -623,8 +623,12 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
   `done` and `stop_reason` `budget_time`, wherever it is (a model call, a tool); time queued or parked does not count. A pending approval nobody decides
   within `budgets.approval_timeout_seconds` (default 24 hours) is denied with an `approval_decided` event carrying
   `expired: true`, and the run ends with `stop_reason` `approval_expired`. Send a message to continue either one.
-  An approval that nobody decided is closed with the status `cancelled` when a new one replaces it, or when the turn of
-  a hosted session (Claude Code, Codex) is over; the `note` of its `approval_decided` event says which.
+  The exception is an approval of a hosted session (Claude Code, Codex) that was left open by a restart of the Server
+  and that nothing waits for any more: at the deadline it is closed with the status `cancelled`, not denied, and the run
+  goes on. If the agent makes the call again, a person decides it on a new approval. While the Server cannot be sure that
+  nothing waits for it, the approval ends the run as above.
+  An approval that nobody decided is also closed with the status `cancelled` when a new one replaces it, or when the turn
+  of a hosted session is over; the `note` of its `approval_decided` event says which.
 - **Stuck caps (#643).** On the local model, a tool call that fails with the same name and arguments a third time
   gets a note appended to its result saying repeating it will not work; the eighth such failure ends the run with
   `stop_reason` `stuck_repeat`. Five invalid tool calls in a row (bad JSON, an unknown tool, bad arguments) end it

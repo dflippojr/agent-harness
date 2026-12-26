@@ -544,8 +544,21 @@ on a new card.". One that a later request of the run can still match stays open.
   stays open that long, also when its call was asked again on another card, denied by another card, or declined because a
   card cannot show the request. The result of the turn ends the run, and the cards still open then are closed with the note
   "The turn is over, so nothing waits for this decision any more.". No request can match a card in the former form, so it
-  closes as soon as its call is asked again, a declined request included. A card that stays open still has its deadline
-  (`budgets.approval_timeout_seconds`), which ends the run.
+  closes as soon as its call is asked again, a declined request included.
+- **The deadline of a card** (`budgets.approval_timeout_seconds`). A card that a request waits for is denied and the run
+  ends (`approval_expired`). A card that nothing waits for is closed with the note "Nobody decided it in time and nothing
+  waits for it, so the run goes on without it.", and the run goes on. The session then no longer reads as
+  `waiting_approval`, unless another card is open, and its running time counts again. The Server knows that nothing waits
+  for a card when all of this holds (`_left_over`, `harness/hosted_runs.py`); in any other case the card counts as waited
+  for:
+  - The card is from before a restart, and no request has taken it since. The CLI process that asked is gone, and with it
+    its request.
+  - The CLI works again and the Server reads what it says. A run held before that (for a slot, a usage limit) still ends.
+  - The Server has read everything the CLI has said. While the run waits on a person for one request, a record that came
+    after it stays unread, and it could ask for this card.
+
+  Closing a card allows nothing. If its call comes back, a person decides it on a new card, also after more restarts:
+  neither the policy nor the smart reviewer allows it.
 - **A denial** holds for the same Bash command with another `description`, which is text the model writes. An approval does
   not: the call is asked again. It also holds through restarts, until the CLI has heard of it: the ids of the approvals
   whose request has no answer yet are kept on the run (`unanswered_approvals`).

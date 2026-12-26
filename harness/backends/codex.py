@@ -722,6 +722,10 @@ class CodexSession(JsonlProcess):
     async def send(self, item: dict) -> None:
         await self._write(item)
 
+    @property
+    def unread(self) -> bool:
+        return bool(self._pending) or super().unread
+
     async def receive(self, timeout: float | None = None) -> dict | None:
         event = self._pending.pop(0) if self._pending else await self._read(timeout)
         if event and event.get("error") and event.get("id") is not None:
