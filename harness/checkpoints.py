@@ -17,6 +17,7 @@ processes, images already written to artifacts) is not rewound.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import json
 import logging
@@ -45,7 +46,7 @@ REF_PREFIX = "refs/harness/checkpoints"
 UNDO_PREFIX = "refs/harness/rewind-undo"     # the workspace as it was before a rewind, while that rewind runs
 STAGE_PREFIX = "refs/harness/staged"         # a new checkpoint until its database record commits
 REPLACED_PREFIX = "refs/harness/replaced"    # a rewound-past checkpoint a new one of its turn replaces, until then
-_INDEX_LOCKS: dict[str, threading.Lock] = {}     # one snapshot at a time per store: they share its index file
+_INDEX_LOCKS: dict[str, threading.Lock] = {}     # one staging at a time per store: they share its folder
 
 
 @dataclass
@@ -87,7 +88,7 @@ class Store:
 
     # git plumbing -----------------------------------------------------------------------------------------------
     def _git(self, workspace: Path | None, index: Path | None, *args: str, input_: str | None = None,
-             check: bool = True) -> projects.GitResult:
+             check: bool = True, lossless: bool = False) -> projects.GitResult:
         env = projects._isolate_env()
         env.update({"GIT_DIR": str(self.repo), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_AUTHOR_NAME": projects.AGENT_NAME, "GIT_AUTHOR_EMAIL": projects.AGENT_EMAIL,
@@ -99,7 +100,8 @@ class Store:
         flags = ["-c", "core.autocrlf=false", "-c", "core.fsmonitor=", "-c", "core.longpaths=true",
                  "-c", "core.quotepath=off", "-c", "core.safecrlf=false", "-c", "gc.auto=0"]
         return projects._run(flags + list(args), check=check, input_=input_, env=env,
-                             cwd=str(workspace) if workspace is not None else None, own_index=index)
+                             cwd=str(workspace) if workspace is not None else None, own_index=index,
+                             lossless=lossless)
 
     def init(self) -> None:
         if (self.repo / "HEAD").exists():
@@ -108,34 +110,95 @@ class Store:
         self.contexts.mkdir(parents=True, exist_ok=True)
         projects._run(["init", "--bare", "-q", str(self.repo)], env=projects._isolate_env())
 
-    def _tree_of(self, workspace: Path, index: Path) -> str:
-        return self._build(workspace, index)[0]
+    def _lock(self) -> threading.Lock:
+        return _INDEX_LOCKS.setdefault(str(self.base), threading.Lock())
 
-    def _build(self, workspace: Path, index: Path) -> tuple[str, int, int, list[str]]:
+    def _tree_of(self, workspace: Path, index: Path) -> tuple[str, list[str]]:
+        """The workspace's tree and its nested repositories, staged into an `index` of the caller's own."""
+        with self._lock():      # a snapshot removes the private copies it finds
+            tree, _, _, nested = self._build(workspace, index)
+        return tree, nested
+
+    def _build(self, workspace: Path, index: Path, inside: str = "") -> tuple[str, int, int, list[str]]:
         """Stage the workspace into `index` and write its tree: (tree, files, bytes, nested repository paths).
         A repository nested in the workspace (a clone) is staged as its plain files, recursively, where git alone
-        records a gitlink or refuses one with no commit yet. The nested repository's own .git is never stored."""
-        added = self._git(workspace, index, "add", "-A", "--", ".", check=False)
+        records a gitlink or refuses one with no commit yet. The nested repository's own .git is never stored.
+        `inside` is the nested repository to stage, as a path below the workspace."""
+        at = workspace / inside if inside else workspace
+        if projects._FD_OPS:
+            top = self._stage(workspace, index, inside)
+        else:       # Windows, where only scratch workspaces get here: git opens the files by name
+            top = self._stage_by_name(at, index)
+        nested_bytes, nested = 0, list(top)
+        for i, rel in enumerate(top):
+            tree, _, size, inner = self._build(workspace, index.with_name(f"{index.name}.{i}"),
+                                               f"{inside}/{rel}" if inside else rel)
+            self._git(at, index, "read-tree", f"--prefix={rel}/", tree)
+            nested_bytes += size        # entries read from a tree carry no size; their own index had it
+            nested += [f"{rel}/{n}" for n in inner]
+        tree = self._git(at, index, "write-tree").out.strip()
+        files, size = index_stats(index.read_bytes()) if index.is_file() else (0, 0)
+        return tree, files, size + nested_bytes, nested
+
+    def _stage(self, workspace: Path, index: Path, inside: str) -> list[str]:
+        """Bring `index` up to the files in the workspace, or in its nested repository `inside`; returns the
+        repositories nested there, which it leaves out. Git lists the files, `projects.store_files` stores them."""
+        at = workspace / inside if inside else workspace
+
+        def run(*args: str, paths=(), tree: Path = at) -> projects.GitResult:
+            done = self._git(tree, index, *args, check=False, lossless=True,
+                             input_="".join(f"{path}\0" for path in paths) if paths else None)
+            if done.code != 0 or "Ignoring path " in done.err:
+                raise GitError(f"could not stage the workspace: {done.text[-300:]}")
+            return done
+
+        def listing() -> tuple[list, list[str]]:
+            listed = [entry.partition(" ")[::2] for entry in run(
+                "ls-files", "-t", "-z", "-d", "-m", "-o", "--exclude-standard").out.split("\0") if entry]
+            return listed, [path[:-1] for _, path in listed if path.endswith("/")]  # "dir/": a nested repository
+
+        kept = index.is_file()
+        for _ in range(projects._STORE_TRIES):
+            listed, top = listing()
+            if top and kept:            # the nested repositories' files join an index only once it is complete
+                index.unlink()
+                listed, top = listing()
+            kept = False
+            gone = {path for tag, path in listed if tag == "R" or tag == "C" and projects._is_folder(at / path)}
+            there = {path for _, path in listed if not path.endswith("/")} - gone
+            if gone:
+                run("update-index", "--force-remove", "-z", "--stdin", paths=sorted(gone))
+            missed: list[str] = []
+            if there:
+                folder = self.base / f"files.{uuid.uuid4().hex}"
+                folder.mkdir(mode=0o700)
+                try:
+                    _, missed = projects.store_files(
+                        projects._resolve(workspace), sorted(there), folder, prefix=inside,
+                        store=lambda tree, paths: run(*projects._STORE, paths=paths, tree=tree))
+                finally:
+                    with contextlib.suppress(OSError):      # the next snapshot removes what is left
+                        projects._remove_folder(folder)
+                self._git(at, index, "update-index", "-q", "--refresh", check=False)
+            if not missed:
+                return top
+        if missed:
+            run("update-index", "--force-remove", "-z", "--stdin", paths=missed)
+        return top
+
+    def _stage_by_name(self, at: Path, index: Path) -> list[str]:
+        added = self._git(at, index, "add", "-A", "--", ".", check=False)
         raw = index.read_bytes() if added.code == 0 and index.is_file() else b""
         if added.code == 0 and not any(mode == GITLINK for mode, _, _ in index_entries(raw)):
-            tree = self._git(workspace, index, "write-tree").out.strip()
-            return (tree, *index_stats(raw), [])
+            return []
         index.unlink(missing_ok=True)
-        listed = self._git(workspace, index, "ls-files", "-o", "-z", "--exclude-standard").out
-        top = [n[:-1] for n in self._names(listed) if n.endswith("/")]      # git lists a nested repository as "dir/"
+        listed = self._git(at, index, "ls-files", "-o", "-z", "--exclude-standard").out
+        top = [n[:-1] for n in self._names(listed) if n.endswith("/")]
         if not top:
             raise GitError(f"could not stage the workspace: {added.text[-300:]}")
         spec = ".\0" + "".join(f":(exclude,literal){rel}\0" for rel in top)
-        self._git(workspace, index, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input_=spec)
-        nested_bytes, nested = 0, list(top)
-        for i, rel in enumerate(top):
-            tree, _, size, inner = self._build(workspace / rel, index.with_name(f"{index.name}.{i}"))
-            self._git(workspace, index, "read-tree", f"--prefix={rel}/", tree)
-            nested_bytes += size        # entries read from a tree carry no size; their own index had it
-            nested += [f"{rel}/{n}" for n in inner]
-        tree = self._git(workspace, index, "write-tree").out.strip()
-        files, size = index_stats(index.read_bytes())
-        return tree, files, size + nested_bytes, nested
+        self._git(at, index, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input_=spec)
+        return top
 
     # snapshot ---------------------------------------------------------------------------------------------------
     def snapshot(self, workspace: Path, sid: str, turn: int, head: str, branch: str, publish: bool = True,
@@ -145,7 +208,7 @@ class Store:
         checkpoint with the same turn number survives a snapshot that is then dropped. Returns "" without committing when the files
         are exactly `unless_tree`: staging them then wrote no object the repository did not already hold."""
         self.init()
-        with _INDEX_LOCKS.setdefault(str(self.base), threading.Lock()):
+        with self._lock():
             tree = self._tree_kept(workspace)
             if unless_tree and tree == unless_tree:
                 return ""
@@ -163,6 +226,9 @@ class Store:
         index = self.base / "index"
         for stale in self.base.glob("index.*"):      # leftovers of a nested build or an interrupted git
             stale.unlink(missing_ok=True)
+        for stale in self.base.glob("files.*"):      # private copies that an interrupted snapshot left
+            with contextlib.suppress(OSError):
+                projects._remove_folder(stale)
         reused = index.is_file()
         try:
             if reused and (projects.holds_submodule(index) or
@@ -280,7 +346,7 @@ class Store:
     # restore ----------------------------------------------------------------------------------------------------
     def plan(self, workspace: Path, sha: str, tmp: Path) -> Plan:
         """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything."""
-        current, _, _, nested = self._build(workspace, tmp / "now")
+        current, nested = self._tree_of(workspace, tmp / "now")
         tree = self._git(None, None, "rev-parse", f"{sha}^{{tree}}").out.strip()
         extra = self._names(self._git(None, None, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
                                       "--diff-filter=A", tree, current).out)
@@ -332,7 +398,7 @@ class Store:
                                    input_="\0".join(plan.changed) + "\0", check=False)
                 if result.code != 0:
                     failures.append(result.text[-300:])
-            after = self._tree_of(workspace, Path(tmp) / "after")
+            after, _ = self._tree_of(workspace, Path(tmp) / "after")
             if after != plan.tree and not failures:
                 failures.append("the workspace still differs from the checkpoint after restoring")
         return failures

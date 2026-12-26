@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import projects
+from .fileops import read_inside
 
 log = logging.getLogger(__name__)
 
@@ -239,7 +240,9 @@ def parse_file(root: Path, rel: str, parsers: dict) -> ParsedFile | None:
     if lang is None:
         return None
     try:
-        src = (Path(root) / rel).read_bytes()
+        src = read_inside(Path(root), rel)
+        if src is None:
+            return None
         tree = parsers[lang].parse(src)
     except Exception:  # unreadable or unparseable: skipped silently
         return None

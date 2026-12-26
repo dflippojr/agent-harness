@@ -812,18 +812,22 @@ def test_the_commit_only_follows_the_commit_it_was_made_for(tmp_path, monkeypatc
 
 @needs_host_git
 def test_what_the_work_tree_does_after_staging_starts_nothing(case, monkeypatch):
-    """The last change is undone between the staging and the commit: still no look into the submodule."""
+    """The agent's git empties the index between the staging and the commit: the save starts again, and still doesn't
+    look into the submodule."""
     (case.ws / "f").write_text("mine\n", encoding="utf-8")
-    real = projects._add_all
+    real, rounds = projects._add_all, []
 
     def add_all(*args):
         result = real(*args)
-        sh(case.ws, "-c", "core.hooksPath=", "reset", "-q")
-        case.marker.unlink(missing_ok=True)
+        if not rounds:
+            sh(case.ws, "-c", "core.hooksPath=", "reset", "-q")
+            case.marker.unlink(missing_ok=True)
+        rounds.append(result)
         return result
     monkeypatch.setattr(projects, "_add_all", add_all)
-    assert projects.snapshot(case.ws, "work") is False
-    assert not case.marker.exists()
+    assert projects.snapshot(case.ws, "work") is True
+    assert len(rounds) == 2 and not case.marker.exists()
+    assert sh(case.ws, "show", "HEAD:f") == "mine"
 
 
 @needs_host_git

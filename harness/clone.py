@@ -149,8 +149,8 @@ def clone_public(url: str, dest: Path, root: Path, max_bytes: int | None = None)
 
 def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
                max_bytes: int | None = None, remove_on_fail: bool = True,
-               env: dict[str, str] | None = None, on_start=None) -> GitResult:
-    """Run an isolated git clone, optionally killing it if `dest` grows past `max_bytes`.
+               env: dict[str, str] | None = None, on_start=None, also: Path | None = None) -> GitResult:
+    """Run an isolated git clone, optionally killing it if `dest`, with folder `also`, grows past `max_bytes`.
 
     Fetch into an existing workspace passes `remove_on_fail=False` so a quota kill does not
     delete the session tree. The member GitHub broker (issue #63) passes its own minimal `env` and an
@@ -166,7 +166,8 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
     if on_start is not None:
         on_start(proc)
     over = threading.Event()
-    watcher = threading.Thread(target=_watch_size, args=(proc, dest, max_bytes, over), daemon=True)
+    folders = [dest] if also is None else [dest, also]
+    watcher = threading.Thread(target=_watch_size, args=(proc, folders, max_bytes, over), daemon=True)
     if max_bytes is not None:
         watcher.start()
     stdout, stderr, timed_out = _wait_for_clone(proc, over, timeout)
@@ -177,7 +178,7 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
         _discard(dest, remove_on_fail)
         raise GitError("clone timed out") from None
     result = GitResult(proc.returncode or 0, stdout or "", stderr or "")
-    size = dir_size(dest) if dest.exists() else 0
+    size = sum(dir_size(folder) for folder in folders if folder.exists())
     if over.is_set() or (max_bytes is not None and size > max_bytes):
         _discard(dest, remove_on_fail)
         raise QuotaExceeded(max_bytes or 0)
@@ -241,12 +242,12 @@ def _finish_after_stop(proc: subprocess.Popen, *, timed_out: bool) -> tuple[str,
     return stdout, stderr, timed_out
 
 
-def _watch_size(proc: subprocess.Popen, dest: Path, max_bytes: int, over: threading.Event) -> None:
-    """Watcher thread: stop the clone once `dest` grows past `max_bytes`."""
+def _watch_size(proc: subprocess.Popen, folders: list[Path], max_bytes: int, over: threading.Event) -> None:
+    """Watcher thread: stop the clone once `folders` grow past `max_bytes`."""
     from .fileops import dir_size
 
     while proc.poll() is None:
-        if dest.exists() and dir_size(dest) > max_bytes:
+        if sum(dir_size(folder) for folder in folders if folder.exists()) > max_bytes:
             over.set()
             _stop_clone(proc)
             return
@@ -353,11 +354,13 @@ def isolated_refresh_origin(workspace: Path, source: Path | str, root: Path, max
         with isolated_git_dir(workspace, isolated_clone_env(), keep_on_error=False) as (flags, env, tmp):
             cmd = ["git", *_NO_HELPERS, *flags, "fetch", "--quiet", "--prune", "--", src,
                    "+refs/heads/*:refs/remotes/origin/*"]
-            _run_clone(cmd, workspace, timeout=300, max_bytes=max_bytes, remove_on_fail=False, env=env)
-            # The fetched refs and reflogs are still in the temp git dir; count them before they are copied back.
+            objects = Path(env["GIT_OBJECT_DIRECTORY"])
+            _run_clone(cmd, workspace, timeout=300, max_bytes=max_bytes, remove_on_fail=False, env=env, also=objects)
+            # The fetched objects, refs and reflogs are not in the workspace yet; count them before they are.
             if max_bytes is not None:
                 from .fileops import dir_size
-                if dir_size(workspace) - _ref_state_size(workspace / ".git") + _ref_state_size(tmp) > max_bytes:
+                if (dir_size(workspace) - _ref_state_size(workspace / ".git") + _ref_state_size(tmp)
+                        + dir_size(objects) > max_bytes):
                     raise QuotaExceeded(max_bytes)
     except QuotaExceeded as e:
         return str(e)
