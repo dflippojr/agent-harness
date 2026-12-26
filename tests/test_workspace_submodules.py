@@ -6,8 +6,10 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -185,6 +187,115 @@ def test_ignore_all_still_hides_a_moved_pointer_from_the_snapshot(tmp_path):
     (ws / "own").write_text("1\n", encoding="utf-8")   # with another change the pointer goes along, as `add -A` does it
     assert projects.snapshot(ws, "work") is True
     assert sh(ws, "rev-parse", "HEAD:lib") == sh(lib, "rev-parse", "HEAD")
+
+
+def index_of(ws: Path) -> list[str]:
+    return sh(ws, "-c", "core.fsmonitor=", "ls-files", "--stage").splitlines()
+
+
+@needs_host_git
+def test_a_change_that_staging_undoes_leaves_nothing_to_commit(case):
+    """The workspace has a change until everything is staged; then there is none."""
+    (case.ws / "f").write_text("staged\n", encoding="utf-8")
+    sh(case.ws, "add", "f")
+    (case.ws / "f").write_text("1\n", encoding="utf-8")
+    case.marker.unlink(missing_ok=True)
+    before = sh(case.ws, "rev-parse", "HEAD")
+    try:
+        saved = projects.snapshot(case.ws, "work")
+    finally:
+        assert not case.marker.exists()
+    assert saved is False and sh(case.ws, "rev-parse", "HEAD") == before
+
+
+@needs_host_git
+@pytest.mark.parametrize("name", ["git~1", "folder/GIT~1", ".gitmodules"])
+def test_a_name_git_refuses_is_named_and_the_rest_is_committed(case, name):
+    if name == ".gitmodules":       # refused as a link
+        (case.ws / name).unlink()
+        (case.ws / name).symlink_to("f")
+    else:
+        (case.ws / name).parent.mkdir(exist_ok=True)
+        (case.ws / name).write_text("1\n", encoding="utf-8")
+    case.marker.unlink(missing_ok=True)
+    before = sh(case.ws, "rev-parse", "HEAD")
+    with pytest.raises(projects.GitError, match=re.escape(name)):    # nothing else to commit
+        projects.snapshot(case.ws, "work")
+    assert not case.marker.exists()
+    assert sh(case.ws, "rev-parse", "HEAD") == before
+    (case.ws / "new").write_text("1\n", encoding="utf-8")
+    with pytest.raises(projects.GitError, match=re.escape(name)):
+        projects.snapshot(case.ws, "work")
+    assert not case.marker.exists()
+    assert sh(case.ws, "show", "--format=%P", "--name-only", "HEAD").split() == [before, "new"]
+
+
+@needs_host_git
+def test_gitmodules_hides_no_ordinary_file(tmp_path):
+    ws = make_repo(tmp_path / "ws")
+    (ws / ".gitmodules").write_text('[submodule "a"]\n\tpath = f\n\tignore = all\n', encoding="utf-8")
+    sh(ws, "add", "-A")
+    sh(ws, "commit", "-q", "-m", "a list")
+    (ws / "f").write_text("mine\n", encoding="utf-8")
+    assert projects.snapshot(ws, "work") is True
+    assert sh(ws, "show", "HEAD:f") == "mine"
+
+
+@needs_host_git
+@pytest.mark.parametrize("key", ["partialclonefilter", "promisor"])
+def test_a_missing_object_is_fetched_from_nowhere(tmp_path, monkeypatch, key):
+    """Neither from an address in the workspace's config nor from anywhere else."""
+    ws = make_repo(tmp_path / "ws")
+    blob = sh(ws, "rev-parse", "HEAD:f")
+    (ws / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    (ws / "f").write_text("mine\n", encoding="utf-8")
+    sh(ws, "config", f"remote.ssh://nowhere.invalid/x.{key}", "true")
+    sh(ws, "config", "extensions.partialClone", "ssh://nowhere.invalid/x")
+    asked, trace = tmp_path / "asked", tmp_path / "trace"
+    trace.mkdir()
+    monkeypatch.setenv("GIT_SSH_COMMAND", f'echo >> "{asked}"; false')
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    projects.git(ws, "diff", check=False, read_only=True)
+    projects.git(ws, "log", "-p", check=False)
+    with suppress(projects.GitError):
+        changes.workspace_changes(ws)
+    started = [json.loads(line) for file in trace.iterdir() for line in file.read_text(encoding="utf-8").splitlines()]
+    assert not asked.exists()
+    assert not [e for e in started if e["event"] == "start" and "fetch" in e["argv"]]
+
+
+@needs_host_git
+def test_a_repository_in_the_place_of_a_file_is_staged_at_once(tmp_path):
+    ws = make_repo(tmp_path / "ws")
+    (ws / "f").unlink()
+    inner = make_repo(ws / "f")
+    assert projects.git(ws, "add", "-A").code == 0
+    assert index_of(ws) == [f"160000 {sh(inner, 'rev-parse', 'HEAD')} 0\tf"]
+
+
+@needs_host_git
+@pytest.mark.parametrize("repository", [False, True])
+def test_a_folder_in_the_place_of_an_unmerged_file_is_staged(tmp_path, repository):
+    ws = make_repo(tmp_path / "ws")
+    sh(ws, "checkout", "-q", "-b", "side")
+    (ws / "f").write_text("side\n", encoding="utf-8")
+    sh(ws, "commit", "-q", "-am", "side")
+    sh(ws, "checkout", "-q", "main")
+    (ws / "f").write_text("main\n", encoding="utf-8")
+    sh(ws, "commit", "-q", "-am", "main")
+    sh(ws, "merge", "-q", "side", check=False)
+    assert len(index_of(ws)) == 3
+    (ws / "f").unlink()
+    if repository:
+        make_repo(ws / "f")
+    else:
+        (ws / "f").mkdir()
+        (ws / "f" / "new").write_text("1\n", encoding="utf-8")
+    plain = tmp_path / "plain"
+    shutil.copytree(ws, plain, symlinks=True)
+    sh(plain, "add", "-A")
+    assert projects.git(ws, "add", "-A").code == 0
+    assert index_of(ws) == index_of(plain) != []
 
 
 def _many_changes(ws: Path) -> None:
