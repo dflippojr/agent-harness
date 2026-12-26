@@ -617,8 +617,14 @@ def refused_link(git_dir: Path, _address: str) -> None:
     (git_dir / "objects" / "extra").symlink_to(git_dir.parent)
 
 
+def refused_link_among_refs(git_dir: Path, address: str) -> None:
+    link = git_dir / "refs" / "remotes" / address.removesuffix("/o/r.git")  # in a path: `http:/alice:...@host`
+    link.parent.mkdir(parents=True)
+    link.symlink_to(git_dir / "HEAD")
+
+
 @needs_host_git
-@pytest.mark.parametrize("refuse", [refused_ref_name, refused_head, refused_link])
+@pytest.mark.parametrize("refuse", [refused_ref_name, refused_head, refused_link, refused_link_among_refs])
 def test_a_workspace_that_host_git_refuses_still_loses_the_login_and_shows_it_nowhere(
         tmp_path, host, caplog, refuse):
     address = f"http://alice:{TOKEN}@{host}/o/r.git"
