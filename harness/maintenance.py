@@ -400,9 +400,9 @@ class Maintenance:
     def _hand_back(self, path: Path, root: Path, only: str = "") -> bool:
         """`chown -R` the tree at `path` (or `only` that entry of it) to the daemon user in a throwaway sandbox
         container, as bakeoff's `give_back` does. The mount is `path` either way: the sandbox can't swap that for a
-        link, but it can swap `only`, which then leads nowhere outside the container. False when there is nothing to hand back: not a Linux host, a tree the daemon already owns,
-        or a path that isn't inside `root` (which never reaches Docker). Raises PermissionError when the hand-back
-        itself fails, Docker missing included."""
+        link, but it can swap `only`, which then leads nowhere outside the container. False when there is nothing to
+        hand back: not a Linux host, a tree the daemon already owns, or a path that isn't inside `root` (which never
+        reaches Docker). Raises PermissionError when the hand-back itself fails, Docker missing included."""
         ids = _daemon_ids()
         if ids is None or storage.is_reparse_point(root):
             return False

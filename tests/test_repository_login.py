@@ -667,11 +667,11 @@ def test_a_folder_without_write_permission_does_not_keep_the_login(tmp_path, wor
     assert files_with_the_login(workspace) == []
 
 
-def refused(tmp_path: Path, workspace: Path, reason: str, repo: str = "") -> None:
+def refused(tmp_path: Path, workspace: Path, reason: str, repo: str = "", advice: str = "start a new session") -> None:
     project = Project(name="proj", repo=repo) if repo else local_project(tmp_path)
     with pytest.raises(projects.GitError, match=reason) as e:
         projects.refresh_origin(project, workspace)
-    assert "start a new session" in str(e.value) and TOKEN not in str(e.value)
+    assert advice in str(e.value) and TOKEN not in str(e.value)
 
 
 @needs_host_git
@@ -692,7 +692,7 @@ def test_the_clean_up_has_a_time_limit(tmp_path, workspace, monkeypatch):
     add_module(workspace)
     config(workspace, "remote.origin.url", ADDRESS)
     monkeypatch.setattr(projects, "_LOGIN_SECONDS", 0, raising=False)
-    refused(tmp_path, workspace, "took longer")
+    refused(tmp_path, workspace, "took longer", advice="send a message to go on")
 
 
 @needs_host_git
@@ -701,7 +701,7 @@ def test_a_huge_config_is_refused(tmp_path, workspace, where):
     add_module(workspace)
     config(workspace, "remote.origin.url", ADDRESS)
     os.truncate(workspace / ".git" / where / "config", 2 * 2**20)  # sparse: it takes no space on disk
-    refused(tmp_path, workspace, "larger than")
+    refused(tmp_path, workspace, f"{Path('.git', where).name}/config is larger than")
 
 
 @needs_host_git

@@ -1567,7 +1567,7 @@ def _origin_with_login(text: str) -> list[str]:
 def _read_config(git_dir: _StateDir) -> str:
     data = git_dir.read_bytes("config", most=_CONFIG_BYTES + 1)
     if len(data) > _CONFIG_BYTES:
-        raise LoginStays(f"a config file is larger than {_CONFIG_BYTES >> 10} KB")
+        raise LoginStays(f"{git_dir.path.name}/config is larger than {_CONFIG_BYTES >> 10} KB")
     return data.decode("utf-8", "surrogateescape")
 
 
@@ -1600,7 +1600,8 @@ def _drop_from_modules(directory: _StateDir, login: re.Pattern, deadline: float,
         raise LoginStays(f"folders in .git/modules are nested more than {_MODULE_DEPTH} deep")
     for name in directory.names():
         if time.monotonic() >= deadline:
-            raise LoginStays(f"it took longer than {_LOGIN_SECONDS:.0f} seconds")
+            raise LoginStays(f"it took longer than {_LOGIN_SECONDS:.0f} seconds",  # what is done stays done
+                             advice="send a message to go on with it")
         kind = directory.kind(name)
         if kind == _OTHER:
             raise GitError(f"refusing symlinked or special git state modules/{name}")
