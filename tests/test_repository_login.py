@@ -601,6 +601,63 @@ def local_project(tmp_path: Path) -> Project:
     return Project(name="proj", repo=str(source if source.exists() else make_repo(source)))
 
 
+def refused_ref_name(git_dir: Path, address: str) -> None:
+    """A ref name with an address in it, placed so that a cut after 100 characters falls inside the login."""
+    start = "refs/remotes/"
+    name = f"{start}{'x' * (99 - len(start) - address.index(TOKEN) - 6)}/{address}"
+    assert name[:100].endswith(TOKEN[:6])
+    (git_dir / "packed-refs").write_text(f"{'a' * 40} {name}\n", encoding="utf-8")
+
+
+def refused_head(git_dir: Path, address: str) -> None:
+    (git_dir / "HEAD").write_text(f"ref: {address}\n", encoding="utf-8")
+
+
+def refused_link(git_dir: Path, _address: str) -> None:
+    (git_dir / "objects" / "extra").symlink_to(git_dir.parent)
+
+
+@needs_host_git
+@pytest.mark.parametrize("refuse", [refused_ref_name, refused_head, refused_link])
+def test_a_workspace_that_host_git_refuses_still_loses_the_login_and_shows_it_nowhere(
+        tmp_path, host, caplog, refuse):
+    address = f"http://alice:{TOKEN}@{host}/o/r.git"
+    cfg = make_cfg(tmp_path)
+    cfg.projects["proj"] = Project(name="proj", repo=address)
+    m = Manager(cfg, chat=Script([Completion(content="done"), Completion(content="done")]))
+
+    async def body():
+        await m.start()
+        try:
+            sid = m.create("look around", project="proj")["id"]
+            workspace = Path((await wait_status(m, sid, "done", "failed"))["workspace"])
+            config(workspace, "remote.origin.url", address)  # as an earlier version left it
+            add_module(workspace)
+            config(workspace / ".git/modules/lib", "remote.origin.url", address)
+            refuse(workspace / ".git", address)
+            await m.send(sid, "go on")
+            s = await wait_status(m, sid, "done", "failed")
+            return workspace, events(m, sid, "error"), json.dumps([m.db.sessions.events(sid), s, m.summary(s)], default=str)
+        finally:
+            await m.stop()
+
+    workspace, errors, told = asyncio.run(body())
+    assert "refusing" in errors[0]["message"]
+    for config_file in (".git/config", ".git/modules/lib/config"):
+        assert TOKEN not in (workspace / config_file).read_text(encoding="utf-8")
+    written = "".join(path.read_text(encoding="utf-8") for path in cfg.data_dir.rglob("*.md"))
+    assert TOKEN[:6] not in told + caplog.text + written
+
+
+def test_a_refused_ref_name_is_shown_without_a_login():
+    for name in (ADDRESS, f"a/{ADDRESS}", f"alice:{TOKEN}@example.com/x", f"a/alice:p@{TOKEN}@example.com"):
+        with pytest.raises(projects.GitError, match="refusing git branch name .*example.com") as e:
+            projects.branch_ref(name)
+        assert TOKEN not in str(e.value) and "alice" not in str(e.value)
+    with pytest.raises(projects.GitError, match=r"'a@\{b'"):
+        projects.branch_ref("a@{b")
+
+
 def add_module(workspace: Path, name: str = "lib") -> Path:
     module = workspace / ".git" / "modules" / name
     subprocess.run(["git", "init", "-q", "--bare", str(module)], check=True)
