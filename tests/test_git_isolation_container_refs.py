@@ -590,8 +590,8 @@ def test_a_lock_the_container_holds_is_never_copied_in_or_back(ws):
     real = projects._copy_git_state
     lock.write_bytes(b"")
 
-    def copy_state(src, dst):
-        real(src, dst)
+    def copy_state(src, dst, *taken):
+        real(src, dst, *taken)
         lock.unlink(missing_ok=True)
 
     with pytest.MonkeyPatch.context() as patch:

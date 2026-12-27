@@ -58,19 +58,24 @@ Windows refuses every host git operation on a workspace for now (`require_host_g
 
 from __future__ import annotations
 
+import copy
 import errno
 import functools
+import ipaddress
+import itertools
 import logging
 import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
@@ -727,6 +732,10 @@ class _StateDir:
 
     def __init__(self, path: Path, fd: int | None = None, pins: list[int] | None = None):
         self.path, self.fd, self.pins = path, fd, pins or []
+        # For a folder that copies of a workspace's git state go into: what counts them (`count_state`), and the folder
+        # of the git dir that it is or lies in (`refs` or `logs`).
+        self.taken: _Taken | None = None
+        self.part = ""
 
     @classmethod
     def open(cls, path: Path) -> _StateDir:
@@ -787,7 +796,10 @@ class _StateDir:
 
     def names(self) -> list[str]:
         with os.scandir(self.fd if self.fd is not None else self.path) as entries:
-            names = [entry.name for entry in entries]
+            names = [entry.name for entry in itertools.islice(entries, _FOLDER_ENTRIES + 1)]
+        if len(names) > _FOLDER_ENTRIES:
+            raise StateLimit(f"the workspace's git folder has more than {_FOLDER_ENTRIES} entries in "
+                             f"{named(self.path.name)}; remove those that it doesn't need")
         if _WINDOWS_NAMES:
             for name in names:
                 if _ambiguous_windows_name(name):
@@ -896,17 +908,32 @@ class _StateDir:
                     return
             finally:
                 os.close(fd)
-        self.write_bytes(name, self.read_bytes(name) + data)
+
+        def fill(out: int) -> None:
+            source = self.open_read(name)
+            try:
+                st = os.fstat(source)
+                os.lseek(out, _copy_data(source, out, st), os.SEEK_SET)
+            finally:
+                os.close(source)
+            _write_all(out, data)
+            if self.fd is not None:
+                os.chmod(out, stat.S_IMODE(st.st_mode) & 0o777)
+
+        self._replace(name, fill, 0o600)
 
     def write(self, name: str, source_fd: int) -> None:
         """Copy `source_fd` to `name` through a new temp file renamed over it, so a link at `name` is replaced rather
         than written through. The short temp name starts with a dot and ends in `.lock`: git never reads it as a ref,
-        and its length doesn't depend on `name`."""
+        and its length doesn't depend on `name`. The copy goes no further than the size now, since the file may be
+        growing, and counts in a folder for copies (`count_state`)."""
         st = os.fstat(source_fd)
+        if self.taken is not None:
+            assert self.fd is not None
+            self.taken.count_file(self.part, name, st.st_size, self.fd)
 
         def fill(out: int) -> None:
-            while chunk := os.read(source_fd, 1 << 16):
-                _write_all(out, chunk)
+            _copy_data(source_fd, out, st)
             if self.fd is not None:  # Windows keeps the new file's defaults: no mode bits, times unused by git
                 os.chmod(out, stat.S_IMODE(st.st_mode))
                 os.utime(out, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -1014,8 +1041,12 @@ def _mirror_tree(src: _StateDir, dst: _StateDir, depth: int = 0) -> None:
     """
     if depth > _STATE_DEPTH:
         raise _too_deep()
-    seen = set()
-    for name in src.names():
+    seen, names = set(), src.names()
+    if dst.taken is not None:
+        assert dst.fd is not None
+        dst.taken.count_state("names", len(names), dst.fd)
+        dst.taken.count_state("bytes", len(names) * _BLOCK, dst.fd)
+    for name in names:
         kind = src.kind(name)
         if kind == _MISSING or kind == _FILE and name.endswith(".lock"):
             continue
@@ -1027,6 +1058,7 @@ def _mirror_tree(src: _StateDir, dst: _StateDir, depth: int = 0) -> None:
                 seen.discard(name)
                 continue
             with sub as sub_src, dst.ensure_subdir(name) as sub_dst:
+                sub_dst.taken, sub_dst.part = dst.taken, dst.part
                 _mirror_tree(sub_src, sub_dst, depth + 1)
         elif kind == _FILE:
             _copy_state_file(src, dst, name, in_ref_tree=True)
@@ -1060,6 +1092,7 @@ def _copy_state_once(src: _StateDir, dst: _StateDir) -> None:
         kind = src.kind(name)
         if kind == _DIR:
             with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
+                sub_dst.taken, sub_dst.part = dst.taken, name
                 _mirror_tree(sub_src, sub_dst)
         elif kind != _MISSING:
             raise Refusal(f"refusing symlinked or special git state {named(name)}")
@@ -1080,9 +1113,10 @@ def _head_resolves(git_dir: _StateDir) -> bool:
                                  or ref in _packed_refs(_read_if_file(git_dir, "packed-refs") or b""))
 
 
-def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
+def _copy_git_state(src: Path | _HostCall, dst: Path, taken: _Taken | None = None) -> None:
     """Copy the ref state (`_STATE_FILES`, `_STATE_DIRS`) from git dir `src` to git dir `dst`, both canonical paths.
-    For a finished host call (`_HostCall`), only what its git changed is written to `dst` (`_write_back`).
+    `taken` counts it. For a finished host call (`_HostCall`), only what its git changed is written to `dst`
+    (`_write_back`).
 
     If HEAD in `src` changed during the copy, the copy is made again, `_COPY_TRIES` times in all. If it changed during
     the last one too, that copy is kept when its HEAD resolves in it, and is a GitError otherwise.
@@ -1097,7 +1131,12 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
         # `dst` is created, if missing, under its checked parent, so a link swapped onto its path creates nothing.
         with _StateDir.open(src) as s, _StateDir.open(dst.parent) as parent, \
                 parent.open_or_create_subdir(dst.name) as d:
-            for _ in range(_COPY_TRIES):
+            d.taken = taken
+            before = dict(taken.state) if taken is not None else {}
+            for number in range(_COPY_TRIES):
+                if number and taken is not None:        # the copy is made anew, and so is the count
+                    _clear_state(d)
+                    taken.give_state_back(before)
                 _copy_state_once(s, d)
                 if _read_if_file(s, "HEAD") == _read_if_file(d, "HEAD"):
                     return
@@ -1107,7 +1146,18 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
     except GitError:
         raise
     except OSError as e:  # a link or a type change raced in after a check (ELOOP, ENOTDIR, ...): fail closed
+        if e.errno in (errno.ENOSPC, errno.EDQUOT) and not isinstance(src, _HostCall):
+            raise _no_room(_why(e), StateLimit) from e
         raise _os_error("could not copy git state", e) from e
+
+
+def _clear_state(copy: _StateDir) -> None:
+    """Remove the ref state from a git dir of the host's own."""
+    for name in (*_STATE_DIRS, *_STATE_FILES):
+        if copy.kind(name) == _DIR:
+            copy.remove_tree(name)
+        else:
+            copy.remove(name)
 
 
 # ---------------------------------------------------------------- writing a host call's ref changes back (#1164)
@@ -1120,14 +1170,18 @@ class _RefState:
     logs: dict[str, tuple[int, int]]   # reflog (`HEAD`, `refs/heads/main`) to its inode and size
 
     @classmethod
-    def read(cls, git_dir: Path) -> _RefState:
+    def read(cls, git_dir: Path, count: Callable[[int, int], None] | None = None) -> _RefState:
+        """`count` is told how many names each folder has, and bytes each ref."""
         refs: dict[str, bytes] = {}
         logs: dict[str, tuple[int, int]] = {}
 
         def walk(directory: _StateDir, prefix: str, visit) -> None:
             if prefix.count("/") > _STATE_DEPTH + 2:        # `refs/` is a part of it
                 raise _too_deep()
-            for name in directory.names():
+            names = directory.names()
+            if count is not None:
+                count(len(names), 0)
+            for name in names:
                 if directory.kind(name) == _DIR:
                     with directory.subdir(name) as sub:
                         walk(sub, f"{prefix}{name}/", visit)
@@ -1136,6 +1190,8 @@ class _RefState:
 
         def ref(directory: _StateDir, name: str, full: str) -> None:
             refs[full] = directory.read_whole(name, _REF_BYTES).strip()
+            if count is not None:
+                count(0, len(refs[full]))
 
         def log(directory: _StateDir, name: str, full: str) -> None:
             st = os.stat(directory._at(name), dir_fd=directory.fd, follow_symlinks=False)
@@ -1144,7 +1200,7 @@ class _RefState:
         with _StateDir.open(git_dir) as d:
             files = {name: d.read_whole(name, _most_of(name)) for name in _STATE_FILES if d.kind(name) != _MISSING}
             refs.update(_packed_refs(files.get("packed-refs", b"")))
-            if d.kind("refs") == _DIR:
+            if d.kind("refs") != _MISSING:      # a link is refused
                 with d.subdir("refs") as sub:
                     walk(sub, "refs/", ref)
             if d.kind("logs") == _DIR:
@@ -1230,8 +1286,11 @@ def _entry_lock(root: _StateDir, path: str, deadline: float):
 
 
 def _packed_refs(data: bytes) -> dict[str, bytes]:
-    """The refs in a packed-refs file; comment lines and peeled tags (`^<id>`) are not refs."""
+    """The refs in a packed-refs file; comment lines and peeled tags (`^<id>`) are not refs. Every line that git writes
+    but the first has a commit id, so a file of a size has no more than so many of them."""
     refs = {}
+    if data.count(b"\n") > len(data) // 40 + 1:
+        raise StateLimit("the workspace's packed-refs has lines that git doesn't write; remove them")
     for line in data.split(b"\n"):
         value, _, name = line.partition(b" ")
         if name and not line.startswith((b"#", b"^")):
@@ -1298,6 +1357,8 @@ def _check_ref_state(state: _RefState) -> None:
         if _symbolic(state.files.get(name, b"")) is not None:
             raise Refusal(f"refusing git state {named(name)}: a symbolic ref")
     for name in _packed_refs(state.files.get("packed-refs", b"")):
+        if name.count("/") > _STATE_DEPTH:
+            raise _too_deep()
         if not _under_refs(name):
             raise Refusal(f"refusing git ref name {_shown_name(name)} in packed-refs")
     for name, value in state.refs.items():
@@ -1393,13 +1454,16 @@ def _remove_empty_parents(root: _StateDir, path: str) -> None:
             parts.pop()
 
 
-def _remove_empty_dirs(parent: _StateDir, name: str) -> None:
-    """Remove directory `name` and the directories in it; fails (OSError) as soon as one holds anything else."""
+def _remove_empty_dirs(parent: _StateDir, name: str, depth: int = 0) -> None:
+    """Remove directory `name` and the directories in it; fails (OSError) as soon as one holds anything else, or when
+    they are nested deeper than refs are."""
+    if depth > _STATE_DEPTH:
+        raise OSError(f"{name} is nested too deep")
     with parent.subdir(name) as sub:
         for child in sub.names():
             if sub.kind(child) != _DIR:
                 raise OSError(f"{name} is not empty")
-            _remove_empty_dirs(sub, child)
+            _remove_empty_dirs(sub, child, depth + 1)
     os.rmdir(parent._at(name), dir_fd=parent.fd)
 
 
@@ -1661,16 +1725,20 @@ class _IndexCopy:
     here: tuple[int, ...] | None
 
 
-def _copy_index(src: Path, dst: Path) -> _IndexCopy:
-    """Copy the index from git dir `src` to directory `dst`, if there is one. The copy keeps the modification time,
-    which git compares with the files' to find those that changed in the same instant. A link is refused."""
+def _copy_index(src: Path, dst: Path, taken: _Taken) -> _IndexCopy:
+    """Copy the index from git dir `src` to directory `dst`, if there is one, counted by `taken`. The copy keeps the
+    modification time, which git compares with the files' to find those that changed in the same instant. A link is
+    refused."""
     try:
         with _StateDir.open(src) as s, _StateDir.open(dst) as d:
+            d.taken = taken
             there = _which_file(s, "index")
             if there is not None:
                 _copy_state_file(s, d, "index", in_ref_tree=False)
             return _IndexCopy(dst, there, _which_file(d, "index"))
     except OSError as e:
+        if e.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise _no_room(_why(e), StateLimit) from e
         raise _os_error("could not copy the git index", e) from e
 
 
@@ -1699,7 +1767,7 @@ def _index_back(copy: _IndexCopy, index_dir: Path) -> None:
         if _which_file(own, "index") == copy.here:
             return
         st = os.stat("index", dir_fd=own.fd, follow_symlinks=False)
-        data = own.read_bytes("index")
+        data = own.read_whole("index", _STATE_INDEX)        # no call after this one would read a larger one
     with _StateDir.open(index_dir) as root:
         try:
             with _entry_lock(root, "index", time.monotonic() + _REF_LOCK_WAIT) as lock:
@@ -1743,11 +1811,27 @@ _T = TypeVar("_T")
 # can get 4 GB of them.
 _NAMES, _COPIED, _COPIED_IN_ALL = 100_000, 4 << 30, 16 << 30
 _BLOCK = 4096
-# What the host reads into memory of the files in a workspace's git dir. A ref, or a file with a path or some ids: git
-# takes a path of 4 KB at most. The refs in packed-refs or FETCH_HEAD, with about 100 bytes each, and the reflogs of a
-# worktree. The index: a file has about 112 bytes. And how deep the folders of refs and logs may be.
-_REF_BYTES, _STATE_TEXT, _STATE_INDEX, _SHALLOW_BYTES = 8 << 10, 64 << 20, 256 << 20, 8 << 20
-_STATE_DEPTH = 64
+# The same for the state in its git dir: refs, logs, packed-refs, the index and its settings. Git state has no objects,
+# so these are copies in the folder for temporary files, which may be in memory and have few files left.
+#
+# Names, each with a block of the disk: a branch that isn't packed has two, itself and its log. Bytes on the disk: a
+# million lines of logs are 200 MB. Text that is read into memory, which is all but the logs and the index: a packed ref
+# has about 100 bytes, and a call that writes needs nine times as many once it has read them. The index: a file has
+# about 112 bytes. One session can get a quarter of what there is for all calls together.
+_STATE_NAMES, _STATE_BYTES, _STATE_TEXT, _STATE_INDEX = 50_000, 512 << 20, 32 << 20, 256 << 20
+_STATE_NAMES_IN_ALL, _STATE_BYTES_IN_ALL, _STATE_TEXT_IN_ALL = 400_000, 4 << 30, 128 << 20
+# So much of one call's state is copied to a disk that is nearly full, too: the clean-up has to work there.
+_STATE_NAMES_ANYWAY, _STATE_BYTES_ANYWAY = 2000, 16 << 20
+_STATE_DEPTH = 64           # folders above a ref or a log, each of which is held open while they are copied
+_NAMED = 20_000             # commits that worktrees' reflogs and files such as FETCH_HEAD name: 2.5 s for git to look up
+_FOLDER_ENTRIES = 100_000   # names in one folder of a git dir
+_REF_BYTES = 8 << 10        # a ref, or a file with a path: git takes a path of 4 KB at most
+_SHALLOW_BYTES = 8 << 20    # commits where the history was cut off, each on a line
+# The settings that git gets through its environment (`_inject_config`). Linux takes 2 MB of that and a Mac 1 MB, with
+# the arguments; 128 KB in one text, and each has a name and a place besides. That is enough for the upstreams of 7,000
+# branches, or 3,000.
+_SYSTEM_TAKES = min(max(os.sysconf("SC_ARG_MAX"), 1 << 20), 2 << 20) if hasattr(os, "sysconf") else 1 << 20
+_SETTINGS_BYTES, _SETTING_BYTES, _ENTRY_BYTES = _SYSTEM_TAKES - (256 << 10), 100 << 10, 32
 # What a copy leaves free of the disk it is on: 1 GB, or a twentieth of a small one.
 _LEFT_FREE, _LEFT_FREE_PART = 1 << 30, 20
 # Seconds between the tries of `when_there_is_room`: a minute together, and less where a person waits for the answer.
@@ -1777,6 +1861,14 @@ class StateLimit(ObjectsLimit):
     """The same for its refs, logs, index and settings."""
     what = "refs and logs"
 
+    def at(self, path: str) -> StateLimit:
+        """This error for the repository at `path` in the workspace, or itself when it isn't about one repository."""
+        text = str(self)
+        for begins, instead in (("the workspace's ", "in the workspace: its "), ("the workspace ", "in the workspace ")):
+            if self.status != 503 and text.startswith(begins):
+                return StateLimit(f"the repository {named(path)} {instead}{text[len(begins):]}", self.status)
+        return self
+
 
 def _most_of(path: str) -> int:
     """The bytes that file `path` of a workspace's git dir may have for the host to read it."""
@@ -1784,9 +1876,22 @@ def _most_of(path: str) -> int:
             "config": _CONFIG_BYTES}.get(path, _REF_BYTES)
 
 
+_WHAT_HELPS = {
+    "packed-refs": "delete branches and tags that it doesn't need",
+    "index": "it has more files than host git reads",
+    "config": "delete branches that it doesn't need with `git branch -D`, which removes their settings as well",
+    "shallow": "run `git fetch --unshallow` in the workspace",
+    "FETCH_HEAD": "delete it; the next `git fetch` writes it again"}
+
+
 def _too_large(name: str, most: int) -> StateLimit:
     size = f"{most >> 10} KB" if most < 1 << 20 else f"{most >> 20} MB"
-    return StateLimit(f"the workspace's git file {_shown_name(name)} is larger than {size}")
+    # A ref can have any of these names.
+    helps = "put it right with `git symbolic-ref`" if name == "HEAD" else (
+        "git writes no such file, so put it right or delete it")
+    if most != _REF_BYTES:
+        helps = _WHAT_HELPS.get(name, helps)
+    return StateLimit(f"the workspace's git file {_shown_name(name)} is larger than {size}; {helps}")
 
 
 def _too_deep() -> StateLimit:
@@ -1904,6 +2009,7 @@ class _Shares:
 
 
 _BYTES, _FILES = _Shares(), _Shares()
+_STATE_NAMES_HELD, _STATE_BYTES_HELD, _STATE_TEXT_HELD = _Shares(), _Shares(), _Shares()
 
 
 class _HeldFiles:
@@ -1931,10 +2037,15 @@ class _HeldFiles:
 
 
 class _Taken:
-    """What one host call has taken from the workspace's objects folders so far, or all calls in one `shared_reads`."""
+    """What one host call has taken from the workspace's objects folders so far, or all calls in one `shared_reads`.
+    `refused`: the git state that was copied of repositories which could not be read then. It has a limit too, and isn't
+    given back; several blocks can have one together."""
 
-    def __init__(self) -> None:
+    def __init__(self, refused: Counter[str] | None = None) -> None:
+        self.refused = refused if refused is not None else Counter()
         self.names = self.copied = 0
+        self.state = {"names": 0, "bytes": 0, "text": 0}    # of its git state (`count_state`)
+        self.earlier = dict(self.state)     # of that, for the repositories that were read before the present one
         self.whose: tuple[str, str] | None = None   # the user and the workspace, once they are known
         self.held = _HeldFiles()
         # Of each file that wasn't linked: its copy, or where it is held open.
@@ -1947,6 +2058,7 @@ class _Taken:
         if self.whose is not None:
             self.held.close(self.whose)
             _BYTES.give(self.whose, self.copied)
+            self.give_state_back(dict.fromkeys(self.state, 0))
         self.copied = 0
 
     def entries(self, folder: _StateDir) -> Iterator[os.DirEntry]:
@@ -1976,6 +2088,73 @@ class _Taken:
             raise _no_room("other calls are copying some", kind)
         self.copied += size
 
+    def count_state(self, kind: str, count: int, target: int) -> None:
+        """Count `count` names, bytes on the disk or bytes of text, of git state that is about to be copied to the folder
+        open on `target`. Each repository has a limit, and all that the call reads have the session's share together."""
+        assert self.whose is not None
+        most, in_all, shares, limit, together = {
+            "names": (_STATE_NAMES, _STATE_NAMES_IN_ALL, _STATE_NAMES_HELD,
+                      f"the workspace has more than {_STATE_NAMES} branches, tags and logs; run `git pack-refs --all` in "
+                      "it, and delete branches that it doesn't need",
+                      "branches, tags and logs to read at once; run `git pack-refs --all` in each of them"),
+            "bytes": (_STATE_BYTES, _STATE_BYTES_IN_ALL, _STATE_BYTES_HELD,
+                      f"the workspace has more than {_STATE_BYTES >> 20} MB of refs, logs and index; shorten its long "
+                      "reflogs one by one, as with `git reflog expire --expire=now HEAD` (with `--all`, stashes go too)",
+                      "refs, logs and index to read at once; shorten their long reflogs one by one, as with "
+                      "`git reflog expire --expire=now HEAD`"),
+            "text": (_STATE_TEXT, _STATE_TEXT_IN_ALL, _STATE_TEXT_HELD,
+                     f"the workspace's refs take more than {_STATE_TEXT >> 20} MB of memory; delete branches and tags "
+                     "that it doesn't need",
+                     "refs to read at once; delete branches and tags that they don't need"),
+        }[kind]
+        if self.state[kind] - self.earlier[kind] + count > most:
+            raise StateLimit(limit)
+        free = None
+        if kind == "names" and self.state[kind] + count > _STATE_NAMES_ANYWAY:
+            free = _free_names(target)
+        elif kind == "bytes" and self.state[kind] + count > _STATE_BYTES_ANYWAY:
+            free = _free_for_copies(target)
+        if not shares.take(self.whose, count, in_all, free):
+            if free is not None and free < in_all - shares.in_all():
+                raise _no_room("too little of the disk is free", StateLimit)
+            if self.earlier[kind] and 4 * (self.state[kind] + count) > in_all:    # `_Shares.take` without other calls
+                raise StateLimit(f"the repositories in the workspace have together too many {together}")
+            raise _no_room("other calls are copying some", StateLimit)
+        self.state[kind] += count
+
+    def count_file(self, part: str, name: str, size: int, target: int) -> None:
+        """Count file `name` of a git dir, in its folder `part`, with `size` bytes: all of them, holes as well, since git
+        reads them. The block that each name in `part` has was counted with the names."""
+        if part != "logs":
+            most = _REF_BYTES if part else _most_of(name)
+            if size > most and (part or name != "packed-refs"):     # what is said about all the text helps with that
+                raise _too_large(name, most)
+            if part or name != "index":
+                self.count_state("text", size, target)
+        size = _whole_blocks(size)
+        self.count_state("bytes", max(0, size - _BLOCK) if part else size, target)
+
+    def give_state_back(self, before: dict[str, int]) -> None:
+        """What was counted since `before` is gone."""
+        assert self.whose is not None
+        for kind, shares in (("names", _STATE_NAMES_HELD), ("bytes", _STATE_BYTES_HELD), ("text", _STATE_TEXT_HELD)):
+            # In this order: an interrupt in between must not have it given back twice.
+            count, self.state[kind] = self.state[kind] - before[kind], before[kind]
+            shares.give(self.whose, count)
+
+    def refuse(self, before: dict[str, int]) -> None:
+        """A repository could not be read, and the copies made of it since `before` are gone."""
+        self.refused.update({kind: self.state[kind] - before[kind] for kind in before})
+        self.give_state_back(before)
+
+    def check_refused(self) -> None:
+        """Refusal when repositories that could not be read have cost more than twice what one may have. It is no
+        `ObjectsLimit`: each further one is a repository that can't be read, and what was read stays."""
+        if any(self.refused[kind] > 2 * most for kind, most in (
+                ("names", _STATE_NAMES), ("bytes", _STATE_BYTES), ("text", _STATE_TEXT))):
+            raise Refusal("host git reads no more repositories of the workspace now, since several large ones in it could "
+                          "not be read; put those right or remove them")
+
     def give_back(self, size: int) -> None:
         """Copies of `size` bytes are gone."""
         assert self.whose is not None
@@ -1988,6 +2167,12 @@ def _free_for_copies(folder: int) -> int | None:
     disk = os.fstatvfs(folder)
     size = disk.f_blocks * disk.f_frsize
     return disk.f_bavail * disk.f_frsize - min(_LEFT_FREE, size // _LEFT_FREE_PART) if size else None
+
+
+def _free_names(folder: int) -> int | None:
+    """The same for the number of files."""
+    disk = os.fstatvfs(folder)
+    return disk.f_favail - min(_STATE_NAMES, disk.f_files // _LEFT_FREE_PART) if disk.f_files else None
 
 
 def _workspace_objects(metadata: Path, lent: Sequence[Path], folder: Path, taken: _Taken) -> list[Path]:
@@ -2342,6 +2527,10 @@ def _allowlisted_config(real_config: Path) -> list[tuple[str, str]]:
         key, value = item.split("\n", 1)
         if _safe_config_key(key):
             entries.append((key, value))
+    sizes = [len(os.fsencode(text)) for entry in entries for text in entry]
+    if sum(sizes) + _ENTRY_BYTES * len(sizes) > _SETTINGS_BYTES or max(sizes, default=0) > _SETTING_BYTES:
+        raise StateLimit("the workspace's git settings for remotes and branches are too large; delete branches that it "
+                         "doesn't need with `git branch -D`, which removes their settings as well")
     return entries
 
 
@@ -2854,40 +3043,49 @@ def _copy_file(source: int, name: str, at: int, charge: Callable[[int], None] | 
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700 if st.st_mode & stat.S_IXUSR else 0o600,
                  dir_fd=at)
     try:
-        # Linux only: another system may take a file that its file system compressed for one hole.
-        at, taken, sparse = 0, 0, sys.platform == "linux" and st.st_blocks * 512 < st.st_size
-        while at < st.st_size:
-            end = st.st_size
-            if sparse:
-                try:
-                    at = os.lseek(source, at, os.SEEK_DATA)
-                    end = min(end, os.lseek(source, at, os.SEEK_HOLE))
-                except OSError as e:
-                    if e.errno == errno.ENXIO:      # no more data
-                        break
-                    sparse = False                  # a file system that can't tell
-                os.lseek(source, at, os.SEEK_SET)
-                os.lseek(fd, at, os.SEEK_SET)
-            while at < end:
-                if go_on is not None:
-                    go_on()
-                data = os.read(source, min(_COPY_CHUNK, end - at))
-                if not data:
-                    break       # it was cut short
-                taken += _whole_blocks(len(data))
-                if charge is not None and taken > charged:      # a hole that isn't one any more, for example
-                    charge(taken - charged)
-                    charged = taken
-                _write_all(fd, data)
-                at += len(data)
-            else:
-                continue
-            break
-        if sparse:
-            os.ftruncate(fd, min(st.st_size, os.fstat(source).st_size))
+        _copy_data(source, fd, st, charge, charged, go_on)
         return st.st_size
     finally:
         os.close(fd)
+
+
+def _copy_data(source: int, fd: int, st: os.stat_result, charge: Callable[[int], None] | None = None, charged: int = 0,
+               go_on: Callable[[], object] | None = None) -> int:
+    """Copy what the open file `source` held when it was `st` to the new file open on `fd`, for `_copy_file`, which
+    `charged` so much already. Returns the size of the copy: less than that when the file was cut short."""
+    # Linux only: another system may take a file that its file system compressed for one hole.
+    at, taken, sparse = 0, 0, sys.platform == "linux" and st.st_blocks * 512 < st.st_size
+    while at < st.st_size:
+        end = st.st_size
+        if sparse:
+            try:
+                at = os.lseek(source, at, os.SEEK_DATA)
+                end = min(end, os.lseek(source, at, os.SEEK_HOLE))
+            except OSError as e:
+                if e.errno == errno.ENXIO:      # no more data
+                    break
+                sparse = False                  # a file system that can't tell
+            os.lseek(source, at, os.SEEK_SET)
+            os.lseek(fd, at, os.SEEK_SET)
+        while at < end:
+            if go_on is not None:
+                go_on()
+            data = os.read(source, min(_COPY_CHUNK, end - at))
+            if not data:
+                break       # it was cut short
+            taken += _whole_blocks(len(data))
+            if charge is not None and taken > charged:      # a hole that isn't one any more, for example
+                charge(taken - charged)
+                charged = taken
+            _write_all(fd, data)
+            at += len(data)
+        else:
+            continue
+        break
+    if sparse:
+        at = min(st.st_size, os.fstat(source).st_size)
+        os.ftruncate(fd, at)
+    return at
 
 
 _SYMREFS = 4        # the most refs that git goes through from HEAD to a commit
@@ -3107,23 +3305,32 @@ class _SharedReads:
     submodule's `.git` file may name the outer `.git`) would otherwise wait on a lock their own thread holds. The
     second of them is refused instead (GitError), as a repository that can't be read."""
 
-    def __init__(self, stack: ExitStack, exact: bool = False):
+    def __init__(self, stack: ExitStack, exact: bool = False, refused: Counter[str] | None = None):
         self.stack, self.exact = stack, exact
-        self.taken = stack.enter_context(_Taken())
+        self.taken = stack.enter_context(_Taken(refused))
         self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
         self.linked: dict[Path, tuple[list[str], dict]] = {}    # `_reads_of_a_worktree`
+        # Why a repository can't be read. Without a traceback, which would keep what was read of it in memory.
+        self.failed: dict[tuple[Path, Path, Path], GitError] = {}
 
     def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
         if repo in self.linked:
             return self.linked[repo]
-        # A GitError here is the call's own, as without sharing; the next read tries again.
+        # A GitError here is the call's own, as without sharing.
         resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
         if self.exact and str(resolved[2]) != os.path.normpath(str(repo)):
             raise Refusal("refusing git work tree outside the workspace")
         held = self.dirs.get(resolved[1])
         if held is None:
-            flags, env, _tmp = self.stack.enter_context(
-                isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
+            if resolved in self.failed:
+                raise copy.copy(self.failed[resolved])
+            try:
+                flags, env, _tmp = self.stack.enter_context(
+                    isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
+            except GitError as e:
+                if e.status != 503:     # otherwise the next read tries again
+                    self.failed[resolved] = copy.copy(e)
+                raise
             held = self.dirs[resolved[1]] = (resolved, flags, env)
         elif held[0] != resolved:
             raise GitError(f"{repo} shares its git metadata with another repository in this workspace",
@@ -3135,23 +3342,26 @@ _SHARED_READS: ContextVar[_SharedReads | None] = ContextVar("harness_shared_read
 
 
 @contextmanager
-def shared_reads(exact: bool = False):
+def shared_reads(exact: bool = False, refused: Counter[str] | None = None):
     """Inside this block, read-only git calls (`git(..., read_only=True)`) on one workspace repository share one
     throwaway git dir: its ref state, config and index are copied once, by the first of them, rather than once per
     call (#1165). They all read that one copy, so they agree with each other even while the agent's git changes refs.
+    A repository that can't be read is not copied again either: each read of it gets the first one's error, unless that
+    was only for a lack of room (503).
 
     Each repository's state lock is held from its first read to the end of the block, so make no other host git call
     on those repositories inside it. A block inside another adds nothing. The limits of one call (`_Taken`) are those of
     the whole block.
 
     `exact`: every repository is named by its canonical path, as for one found inside a workspace. One that is somewhere
-    else by now, behind a link, is refused (GitError).
+    else by now, behind a link, is refused (GitError). `refused`: for several blocks that belong together, what the
+    repositories that could not be read have cost in all of them (`_Taken`).
     """
     if _SHARED_READS.get() is not None:
         yield
         return
     with ExitStack() as stack:
-        token = _SHARED_READS.set(_SharedReads(stack, exact))
+        token = _SHARED_READS.set(_SharedReads(stack, exact, refused))
         try:
             yield
         finally:
@@ -3372,26 +3582,44 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
     shared = _SHARED_READS.get()
     with _locked_state(metadata), ExitStack() as stack:
         taken = shared.taken if shared is not None else stack.enter_context(_Taken())
+        # For a repository to read that nobody knows, the folder above it may be an agent's.
+        outer = _resolve(within or repo)
+        session = _session_of(outer)
+        if taken.whose is None:
+            taken.whose = (session.user, str(session.path)) if session is not None else ("", str(outer))
+        taken.check_refused()
+        before = taken.earlier = dict(taken.state)
+        ready = False
+
+        def give_back() -> None:
+            if not ready:       # otherwise the call has it to its end
+                taken.refuse(before)
+        stack.callback(give_back)       # after the copies are deleted
         raw_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="harness-git-", dir=_temp_dir()))
         base = _resolve(Path(raw_tmp))  # canonical: the state copy refuses links anywhere on its paths
         tmp, hooks = base / "git", base / "hooks"
         hooks.mkdir(parents=True)
         tmp.mkdir()
-        _copy_git_state(metadata, tmp)
-        state = _RefState.read(tmp)
-        _check_ref_state(state)
-        _check_git_folder(index_dir, metadata, taken)
-        _write_isolated_config(tmp / "config", hooks)
-        env = dict(base_env)
-        _inject_config(env, _allowlisted_config(metadata / "config"))
-        index = _copy_index(index_dir, base)
+        try:
+            _copy_git_state(metadata, tmp, taken)
+            state = _RefState.read(tmp)
+            _check_ref_state(state)
+            _check_git_folder(index_dir, metadata, taken)
+            _write_isolated_config(tmp / "config", hooks)
+            env = dict(base_env)
+            _inject_config(env, _allowlisted_config(metadata / "config"))
+            index = _copy_index(index_dir, base, taken)
+        except StateLimit as e:
+            below = os.path.relpath(work_tree, session.path if session is not None else outer)
+            told = e if below == "." else e.at(Path(below).as_posix())
+            try:
+                if told is e:
+                    raise
+                raise told from e
+            finally:
+                del told    # its traceback has this frame: together they would keep `state` in memory
         # Beside the workspace, not in it, so that objects can be linked and moved rather than copied. `_add_all` keeps
-        # its copies of files there too. For a repository to read that nobody knows, the folder above it may be an
-        # agent's.
-        outer = _resolve(within or repo)
-        session = _session_of(outer)
-        if taken.whose is None:
-            taken.whose = (session.user, str(session.path)) if session is not None else ("", str(outer))
+        # its copies of files there too.
         private = stack.enter_context(_private_folder(
             session.path if session is not None else None if read_only else outer))
         lent = _lent_inside(metadata, session.path if session is not None else outer)
@@ -3420,6 +3648,7 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
                 raise _os_error("could not write git state", e) from e
             _copy_git_state(_HostCall(tmp, state), metadata)
         flags = _isolated_flags(work_tree, tmp, hooks)
+        ready = True
         try:
             yield flags, env, tmp
         except BaseException:
@@ -3900,8 +4129,9 @@ def _work_only_here(workspace: Path, known: list[str]) -> str:
                 # `--all` is HEAD and every ref. Stashes behind the last one are in its reflog, so the last one is
                 # enough.
                 if _told(repo, within, ends, "rev-list", "--max-count=1", "--exclude=refs/remotes/*",
-                         "--exclude=refs/tags/*", "--all", *parked.commits, "--stdin", "--not", "--remotes=origin",
-                         input_="".join(f"{commit}\n" for commit in (*named, *(f"^{commit}" for commit in known)))):
+                         "--exclude=refs/tags/*", "--all", "--stdin", "--not", "--remotes=origin",
+                         input_="".join(f"{commit}\n" for commit in (*parked.commits, *named,
+                                                                     *(f"^{commit}" for commit in known)))):
                     return f"{which} has commits or stashed changes that exist only there"
                 if parked.unfinished:
                     return f"{which} has a rebase or another git command that is not finished"
@@ -4140,20 +4370,39 @@ _OF_A_WORKTREE = frozenset((
 
 
 class _Texts:
-    """Reads files of git dirs into memory, so many bytes together."""
+    """Reads files of git dirs into memory, so many bytes and names together."""
 
     def __init__(self) -> None:
-        self.left = _STATE_TEXT
+        self.left, self.names = _STATE_TEXT, 0
+
+    def count(self, names: int, size: int) -> None:
+        self.names += names
+        self.left -= size
+        if self.names > _STATE_NAMES:
+            raise StateLimit(f"its linked worktrees have more than {_STATE_NAMES} refs and logs of their own; remove those "
+                             "that it doesn't need with `git worktree remove`")
+        if self.left < 0:
+            raise StateLimit(f"the refs and reflogs of its worktrees, and files such as FETCH_HEAD, take more than "
+                             f"{_STATE_TEXT >> 20} MB; {_SHORTER}")
 
     def lines(self, folder: _StateDir, name: str) -> list[bytes]:
         data = folder.read_bytes(name, most=self.left + 1)
-        self.left -= len(data)
-        if self.left < 0:
-            raise StateLimit(f"the reflogs of its worktrees, and files such as MERGE_HEAD, take more than "
-                             f"{_STATE_TEXT >> 20} MB")
+        self.count(0, len(data))
         if data.count(b"\n") > len(data) // 40 + 1:         # each has a commit id
-            raise Refusal(f"{_shown_name(name)} has lines that git doesn't write")
+            raise Refusal(f"{_shown_name(name)} has lines that git doesn't write; remove them")
         return [line for line in data.split(b"\n") if line]
+
+
+_SHORTER = ("if nothing in them is needed, run `git reflog expire --expire=now HEAD` in the worktree, remove the worktree "
+            "with `git worktree remove`, or delete the file")
+
+
+def _add_named(named: set[str], commits: set[str]) -> None:
+    """Add `commits` to the ones that are looked up, of which there can be only so many."""
+    named |= commits
+    if len(named) > _NAMED:
+        raise StateLimit(f"the refs and reflogs of its worktrees, and files such as FETCH_HEAD, name more than {_NAMED} "
+                         f"commits; {_SHORTER}")
 
 
 def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
@@ -4165,25 +4414,29 @@ def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
     writes, and REBASE_HEAD, which a finished rebase leaves behind.
 
     GitError for anything else in a worktree's git dir."""
-    commits, unfinished, left_behind = [], False, ("ORIG_HEAD", "REBASE_HEAD")
+    unfinished, left_behind = False, ("ORIG_HEAD", "REBASE_HEAD")
+    commits: set[str] = set()
     named: set[str] = set()
     texts = _Texts()
     worktrees = [metadata / "worktrees" / name for name in _folder_names(metadata / "worktrees")]
+    if len(worktrees) > WORK_REPOSITORIES:
+        raise StateLimit(f"it has more than {WORK_REPOSITORIES} linked worktrees; remove those that it doesn't need with "
+                         "`git worktree remove <folder>`, and run `git worktree prune` for those whose folder is gone")
     try:
         for folder in (metadata, *worktrees):
             linked = folder != metadata
             if linked:
-                commits.append(head_names(read_state_file(folder, "HEAD") or b"")[0])
-                for value in _RefState.read(folder).refs.values():
-                    if _symbolic(value) is None:        # where that leads is a ref itself
-                        commits.append(value.decode("ascii", "replace"))
+                commits.add(head_names(read_state_file(folder, "HEAD") or b"")[0])
+                # Where a symbolic one leads is a ref itself.
+                _add_named(commits, {value.decode("ascii", "replace") for value in
+                                     _RefState.read(folder, texts.count).refs.values() if _symbolic(value) is None})
             with _StateDir.open(folder) as git_dir:
                 names = git_dir.names()
                 for name in names:
                     if name in _UNFINISHED:
                         unfinished = True
                     elif name == "FETCH_HEAD":
-                        named |= _fetched_from_a_folder(texts.lines(git_dir, name))
+                        _add_named(named, _fetched_from_a_folder(texts.lines(git_dir, name)))
                     elif name in _OF_A_WORKTREE or name in left_behind and of_the_workspace and not linked:
                         continue
                     elif _PSEUDO_REF.fullmatch(name):
@@ -4191,7 +4444,7 @@ def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
                         ids = {line for line in lines if _COMMIT_ID.fullmatch(line)}
                         if not ids and (linked or name.endswith("_HEAD")):
                             raise Refusal(f"refusing git state {_shown_name(name)} that holds no commit id")
-                        named |= ids
+                        _add_named(named, ids)
                     elif linked:
                         raise Refusal(f"refusing git state {_shown_name(name)} of a linked worktree")
                 if linked and "logs" in names:
@@ -4200,27 +4453,52 @@ def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
             for rebase in ("rebase-merge", "rebase-apply"):
                 if rebase in names:
                     aside = read_state_file(folder / rebase, "autostash") or b""
-                    commits.append(aside.decode("ascii", "replace").strip())
+                    commits.add(aside.decode("ascii", "replace").strip())
     except OSError as e:
         raise _os_error("could not read git state", e) from e
-    commits = [commit for commit in commits if commit]
+    commits.discard("")
     if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
         raise Refusal("refusing git state that holds no commit id")
-    return _Parked(commits, sorted(named), unfinished)
+    return _Parked(sorted(commits), sorted(named), unfinished)
 
 
-_ON_A_SERVER = re.compile(rb"(?!file://)[^/]+:")      # as git tells an address from a path
+# What git writes before the address: "branch 'main' of ", for a ref that isn't HEAD. A ref name holds no space.
+_FETCHED_REF = re.compile(rb"(?:(?:branch|tag|remote-tracking branch) )?'[^ ]+' of ")
+# The host in an address that git takes for one: `ssh://user@host:22/path`, or `user@host:path`. Both can have [::1].
+_URL = re.compile(rb"(?:https?|ftps?|git|ssh|git\+ssh|ssh\+git)://([^/]+)")
+_USER_AT_HOST = re.compile(rb"((?:[^/:\[]*@)?(?:\[[^/\]]+\]|[^/:\[]+)):(?!:)")
+
+
+def _on_a_server(address: bytes) -> bool:
+    """Whether `address` is on another computer. One that names this one, a drive (`C:/x`) or anything else isn't."""
+    found = (_URL if b"://" in address else _USER_AT_HOST).match(address)
+    if not found:
+        return False
+    host = found[1].decode("utf-8", "replace").rpartition("@")[2].lower()
+    if host.startswith("["):
+        host = host[1:].partition("]")[0]
+    if host.count(":") == 1:
+        host = host.partition(":")[0]
+    host = host.rstrip(".")
+    try:        # `inet_aton` knows each way to write one, such as 127.1
+        ip = ipaddress.ip_address(host if ":" in host else socket.inet_aton(host))
+    except (OSError, ValueError):
+        return bool(re.fullmatch(r"[a-z0-9._-]{2,}", host)) and not re.fullmatch(
+            r"(.+\.)?localhost|localhost\.localdomain|ip6-(localhost|loopback)", host)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return not (ip.is_loopback or ip.is_unspecified)
 
 
 def _fetched_from_a_folder(lines: list[bytes]) -> set[str]:
-    """The commits in FETCH_HEAD that came from a repository on this disk, which may be gone. A line has a commit id, a
-    note and `branch 'x' of <address>`, or the address alone."""
+    """The commits in FETCH_HEAD that came from a repository on this computer, which may be gone. A line has a commit id,
+    a note and `branch 'x' of <address>`, or the address alone."""
     found = set()
     for line in lines:
         commit, _, rest = line.partition(b"\t")
         address = rest.partition(b"\t")[2]
-        address = address.rpartition(b" of ")[2]
-        if not _ON_A_SERVER.match(address):
+        if note := _FETCHED_REF.match(address):
+            address = address[note.end():]
+        if not _on_a_server(address):
             found.add(commit.decode("ascii", "replace"))
     if not all(_COMMIT_ID.fullmatch(commit) for commit in found):
         raise Refusal("refusing git state FETCH_HEAD that holds no commit id")
@@ -4231,16 +4509,20 @@ def _add_logged_commits(logs: _StateDir, texts: _Texts, found: set[str], depth: 
     """Add the commits that the reflogs in a folder name. A line begins with the commit before and the one after."""
     if depth > _STATE_DEPTH:
         raise _too_deep()
-    for name in logs.names():
+    names = logs.names()
+    texts.count(len(names), 0)
+    for name in names:
         if logs.kind(name) == _DIR:
             with logs.subdir(name) as below:
                 _add_logged_commits(below, texts, found, depth + 1)
             continue
+        commits = set()
         for line in texts.lines(logs, name):
             ids = [word.decode("ascii", "replace") for word in line.split(b" ", 2)[:2]]
             if len(ids) != 2 or not all(_COMMIT_ID.fullmatch(commit) for commit in ids):
                 raise Refusal("refusing a reflog that can't be read")
-            found |= {commit for commit in ids if commit.strip("0")}
+            commits |= {commit for commit in ids if commit.strip("0")}
+        _add_named(found, commits)
 
 
 def _folder_names(folder: Path) -> list[str]:
@@ -4251,9 +4533,14 @@ def _folder_names(folder: Path) -> list[str]:
         raise Refusal(f"{named(f'.git/{folder.name}')} is not a folder")
     try:
         with os.scandir(folder) as entries:
-            return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+            names = [entry.name if entry.is_dir(follow_symlinks=False) else "" for entry in
+                     itertools.islice(entries, _FOLDER_ENTRIES + 1)]
     except OSError as e:
         raise _os_error(f"could not look into {named(f'.git/{folder.name}')}", e) from e
+    if len(names) > _FOLDER_ENTRIES:
+        raise StateLimit(f"the workspace's git folder has more than {_FOLDER_ENTRIES} entries in {named(folder.name)}; "
+                         "remove those that it doesn't need")
+    return sorted(filter(None, names))
 
 
 def _holds_entries(folder: Path) -> bool:
