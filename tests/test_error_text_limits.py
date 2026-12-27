@@ -173,7 +173,7 @@ class Entry:
 @pytest.mark.parametrize("say", [
     folder_error, lambda name: projects.cannot_read(name, "Permission denied").shown,
     named_by(lambda name: projects._copy_top_file(Entry(), None, name)),
-    named_by(lambda _name: projects._mirror_tree(Entry(), None)),
+    named_by(lambda _name: projects._mirror_tree(Entry(), SimpleNamespace(taken=None))),
     named_by(lambda _name: projects._drop_from_modules(Entry(), None, float("inf"))),
     named_by(projects.branch_ref),
     lambda name: projects.NotSaved([name], [], False).shown,

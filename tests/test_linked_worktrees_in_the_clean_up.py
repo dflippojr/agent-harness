@@ -554,9 +554,69 @@ def test_the_reflogs_of_a_worktree_have_a_size_together(host, monkeypatch):
     base, tree = linked(host.ws, AT[0])
     line = (own(tree) / "logs" / "HEAD").read_bytes().splitlines(keepends=True)[-1]
     for name in ("HEAD", "one", "two"):
-        (own(tree) / "logs" / name).write_bytes(line * 400)
-    monkeypatch.setattr(projects, "_STATE_TEXT", 100_000)
-    assert "take more than" in host.clean_up(base, "pushed")
+        (own(tree) / "logs" / name).write_bytes(line * 300)
+    monkeypatch.setattr(projects, "_STATE_TEXT", len(line) * 800)
+    with pytest.raises(projects.StateLimit, match="take more than.*git reflog expire"):
+        projects._work_only_here(host.ws, [base])
+    (own(tree) / "logs" / "two").unlink()
+    assert host.clean_up(base, "pushed") == ""
+
+
+def test_the_commits_that_worktrees_name_have_a_number(host, monkeypatch):
+    base, tree = linked(host.ws, AT[0])
+    log = own(tree) / "logs" / "HEAD"
+    line, old = log.read_text().splitlines(keepends=True)[-1], log.read_text()
+    monkeypatch.setattr(projects, "_NAMED", 100)
+    log.write_text(old + "".join(f"{n:040x} {n + 1:040x}{line[81:]}" for n in range(1, 200)))
+    with pytest.raises(projects.StateLimit, match="name more than 100 commits.*git reflog expire --expire=now HEAD"):
+        projects._work_only_here(host.ws, [base])
+    sh(tree, "reflog", "expire", "--expire=now", "HEAD")
+    assert host.clean_up(base, "pushed") == ""
+
+
+def many_refs_of(tree: Path, commits: list[str]) -> None:
+    folder = own(tree) / "refs" / "worktree"
+    folder.mkdir(parents=True)
+    for number, commit_id in enumerate(commits):
+        (folder / str(number)).write_text(f"{commit_id}\n")
+
+
+def test_the_commits_that_refs_of_worktrees_name_have_a_number(host, monkeypatch):
+    base, tree = linked(host.ws, AT[0])
+    monkeypatch.setattr(projects, "_NAMED", 100)
+    many_refs_of(tree, [f"{number:040x}" for number in range(1, 200)])
+    with pytest.raises(projects.StateLimit, match="name more than 100 commits.*git worktree remove"):
+        projects._work_only_here(host.ws, [base])
+
+
+def test_many_refs_of_a_worktree_are_no_arguments(host, monkeypatch):
+    """A system takes only so many."""
+    base, tree = linked(host.ws, AT[0])
+    many_refs_of(tree, [sh(tree, "rev-parse", "HEAD~1"), *[base] * 300])
+    real, arguments = projects._run, []
+
+    def run(args, **kwargs):
+        arguments.append(list(args))
+        return real(args, **kwargs)
+    monkeypatch.setattr(projects, "_run", run)
+    assert host.clean_up(base, "pushed") == ""
+    assert max(map(len, arguments)) < 100
+
+
+def test_a_commit_that_a_worktrees_ref_names_and_that_is_missing_is_an_error(host):
+    base, tree = linked(host.ws, AT[0])
+    many_refs_of(tree, [NOWHERE])
+    assert host.clean_up(base, "pushed").startswith("git could not save or check it")
+
+
+@pytest.mark.parametrize("name", ["refs", "logs", "refs/worktree"])
+def test_a_link_in_place_of_a_worktrees_refs_or_logs_is_refused(host, name):
+    base, tree = linked(host.ws, AT[0])
+    sh(tree, "update-ref", "refs/worktree/mine", a_commit(tree))
+    folder = own(tree) / name
+    folder.rename(host.ws / ".git" / "moved")
+    folder.symlink_to(host.ws / ".git" / "moved")
+    assert host.clean_up(base, "pushed").startswith("git could not save or check it")
 
 
 @pytest.mark.parametrize("where", ["logs", "refs", "logs of the repository", "refs of the repository"])
@@ -583,13 +643,43 @@ def test_what_was_fetched_from_a_folder_counts(host, where, ref, scheme):
     assert host.clean_up(base, "pushed") == ALONE
 
 
-@pytest.mark.parametrize("address", ["https://example.com/a/b", "git@example.com:a/b", "ssh://git@example.com/a/b"])
+@pytest.mark.parametrize("address", ["https://example.com/a/b", "git@example.com:a/b", "ssh://git@example.com/a/b",
+                                     "ssh://git@example.com:2222/a/b", "http://192.0.2.7:3000/a", "[2001:db8::1]:a",
+                                     "git@gitserver:a of b", "https://example.com/a of c/b"])
 def test_what_was_fetched_from_a_server_does_not_count(host, address):
     """A pull request, for example: no branch of `origin` has to name it."""
     base, tree = linked(host.ws, AT[0])
     for folder in (own(tree), host.ws / ".git"):
         (folder / "FETCH_HEAD").write_text(f"{a_commit(tree)}\t\t'refs/pull/1/head' of {address}\n")
     assert host.clean_up(base, "pushed") == ""
+
+
+@pytest.mark.parametrize("folder", ["notes of a:b", "it's of a:b", "a:b"])
+@pytest.mark.parametrize("ref", ["main", "it's", "v1", "refs/pull/1/head", "HEAD"])
+def test_a_folder_of_any_name_is_no_server(host, folder, ref):
+    base, tree = linked(host.ws, AT[0])
+    clone = host.ws.parent.parent / folder
+    sh(host.ws, "clone", "-q", str(host.ws), str(clone))
+    sh(clone, "checkout", "-q", "-B", "main")
+    commit(clone, "in a clone")
+    for name in ("refs/heads/it's", "refs/pull/1/head"):
+        sh(clone, "update-ref", name, "HEAD")
+    sh(clone, "tag", "v1")
+    sh(tree, "fetch", "-q", "--no-tags", str(clone), ref)
+    clone.rename(clone.with_name("gone"))
+    assert host.clean_up(base, "pushed") == ALONE
+
+
+@pytest.mark.parametrize("address", [
+    "ssh://localhost/a/b", "ssh://git@LOCALHOST:22/a/b", "http://127.0.0.1:8000/a", "http://127.1/a", "http://[::1]/a",
+    "http://[::1]:8000/a", "http://[::ffff:127.0.0.1]/a", "http://0.0.0.0/a", "http://2130706433/a", "http://0x7f.1/a",
+    "git://git.localhost/a", "http://localhost./a", "git@localhost:a/b", "[::1]:a/b", "git@[::1]:a/b",
+    "[localhost:22]:a/b", "127.0.0.1:a", "C:/x", "C:\\x", "c:x", "ext::sh -c x", "http:///a", "other"])
+@pytest.mark.parametrize("note", ["", "branch 'main' of "])
+def test_what_was_fetched_on_this_computer_counts(host, address, note):
+    base, tree = linked(host.ws, AT[0])
+    (own(tree) / "FETCH_HEAD").write_text(f"{a_commit(tree)}\t\t{note}{address}\n")
+    assert host.clean_up(base, "pushed") == ALONE
 
 
 @pytest.mark.parametrize("by", ["the harness", "the agent"])

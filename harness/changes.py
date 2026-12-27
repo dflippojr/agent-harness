@@ -13,6 +13,7 @@ import difflib
 import errno
 import os
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -674,10 +675,11 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     doesn't, so each entry states its net diff one way or the other."""
     workspace = workspace.resolve()
     out, closed = [], []
+    refused: Counter[str] = Counter()
     with reading_time():
         for repo in find_repos(workspace, closed=closed):
             try:
-                with shared_reads(exact=True):  # one throwaway git dir for each repository's reads (#1165)
+                with shared_reads(exact=True, refused=refused):  # one throwaway git dir for each repository's reads (#1165)
                     out.append(_repo_entry(workspace, repo, base_commit, strict, net))
             except PermissionError:
                 closed.append(repo)

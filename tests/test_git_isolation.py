@@ -404,13 +404,13 @@ def test_concurrent_git_calls_serialize_copy_run_copy(tmp_path, monkeypatch):
             second_resolved.set()
         return result
 
-    def copy_state(src, dst):
+    def copy_state(src, dst, *taken):
         if dst == metadata and not copying_back.is_set():
             copying_back.set()
             assert release_copy.wait(10), "test did not release copy-back"
         elif src == metadata and copying_back.is_set() and not release_copy.is_set():
             overlapping_copy.set()
-        real_copy(src, dst)
+        real_copy(src, dst, *taken)
 
     monkeypatch.setattr(projects, "_resolve_workspace_git", resolve)
     monkeypatch.setattr(projects, "_copy_git_state", copy_state)
