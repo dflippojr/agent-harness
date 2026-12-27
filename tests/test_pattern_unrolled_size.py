@@ -9,6 +9,7 @@ past what re takes, or nesting too deep for its parser, is a bad pattern in ever
 from __future__ import annotations
 
 import asyncio
+import gc
 import re
 import subprocess
 import sys
@@ -243,3 +244,49 @@ def test_compiling_a_count_or_nesting_too_large_raises_re_error(kind):
     for compile in (pattern_search.compile_pattern, pattern_search.compile_file_pattern):
         with pytest.raises(re.error):
             compile(TOO_LARGE[kind])
+
+
+class _LeftBehind:
+    """In a cycle of its own, so only the garbage collector clears it. Its clean-up takes a call, and leaves another one
+    behind while `going`: whenever the collector runs, there is one to clear."""
+    going = False
+
+    def __init__(self, cleared: list[int]):
+        self.itself, self.cleared = self, cleared
+
+    def __del__(self):
+        self._tidy()
+
+    def _tidy(self):
+        self.cleared.append(1)
+        if _LeftBehind.going:
+            _LeftBehind(self.cleared)
+
+
+@pytest.fixture
+def left_behind(monkeypatch):
+    """What an earlier test may leave to the collector, which runs after every few new objects. The list has an entry
+    for each that was cleared."""
+    cleared: list[int] = []
+    thresholds = gc.get_threshold()
+    monkeypatch.setattr(_LeftBehind, "going", True)
+    _LeftBehind(cleared)
+    gc.set_threshold(1)
+    try:
+        yield cleared
+    finally:
+        gc.set_threshold(*thresholds)
+        _LeftBehind.going = False
+        gc.collect()
+
+
+@pytest.mark.parametrize("compile", [pattern_search.compile_pattern, pattern_search.compile_file_pattern])
+def test_nesting_too_deep_is_a_bad_pattern_whatever_is_left_to_the_collector(compile, left_behind):
+    """A clean-up near the recursion limit has too little stack left, and pytest's report of that has too little as well:
+    it would fail the test that runs just then."""
+    with pytest.raises(re.error, match="nests too deeply"):
+        compile(DEEP_NESTING)
+    assert left_behind == []
+    _LeftBehind.going = False
+    gc.collect()
+    assert left_behind == [1]
