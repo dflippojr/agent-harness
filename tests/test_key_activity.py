@@ -10,6 +10,7 @@ import pytest
 from harness.api import create_app
 from harness.manager import Manager
 from test_daemon import make_cfg
+from waits import scaled
 
 
 def headers(token, **extra):
@@ -118,7 +119,9 @@ def test_burst_activity_is_background_throttled_per_key_and_pending_write(tmp_pa
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=f"http://127.0.0.1:{m.cfg.port}") as client:
             async def read(credential):
-                response = await asyncio.wait_for(client.get("/api/admin/v1/keys", headers=headers(credential)), 2)
+                # The limit only stops the test when a response waits for the write, which `release` holds.
+                response = await asyncio.wait_for(client.get("/api/admin/v1/keys", headers=headers(credential)),
+                                                  scaled(30))
                 assert response.status_code == 200
                 await asyncio.sleep(0)
 
