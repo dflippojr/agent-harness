@@ -424,7 +424,8 @@ def test_a_worktree_that_is_not_seen_at_its_place_is_told_with_what_to_do(tmp_pa
     (lambda folder: projects._holds_entries(folder), "could not look at a place inside it: Permission denied"),
     (lambda folder: projects._is_there(folder / "x"), "could not look at a place inside it: Permission denied"),
     (lambda _folder: projects._is_there(Path("a\0b")), "could not look at a place inside it: "),
-    (lambda folder: projects._refuse_moved_worktrees(folder, {"x"}, 0), "it ran into the time limit"),
+    pytest.param(lambda folder: projects._refuse_moved_worktrees(folder, {"x"}, 0), "it ran into the time limit",
+                 marks=needs_host_git),
 ], ids=["entries", "place", "no name", "time"])
 def test_a_place_that_cannot_be_looked_at_is_told_without_its_folder(tmp_path, monkeypatch, look, says):
     def refused(*_args, **_kwargs):

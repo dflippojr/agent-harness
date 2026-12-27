@@ -498,6 +498,7 @@ def test_unread_names_can_be_sent(tmp_path):
     assert repo["unread"] == [repo["files"][0]["path"]] == ["\ufffd.txt"]
 
 
+@needs_host_git
 def test_a_repository_that_is_gone_is_named_by_its_folder(tmp_path):
     with pytest.raises(GitError) as e:
         projects.git(tmp_path, "status")
