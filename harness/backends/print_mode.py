@@ -156,7 +156,7 @@ class PrintModeSession(TurnProcess):
 
     async def start(self) -> None:
         if self._command_override is None:
-            await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            await shared.clear_container(self.container)
             try:
                 await cli_domains.prepare(self.name, self.backend, self.app_id)
             except RuntimeError as e:
@@ -200,9 +200,9 @@ class PrintModeSession(TurnProcess):
         return line if isinstance(line, str) else None  # False: nothing within the timeout
 
     async def stop(self) -> None:
-        await self._close_process(terminate=True)
-        if self._command_override is None:
-            await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
-        target = self.config_file
-        if target is not None:
-            target.unlink(missing_ok=True)
+        try:
+            await super().stop()
+        finally:
+            target = self.config_file
+            if target is not None:
+                target.unlink(missing_ok=True)

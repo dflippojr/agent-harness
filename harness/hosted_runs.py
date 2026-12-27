@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 import uuid
 from dataclasses import replace
@@ -31,6 +32,7 @@ from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest,
 from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
+from .db import finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool, reusable_decision
 from .policy_paths import unshown_change
@@ -45,7 +47,12 @@ if TYPE_CHECKING:
     from .policy_checks import PolicyChecks
     from .scheduler import GpuScheduler, InferenceGate
 
+log = logging.getLogger("harness.hosted_runs")
+
 Transport = ClaudeSession | CodexSession | CursorSession | PrintModeSession
+
+CLI_STOP_SECONDS = 60           # how long a run waits for its CLI to end before it goes on without that
+CLI_STOP_RETRY_SECONDS = 15     # and how long until the next try to end a CLI whose login is kept
 
 
 class ToolsOnlyUnsupported(CliBackendError):
@@ -72,10 +79,12 @@ def hosted_refused(key: dict | None, backend_cfg) -> bool:
 
 class _HeldSlot:
     """A hosted backend slot held for one run, which can give it up while the run waits on an approval (#524). `run`
-    has it, and the lock on the run's login."""
+    has it, and the lock on the run's login, whose key is `login` ("" for a login without a lock). `backend` is the
+    name of the backend."""
 
-    def __init__(self, sem: asyncio.Semaphore, run: contextlib.AsyncExitStack | None = None):
-        self.sem, self.held, self.run = sem, False, run
+    def __init__(self, sem: asyncio.Semaphore, run: contextlib.AsyncExitStack | None = None, login: str = "",
+                 backend: str = ""):
+        self.sem, self.held, self.run, self.login, self.backend = sem, False, run, login, backend
 
     async def give_up(self) -> None:
         """For good, and the login too: the run's CLI has ended."""
@@ -204,9 +213,11 @@ class HostedRuns:
             await self._memory_gate(sid, f"{backend_name} worker container")
             try:
                 async with contextlib.AsyncExitStack() as stack:
-                    held = _HeldSlot(slot, stack)
+                    held = _HeldSlot(slot, stack, self._login_key(s), backend_name)
                     await self._admit_hosted(sid, s, stack)
                     await stack.enter_async_context(held)
+                    # However the run ends, its CLI ends before the stack gives back the slot and the login.
+                    stack.push_async_callback(self._stop_cli_first, sid)
                     if self.admitted.get(sid) and self._live(sid)["status"] == "queued":
                         await self.aset_status(sid, "running")
                     self._unreserve(sid)  # holds its place from here on
@@ -252,16 +263,26 @@ class HostedRuns:
         if self.admitted.pop(sid, None) is not None:
             self.scheduler.recheck()
 
-    def _credential_lock(self, s: dict):
-        """Held for a CLI attempt on a credential that two sessions must not use at once (#365 decision 5: one end
-        user's sessions share one refresh token, so the next session queues until the running one ends). Taken before
-        the backend's slot, so a queued session holds none."""
+    @staticmethod
+    def _login_key(s: dict) -> str:
+        """The key of the lock on the session's credential; "" when two sessions may use it at once."""
         end_user = s.get("end_user") or ""
         source = credential_sources.select(s.get("app_id") or "", end_user) if end_user else None
-        key = source.lock_key(s["backend"], s.get("app_id") or "", end_user) if source else ""
-        if not key:
-            return contextlib.nullcontext()
-        return self._locks.hold(key)
+        return source.lock_key(s["backend"], s.get("app_id") or "", end_user) if source else ""
+
+    @contextlib.asynccontextmanager
+    async def _credential_lock(self, s: dict):
+        """Held for a CLI attempt on a credential that two sessions must not use at once (#365 decision 5: one end
+        user's sessions share one refresh token, so the next session queues until the running one's CLI has ended).
+        Taken before the backend's slot, so a queued session holds none. Refused while a CLI that could not be stopped
+        may still use the credential (`_stop_cli`)."""
+        async with contextlib.AsyncExitStack() as stack:
+            if key := self._login_key(s):
+                try:
+                    await stack.enter_async_context(self._locks.hold(key))
+                except credential_sources.CredentialRefused as e:
+                    raise CliBackendError(str(e), e.code) from e
+            yield
 
     def _cli_credentials(self, sid: str, s: dict, backend_name: str) -> tuple[dict, bool, str]:
         """The credential for this attempt, whether it is an API key, and the key itself."""
@@ -458,7 +479,6 @@ class HostedRuns:
 
     async def _cli_limit_reached(self, sid: str, backend_name: str, limit: CliLimitError,
                                  use_api_key: bool) -> None:
-        await self._stop_cli(sid)
         s = self._live(sid)
         credential = self._backend_credential(s)
         if credential["policy"] == "subscription_then_api_key" and credential["key"] and not use_api_key:
@@ -951,8 +971,67 @@ class HostedRuns:
         self.db.for_session(sid).write(finish_cli_result)
 
     async def _stop_cli(self, sid: str) -> None:
+        """End the run's CLI, within CLI_STOP_SECONDS. This never fails the run's end: a CLI that may still be there by
+        then is logged, and its login stays locked until it has ended (`_stop_cli_later`). The run's slot and its
+        other shares don't wait for that."""
         self.mcp_tokens.revoke(sid)
         self._mcp_grants.pop(sid, None)
         cli = self._cli_sessions.pop(sid, None)
-        if cli is not None:
-            await cli.stop()
+        if cli is None:
+            return
+        stopping = asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}")
+        if await self._cli_ended(sid, stopping):
+            return
+        # From here to `keep` nothing may fail or wait: the login would be free with the CLI still there.
+        held = self._held_slots.get(sid)
+        if held is not None and held.login:
+            self._locks.keep(held.login, self._stop_cli_later(sid, cli, stopping), credential_sources.CredentialRefused(
+                "provider_unavailable",
+                f"{held.backend.title()} of session {sid} could not be stopped yet, so this sign-in is still in use and the session did "
+                "not start. The server keeps trying to stop it, and the sign-in is free once that worked; try again "
+                "in a few minutes."))
+        elif not stopping.done():   # nothing holds back this session's next run, and that uses the same container names
+            await self._cut_short(stopping)
+
+    async def _stop_cli_first(self, sid: str) -> None:
+        """`_stop_cli`, to its end even if the run is cancelled (again) meanwhile."""
+        await finish_then_cancel(self._stop_cli(sid))
+
+    @staticmethod
+    async def _cli_ended(sid: str, stopping: asyncio.Task) -> bool:
+        """Wait up to CLI_STOP_SECONDS for `stopping`, a CLI's `stop`: whether it made sure that the CLI has ended. One
+        that takes longer goes on."""
+        done, _ = await asyncio.wait({stopping}, timeout=CLI_STOP_SECONDS)
+        if not done:
+            log.warning("session %s: its CLI did not stop within %s s", sid, CLI_STOP_SECONDS)
+            stopping.add_done_callback(lambda task: task.cancelled() or task.exception())   # retrieved
+            return False
+        if stopping.cancelled() or (error := stopping.exception()) is not None:
+            log.warning("session %s: its CLI may still run: %s", sid,
+                        "its stop was cancelled" if stopping.cancelled() else f"{type(error).__name__}: {error}")
+            return False
+        return True
+
+    @staticmethod
+    async def _cut_short(stopping: asyncio.Task) -> None:
+        """Cancel a CLI's `stop` and wait until it does nothing more."""
+        stopping.cancel()
+        await asyncio.wait({stopping})
+
+    async def _stop_cli_later(self, sid: str, cli: Transport, stopping: asyncio.Task) -> None:
+        """Try to end `cli` until it has ended: here, or by hand (`docker rm -f` of its container). Whatever goes wrong
+        in one try, the next one follows: the login is free only once this returns."""
+        while True:
+            try:
+                if not stopping.done():     # it had its time in `_stop_cli`, or a try below, and gets as much again
+                    if await self._cli_ended(sid, stopping):
+                        break
+                    await self._cut_short(stopping)
+                await asyncio.sleep(CLI_STOP_RETRY_SECONDS)
+                stopping = asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}")
+                if await self._cli_ended(sid, stopping):
+                    break
+            except Exception:
+                log.exception("session %s: a try to stop its CLI failed", sid)
+                await asyncio.sleep(CLI_STOP_RETRY_SECONDS)
+        log.info("session %s: its CLI has ended and its login is free", sid)
