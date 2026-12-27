@@ -237,17 +237,20 @@ base('AH-20 protocol skew blocks the app', async ({ page }, info) => {
   page.on('request', request => {
     if (/\/api\/(admin\/)?v1\//.test(request.url())) api.push(request.method() + ' ' + new URL(request.url()).pathname);
   });
+  // One route for both rounds: a request can slip past a route that is removed and at once set again.
+  let protocol = {};
+  await page.route('**/health', async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { ...body, protocols: { ...body.protocols, admin: protocol } } });
+  });
   // The browser app is too old for the server, then the server is too old for the browser app (which has nothing to reload).
   for (const { admin, heading, button } of [
     { admin: { min: 99, max: 100 }, heading: 'Update Stables', button: true },
     { admin: { min: 0, max: 0 }, heading: 'Update Agent Harness Server', button: false },
   ]) {
     api.length = 0;
-    await page.route('**/health', async route => {
-      const response = await route.fetch();
-      const body = await response.json();
-      await route.fulfill({ response, json: { ...body, protocols: { ...body.protocols, admin } } });
-    });
+    protocol = admin;
     await page.goto('/connect');
     const reload = page.getByRole('button', { name: 'Reload and update', exact: true });
     const card = page.getByRole('heading', { name: heading, exact: true });
@@ -261,14 +264,17 @@ base('AH-20 protocol skew blocks the app', async ({ page }, info) => {
     const atCard = [...api];
     baseExpect(atCard.filter(call => call !== 'GET /api/admin/v1/me')).toEqual([]);
     await page.goto('/#/profile');
+    // The page asks /health again. The round ends after the answer: the handler can't answer a request that is gone.
+    const answered = page.waitForResponse('**/health');
     await page.evaluate(() => {
       window.dispatchEvent(new Event('online'));
       document.dispatchEvent(new Event('visibilitychange'));
     });
+    await answered;
     await expectCard();
     await baseExpect(page.locator('#tab-bar')).toBeHidden();
     await baseExpect(page.locator('#conn')).toBeHidden();
     baseExpect(api).toEqual(atCard);
-    await page.unroute('**/health');
   }
+  await page.unrouteAll({ behavior: 'wait' });
 });

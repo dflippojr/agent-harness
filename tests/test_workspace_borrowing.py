@@ -4,10 +4,12 @@ and the workspace's own objects are all found, also where they can't be linked a
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -317,8 +319,14 @@ def test_the_clone_tool_copies_what_its_source_borrows(tmp_path):
 
 # ---------------------------------------------------------------- the workspace's own objects
 
-def handles() -> int:
-    return len(os.listdir("/proc/self/fd"))
+def handles(folder: Path) -> list[str]:
+    """What this process has open below `folder`. The files of earlier tests may be closed at any moment, so they don't
+    count."""
+    found = []
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(FileNotFoundError):        # closed by now, as the one that listed them is
+            found.append(os.readlink(f"/proc/self/fd/{fd}"))
+    return sorted(name for name in found if name.startswith(f"{folder}/"))
 
 
 @pytest.mark.parametrize("error", [errno.EPERM, errno.EXDEV, errno.EMLINK])
@@ -326,6 +334,7 @@ def handles() -> int:
 def test_objects_that_cannot_be_linked(tmp_path, monkeypatch, error, large):
     def refuse(*_args, **_kwargs):
         raise OSError(error, os.strerror(error))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))     # the private folders of a call count as well
     case = prepared(tmp_path / "case")
     committed(case.ws, {"big": "x" * 100})
     sh(case.ws, "repack", "-a", "-d", "-q")
@@ -333,16 +342,17 @@ def test_objects_that_cannot_be_linked(tmp_path, monkeypatch, error, large):
     monkeypatch.setattr(os, "link", refuse)
     if large:
         monkeypatch.setattr(projects, "_HELD_FROM", 0)
-    before = handles()
+    with (case.ws / "f").open():
+        assert handles(tmp_path) == [str(case.ws / "f")]
     assert projects.git(case.ws, "show", "HEAD:big", read_only=True).out == "x" * 100
     (case.ws / "f").write_text("2\n", encoding="utf-8")
     assert projects.snapshot(case.ws, "work") is True
     assert projects.publish_local(case.project, case.ws, case.branch) == sh(case.ws, "rev-parse", "HEAD")
     assert sh(case.source, "show", f"{case.branch}:loose") == "y" and sh(case.ws, "fsck") == ""
-    assert handles() == before
+    assert handles(tmp_path) == []
     take(case, "linked objects")
     nothing_from_there(case, outcome(case, "show"))
-    assert handles() == before
+    assert handles(tmp_path) == []
 
 
 @pytest.mark.parametrize("loose", [0, projects._HELD_LOOSE + 1])

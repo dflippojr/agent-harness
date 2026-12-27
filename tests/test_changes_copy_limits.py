@@ -476,14 +476,16 @@ def slow_views(tmp_path, monkeypatch):
     """A manager with two sessions, whose views take until `go` is set; `begun` has the workspace of each."""
     from harness import manager
     client, m, _ = make_client(tmp_path, [Completion(content="done"), Completion(content="done")])
-    begun, go = [], threading.Event()
+    begun, go, one_by_one = [], threading.Event(), threading.Lock()
 
     def view(ws, *_args):
-        begun.append(ws)
+        with one_by_one:
+            begun.append(ws)
+            number = len(begun)     # now: a thread may wake up when a later view has begun
         assert go.wait(20)
-        if len(begun) == 3:
+        if number == 3:
             raise projects.GitError("the third")
-        return {"repos": [], "number": len(begun)}
+        return {"repos": [], "number": number}
     with client:
         sids = [client.post("/sessions", json={"prompt": "hi", "project": "scratch"}).json()["id"] for _ in range(2)]
         for sid in sids:
@@ -508,6 +510,7 @@ def test_the_views_of_a_session_take_one_thread(slow_views):
         # Those who asked while the first was read share one that began after they asked, whatever comes of it.
         assert len(begun) == 3 and {str(each) for each in said[2:]} == {"the third"}
         assert not isinstance(said[0], Exception) and not isinstance(said[1], Exception)
+        assert [each["number"] for each in said[:2]] == [1, 2]
         assert (await m.changes(one))["number"] == 4
         assert m._next_views == {}
     asyncio.run(ask())
