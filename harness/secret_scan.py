@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import os
 import platform
 import subprocess
@@ -35,8 +36,10 @@ import zipfile
 from collections import OrderedDict
 from pathlib import Path
 
+from .projects import named, several
 from .review_comments import HUNK, _path
 
+log = logging.getLogger("harness.secret_scan")
 PIN_DIR = Path(__file__).parent / "gitleaks"
 PIN = json.loads((PIN_DIR / "pin.json").read_text(encoding="utf-8"))
 VERSION = PIN["version"]
@@ -85,7 +88,8 @@ class Scanner:
 
     # ---------------------------------------------------------------- install / status
     def problem(self) -> str:
-        """'' when the pinned binary and rules are usable, else what is wrong (no values, safe to show)."""
+        """'' when the pinned binary and rules are usable, else what is wrong: no values, but the scanner's folder on the
+        host, which `scan` leaves out."""
         if rules_sha256() != PIN["rules"]["sha256"]:
             return f"the secret-scan rules file {RULES.name} does not match its pin"
         try:
@@ -192,7 +196,9 @@ class Scanner:
             return {**hit, "cached": True, "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
         result = {"status": "ok", "message": "", "scanner": SCANNER, "findings": [], "undecoded": _undecoded(repos)}
         if problem := self.problem():
-            return {**result, "status": "unavailable", "message": problem, "cached": False, "elapsed_ms": 0}
+            log.warning("the secret scan is unavailable: %s", problem)
+            return {**result, "status": "unavailable", "message": problem.replace(f" at {self.binary}", " on the server"),
+                    "cached": False, "elapsed_ms": 0}
         # Commits and scan-only text come after the repos, so their spans never match a repo index in `redact`.
         commits = [(r, c) for r in repos for c in r.get("commits", ())]
         entries = [*repos,
@@ -229,9 +235,9 @@ class Scanner:
             except OSError as e:
                 raise ScannerUnavailable(f"gitleaks did not start ({type(e).__name__})") from None
         if p.returncode != 0:
-            # stderr is gitleaks' own log at error level; with --redact it carries no values, but keep it short.
-            raise ScannerUnavailable(f"gitleaks exited {p.returncode}: "
-                                     f"{p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+            # stderr is gitleaks' own log at error level; with --redact it carries no values, but it can name folders.
+            log.warning("gitleaks exited %s: %s", p.returncode, p.stderr.decode("utf-8", "replace").strip()[-300:])
+            raise ScannerUnavailable(f"gitleaks exited {p.returncode}; what it said is in the log")
         try:
             report = json.loads(p.stdout or b"[]")
         except ValueError:
@@ -262,17 +268,17 @@ def _undecoded(repos: list[dict]) -> list[dict]:
 
 
 def _unreadable(repos: list[dict]) -> str:
-    names = [name if r["path"] == "." else f"{r['path']}/{name}"
+    names = [named(name if r["path"] == "." else f"{r['path']}/{name}")
              for r in repos for name in r.get("submodules_unavailable", ())]
     if not names:
         return ""
-    return (f"{UNREADABLE}{'' if len(names) == 1 else 's'} {', '.join(names)}: a commit "
+    return (f"{UNREADABLE}{'' if len(names) == 1 else 's'} {several(names)}: a commit "
             "it records is missing or it could not be opened, so its content was not scanned")
 
 
 def _unread(repos: list[dict]) -> str:
-    names = [("the changed files" if path == "." else path) if r["path"] == "."
-             else f"the changed files of {r['path']}" if path == "." else f"{r['path']}/{path}"
+    names = [("the changed files" if path == "." else named(path)) if r["path"] == "."
+             else f"the changed files of {named(r['path'])}" if path == "." else named(f"{r['path']}/{path}")
              for r in repos for path in r.get("unread", ()) if path not in r.get("submodules_unavailable", ())]
     if not names:
         return ""

@@ -96,6 +96,12 @@ def _owned_by_other(path: Path, uid: int) -> bool:
     return False
 
 
+class HandBackFailed(PermissionError):
+    """Its text can hold what Docker said. `shown` is for a session (`projects.shown`)."""
+    shown = ("files there belong to another user, and Docker did not hand them back to the user that runs the server. Ask "
+             "the person who runs the server whether Docker is up")
+
+
 class Maintenance:
     def __init__(self, cfg: Config, db: Database, runner: Runner, image_archive=None):
         self.cfg = cfg
@@ -435,14 +441,14 @@ class Maintenance:
         try:
             done = _docker(args, HAND_BACK_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired) as e:
-            raise PermissionError(f"could not hand {path.name} back to the daemon user: {type(e).__name__}: {e}") \
+            raise HandBackFailed(f"could not hand {path.name} back to the daemon user: {type(e).__name__}: {e}") \
                 from e
         finally:
             _remove_helper(name)
         if done.returncode != 0:
             detail = ((done.stderr or "") + (done.stdout or "")).strip()[:300]
-            raise PermissionError(f"could not hand {path.name} back to the daemon user: docker exited "
-                                  f"{done.returncode}: {detail}")
+            raise HandBackFailed(f"could not hand {path.name} back to the daemon user: docker exited "
+                                 f"{done.returncode}: {detail}")
         log.info("handed workspace %s back to the daemon user", path.name)
         return True
 

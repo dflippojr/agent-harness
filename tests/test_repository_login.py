@@ -127,13 +127,13 @@ def test_a_clone_that_takes_too_long_does_not_show_the_login(tmp_path, host, cap
     caplog.set_level("DEBUG")
     ran = run_session(tmp_path, f"http://alice:{TOKEN}@{host}/o/r.git")
     assert ran.session["status"] == "failed"
-    assert f"http://{host}/o/r.git" in ran.session["stop_reason"]
+    assert "time limit" in ran.session["stop_reason"] and f"http://{host}/o/r.git" in caplog.text
     for text in (ran.told, caplog.text):
         assert TOKEN not in text and "alice" not in text
 
 
 @needs_host_git
-def test_fetch_and_push_do_not_show_the_login(tmp_path, host):
+def test_fetch_and_push_do_not_show_the_login(tmp_path, host, caplog):
     workspace = tmp_path / "ws"
     good = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
     branch = projects.prepare(good, workspace, "login01")["branch"]
@@ -141,7 +141,8 @@ def test_fetch_and_push_do_not_show_the_login(tmp_path, host):
 
     refused = Project(name="proj", repo=f"http://wrong-t0ken@{host}/o/r.git")
     message = projects.refresh_origin(refused, workspace)
-    assert host in message and "wrong-t0ken" not in message
+    assert "asks for a login" in message and host in caplog.text
+    assert "wrong-t0ken" not in message + caplog.text
     with pytest.raises(projects.GitError, match="push failed") as e:
         projects.push(refused, workspace, branch)
     assert host in str(e.value) and "wrong-t0ken" not in str(e.value)
@@ -160,7 +161,7 @@ def ends_inside_the_login(address: str, kept: int) -> str:
 
 
 @needs_host_git
-def test_long_output_is_cut_after_the_login_is_gone(tmp_path, host, monkeypatch):
+def test_long_output_is_cut_after_the_login_is_gone(tmp_path, host, monkeypatch, caplog):
     project = Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git")
     workspace = tmp_path / "ws"
     branch = projects.prepare(project, workspace, "login02")["branch"]
@@ -177,7 +178,9 @@ def test_long_output_is_cut_after_the_login_is_gone(tmp_path, host, monkeypatch)
         projects.prepare(project, tmp_path / "ws2", "login03")
     with pytest.raises(projects.GitError, match="push failed") as push:
         projects.push(project, workspace, branch)
-    for text in (str(clone.value), str(push.value), projects.refresh_origin(project, workspace)):
+    assert projects.refresh_origin(project, workspace)
+    logged = next(r.args[1] for r in caplog.records if r.args and r.args[0] == "could not refresh origin")
+    for text in (str(clone.value), str(push.value), logged):
         assert TOKEN[3:] not in text and text.endswith("yyy")
 
 
@@ -578,10 +581,10 @@ def test_a_login_written_in_pieces_stops_the_run(tmp_path):
 
 
 @needs_host_git
-def test_a_workspace_without_a_repository_is_reported_as_before(tmp_path):
+def test_a_workspace_without_a_repository_is_reported(tmp_path):
     (tmp_path / "ws").mkdir()
     project = Project(name="proj", repo=f"https://alice:{TOKEN}@example.com/o/r.git")
-    assert "is not a git repository" in projects.refresh_origin(project, tmp_path / "ws")
+    assert "'ws' is not a git repository. Ask the agent" in projects.refresh_origin(project, tmp_path / "ws")
 
 
 # ---------------------------------------------------------------- what an agent can leave in the way of the clean-up
@@ -673,7 +676,8 @@ def add_module(workspace: Path, name: str = "lib") -> Path:
 
 @needs_host_git
 @pytest.mark.parametrize("folder, mode", [(".git/modules/lib", 0o555), (".git", 0)], ids=["submodule", "git-dir"])
-def test_a_session_whose_git_files_belong_to_the_container_user_goes_on(tmp_path, host, monkeypatch, folder, mode):
+def test_a_session_whose_git_files_belong_to_the_container_user_goes_on(tmp_path, host, monkeypatch, caplog, folder,
+                                                                        mode):
     """The sandbox runs as root, so a submodule the agent added is root's. Stands in for it here: a folder without
     permission, which only the hand-back container (a fake `docker`) can change."""
     cfg = make_cfg(tmp_path)
@@ -710,7 +714,8 @@ def test_a_session_whose_git_files_belong_to_the_container_user_goes_on(tmp_path
                 s = await wait_status(m, sid, "done", "failed")
                 assert s["status"] == status
                 if status == "failed":  # it says what to do, and the next try finds everything as it was
-                    assert "docker is down" in s["stop_reason"] and "send a message to try again" in s["stop_reason"]
+                    assert "whether Docker is up" in s["stop_reason"] and "send a message to try again" in s["stop_reason"]
+                    assert "docker is down" in caplog.text and "docker is down" not in s["stop_reason"]
                     assert TOKEN not in s["stop_reason"]
                     up.append(True)
             assert files_with_the_login(workspace) == []
@@ -766,7 +771,7 @@ def test_a_huge_config_is_refused(tmp_path, workspace, where):
     add_module(workspace)
     config(workspace, "remote.origin.url", ADDRESS)
     os.truncate(workspace / ".git" / where / "config", 2 * 2**20)  # sparse: it takes no space on disk
-    refused(tmp_path, workspace, f"{Path('.git', where).name}/config is larger than")
+    refused(tmp_path, workspace, f"'{Path('.git', where).name}/config' is larger than")
 
 
 @needs_host_git

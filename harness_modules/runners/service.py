@@ -187,7 +187,8 @@ class RunnerHub:
                 batch.append({"id": req.id, "op": req.op, "params": req.params})
         return batch
 
-    def result(self, name: str, rid: str, ok: bool, value=None, error: str = "", kind: str = "internal") -> bool:
+    def result(self, name: str, rid: str, ok: bool, value=None, error: str = "", kind: str = "internal",
+               shown: str = "") -> bool:
         st = self.state[name]
         st.last_seen = time.monotonic()
         req = st.requests.pop(rid, None)
@@ -196,7 +197,8 @@ class RunnerHub:
         if ok:
             req.future.set_result(self._shown(value, req))
         else:
-            req.future.set_exception(RunnerError(self._shown(error, req) or "runner error", kind=kind))
+            req.future.set_exception(RunnerError(self._shown(error, req) or "runner error", kind=kind,
+                                                 shown=self._shown(shown, req)))
         return True
 
     @staticmethod

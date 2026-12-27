@@ -501,7 +501,7 @@ COMMITS, FILES = "commits or stashed changes that exist only there", "files that
     (nested_without_its_repository, "a repository inside it has lost its .git, but not its files"),
     (commit_in_submodule, f"a repository inside it has {COMMITS}"),
     (file_git_is_told_to_skip, "it has files that git was told not to look at"),
-    (modules_elsewhere, "git could not save or check it: .git/modules is not a folder"),
+    (modules_elsewhere, "git could not save or check it: '.git/modules' is not a folder"),
     (autostash_of_a_paused_rebase, f"it has {COMMITS}"), (autostash_of_the_other_rebase, f"it has {COMMITS}"),
     (file_in_ignored_worktree, f"a linked worktree inside it has {FILES}"),
     (file_in_ignored_worktree_of_the_sandbox, f"a linked worktree inside it has {FILES}"),

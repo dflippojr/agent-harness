@@ -18,11 +18,13 @@ processes, images already written to artifacts) is not rewound.
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import uuid
@@ -30,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects
-from .projects import GITLINK, GitError, index_entries
+from .projects import GITLINK, GitError, Refusal, _why, ending, git_could_not, index_entries, named
 
 log = logging.getLogger("harness.checkpoints")
 
@@ -103,6 +105,25 @@ class Store:
                              cwd=str(workspace) if workspace is not None else None, own_index=index,
                              lossless=lossless)
 
+    def _ref(self, ref: str) -> str:
+        """The id that `ref` holds, '' when there is no such ref. GitError when git can't tell, as `projects.yes_or_no`
+        has it for a workspace: only exit code 1 without a message is a no, and only when no file is there, since git
+        says the same of a file of a ref that it can't open, and of a link that leads nowhere."""
+        read = self._git(None, None, "rev-parse", "--verify", "-q", ref, check=False)
+        if read.code != 0 and (read.code != 1 or read.err.strip()):
+            raise GitError(f"git could not read {ref} (exit code {read.code}): {ending(read.err, most=300)}",
+                           shown="git could not read the checkpoints of this session")
+        if read.code != 0 and self._ref_file(ref):
+            raise GitError(f"git could not read the file of {ref}", shown="git could not read the checkpoints of this session")
+        return read.out.strip()
+
+    def _ref_file(self, ref: str) -> bool:
+        """Whether something other than a folder is where git keeps the ref, or nobody can say so."""
+        try:
+            return not stat.S_ISDIR(os.lstat(self.repo / ref).st_mode)
+        except OSError as e:
+            return e.errno not in (errno.ENOENT, errno.ENOTDIR)
+
     def init(self) -> None:
         if (self.repo / "HEAD").exists():
             return
@@ -149,7 +170,7 @@ class Store:
             done = self._git(tree, index, *args, check=False, lossless=True,
                              input_="".join(f"{path}\0" for path in paths) if paths else None)
             if done.code != 0 or "Ignoring path " in done.err:
-                raise GitError(f"could not stage the workspace: {done.text[-300:]}")
+                raise git_could_not("could not stage the workspace", done)
             return done
 
         def listing() -> tuple[list, list[str]]:
@@ -195,7 +216,7 @@ class Store:
         listed = self._git(at, index, "ls-files", "-o", "-z", "--exclude-standard").out
         top = [n[:-1] for n in self._names(listed) if n.endswith("/")]
         if not top:
-            raise GitError(f"could not stage the workspace: {added.text[-300:]}")
+            raise git_could_not("could not stage the workspace", added)
         spec = ".\0" + "".join(f":(exclude,literal){rel}\0" for rel in top)
         self._git(at, index, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", input_=spec)
         return top
@@ -257,7 +278,7 @@ class Store:
         `done`, which `unpublish` reads."""
         ref, aside = ref_name(sid, turn), f"{REPLACED_PREFIX}/{sid}/{turn}"
         context, staged = self.contexts / f"{turn}.json.gz", self.contexts / f"staged-{turn}.json.gz"
-        old = self._git(None, None, "rev-parse", "--verify", "-q", ref, check=False).out.strip()
+        old = self._ref(ref)
         if old:
             self._git(None, None, "update-ref", aside, old)
             done.add("ref_aside")
@@ -334,7 +355,7 @@ class Store:
         before the run fields were kept gives none, so a rewind clears them rather than keep later ones."""
         path = self.contexts / f"{turn}.json.gz"
         if not path.is_file():
-            raise GitError(f"checkpoint {turn} has no saved context", 410)
+            raise Refusal(f"checkpoint {turn} has no saved context", 410)
         saved = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
         if isinstance(saved, list):
             return saved, {}
@@ -371,19 +392,19 @@ class Store:
             try:
                 os.rename(path, aside)
             except OSError as e:
-                locked.append(f"{rel}: {e.strerror or e}")
+                locked.append(f"{named(rel)}: {_why(e)}")
                 continue
             try:
                 os.rename(aside, path)
             except OSError as e:
-                raise GitError(f"could not put {rel} back after probing it (it is at {aside.name}): "
-                               f"{e.strerror or e}", 500) from e
+                raise Refusal(f"could not put {named(rel)} back after probing it (it is at {named(aside.name)}): {_why(e)}",
+                              500) from e
         return locked
 
     def restore(self, workspace: Path, sha: str, plan: Plan | None = None) -> list[str]:
         """Make the workspace's files match the checkpoint (`plan`, when given, is this restore's own `plan`).
-        Returns the paths that could not be fixed (locked files on Windows, for instance); an empty list means a
-        verified exact restore."""
+        Returns the paths that could not be fixed (locked files on Windows, for instance), in words that can be shown;
+        an empty list means a verified exact restore."""
         failures: list[str] = []
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
             plan = plan or self.plan(workspace, sha, Path(tmp))
@@ -397,7 +418,8 @@ class Store:
                 result = self._git(workspace, want_index, "checkout-index", "-f", "-z", "--stdin",
                                    input_="\0".join(plan.changed) + "\0", check=False)
                 if result.code != 0:
-                    failures.append(result.text[-300:])
+                    what = "could not write a checkpoint's files"
+                    failures.append(projects.tell(what, git_could_not(what, result)))
             after, _ = self._tree_of(workspace, Path(tmp) / "after")
             if after != plan.tree and not failures:
                 failures.append("the workspace still differs from the checkpoint after restoring")
@@ -418,7 +440,7 @@ class Store:
         if (self.repo / ref).is_file():
             return True
         if (self.repo / "reftable").is_dir():
-            return self._git(None, None, "rev-parse", "--verify", "-q", ref, check=False).code == 0
+            return bool(self._ref(ref))
         packed = self.repo / "packed-refs"          # `reclaim` packs loose refs
         return packed.is_file() and any(line.endswith(b" " + ref.encode("utf-8"))
                                         for line in packed.read_bytes().splitlines())
@@ -442,7 +464,7 @@ class Store:
             path.unlink(missing_ok=True)
             Store._prune_empty(workspace, path.parent)
         except OSError as e:
-            return [f"{rel}: {e}"]
+            return [f"{named(rel)}: {_why(e)}"]
         return []
 
     @staticmethod
@@ -453,7 +475,7 @@ class Store:
             remove_tree(path)
             Store._prune_empty(workspace, path.parent)
         except OSError as e:
-            return [f"{rel}: {e}"]
+            return [f"{named(rel)}: {_why(e)}"]
         return []
 
     @staticmethod
@@ -479,7 +501,7 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     if found.refused is not None:       # git has not looked
         raise found.refused
     if found.code != 0:
-        raise GitError(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
+        raise Refusal(f"commit {head[:12]} recorded with this checkpoint is no longer in the workspace", 410)
     if branch:
         projects.git(workspace, "symbolic-ref", "HEAD", projects.branch_ref(branch))
     else:
@@ -499,7 +521,7 @@ def git_state(workspace: Path, branch: str) -> dict | None:
         read = projects.git(workspace, "rev-parse", "-q", "--verify", projects.branch_ref(branch), check=False,
                             read_only=True)
         if read.code != 0 and (read.code != 1 or read.err.strip()):     # 1 without a message: no such branch
-            raise GitError(f"git could not read the session branch (exit code {read.code})")
+            raise Refusal(f"git could not read the session branch (exit code {read.code})")
         tip = read.out.strip()
     head = projects.read_state_file(metadata, "HEAD") or b""
     projects.head_names(head)           # `put_git_state` writes back no other

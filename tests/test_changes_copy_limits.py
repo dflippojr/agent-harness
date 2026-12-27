@@ -321,7 +321,7 @@ def test_the_view_names_the_files_of_a_folder_that_cannot_be_opened(tmp_path, ki
     folder.chmod(0)
     try:
         if kind == "in the repository":
-            with pytest.raises(projects.GitError, match="could not read d/"):
+            with pytest.raises(projects.GitError, match="could not read 'd/"):
                 changes.repo_diffs(ws, base, strict=True)
         else:
             assert changes.repo_diffs(ws, base, strict=True)[0]["submodules_unavailable"] == ["sub"]
@@ -379,7 +379,7 @@ def test_the_view_names_the_files_whose_attributes_are_too_large(tmp_path, monke
 def test_a_scan_of_a_part_says_what_is_missing():
     entry = {"path": ".", "head": "", "commits": [], "diff": ""}
     message = secret_scan._unread([{**entry, "unread": ["a"]}, {**entry, "path": "r", "unread": ["b", "."]}])
-    assert "a, r/b, the changed files of r" in message and "not scanned" in message
+    assert "'a', 'r/b', the changed files of 'r'" in message and "not scanned" in message
     many = secret_scan._unread([{**entry, "unread": [f"n{number}" for number in range(9)]}])
     assert "n4" in many and "n5" not in many and "4 more" in many
     assert secret_scan._unread([entry]) == ""
@@ -452,7 +452,7 @@ def test_the_server_masks_one_repository_when_another_is_not_read(tmp_path, monk
         said = client.get(f"/sessions/{sid}/changes")
         assert [repo["unread"] for repo in said.json()["repos"]] == [[], ["."]]
         assert said.json()["secret_scan"]["status"] == "unavailable" and said.json()["secret_scan"]["findings"]
-        assert "the changed files of two" in said.json()["secret_scan"]["message"] and FOUND not in said.text
+        assert "the changed files of 'two'" in said.json()["secret_scan"]["message"] and FOUND not in said.text
 
 
 @pytest.mark.parametrize("which", LIMITS)
@@ -484,7 +484,7 @@ def slow_views(tmp_path, monkeypatch):
             number = len(begun)     # now: a thread may wake up when a later view has begun
         assert go.wait(20)
         if number == 3:
-            raise projects.GitError("the third")
+            raise projects.Refusal("the third")
         return {"repos": [], "number": number}
     with client:
         sids = [client.post("/sessions", json={"prompt": "hi", "project": "scratch"}).json()["id"] for _ in range(2)]

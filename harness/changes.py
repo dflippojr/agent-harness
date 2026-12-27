@@ -17,8 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .projects import (FilesLimit, GitError, ObjectsLimit, git, read_files, reading_time, scratch_index, shared_reads, time_to_read,
-                       work_tree_index, yes_or_no)
+from .projects import (FilesLimit, GitError, ObjectsLimit, _readable, cannot_read, git, git_could_not, named, read_files,
+                       reading_time, scratch_index, shared_reads, time_to_read, work_tree_index, yes_or_no)
 from .review_comments import parse_diff
 
 MAX_DIFF_CHARS = 400_000
@@ -171,7 +171,7 @@ def _diff(repo: Path, *args: str, prefix: str = "", within: Path | None = None, 
     result = _run_diff(repo, args, prefix, within, command=command, index=index, timeout=left(timeout))
     if result.code not in ok:
         if strict:
-            raise GitError(what or f"git diff {' '.join(args[:2])} failed for the secret scan")
+            raise git_could_not(what or "could not read the changes for the secret scan", result)
         return Diff()
 
     def whole() -> list[str]:  # one more run with every line as context, only when some file needs it
@@ -411,7 +411,7 @@ def _untracked_batch(repo: Path, options: tuple[str, ...], paths: list[str], str
             # Git for Windows maps /dev/null for --no-index too.
             diff.add(_diff(repo, "--no-index", "--", "/dev/null", path, prefix=prefix, within=within, strict=True,
                            ok=(0, 1), command=(*options, "diff"), timed=True,
-                           what="could not read an untracked file for the secret scan"))
+                           what=f"could not read {named(prefix + path)}"))
         except FilesLimit:
             raise
         except GitError:
@@ -618,7 +618,7 @@ def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, D
                        timeout=BATCH_TIMEOUT)
     if result.code != 0:
         if strict:
-            raise GitError(f"git log {revisions} failed for the secret scan")
+            raise git_could_not("could not read the branch's commits for the secret scan", result)
         return []
     commits = _commits(result.out)
     # The commits with a UTF-16 or UTF-32 file whose sections don't hold it all are read once more, together, with
@@ -683,7 +683,7 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
                 closed.append(repo)
     names = [repo.relative_to(workspace).as_posix() for repo in closed]
     if names and strict:
-        raise GitError(f"could not read {'the workspace' if names[0] == '.' else names[0]}: it can't be opened")
+        raise cannot_read(names[0], "it can't be opened")
     out += [{"repo": repo, "path": name, "files": [], "base": "", "diff": "", "head": "", "commits": [], "branch": "",
              "subjects": [], "unread": ["."]} for repo, name in zip(closed, names, strict=True)]
     return out
@@ -725,7 +725,7 @@ def _repo_entry(workspace: Path, repo: Path, base_commit: str | None, strict: bo
     if net and base and head:  # every pointer that differs between the base and the commit Merge applies
         for path, _, _ in _gitlink_changes(repo, base, head, None):
             found.note(found.moved, path)
-    for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded), ("unread", diff.unread),
+    for key, value in (("raw", diff.raw), ("undecoded", diff.undecoded), ("unread", [_readable(path) for path in diff.unread]),
                        ("submodules_unavailable", found.unavailable),
                        ("submodules_not_checked_out", found.not_checked_out),
                        ("submodule_pointers", found.moved)):

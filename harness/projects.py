@@ -129,7 +129,9 @@ def _temp_dir() -> str | None:
         return None
     TEMP_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if TEMP_ROOT.is_symlink() or not TEMP_ROOT.is_dir():
-        raise GitError(f"{TEMP_ROOT} isn't a plain directory")
+        raise GitError(f"{TEMP_ROOT} isn't a plain directory",
+                       shown="the server's folder for temporary files isn't a plain directory. Ask the person who runs "
+                             "the server")
     return str(TEMP_ROOT)
 
 
@@ -145,26 +147,192 @@ def _git_state_lock(metadata: Path):
 
 
 class GitError(Exception):
-    def __init__(self, message: str, status: int = 409):
+    """`shown` is what a session, an answer of the API or a tool result may say of it: the harness's own words, which
+    name no folder of the host. An error that is given none counts as git's: its text is for the log, and `shown` is a
+    fixed sentence (`git_could_not` chooses one by what git said). Pass it on with `tell`, never as `str(e)`."""
+
+    def __init__(self, message: str, status: int = 409, shown: str = ""):
         super().__init__(message)
         self.status = status
+        self.shown = clean(shown or _UNKNOWN_FAILURE)
         self.saved = ""     # the commit that the session branch was saved at before this went wrong (`publish_local`)
+
+
+class Refusal(GitError):
+    """An error whose whole text is the harness's own and can be shown: put no text of git and no path of the host into
+    it. A path in the workspace, below its root, and any other value from there go through `named`."""
+
+    def __init__(self, message: str, status: int = 409):
+        message = clean(message)
+        super().__init__(message, status, message)
+
+
+_SHOWN_MOST = 2500      # characters of an error's text
+_NAME_MOST = 100        # of a name in it
+_LOGGED_MOST = 1500     # of what a command said, in an error's text for the log
+_CUT_MOST = 20_000      # of it that is looked at for logins
+_LISTED = 10            # names in it
+# What the harness itself calls by name in a git dir. Any other name is a workspace's.
+_OWN_NAMES = frozenset(("HEAD", "FETCH_HEAD", "ORIG_HEAD", "commondir", "config", "gitdir", "index", "logs", "modules",
+                        "objects", "packed-refs", "refs", "shallow", "worktrees", ".git"))
+
+
+def _visible(text: str) -> Iterator[str]:
+    """Each character of `text`, or how it is written when it can't be seen or changes how the others are seen."""
+    for c in text:
+        yield c if c.isprintable() else "\ufffd" if "\ud800" <= c <= "\udfff" else c.encode("unicode_escape").decode()
+
+
+def clean(text: str) -> str:
+    """`text` as one line for a person, without a login of an address, no longer than a message may be."""
+    start = without_login(text[:_CUT_MOST], "")[:_SHOWN_MOST + 1]
+    line = "".join(_visible(" ".join(part.strip() for part in start.splitlines() if part.strip())))
+    return line if len(line) <= _SHOWN_MOST and len(start) <= _SHOWN_MOST else line[:_SHOWN_MOST - 1] + "\u2026"
+
+
+def named(name: str) -> str:
+    """A name or path from a workspace for an error's text: in quotes and cut, so that a person sees where it ends."""
+    if name in _OWN_NAMES:
+        return name
+    text, kept, size = without_login(_readable(name[:4 * _NAME_MOST]), ""), "", 0
+    for c in text:
+        size += len(repr(c)) - 2
+        if size > _NAME_MOST:
+            break
+        kept += c
+    return repr(kept if kept == text and len(name) <= 4 * _NAME_MOST else f"{kept}\u2026")
+
+
+def several(said: Sequence[str], between: str = ", ") -> str:
+    """The first ones of a list, and how many more there are."""
+    more = len(said) - _LISTED
+    return between.join(said[:_LISTED]) + (f"{'' if between == ', ' else between.strip()} and {more} more" if more > 0 else "")
+
+
+def ending(text: str, repo: str = "", most: int = _LOGGED_MOST) -> str:
+    """The end of what a command said, for the log: any login is out before the cut, which could split an address.
+    `repo`: the project's address, when it is known."""
+    if len(text) > _CUT_MOST:       # begin after what this cut may have split
+        text = re.sub(r"^\S*", "", text[-_CUT_MOST:]) or "(a long line)"
+    return without_login(text, repo).strip()[-most:]
+
+
+# What to say of a failure of git, by the end of what it wrote on stderr (`_known_failure`). The first that fits counts.
+# No pattern may look for an end without a limit: that takes time with the square of a line's length.
+_KNOWN_FAILURES = [(re.compile(pattern, re.IGNORECASE), said) for pattern, said in (
+    (r"no space left on device|disk quota exceeded",
+     "the disk is full. Ask the person who runs the server to make room, then try again"),
+    (r"authentication failed|could not read (username|password)|terminal prompts disabled|permission denied \(publickey"
+     r"|returned error: 40[13]|host key verification failed",
+     "the remote asks for a login that git doesn't have there, or refuses it. Ask the person who runs the server to "
+     "check git's login for this address"),
+    (r"\[remote rejected\]|hook declined|protected branch",
+     "the remote doesn't take the branch: a rule or a hook there refuses it. Ask the person who looks after that "
+     "repository"),
+    (r"\[rejected\]|non-fast-forward",
+     "the branch there has commits that this one doesn't have. Ask the agent to fetch and merge them, then try again"),
+    (r"remote branch .{0,300} not found|couldn't find remote ref",
+     "there is no such branch in the repository. Check the name of the branch"),
+    (r"repository .{0,300}not found|does not appear to be a git repository|repository .{0,300}does not exist",
+     "the repository was not found at its address, or it can't be read from there. Check the address"),
+    (r"could not resolve host|failed to connect|couldn't connect|connection (refused|reset|timed out)"
+     r"|could not read from remote repository",
+     "the remote could not be reached. Try again later"),
+    (r"unable to create '.{0,300}\.lock'|cannot lock ref",
+     "another git is at work in the repository, or one was stopped halfway. Try again in a minute. If it stays so, a "
+     "lock file (.lock) that git left behind has to be removed there"),
+    (r"would be overwritten by",
+     "changes in the repository that are not committed are in the way. Commit them there or put them aside, then try "
+     "again"),
+    (r"object file .{0,300} is empty|is corrupt|bad object|unable to read|missing (blob|tree|commit)|invalid object"
+     r"|bad (tree|config|signature|index)|not a valid object|bad sha1|unable to resolve reference|broken ref"
+     r"|index file (corrupt|smaller)",
+     "the repository is damaged: git can't read something that it needs there. Ask the agent to run `git fsck` and to "
+     "repair it, then try again"),
+)]
+_UNKNOWN_FAILURE = ("git failed. What it said is in the log, not here, since it can name folders of the host. Ask the agent "
+                    "to check the repository (`git status`, `git fsck`), then try again, or ask the person who runs the "
+                    "server to read the log")
+_OUT_OF_TIME = "a command ran into its time limit. Try again; if it stays so, ask the person who runs the server"
+_COMMAND_FAILED = "a command failed, and the log has the details. Ask the person who runs the server"
+_FAILED = "something went wrong on the server, and the log has the details. Ask the person who runs the server"
+_SAID_LAST = 2000       # characters at the end of stderr that a sentence is chosen by
+
+
+def _known_failure(result: GitResult) -> str:
+    """What to say of git's failure. Not by its stdout: that can be the content of the agent's files."""
+    if result.refused is not None:
+        return result.refused.shown
+    said = result.err[-_SAID_LAST:]
+    return next((known for pattern, known in _KNOWN_FAILURES if pattern.search(said)), _UNKNOWN_FAILURE)
+
+
+def shown(error: BaseException) -> str:
+    """What may be said outside the log of `error`. An error whose text is the harness's own has it as `shown`."""
+    if isinstance(own := getattr(error, "shown", None), str) and own:
+        return own
+    if isinstance(error, subprocess.SubprocessError):       # its text is the whole command
+        return _OUT_OF_TIME if isinstance(error, subprocess.TimeoutExpired) else _COMMAND_FAILED
+    if isinstance(error, OSError):
+        name = f" ({named(os.path.basename(os.fsdecode(error.filename)))})" if isinstance(error.filename, (str, bytes)) else ""
+        return f"{error.strerror}{name}" if error.strerror else "a file could not be read or written"
+    return _FAILED
+
+
+def tell(what: str, error: BaseException, repo: str = "") -> str:
+    """`shown(error)`, for a person to read, once the text of `error` is in the log as the reason for `what`. `repo`:
+    the project's address, whose login stays out of both."""
+    said = without_login(shown(error), repo)
+    log.warning("%s: %r; shown as: %r", what, ending(str(error), repo, 2 * _SHOWN_MOST), said)
+    return said
+
+
+def _no_repository(repo: Path) -> Refusal:
+    """With the folder's own name only: what is above it is the host's."""
+    return Refusal(f"{named(repo.name)} is not a git repository. Ask the agent to restore its .git folder")
+
+
+def cannot_read(path: str, why: str) -> Refusal:
+    """For a file, or a repository, at `path` in the workspace, `.` for the workspace itself."""
+    return Refusal(f"could not read {'the workspace' if path == '.' else named(path)}: {why}. Ask the agent to make it readable or to remove it, "
+                   "then try again")
+
+
+def git_could_not(what: str, result: GitResult, repo: str = "", ours: str = "") -> GitError:
+    """`what`, or `ours` in its place, is the harness's own and is shown, with the fixed sentence for what git said in
+    `result`. `repo`: the project's address."""
+    return GitError(f"{what}: {ending(result.text, repo)}", shown=f"{ours or what}: {_known_failure(result)}")
+
+
+def _failed(args: Sequence[str], result: GitResult) -> GitError:
+    """For a git command that nobody has words for: only the fixed sentence is shown."""
+    return GitError(f"git {' '.join(without_login(arg, arg) for arg in args)} failed: {ending(result.text)}",
+                    shown=_known_failure(result))
+
+
+def _why(e: OSError) -> str:
+    """The reason alone: the text of the error has the whole path, too."""
+    return e.strerror or type(e).__name__
+
+
+def _os_error(what: str, e: OSError) -> GitError:
+    return GitError(f"{what}: {e.strerror or e}", shown=f"{what}: {shown(e)}")
 
 
 def _readable(path: str) -> str:
     """`path` from a lossless git call (`_run`) as a text that can be shown and stored."""
+    path = re.sub("[\ud800-\udc7f\udd00-\udfff]", "\ufffd", path)     # which Windows can have in a name
     return path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-class NotSaved(GitError):
+class NotSaved(Refusal):
     """A snapshot left out files whose names git takes into no commit (`git~1`, or a link named `.gitmodules`), or
     nested repositories whose commit can't be told; these stay as they were in the last commit. All the rest is
     committed; `committed` is what the snapshot would have returned."""
 
     def __init__(self, paths: list[str], unread: list[str], committed: bool):
         def shown(paths: list[str]) -> str:
-            more = f" and {len(paths) - 10} more" if len(paths) > 10 else ""
-            return ", ".join(repr(_readable(path)) for path in paths[:10]) + more
+            return several([named(path) for path in paths])
         said = []
         if paths:
             said.append(f"git can't store files of these names, so they were left out: {shown(paths)}. "
@@ -186,7 +354,7 @@ def require_host_git() -> None:
     manager answers the Changes view's refusal as an error (`HarnessError`), never as an empty diff.
     """
     if _REFUSE_HOST_GIT:
-        raise GitError("git operations on session workspaces aren't supported on Windows yet; "
+        raise Refusal("git operations on session workspaces aren't supported on Windows yet; "
                        "run git projects on a Linux or macOS host (#973)")
 
 
@@ -352,7 +520,7 @@ def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: 
         out, err = out.decode("utf-8", "surrogateescape"), err.decode("utf-8", "replace")
     result = GitResult(proc.returncode, out, err)
     if check and proc.returncode != 0:
-        raise GitError(f"git {' '.join(git_args[:6])} failed: {result.text[-1500:]}")
+        raise _failed(git_args[:6], result)
     return result
 
 
@@ -376,7 +544,7 @@ def _pointer_parts(text: str, base: tuple[str, ...], work_tree: Path, what: str)
     workspace (an absolute or `..` path, a UNC, device or drive-relative path, NUL) is refused. The caller then walks
     the components through held directory handles that refuse links (`_open_parts`); nothing is ever resolved.
     """
-    refused = GitError(f"refusing git {what} outside the workspace")
+    refused = Refusal(f"refusing git {what} outside the workspace")
     if not text or "\0" in text or text.startswith(("\\\\", "//")):
         raise refused
     pure = PureWindowsPath(text) if os.name == "nt" else PurePosixPath(text)
@@ -400,17 +568,22 @@ def _open_parts(root: _StateDir, parts: tuple[str, ...], what: str):
     current = root
     try:
         for part in parts:
-            kind = current.kind(part)
+            try:
+                kind = current.kind(part)
+            except OSError as e:
+                if e.errno != errno.ENAMETOOLONG:
+                    raise
+                kind = _MISSING
             if kind == _MISSING:
-                raise GitError(f"git {what} {'/'.join(parts)} does not exist")
+                raise Refusal(f"git {what} {named('/'.join(parts))} does not exist")
             if kind != _DIR:
-                raise GitError(f"refusing git {what} through a link")
+                raise Refusal(f"refusing git {what} through a link")
             try:
                 current = current.subdir(part)
             except PermissionError as e:  # the sandbox's user owns it, say
-                raise GitError(f"permission denied for git {what} {'/'.join(parts)}") from e
+                raise Refusal(f"permission denied for git {what} {named('/'.join(parts))}") from e
             except (OSError, GitError) as e:  # a link swapped in after the check
-                raise GitError(f"refusing git {what} through a link") from e
+                raise Refusal(f"refusing git {what} through a link") from e
             opened.append(current)
             if current.fd is not None and len(opened) > 1:      # Windows holds the folders above as well
                 opened.pop(0).close()
@@ -425,7 +598,7 @@ def _read_pointer(state: _StateDir, name: str) -> str:
     try:
         fd = state.open_read(name)
     except (OSError, GitError) as e:
-        raise GitError(f"refusing git pointer {name}: not a regular file") from e
+        raise Refusal(f"refusing git pointer {named(name)}: not a regular file") from e
     with os.fdopen(fd, "rb") as handle:
         text = handle.read(_REF_BYTES + 1)
     if len(text) > _REF_BYTES:
@@ -438,7 +611,7 @@ def _gitdir_line(text: str) -> str:
         line = raw.strip()
         if line.lower().startswith("gitdir:"):
             return line.split(":", 1)[1].strip().strip('"')
-    raise GitError("invalid gitdir pointer")
+    raise Refusal("invalid gitdir pointer")
 
 
 def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path, Path, Path]:
@@ -459,23 +632,23 @@ def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path
         bound = _resolve(within)
         lexical = Path(os.path.normpath(str(bound / repo)))
         if not _lexically_within(lexical, bound):
-            raise GitError("refusing git work tree outside the workspace")
+            raise Refusal("refusing git work tree outside the workspace")
         top = lexical.relative_to(bound).parts
         work_tree = bound.joinpath(*top)
     try:
         root = _StateDir.open(bound)
     except OSError as e:
-        raise GitError(f"{repo.name} is not a git repository") from e
+        raise _no_repository(repo) from e
     with root, _open_parts(root, top, "work tree") as tree:
         kind = tree.kind(".git")
         if kind == _MISSING:
-            raise GitError(f"{repo.name} is not a git repository")
+            raise _no_repository(repo)
         if kind == _FILE:
             git_parts = _pointer_parts(_gitdir_line(_read_pointer(tree, ".git")), top, bound, "directory")
         elif kind == _DIR:
             git_parts = (*top, ".git")
         else:
-            raise GitError("refusing git directory outside the workspace")
+            raise Refusal("refusing git directory outside the workspace")
         meta_parts = git_parts
         with _open_parts(root, git_parts, "directory") as git_dir:
             common = git_dir.kind("commondir")
@@ -483,7 +656,7 @@ def _resolve_workspace_git(repo: Path, within: Path | None = None) -> tuple[Path
                 target = _read_pointer(git_dir, "commondir").strip()
                 meta_parts = _pointer_parts(target, git_parts, bound, "commondir")
             elif common != _MISSING:
-                raise GitError("refusing git commondir outside the workspace")
+                raise Refusal("refusing git commondir outside the workspace")
         if meta_parts != git_parts:
             with _open_parts(root, meta_parts, "commondir"):
                 pass
@@ -538,11 +711,11 @@ if sys.platform == "win32":
         attributes = os.fstat(fd).st_file_attributes
         if attributes & _ATTRIBUTE_REPARSE_POINT or bool(attributes & _ATTRIBUTE_DIRECTORY) != directory:
             os.close(fd)
-            raise GitError(f"refusing symlinked or special git state {path.name}")
+            raise Refusal(f"refusing symlinked or special git state {named(path.name)}")
         return fd
 else:
     def _win_open(path: Path, directory: bool) -> int:
-        raise GitError("Windows handles are unavailable on this platform")
+        raise Refusal("Windows handles are unavailable on this platform")
 
 
 class _StateDir:
@@ -572,7 +745,7 @@ class _StateDir:
                 raise
             return cls(path, fd)
         if not _WIN_HANDLES:
-            raise GitError("host git isolation needs descriptor-relative or handle-held file access, "
+            raise Refusal("host git isolation needs descriptor-relative or handle-held file access, "
                            "which this platform lacks")
         state = cls(path)
         try:
@@ -618,7 +791,7 @@ class _StateDir:
         if _WINDOWS_NAMES:
             for name in names:
                 if _ambiguous_windows_name(name):
-                    raise GitError(f"refusing git state entry {name!r}: an ambiguous Windows name")
+                    raise Refusal(f"refusing git state entry {named(name)}: an ambiguous Windows name")
         return names
 
     def subdir(self, name: str) -> _StateDir:
@@ -632,7 +805,7 @@ class _StateDir:
         if kind == _MISSING:
             os.mkdir(self._at(name), dir_fd=self.fd)
         elif kind != _DIR:
-            raise GitError(f"refusing git state directory {name}: not a plain directory")
+            raise Refusal(f"refusing git state directory {named(name)}: not a plain directory")
         return self.subdir(name)
 
     def ensure_subdir(self, name: str) -> _StateDir:
@@ -652,7 +825,7 @@ class _StateDir:
         if kind == _MISSING:
             return
         if kind == _DIR:
-            raise GitError(f"refusing to remove git state directory {name}")
+            raise Refusal(f"refusing to remove git state directory {named(name)}")
         where = self._at(name)
         if self.fd is None and _isjunction(where):
             os.rmdir(where)  # the junction itself, not its target; rmdir never removes a non-empty directory
@@ -684,7 +857,7 @@ class _StateDir:
         fd = os.open(name, _NOFOLLOW_READ, dir_fd=self.fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
-            raise GitError(f"refusing git state {name}: not a regular file")
+            raise Refusal(f"refusing git state {named(name)}: not a regular file")
         return fd
 
     def read_bytes(self, name: str, offset: int = 0, most: int = -1) -> bytes:
@@ -717,7 +890,7 @@ class _StateDir:
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    raise GitError(f"refusing git state {name}: not a regular file")
+                    raise Refusal(f"refusing git state {named(name)}: not a regular file")
                 if st.st_nlink == 1:
                     _write_all(fd, data)
                     return
@@ -764,7 +937,7 @@ class _StateDir:
         if kind == _MISSING:
             return
         if kind != _FILE:
-            raise GitError(f"refusing symlinked or special git state {name}")
+            raise Refusal(f"refusing symlinked or special git state {named(name)}")
         os.unlink(self._at(name), dir_fd=self.fd)
 
     def _replace(self, name: str, fill, mode: int) -> None:
@@ -821,7 +994,7 @@ def _copy_state_file(src: _StateDir, dst: _StateDir, name: str, in_ref_tree: boo
         kind = dst.kind(name)
         if kind == _DIR:  # Windows renames over neither a directory nor a directory link
             if not in_ref_tree:
-                raise GitError(f"refusing git state {name}: a directory where a file belongs")
+                raise Refusal(f"refusing git state {named(name)}: a directory where a file belongs")
             dst.remove_tree(name)
         elif kind != _FILE:  # a link of any kind, removed itself
             dst.remove(name)
@@ -858,7 +1031,7 @@ def _mirror_tree(src: _StateDir, dst: _StateDir, depth: int = 0) -> None:
         elif kind == _FILE:
             _copy_state_file(src, dst, name, in_ref_tree=True)
         else:
-            raise GitError(f"refusing symlinked or special git state {name}")
+            raise Refusal(f"refusing symlinked or special git state {named(name)}")
     for name in sorted(dst.names()):
         if name not in seen:  # a ref (or a ref namespace directory) the source no longer has
             if dst.kind(name) == _DIR:
@@ -873,7 +1046,7 @@ def _copy_top_file(src: _StateDir, dst: _StateDir, name: str) -> None:
     if kind == _FILE:
         _copy_state_file(src, dst, name, in_ref_tree=False)
     elif kind != _MISSING:
-        raise GitError(f"refusing symlinked or special git state {name}")
+        raise Refusal(f"refusing symlinked or special git state {named(name)}")
 
 
 def _copy_state_once(src: _StateDir, dst: _StateDir) -> None:
@@ -889,7 +1062,7 @@ def _copy_state_once(src: _StateDir, dst: _StateDir) -> None:
             with src.subdir(name) as sub_src, dst.ensure_subdir(name) as sub_dst:
                 _mirror_tree(sub_src, sub_dst)
         elif kind != _MISSING:
-            raise GitError(f"refusing symlinked or special git state {name}")
+            raise Refusal(f"refusing symlinked or special git state {named(name)}")
     for name in _STATE_FILES:
         if name != "HEAD":
             if src.kind(name) == _MISSING and dst.kind(name) == _FILE:  # left by an earlier try
@@ -930,11 +1103,11 @@ def _copy_git_state(src: Path | _HostCall, dst: Path) -> None:
                     return
                 # The container switched, deleted or renamed the branch meanwhile: the copied HEAD's may be missing.
             if not _head_resolves(d):
-                raise GitError("could not copy git state: the workspace's HEAD kept changing")
+                raise Refusal("could not copy git state: the workspace's HEAD kept changing")
     except GitError:
         raise
     except OSError as e:  # a link or a type change raced in after a check (ELOOP, ENOTDIR, ...): fail closed
-        raise GitError(f"could not copy git state: {e.strerror or e}") from e
+        raise _os_error("could not copy git state", e) from e
 
 
 # ---------------------------------------------------------------- writing a host call's ref changes back (#1164)
@@ -987,7 +1160,7 @@ class _HostCall:
     before: _RefState
 
 
-class _RefConflict(GitError):
+class _RefConflict(Refusal):
     """A ref (or state file) the host changed is no longer what the host read: the container's value stays."""
 
 
@@ -1003,7 +1176,7 @@ class _EntryLock:
         """The entry's content, or None when there is no file (git may leave an empty directory at a ref's name)."""
         kind = self.directory.kind(self.name)
         if kind not in (_FILE, _DIR, _MISSING):
-            raise GitError(f"refusing symlinked or special git state {self.name}")
+            raise Refusal(f"refusing symlinked or special git state {named(self.name)}")
         return self.directory.read_whole(self.name, self.most) if kind == _FILE else None
 
     def commit(self, data: bytes, times: tuple[int, int] | None = None) -> None:
@@ -1035,14 +1208,14 @@ def _entry_lock(root: _StateDir, path: str, deadline: float):
             try:
                 for part in parents:
                     if at.kind(part) == _FILE:
-                        raise _RefConflict(f"{path}: {part} is a ref there")
+                        raise _RefConflict(f"{named(path)}: {named(part)} is a ref there")
                     at = at.open_or_create_subdir(part)
                     opened.append(at)
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _O_BINARY
                 fd = os.open(at._at(f"{name}.lock"), flags, 0o666, dir_fd=at.fd)
             except (FileExistsError, FileNotFoundError) as e:  # locked, or git removed an empty directory under us
                 if time.monotonic() >= deadline:
-                    raise _RefConflict(f"{path} is locked by another git process") from e
+                    raise _RefConflict(f"{named(path)} is locked by another git process") from e
                 _sleep(0.02)
                 continue
             lock = _EntryLock(at, name, fd, _most_of(path))
@@ -1083,14 +1256,14 @@ def _shown_name(name: str) -> str:
     before, at, after = name.rpartition("@")
     if ":" in before:
         before = "/".join([*before.partition(":")[0].split("/")[:-1], "..."])
-    return repr(f"{before}{at}{after}"[:100])
+    return named(f"{before}{at}{after}")
 
 
 def branch_ref(branch: str) -> str:
     """`refs/heads/<branch>`; GitError when that is no ref name."""
     ref = f"refs/heads/{branch}"
     if not _under_refs(ref):
-        raise GitError(f"refusing git branch name {_shown_name(branch)}")
+        raise Refusal(f"refusing git branch name {_shown_name(branch)}")
     return ref
 
 
@@ -1109,7 +1282,7 @@ def head_names(head: bytes) -> tuple[str, str]:
             return commit, ""
     elif ref.startswith("refs/heads/") and _under_refs(ref):
         return "", ref
-    raise GitError("refusing git HEAD: it holds neither a commit id nor the name of a branch")
+    raise Refusal("refusing git HEAD: it holds neither a commit id nor the name of a branch")
 
 
 _COMMIT_ID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
@@ -1123,14 +1296,14 @@ def _check_ref_state(state: _RefState) -> None:
         head_names(state.files["HEAD"])
     for name in ("ORIG_HEAD", "FETCH_HEAD"):    # git writes a commit id over the first, or where it leads
         if _symbolic(state.files.get(name, b"")) is not None:
-            raise GitError(f"refusing git state {name}: a symbolic ref")
+            raise Refusal(f"refusing git state {named(name)}: a symbolic ref")
     for name in _packed_refs(state.files.get("packed-refs", b"")):
         if not _under_refs(name):
-            raise GitError(f"refusing git ref name {_shown_name(name)} in packed-refs")
+            raise Refusal(f"refusing git ref name {_shown_name(name)} in packed-refs")
     for name, value in state.refs.items():
         target = _symbolic(value)
         if target is not None and not _under_refs(target):
-            raise GitError(f"refusing git ref {_shown_name(name)}: it leads to {_shown_name(target)}, which is no ref name")
+            raise Refusal(f"refusing git ref {_shown_name(name)}: it leads to {_shown_name(target)}, which is no ref name")
 
 
 def _check_git_folder(index_dir: Path, metadata: Path, taken: _Taken) -> None:
@@ -1139,13 +1312,13 @@ def _check_git_folder(index_dir: Path, metadata: Path, taken: _Taken) -> None:
     try:
         with _StateDir.open(index_dir) as folder:
             if folder.kind("index") not in (_FILE, _MISSING):
-                raise GitError("refusing symlinked or special git state index")
+                raise Refusal("refusing symlinked or special git state index")
         with _StateDir.open(metadata) as folder, folder.open_or_create_subdir("objects") as objects:
             for entry in taken.entries(objects):
                 if objects.kind(entry.name) == _OTHER:
-                    raise GitError(f"refusing symlinked or special git state objects/{entry.name}")
+                    raise Refusal(f"refusing symlinked or special git state {named(f'objects/{entry.name}')}")
     except OSError as e:
-        raise GitError(f"could not read the git folder: {e.strerror or e}") from e
+        raise _os_error("could not read the git folder", e) from e
 
 
 def _without_packed(data: bytes, drop: set[str]) -> bytes:
@@ -1168,7 +1341,7 @@ def _read_if_file(root: _StateDir, path: str) -> bytes | None:
         for part in [*parents, name]:
             kind = at.kind(part)
             if kind == _OTHER:
-                raise GitError(f"refusing symlinked or special git state {path}")
+                raise Refusal(f"refusing symlinked or special git state {named(path)}")
             if kind != (_FILE if len(opened) == len(parents) else _DIR):
                 return None
             if kind == _FILE:
@@ -1236,7 +1409,7 @@ def _clear_empty_dir(directory: _StateDir, name: str, what: str) -> None:
         try:
             _remove_empty_dirs(directory, name)
         except OSError as e:
-            raise _RefConflict(f"{what} is a directory of other refs there") from e
+            raise _RefConflict(f"{named(what)} is a directory of other refs there") from e
 
 
 def _write_back(call: _HostCall, root: _StateDir) -> None:
@@ -1253,7 +1426,7 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
     conflicts: list[str] = []
     changed = {ref for ref in before.refs.keys() | after.refs.keys() if before.refs.get(ref) != after.refs.get(ref)}
     if bad := sorted(ref for ref in changed if "\0" in ref):
-        raise GitError(f"refusing ref name {bad[0]!r}")
+        raise Refusal(f"refusing ref name {named(bad[0])}")
     changed = {ref for ref in changed if _under_refs(ref)}
 
     def attempt(write, *args) -> None:
@@ -1263,7 +1436,7 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
             conflicts.append(str(e))
 
     for ref in sorted(_moved_under_another_head(call, after, root) & changed):
-        conflicts.append(f"{ref}: HEAD changed")
+        conflicts.append(f"{named(ref)}: HEAD changed")
         changed.remove(ref)
     _write_state_file(call, after, root, "shallow", deadline)  # first: refs may name commits whose parents it cuts off
     gone = sorted(ref for ref in changed if ref not in after.refs)
@@ -1284,7 +1457,7 @@ def _write_back(call: _HostCall, root: _StateDir) -> None:
             _write_state_file(call, after, root, name, deadline)
     if conflicts:
         raise _RefConflict("the workspace's refs changed during this operation; its own changes to them were not "
-                           "saved: " + "; ".join(conflicts))
+                           "saved: " + several(conflicts, "; "))
 
 
 def _moved_under_another_head(call: _HostCall, after: _RefState, root: _StateDir) -> set[str]:
@@ -1324,7 +1497,7 @@ def _append_log(root: _StateDir, ref: str, lines: bytes) -> None:
             opened.append(at)
         _clear_empty_dir(at, name, ref)
         if at.kind(name) == _OTHER:
-            raise GitError(f"refusing symlinked or special git state logs/{ref}")
+            raise Refusal(f"refusing symlinked or special git state {named(f'logs/{ref}')}")
         at.append(name, lines)
     except (_RefConflict, FileExistsError, FileNotFoundError):
         return
@@ -1340,12 +1513,12 @@ def _write_state_file(call: _HostCall, after: _RefState, root: _StateDir, name: 
         return
     with _entry_lock(root, name, deadline) as lock:
         if root.kind(name) == _DIR:
-            raise GitError(f"refusing git state {name}: a directory where a file belongs")
+            raise Refusal(f"refusing git state {named(name)}: a directory where a file belongs")
         current = lock.current()
         if current == new:
             return
         if current != old:
-            raise _RefConflict(f"{name} changed")
+            raise _RefConflict(f"{named(name)} changed")
         lock.commit(new)
 
 
@@ -1437,7 +1610,7 @@ def _delete_loose(root: _StateDir, packed: _Packed, ref: str, old: bytes) -> Non
     # Still packed (changed, packed again since, or packed-refs was locked): without the loose file, git would read
     # the packed value.
     if ref in packed.read() or loose is not None and loose.strip() != old:
-        raise _RefConflict(f"{ref} changed")
+        raise _RefConflict(f"{named(ref)} changed")
     if loose is not None:
         *parents, name = ref.split("/")
         with _open_parts(root, tuple(parents), "refs") as directory:
@@ -1462,10 +1635,10 @@ def _update_ref(root: _StateDir, packed: _Packed, ref: str, old: bytes | None, n
         if value == new:
             return
         if value != old:
-            raise _RefConflict(f"{ref} changed")
+            raise _RefConflict(f"{named(ref)} changed")
         # A packed `a` or `a/b/c` rules out a new `a/b`, as a loose one does.
         if value is None and (ref in packed.dirs or packed.refs.keys() & set(_above(ref))):
-            raise _RefConflict(f"{ref} clashes with another ref there")
+            raise _RefConflict(f"{named(ref)} clashes with another ref there")
         _clear_empty_dir(lock.directory, lock.name, ref)
         _append_log(root, ref, log)
         lock.commit(new + b"\n")
@@ -1498,7 +1671,7 @@ def _copy_index(src: Path, dst: Path) -> _IndexCopy:
                 _copy_state_file(s, d, "index", in_ref_tree=False)
             return _IndexCopy(dst, there, _which_file(d, "index"))
     except OSError as e:
-        raise GitError(f"could not copy the git index: {e.strerror or e}") from e
+        raise _os_error("could not copy the git index", e) from e
 
 
 class _IndexConflict(_RefConflict):
@@ -1584,7 +1757,7 @@ ROOM_WAITS, SHORT_ROOM_WAITS = (0.5, 1, 2, 4, 8, 15, 30), (0.5, 1, 2, 4)
 READ_TIME = 90
 
 
-class ObjectsLimit(GitError):
+class ObjectsLimit(Refusal):
     """Host git doesn't read the workspace's objects: they are more than one call takes (`_Taken`), or, with status 503,
     there is no room for them at the moment. `git` raises it with `check=False` too."""
     what = "git objects"
@@ -1835,14 +2008,14 @@ def _workspace_objects(metadata: Path, lent: Sequence[Path], folder: Path, taken
         except OSError as e:
             if number:      # it is gone, or behind a link: git goes on without it as well
                 continue
-            raise GitError(f"could not read the workspace's git objects: {e.strerror or e}") from e
+            raise _os_error("could not read the workspace's git objects", e) from e
         try:
             with source, _StateDir.open(view) as out:
                 _take_all(source, out, taken)
         except OSError as e:
             if e.errno in (errno.ENOSPC, errno.EDQUOT):
-                raise _no_room(e.strerror or str(e)) from e
-            raise GitError(f"could not read the workspace's git objects: {e.strerror or e}") from e
+                raise _no_room(_why(e)) from e
+            raise _os_error("could not read the workspace's git objects", e) from e
         views.append(view)
     return views
 
@@ -1889,7 +2062,7 @@ def _take_objects(source: _StateDir, target: _StateDir, wanted: Callable[[str], 
     linked, left = [], []
     for name, (is_file, _) in there.items():
         if not is_file:
-            raise GitError(f"refusing symlinked or special git state {source.path.name}/{name}")
+            raise Refusal(f"refusing symlinked or special git state {named(f'{source.path.name}/{name}')}")
         try:
             os.link(name, name, src_dir_fd=source.fd, dst_dir_fd=target.fd, follow_symlinks=False)
             linked.append(name)
@@ -2118,7 +2291,7 @@ def read_state_file(git_dir: Path, name: str) -> bytes | None:
         with _StateDir.open(git_dir) as d:
             return _read_if_file(d, name)
     except OSError as e:
-        raise GitError(f"could not read git state {name}: {e.strerror or e}") from e
+        raise _os_error(f"could not read git state {named(name)}", e) from e
 
 
 def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
@@ -2136,12 +2309,12 @@ def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
                 d.unlink_file(name)
                 return
             if d.kind(name) not in (_FILE, _MISSING):
-                raise GitError(f"refusing symlinked or special git state {name}")
+                raise Refusal(f"refusing symlinked or special git state {named(name)}")
             d.write_bytes(name, data)
     except GitError:
         raise
     except OSError as e:  # a link or a type change on the path (ELOOP, ENOTDIR, ...), or a failed write
-        raise GitError(f"could not write git state {name}: {e.strerror or e}") from e
+        raise _os_error(f"could not write git state {named(name)}", e) from e
 
 
 def _write_isolated_config(dest: Path, hooks: Path) -> None:
@@ -2245,7 +2418,7 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
 
     require_host_git()  # raised even with check=False: a caller must not read a refusal as git's own answer
     if index is not None and not read_only:
-        raise GitError("a scratch index is for read-only git commands only")
+        raise Refusal("a scratch index is for read-only git commands only")
     shared = _SHARED_READS.get() if read_only else None
     add_all = args == ("add", "-A") and index is None
     try:
@@ -2270,7 +2443,7 @@ def git(repo: Path | str | None, *args: str, timeout: float = 600, check: bool =
             raise
         return GitResult(1, "", str(e), e)
     if check and result.code != 0:
-        raise GitError(f"git {' '.join(args[:3])} failed: {result.text[-1500:]}")
+        raise _failed(args[:3], result)
     return result
 
 
@@ -2439,7 +2612,7 @@ def store_files(root: Path, paths: Sequence[str], folder: Path, store, prefix: s
                             unread.append(path)
                         except OSError as e:
                             if unread is None:
-                                raise GitError(f"could not read {_readable(path)[:200]}: {e.strerror or e}") from e
+                                raise cannot_read("/".join(filter(None, (prefix, path))), _why(e)) from e
                             unread.append(path)
                         except GitError:
                             if unread is None:
@@ -2449,7 +2622,7 @@ def store_files(root: Path, paths: Sequence[str], folder: Path, store, prefix: s
                         done = store(copies.tree, batch)
                         said.append(done.err)
     except OSError as e:
-        raise GitError(f"could not copy the workspace's files: {e.strerror or e}") from e
+        raise _os_error("could not copy the workspace's files", e) from e
     return GitResult(done.code, done.out, "".join(said)), missed
 
 
@@ -2460,7 +2633,7 @@ class _Files:
     def __init__(self, root: Path, top: tuple[str, ...] = ()):
         self.root, self.top = _StateDir.open(root), top
         if self.root.fd is None:        # Windows, where nothing gets here yet
-            raise GitError("storing files needs folder handles")
+            raise Refusal("storing files needs folder handles")
         self.fd: int = self.root.fd
         # The folders from the root to the last path's: the first `_HELD` are open, and the last one.
         self.held: list[tuple[str, int | None]] = []
@@ -2491,7 +2664,7 @@ class _Files:
             return self._last()
         self.parts = None           # until the whole way is open
         if any(part in ("", ".", "..") for part in parts):
-            raise GitError("refusing a path that leads out of the workspace")
+            raise Refusal("refusing a path that leads out of the workspace")
         while same < min(len(self.held), len(parts)) and self.held[same][0] == parts[same]:
             same += 1
         if same < len(self.held):
@@ -2613,11 +2786,12 @@ class _Copies:
             if attributes and e.errno in (*_GONE, errno.EACCES):
                 return False
             if e.errno in (errno.ENOSPC, errno.EDQUOT) and self.copied.taken is not None:
-                raise _no_room(e.strerror or str(e), FilesLimit) from e
+                raise _no_room(_why(e), FilesLimit) from e
             raise
         if attributes:
             return False
-        raise GitError(f"could not store {_readable('/'.join(parts))[:200]}: unsupported file type")
+        raise Refusal(f"could not store {named('/'.join(parts))}: unsupported file type. Ask the agent to remove "
+                      "it, then try again")
 
     @staticmethod
     def _is_there(name: str, at: int) -> bool:
@@ -2635,7 +2809,7 @@ class _Copies:
             return                  # git ignores it
         self.made[folder] += st.st_size
         if self.made[folder] > _ABOVE:
-            raise GitError(f"{_readable('/'.join((*folder, name)))[:200]} and those above it are larger than "
+            raise Refusal(f"{named('/'.join((*folder, name)))} and those above it are larger than "
                            f"{_ABOVE >> 20} MB together")
         if self.copied.put(source, name, out):
             self.size += st.st_size
@@ -2749,7 +2923,7 @@ def _pointer(work_tree: Path, path: str) -> str | None:
         if not _under_refs(target):
             break
         ref = target
-    raise GitError(f"could not read which commit {_readable(path)[:200]} is at")
+    raise Refusal(f"could not read which commit {named(path)} is at")
 
 
 def _unreadable(work_tree: Path, paths: Sequence[str]) -> list[str]:
@@ -2809,7 +2983,7 @@ def _add_all_once(work_tree: Path, flags: list[str], env: dict,
         count = {"1 ": 8, "u ": 10}.get(kind, 0)
         fields = entry.split(" ", count) if count else []
         if len(fields) != count + 1 or not count:       # a rename (`2`) is never asked for
-            raise GitError(f"could not read git's list of changed files: {_readable(entry)[:100]!r}")
+            raise Refusal(f"could not read git's list of changed files: {named(entry)}")
         path, status = fields[-1], fields[1]
         folder = _is_folder(work_tree / path)
         repository = folder and os.path.lexists(work_tree / path / ".git")
@@ -2903,7 +3077,7 @@ def _commit_index(flags: list[str], env: dict, message: str) -> bool:
         result = _run([*flags, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}", *args],
                       env=env, check=False, input_=input_)
         if check and result.code != 0:
-            raise GitError(f"git {args[0]} failed: {result.text[-1500:]}")
+            raise _failed(args[:1], result)
         return result.out.strip() if result.code == 0 else ""
 
     message = message.strip()
@@ -2945,14 +3119,15 @@ class _SharedReads:
         # A GitError here is the call's own, as without sharing; the next read tries again.
         resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
         if self.exact and str(resolved[2]) != os.path.normpath(str(repo)):
-            raise GitError("refusing git work tree outside the workspace")
+            raise Refusal("refusing git work tree outside the workspace")
         held = self.dirs.get(resolved[1])
         if held is None:
             flags, env, _tmp = self.stack.enter_context(
                 isolated_git_dir(repo, _isolate_env(), within=within, read_only=True, resolved=resolved))
             held = self.dirs[resolved[1]] = (resolved, flags, env)
         elif held[0] != resolved:
-            raise GitError(f"{repo} shares its git metadata with another repository in this workspace")
+            raise GitError(f"{repo} shares its git metadata with another repository in this workspace",
+                           shown="a repository in the workspace shares its git metadata with another one there")
         return held[1], held[2]
 
 
@@ -3059,7 +3234,7 @@ def work_tree_index(repo: Path, untracked: Sequence[str] = (), within: Path | No
                           timeout=time_to_read(timeout), check=False, env=env, lossless=True,
                           input_="".join(f"{path}\0" for path in paths) if paths else None)
             if result.code != 0 or "Ignoring path " in result.err:
-                raise GitError(f"could not read the workspace's changed files: {result.text[-300:]}")
+                raise git_could_not("could not read the workspace's changed files", result)
             return result
 
         def store(tree: Path, paths: list[str]) -> GitResult:
@@ -3083,7 +3258,7 @@ def work_tree_index(repo: Path, untracked: Sequence[str] = (), within: Path | No
         if listed.err:      # git leaves out what it can't look at, and only says so
             closed = _closed(root, top, [path for path in dict.fromkeys(run("ls-files", "-z").out.split("\0")) if path])
             if closed and unread is None:
-                raise GitError(f"could not read {_readable(closed[0])[:200]}: its folder can't be opened")
+                raise cannot_read(inside + closed[0], "its folder can't be opened")
             if unread is not None:
                 unread += closed
         unknown = {path for path in repositories if _unreadable(root, [inside + path])}    # git compares nothing then
@@ -3106,7 +3281,7 @@ def work_tree_index(repo: Path, untracked: Sequence[str] = (), within: Path | No
                     if path.rpartition("/")[2] == ".gitattributes":
                         copies.take(path)
             except OSError as e:
-                raise GitError(f"could not copy the workspace's files: {e.strerror or e}") from e
+                raise _os_error("could not copy the workspace's files", e) from e
             yield index, _in_tree(copies.tree)
 
 
@@ -3128,7 +3303,7 @@ def _closed(root: Path, top: tuple[str, ...], paths: list[str]) -> list[str]:
             # By its name too: git can look into a folder that can't be listed.
             return [path for path in paths if fails(held, path) and fails(lambda path: os.lstat(where / path), path)]
     except OSError as e:
-        raise GitError(f"could not read the workspace's files: {e.strerror or e}") from e
+        raise _os_error("could not read the workspace's files", e) from e
 
 
 def _changed_files(raw: str) -> tuple[list[str], list[str], list[str], set[str]]:
@@ -3168,7 +3343,8 @@ def _store_as_it_is(run, tree: Path, path: str) -> GitResult:
     shows it so."""
     mode = os.lstat(tree / path).st_mode
     if not stat.S_ISREG(mode):
-        raise GitError(f"could not store {_readable(path)[:200]}")
+        raise Refusal(f"could not store {named(path)}: git takes no such file. Ask the agent to remove it, then "
+                      "try again")
     blob = run("hash-object", "-w", "--no-filters", "--", path, tree=tree).out.strip()
     executable = "100755" if mode & stat.S_IXUSR else "100644"
     return run("update-index", "--add", "--replace", "--cacheinfo", f"{executable},{blob},{path}")
@@ -3241,7 +3417,7 @@ def isolated_git_dir(repo: Path, base_env: dict, keep_on_error: bool = True, wit
                     _copy_git_state(_HostCall(tmp, state), metadata)    # says which refs changed as well
                     raise _RefConflict(str(e)) from e
             except OSError as e:    # a link or a type change raced in after a check: fail closed
-                raise GitError(f"could not write git state: {e.strerror or e}") from e
+                raise _os_error("could not write git state", e) from e
             _copy_git_state(_HostCall(tmp, state), metadata)
         flags = _isolated_flags(work_tree, tmp, hooks)
         try:
@@ -3310,10 +3486,14 @@ class LoginStays(GitError):
     """A login could not be taken out of a workspace, so no run may start there. `denied`: for lack of permission, so
     it can work once the files belong to the daemon user."""
 
-    def __init__(self, reason: object, denied: bool = False,
-                 advice: str = "repair or remove that file in the workspace, or start a new session"):
-        super().__init__(f"the run did not start: could not take the repository's login out of the workspace's git "
-                         f"config: {reason}. The work in the workspace is untouched; {advice}.")
+    def __init__(self, reason: str | Exception, denied: bool = False,
+                 advice: str = "repair or remove that file in the workspace, or start a new session", repo: str = ""):
+        def said(why: str) -> str:
+            return (f"the run did not start: could not take the repository's login out of the workspace's git config: "
+                    f"{without_login(why, repo)}. The work in the workspace is untouched; {advice}.")
+        super().__init__(said(f"{reason.strerror} ({reason.filename})" if isinstance(reason, OSError) and reason.strerror
+                              else str(reason)),
+                         shown=said(shown(reason) if isinstance(reason, Exception) else reason))
         self.denied = denied
 
 
@@ -3368,7 +3548,7 @@ def _origin_with_login(text: str) -> list[str]:
 def _read_config(git_dir: _StateDir) -> str:
     data = git_dir.read_bytes("config", most=_CONFIG_BYTES + 1)
     if len(data) > _CONFIG_BYTES:
-        raise LoginStays(f"{git_dir.path.name}/config is larger than {_CONFIG_BYTES >> 10} KB")
+        raise LoginStays(f"{named(f'{git_dir.path.name}/config')} is larger than {_CONFIG_BYTES >> 10} KB")
     return data.decode("utf-8", "surrogateescape")
 
 
@@ -3416,7 +3596,7 @@ def _drop_from_modules(directory: _StateDir, login: re.Pattern, deadline: float,
                              advice="send a message to go on with it")
         kind = directory.kind(name)
         if kind == _OTHER:
-            raise GitError(f"refusing symlinked or special git state modules/{name}")
+            raise Refusal(f"refusing symlinked or special git state {named(f'modules/{name}')}")
         if kind != _DIR:
             continue
         with directory.subdir(name) as sub:
@@ -3431,7 +3611,7 @@ def _drop_from_modules(directory: _StateDir, login: re.Pattern, deadline: float,
 def _drop_from_nested(git_dir: _StateDir, login: re.Pattern, deadline: float, depth: int = 0) -> None:
     kind = git_dir.kind("modules")
     if kind == _OTHER:
-        raise GitError("refusing symlinked or special git state modules")
+        raise Refusal("refusing symlinked or special git state modules")
     if kind == _DIR:
         with git_dir.subdir("modules") as modules:
             _drop_from_modules(modules, login, deadline, depth)
@@ -3457,7 +3637,7 @@ def drop_login(workspace: Path, repo: str = "") -> None:
         denied = isinstance(e, PermissionError) or isinstance(e.__cause__, PermissionError)
         if not denied and _saved_address(repo) == repo:
             return
-        raise LoginStays(without_login(str(e), repo), denied) from None
+        raise LoginStays(e, denied, repo=repo) from None
     try:
         with _StateDir.open(metadata) as git_dir:
             if git_dir.kind("config") == _MISSING:
@@ -3474,8 +3654,7 @@ def drop_login(workspace: Path, repo: str = "") -> None:
     except LoginStays:
         raise
     except (GitError, OSError, subprocess.SubprocessError) as e:
-        reason = f"{e.strerror} ({e.filename})" if isinstance(e, OSError) else str(e)
-        raise LoginStays(without_login(reason, repo), isinstance(e, PermissionError)) from None
+        raise LoginStays(e, isinstance(e, PermissionError), repo=repo) from None
 
 
 def branch_name(sid: str) -> str:
@@ -3500,10 +3679,13 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
     require_host_git()  # before the clone writes anything
     src = project.repo
     if not is_url(src) and not Path(src).is_dir():
-        raise GitError(f"project {project.name}: repository {src} doesn't exist", 400)
+        raise GitError(f"project {project.name}: repository {src} doesn't exist", 400,
+                       f"project {project.name}: its repository doesn't exist. Ask the person who runs the server to "
+                       "correct the project's address")
     workspace.mkdir(parents=True, exist_ok=True)
     if any(workspace.iterdir()):
-        raise GitError(f"workspace {workspace} is not empty")
+        raise GitError(f"workspace {workspace} is not empty", shown="the workspace is not empty, so nothing was cloned "
+                       "into it. Start a new session")
     with session_workspace(workspace, lambda: borrowed(src, shared, base_only)):
         return _prepare(project, workspace, sid, shared, base_only)
 
@@ -3525,8 +3707,10 @@ def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_onl
         for child in workspace.iterdir():  # so a retry starts from an empty workspace
             shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
         if project.base_branch and "Remote branch" in result.text and "not found" in result.text:
-            raise GitError(f"base branch {project.base_branch} was deleted or is inaccessible")
-        raise GitError(f"could not clone {without_login(src, src)}: {without_login(result.text, src)[-1500:]}")
+            raise Refusal(f"base branch {project.base_branch} was deleted or is inaccessible")
+        name = without_login(src, src)
+        ours = name if is_url(src) and not src.lower().startswith("file:") else "the project's repository"
+        raise git_could_not(f"could not clone {name}", result, src, f"could not clone {ours}")
     base_branch = git(workspace, "rev-parse", "--abbrev-ref", "HEAD", read_only=True).out.strip()
     base_commit = git(workspace, "rev-parse", "HEAD", read_only=True).out.strip()
     branch = branch_name(sid)
@@ -3550,8 +3734,11 @@ def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> 
     try:
         result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
     except ObjectsLimit as e:       # the run starts all the same: its agent can run `git gc`
-        return str(e)
-    return "" if result.code == 0 else without_login(result.text, project.repo)[-500:]
+        return tell("could not refresh origin", e, project.repo)
+    if result.code == 0:
+        return ""
+    return tell("could not refresh origin", result.refused or GitError(ending(result.text, project.repo),
+                                                                       shown=_known_failure(result)), project.repo)
 
 
 def _ignored_submodules(workspace: Path) -> set[str]:
@@ -3598,7 +3785,7 @@ def snapshot(workspace: Path, message: str) -> bool:
             with isolated_git_dir(workspace, _isolate_env()) as (flags, env, _tmp):
                 staged, left_out = _add_all(workspace, flags, env, 600)
                 if staged.code != 0:
-                    raise GitError(f"git add -A failed: {staged.text[-1500:]}")
+                    raise _failed(("add", "-A"), staged)
                 committed = _commit_index(flags, env, message)
         except _IndexConflict:      # no ref has changed yet; even a `git status` of the agent's can write the index
             if last:
@@ -3628,11 +3815,11 @@ def commits_ahead(workspace: Path, base: str) -> list[str]:
     list them: an empty list always means that there are none."""
     try:
         listed = git(workspace, "log", "--format=%h %s", "--no-color", f"{base}..HEAD", check=False, read_only=True)
-        problem = "" if listed.code == 0 else listed.text[-500:] or f"exit code {listed.code}"
+        problem = "" if listed.code == 0 else ending(listed.text, most=500) or f"exit code {listed.code}"
     except subprocess.TimeoutExpired:
-        raise GitError(f"git could not list the commits after {base}: it ran into the time limit") from None
+        raise Refusal(f"git could not list the commits after {base}: it ran into the time limit") from None
     if problem:
-        raise GitError(f"git could not list the commits after {base}: {problem}")
+        raise GitError(f"git could not list the commits after {base}: {problem}", shown=_known_failure(listed))
     return listed.out.splitlines()
 
 
@@ -3759,8 +3946,10 @@ def _is_there(path: Path) -> bool:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except (OSError, ValueError) as e:
-        raise GitError(f"could not look at a place inside it: {getattr(e, 'strerror', None) or e}") from e
+    except OSError as e:
+        raise _os_error("could not look at a place inside it", e) from e
+    except ValueError as e:
+        raise Refusal("could not look at a place inside it: nothing can have such a name") from e
     return True
 
 
@@ -3814,7 +4003,7 @@ def _refuse_moved_worktrees(root: Path, names: set[str], ends: float) -> None:
     with _StateDir.open(root) as held:
         while waiting:
             if time.monotonic() > ends:
-                raise GitError("it ran into the time limit")
+                raise Refusal("it ran into the time limit")
             folder, git_file = waiting.pop(), False
             try:
                 with os.scandir(folder) as entries:
@@ -3824,7 +4013,7 @@ def _refuse_moved_worktrees(root: Path, names: set[str], ends: float) -> None:
                         elif entry.name == ".git":
                             git_file = entry.is_file(follow_symlinks=False)
             except OSError as e:
-                raise GitError(f"could not look for a linked worktree inside it: {e.strerror or e}") from e
+                raise _os_error("could not look for a linked worktree inside it", e) from e
             if not git_file:
                 continue
             parts = folder.relative_to(root).parts
@@ -3835,8 +4024,8 @@ def _refuse_moved_worktrees(root: Path, names: set[str], ends: float) -> None:
             except GitError:        # it isn't git's
                 continue
             if pointer[-2:-1] == ["worktrees"] and pointer[-1] in names:
-                raise GitError(f"a linked worktree inside it was moved to {_shown_name('/'.join(parts))}; run "
-                               "`git worktree repair` with that folder in it")
+                raise Refusal(f"a linked worktree inside it was moved to {_shown_name('/'.join(parts))}; run "
+                              "`git worktree repair` with that folder in it")
 
 
 def _linked_worktrees(workspace: Path, metadata: Path, top: bool, ends: float) -> list[_Checkout]:
@@ -3852,7 +4041,7 @@ def _linked_worktrees(workspace: Path, metadata: Path, top: bool, ends: float) -
         if not pointer or _lexically_within(path, root):        # otherwise it is elsewhere
             *parents, last = _pointer_parts(pointer, (*base, "worktrees", name), root, "worktree") or ("",)
             if not parents or last != ".git":
-                raise GitError("a linked worktree inside it is recorded at a place that can't be one")
+                raise Refusal("a linked worktree inside it is recorded at a place that can't be one")
             parts = tuple(parents)
         gone = not parts or not _is_there(root.joinpath(*parts))
         found.append(_Checkout(root if gone else root.joinpath(*parts), "", (git_dir, metadata), top, gone))
@@ -3872,7 +4061,7 @@ def _reads_of_a_worktree(workspace: Path, place: _Checkout):
         parts = place.repo.relative_to(root.path).parts
         with _open_parts(root, parts, "worktree") as held:
             if not place.gone and not _leads_to(held, git_dir, root):
-                raise GitError("a linked worktree inside it has another .git than its own")
+                raise Refusal("a linked worktree inside it has another .git than its own")
             with isolated_git_dir(place.repo, _isolate_env(), within=workspace, read_only=True,
                                   resolved=(git_dir, metadata, place.repo)) as (flags, env, tmp):
                 own = read_state_file(git_dir, "HEAD") or b""      # the copied one is the repository's
@@ -3885,7 +4074,7 @@ def _reads_of_a_worktree(workspace: Path, place: _Checkout):
             with _open_parts(root, parts, "worktree") as now:
                 if held.fd is not None and now.fd is not None and \
                         not os.path.samestat(os.fstat(held.fd), os.fstat(now.fd)):      # Windows' handles hold it
-                    raise GitError("a linked worktree inside it was replaced meanwhile")
+                    raise Refusal("a linked worktree inside it was replaced meanwhile")
 
 
 def _told(repo: Path, within: Path | None, ends: float, *args: str, input_: str | None = None) -> str:
@@ -3893,10 +4082,11 @@ def _told(repo: Path, within: Path | None, ends: float, *args: str, input_: str 
     git can't open is only a warning to it."""
     left = ends - time.monotonic()
     if left <= 0:
-        raise GitError("it ran into the time limit")
+        raise Refusal("it ran into the time limit")
     told = git(repo, *args, timeout=left, check=False, within=within, lossless=True, read_only=True, input_=input_)
     if told.code != 0 or told.err.strip():
-        raise GitError(f"git {args[0]}: {told.err.strip()[-300:] or f'exit code {told.code}'}")
+        raise GitError(f"git {args[0]}: {ending(told.err, most=300) or f'exit code {told.code}'}",
+                       shown=_known_failure(told))
     return told.out
 
 
@@ -3923,7 +4113,7 @@ def _from_a_remote(repo: Path, within: Path | None, ends: float, metadata: Path,
                 cloned = _CLONED.match(logs.read_bytes("HEAD", most=_BLOCK))
     commits += [cloned.group(1).decode()] if cloned else []
     if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
-        raise GitError("refusing git state that holds no commit id")
+        raise Refusal("refusing git state that holds no commit id")
     if not commits:
         return []
     # Only those that it still has: git takes no other in a question. Through stdin: a command line may be too short.
@@ -3962,7 +4152,7 @@ class _Texts:
             raise StateLimit(f"the reflogs of its worktrees, and files such as MERGE_HEAD, take more than "
                              f"{_STATE_TEXT >> 20} MB")
         if data.count(b"\n") > len(data) // 40 + 1:         # each has a commit id
-            raise GitError(f"{_shown_name(name)} has lines that git doesn't write")
+            raise Refusal(f"{_shown_name(name)} has lines that git doesn't write")
         return [line for line in data.split(b"\n") if line]
 
 
@@ -4000,10 +4190,10 @@ def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
                         lines = [line.decode("ascii", "replace") for line in texts.lines(git_dir, name)]
                         ids = {line for line in lines if _COMMIT_ID.fullmatch(line)}
                         if not ids and (linked or name.endswith("_HEAD")):
-                            raise GitError(f"refusing git state {name} that holds no commit id")
+                            raise Refusal(f"refusing git state {_shown_name(name)} that holds no commit id")
                         named |= ids
                     elif linked:
-                        raise GitError(f"refusing git state {name} of a linked worktree")
+                        raise Refusal(f"refusing git state {_shown_name(name)} of a linked worktree")
                 if linked and "logs" in names:
                     with git_dir.subdir("logs") as logs:
                         _add_logged_commits(logs, texts, named)
@@ -4012,10 +4202,10 @@ def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
                     aside = read_state_file(folder / rebase, "autostash") or b""
                     commits.append(aside.decode("ascii", "replace").strip())
     except OSError as e:
-        raise GitError(f"could not read git state: {e.strerror or e}") from e
+        raise _os_error("could not read git state", e) from e
     commits = [commit for commit in commits if commit]
     if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
-        raise GitError("refusing git state that holds no commit id")
+        raise Refusal("refusing git state that holds no commit id")
     return _Parked(commits, sorted(named), unfinished)
 
 
@@ -4033,7 +4223,7 @@ def _fetched_from_a_folder(lines: list[bytes]) -> set[str]:
         if not _ON_A_SERVER.match(address):
             found.add(commit.decode("ascii", "replace"))
     if not all(_COMMIT_ID.fullmatch(commit) for commit in found):
-        raise GitError("refusing git state FETCH_HEAD that holds no commit id")
+        raise Refusal("refusing git state FETCH_HEAD that holds no commit id")
     return found
 
 
@@ -4049,7 +4239,7 @@ def _add_logged_commits(logs: _StateDir, texts: _Texts, found: set[str], depth: 
         for line in texts.lines(logs, name):
             ids = [word.decode("ascii", "replace") for word in line.split(b" ", 2)[:2]]
             if len(ids) != 2 or not all(_COMMIT_ID.fullmatch(commit) for commit in ids):
-                raise GitError("refusing a reflog that can't be read")
+                raise Refusal("refusing a reflog that can't be read")
             found |= {commit for commit in ids if commit.strip("0")}
 
 
@@ -4058,12 +4248,12 @@ def _folder_names(folder: Path) -> list[str]:
     if not _is_there(folder):
         return []
     if not _is_folder(folder):
-        raise GitError(f".git/{folder.name} is not a folder")
+        raise Refusal(f"{named(f'.git/{folder.name}')} is not a folder")
     try:
         with os.scandir(folder) as entries:
             return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
     except OSError as e:
-        raise GitError(f"could not look into .git/{folder.name}: {e.strerror or e}") from e
+        raise _os_error(f"could not look into {named(f'.git/{folder.name}')}", e) from e
 
 
 def _holds_entries(folder: Path) -> bool:
@@ -4073,7 +4263,7 @@ def _holds_entries(folder: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as e:
-        raise GitError(f"could not look at a place inside it: {e.strerror or e}") from e
+        raise _os_error("could not look at a place inside it", e) from e
 
 
 def _submodule_repositories(metadata: Path) -> set[Path]:
@@ -4082,7 +4272,7 @@ def _submodule_repositories(metadata: Path) -> set[Path]:
     while waiting:
         folder, steps = waiting.pop(), steps + 1
         if steps > 10 * WORK_REPOSITORIES:
-            raise GitError("too many folders of submodules")
+            raise Refusal("too many folders of submodules")
         if _is_there(folder / "HEAD"):
             found.add(folder)
             waiting.append(folder / "modules")
@@ -4106,8 +4296,8 @@ def _saved_tip(src: Path, ref: str) -> str:
     """The commit that branch `ref` is at in the source repository, '' when there is no such branch."""
     listed = git(src, "for-each-ref", "--format=%(refname) %(objectname)", ref, check=False, trusted=True)
     if listed.code != 0:
-        log.warning("could not read a saved branch: %r", listed.text[-500:])
-        raise GitError("git could not read the saved branch in the project's repository")
+        log.warning("could not read a saved branch: %r", ending(listed.text, most=500))
+        raise Refusal("git could not read the saved branch in the project's repository")
     return dict(line.split() for line in listed.out.splitlines()).get(ref, "")
 
 
@@ -4129,7 +4319,7 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
         return ""
     if not (workspace / ".git").exists():
         if source_ref is not None:  # the scanned commit is what must be published, and it can't be
-            raise GitError("the workspace is not a git repository; nothing to publish")
+            raise Refusal("the workspace is not a git repository; nothing to publish")
         return ""
     ref = f"refs/heads/{branch}"
     commit = git(workspace, "rev-parse", "--verify", f"{source_ref or ref}^{{commit}}", read_only=True).out.strip()
@@ -4146,7 +4336,7 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
                     yes_or_no(workspace, "merge-base", saved, commit):
                 lease = (f"--force-with-lease={ref}:{saved}",)      # git refuses it when the branch moves meanwhile
         if not contained and not lease:
-            raise GitError(f"the saved branch {branch} in the project's repository has commits that this session's "
+            raise Refusal(f"the saved branch {branch} in the project's repository has commits that this session's "
                            f"branch doesn't have, so it was not replaced. Ask the agent to merge origin/{branch} into "
                            "its branch (with --allow-unrelated-histories if git asks for it); then it can be saved. "
                            "Merging also brings back what those commits hold: if something was removed on purpose, a "
@@ -4161,13 +4351,13 @@ def push(project: Project, workspace: Path, branch: str, source_ref: str | None 
     Pushes to `project.repo`, not the workspace's `origin` URL, which the agent can rewrite.
     """
     if not is_url(project.repo):
-        raise GitError("push is for URL projects; local projects already have the branch", 400)
+        raise Refusal("push is for URL projects; local projects already have the branch", 400)
     commit = git(workspace, "rev-parse", "--verify", f"{source_ref or f'refs/heads/{branch}'}^{{commit}}",
                  read_only=True).out.strip()
     result = git(workspace, "push", "--quiet", "--no-verify", "--", project.repo,
                  f"{commit}:refs/heads/{branch}", timeout=300, check=False)
     if result.code != 0:
-        raise GitError(f"push failed: {without_login(result.text, project.repo)[-1500:]}")
+        raise GitError(f"push failed: {ending(result.text, project.repo)}", shown=_known_failure(result))
     # A push by URL updates no tracking ref; record it so cleanup and the secret scan see what was published.
     git(workspace, "update-ref", f"refs/remotes/origin/{branch}", commit)
     return f"pushed {branch} to {without_login(project.repo, project.repo)}"
@@ -4188,7 +4378,7 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     """
     src = source_path(project)
     if src is None:
-        raise GitError("merging is for local projects; push the branch and open a pull request instead", 400)
+        raise Refusal("merging is for local projects; push the branch and open a pull request instead", 400)
     # A runner has already snapshotted and checked its scanned head; publish that immutable commit.
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
@@ -4204,8 +4394,8 @@ def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str)
     """`merge` once the session branch is in the source repository."""
     listed = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}", check=False, trusted=True)
     if listed.code != 0:        # git's text names a path of the host, and whoever asked for the merge reads the error
-        log.warning("could not compare %s with its base: %r", branch, listed.text[-500:])
-        raise GitError(f"git could not compare {branch} with {base_branch} in the project's repository")
+        log.warning("could not compare %s with its base: %r", branch, ending(listed.text, most=500))
+        raise Refusal(f"git could not compare {branch} with {base_branch} in the project's repository")
     subjects = listed.out.strip()
     if not subjects:
         _delete_branch(src, branch)
@@ -4226,9 +4416,12 @@ def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str)
     else:
         current = git(src, "rev-parse", "--abbrev-ref", "HEAD", trusted=True).out.strip()
         if current != base_branch:
-            raise GitError(f"{src} is on branch {current}, not {base_branch}; switch it back to merge")
+            raise GitError(f"{src} is on branch {current}, not {base_branch}; switch it back to merge",
+                           shown=f"the project's repository is on branch {named(current)}, not {base_branch}; switch it back "
+                                 "to merge")
         if git(src, "diff", "--cached", "--quiet", check=False, trusted=True).code != 0:
-            raise GitError(f"{src} has staged changes; commit or unstage them first")
+            raise GitError(f"{src} has staged changes; commit or unstage them first",
+                           shown="the project's repository has staged changes; commit or unstage them there first")
         _squash_commit(src, branch, message)
         commit = head(src, trusted=True)
     _delete_branch(src, branch)
@@ -4238,18 +4431,19 @@ def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str)
 def _squash_commit(repo: Path, branch: str, message: str) -> None:
     result = git(repo, "merge", "--squash", branch, check=False, trusted=True)
     if result.code != 0:
-        conflicted = git(repo, "diff", "--name-only", "--diff-filter=U", check=False, trusted=True).out.split()
+        listed = git(repo, "diff", "--name-only", "-z", "--diff-filter=U", check=False, trusted=True).out
+        conflicted = [path for path in listed.split("\0") if path]
         if conflicted:
             git(repo, "reset", "--merge", check=False, trusted=True)
-            raise GitError("merge conflicts in " + ", ".join(conflicted) +
-                           ". Ask the agent to merge origin/<base> into its branch and resolve them, then retry.")
-        raise GitError(f"merge refused: {result.text[-1000:]}")
+            raise Refusal(f"merge conflicts in {several([named(path) for path in conflicted])}"
+                          ". Ask the agent to merge origin/<base> into its branch and resolve them, then retry.")
+        raise GitError(f"merge refused: {ending(result.text)}", shown=_known_failure(result))
     if git(repo, "diff", "--cached", "--quiet", check=False, trusted=True).code == 0:
         return  # the changes are already on the base branch
     result = git(repo, "commit", "-q", "--no-verify", "-F", "-", check=False, input_=message, trusted=True)
     if result.code != 0:
         git(repo, "reset", "--merge", check=False, trusted=True)
-        raise GitError(f"commit failed: {result.text[-1000:]}")
+        raise GitError(f"commit failed: {ending(result.text)}", shown=_known_failure(result))
 
 
 def discard(project: Project, branch: str) -> None:

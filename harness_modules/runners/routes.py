@@ -30,6 +30,7 @@ class RunnerResult(BaseModel):
     value: object = None
     error: str = ""
     kind: str = "internal"
+    shown: str = ""
 
 
 class RunnerPairingCodeRequest(BaseModel):
@@ -97,7 +98,7 @@ async def runner_poll(name: str, body: RunnerPoll, request: Request):
 async def runner_result(name: str, body: RunnerResult, request: Request):
     """Report one request's result; accepted is false if it is no longer pending, and 413 for results over 16 MiB."""
     m = runner_auth(request, name)  # again: the token may have changed while the body arrived
-    return {"accepted": m.hub.result(name, body.id, body.ok, body.value, body.error, body.kind)}
+    return {"accepted": m.hub.result(name, body.id, body.ok, body.value, body.error, body.kind, body.shown)}
 
 
 @owner_routes.post("/runners/{name}/update", responses=documented(response_docs.RunnerUpdateResult))

@@ -186,7 +186,13 @@ def clone_dest(url: str) -> str:
 
 
 def _clone_failed(code: int, output: str) -> ToolError:
+    """For a clone in the sandbox, which knows no folder of the host."""
     return ToolError(f"git clone failed (exit {code}): {truncate_middle(output.strip(), 2000)}")
+
+
+def _host_clone_failed(error: Exception) -> ToolError:
+    from .projects import tell
+    return ToolError(f"git clone failed: {tell('the git_clone tool failed', error)}")
 
 
 class Workspace:
@@ -276,13 +282,13 @@ class Workspace:
 
     async def _clone_local(self, source: Path, tree: Path, branch_args: list[str]) -> None:
         """`--dissociate`: of a repository that borrows objects itself, those are copied too."""
-        from .projects import NO_LAZY_FETCH, workspace_args
+        from .projects import NO_LAZY_FETCH, GitResult, git_could_not, workspace_args
         code, out, err = await run_cmd(
             ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", "--dissociate",
                                      *branch_args, "--", str(source), str(tree)])],
             timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN)
         if code != 0:
-            raise _clone_failed(code, out + err)
+            raise _host_clone_failed(git_could_not("could not clone the project's repository", GitResult(code, out, err)))
 
     async def _clone_public(self, url: str, tree: Path, branch_args: list[str]) -> None:
         """A cancel stops git and waits for it, so nothing writes to `tree` any more when its folder is removed."""
@@ -310,7 +316,7 @@ class Workspace:
                 work.exception()    # retrieved, so it is not logged as unhandled
             raise
         except (QuotaExceeded, GitError) as e:
-            raise ToolError(str(e)) from e
+            raise _host_clone_failed(e) from e
 
     async def git_clone(self, url: str, dest: str | None = None, branch: str | None = None) -> str:
         url, source, default_dest = self._clone_source(url.strip())

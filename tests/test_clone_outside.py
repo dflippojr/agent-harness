@@ -236,7 +236,7 @@ def test_a_target_on_another_file_system_gets_nothing(tool, monkeypatch):
 @needs_host_git
 def test_a_failed_clone_leaves_nothing(tool):
     ws, url = tool
-    with pytest.raises(ToolError, match="nowhere"):
+    with pytest.raises(ToolError, match="no such branch"):
         asyncio.run(ws.git_clone(url, dest="new/r", branch="nowhere"))
     assert list(ws.root.iterdir()) == [] and beside(ws) == []
 

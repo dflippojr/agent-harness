@@ -182,7 +182,7 @@ def test_a_branch_both_sides_moved_keeps_the_containers_commit_and_reports_it(ws
     (ws / "app.py").write_bytes(b"VALUE = 2\n")
     made = during(monkeypatch, step, lambda: sh(ws, "commit", "-q", "--allow-empty", "--only", "-m", "agent") or
                   sh(ws, "rev-parse", "HEAD"))
-    with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH} changed"):
+    with pytest.raises(GitError, match=f"refs changed during this operation.*'{BRANCH}' changed"):
         snapshot(ws, "saved by the host")
     assert sh(ws, "rev-parse", BRANCH) == made[0]
     assert "saved by the host" not in sh(ws, "reflog", "show", "HEAD")
@@ -231,7 +231,7 @@ def test_a_host_commit_that_raced_a_container_checkout_is_not_saved(ws, monkeypa
     before = refs(ws)
     (ws / "app.py").write_bytes(b"VALUE = 2\n")  # the same in both branches, so the checkout carries it along
     made = during(monkeypatch, step, lambda: sh(ws, "checkout", "-q", "other"))
-    with pytest.raises(GitError, match=f"refs changed during this operation.*{BRANCH}: HEAD changed"):
+    with pytest.raises(GitError, match=f"refs changed during this operation.*'{BRANCH}': HEAD changed"):
         snapshot(ws, "saved by the host")
     assert made, "the container's git never ran inside the host call"
     assert refs(ws) == before, "a branch got a commit with the other branch's files"
@@ -287,7 +287,7 @@ def test_a_ref_the_container_moved_is_not_pruned(ws, source, monkeypatch, packed
 
     sh(source, "branch", "-D", "gone")
     made = during(monkeypatch, "fetch", work)
-    with pytest.raises(GitError, match="refs/remotes/origin/gone changed"):
+    with pytest.raises(GitError, match="'refs/remotes/origin/gone' changed"):
         git(ws, "fetch", "-q", "--prune", str(source), "+refs/heads/*:refs/remotes/origin/*")
     assert refs(ws)["refs/remotes/origin/gone"] == made[0]
 
@@ -319,7 +319,7 @@ def test_a_host_delete_of_a_packed_ref_keeps_it_while_its_lock_is_held(ws, monke
     sh(ws, "pack-refs", "--all", "--prune")
     lock = ws / ".git" / "refs" / "heads" / "topic.lock"
     lock.write_bytes(b"")
-    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process"):
+    with pytest.raises(GitError, match="'refs/heads/topic' is locked by another git process"):
         git(ws, "update-ref", "-d", "refs/heads/topic")
     assert lock.exists(), "another process's lock was removed"
     lock.unlink()
@@ -336,7 +336,7 @@ def test_a_locked_packed_ref_does_not_hold_back_the_others(ws, monkeypatch):
     sh(ws, "pack-refs", "--all", "--prune")
     lock = ws / ".git" / "refs" / "heads" / "topic.lock"
     lock.write_bytes(b"")
-    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process"):
+    with pytest.raises(GitError, match="'refs/heads/topic' is locked by another git process"):
         git(ws, "update-ref", "--stdin", input_="delete refs/heads/topic\ndelete refs/heads/other\n")
     assert lock.exists(), "another process's lock was removed"
     lock.unlink()
@@ -405,7 +405,7 @@ def test_a_packed_ref_locked_right_after_its_delete_is_reported_deleted(ws, monk
     heads = ws / ".git" / "refs" / "heads"
     (heads / "topic.lock").write_bytes(b"")
     after_unlock(monkeypatch, "refs/heads/other", lambda: (heads / "other.lock").write_bytes(b""))
-    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process") as error:
+    with pytest.raises(GitError, match="'refs/heads/topic' is locked by another git process") as error:
         git(ws, "update-ref", "--stdin", input_="delete refs/heads/topic\ndelete refs/heads/other\n")
     assert "refs/heads/other" not in str(error.value)
     (heads / "other.lock").unlink()
@@ -428,7 +428,7 @@ def test_one_locked_packed_ref_does_not_keep_the_others_locked_for_the_whole_wai
         real(seconds)
 
     monkeypatch.setattr(projects, "_sleep", sleep)
-    with pytest.raises(GitError, match="refs/heads/topic is locked by another git process"):
+    with pytest.raises(GitError, match="'refs/heads/topic' is locked by another git process"):
         git(ws, "update-ref", "--stdin", input_="delete refs/heads/a\ndelete refs/heads/topic\n")
     held = [at for at, locked in polls if locked]
     assert not held or held[-1] - held[0] < 1.0, f"refs/heads/a stayed locked {held[-1] - held[0]:.1f} s"
@@ -453,7 +453,7 @@ def test_many_locked_packed_refs_keep_the_others_locked_no_longer_than_one(ws, m
         real(seconds)
 
     monkeypatch.setattr(projects, "_sleep", sleep)
-    with pytest.raises(GitError, match="refs/heads/stuck00 is locked by another git process"):
+    with pytest.raises(GitError, match="'refs/heads/stuck00' is locked by another git process"):
         git(ws, "update-ref", "--stdin", input_="".join(f"delete refs/heads/{n}\n" for n in ["a", *stuck]))
     held = [at for at, locked in polls if locked]
     assert not held or held[-1] - held[0] < 0.5, f"refs/heads/a stayed locked {held[-1] - held[0]:.2f} s"
@@ -552,7 +552,7 @@ def test_a_host_write_waits_for_the_containers_lock_on_the_ref(ws, monkeypatch, 
         assert waits == [True]
     else:
         monkeypatch.setattr(projects, "_REF_LOCK_WAIT", 0.05)
-        with pytest.raises(GitError, match="refs/heads/main is locked by another git process"):
+        with pytest.raises(GitError, match="'refs/heads/main' is locked by another git process"):
             git(ws, "update-ref", "refs/heads/main", sha)
         assert lock.exists(), "another process's lock was removed"
     assert refs(ws)["refs/heads/main"] == (sha if freed else old)
@@ -577,7 +577,7 @@ def test_many_locked_refs_share_one_wait(ws, monkeypatch):
     with pytest.raises(GitError) as error:
         git(ws, "update-ref", "--stdin", input_="".join(f"create {ref} {sha}\n" for ref in [*locked, "refs/host/free"]))
     took = time.monotonic() - started
-    assert all(f"{ref} is locked by another git process" in str(error.value) for ref in locked)
+    assert all(f"'{ref}' is locked by another git process" in str(error.value) for ref in locked)
     assert wait <= took < len(locked) * wait / 2, f"took {took:.1f} s"
     assert all(lock.exists() for lock in locks), "another process's lock was removed"
     assert {ref for ref in refs(ws) if ref.startswith("refs/host/")} == {"refs/host/free"}

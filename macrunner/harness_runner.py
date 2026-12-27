@@ -77,9 +77,12 @@ log = logging.getLogger("runner")
 
 
 class OpError(Exception):
-    def __init__(self, message: str, kind: str = "internal"):
+    """`shown`: what the Server may say of it outside its log, for an error whose text is not the harness's own."""
+
+    def __init__(self, message: str, kind: str = "internal", shown: str = ""):
         super().__init__(message)
         self.kind = kind
+        self.shown = shown
 
 
 class Project:
@@ -129,9 +132,11 @@ class Executor:
     @staticmethod
     def check_private(path: Path) -> None:
         if path.is_symlink() or not path.is_dir():
-            raise OpError(f"{path} isn't a plain directory")
+            raise OpError(f"{path} isn't a plain directory",
+                          shown="the runner's folder for temporary files isn't a plain directory")
         if hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
-            raise OpError(f"{path} isn't owned by this user")
+            raise OpError(f"{path} isn't owned by this user",
+                          shown="the runner's folder for temporary files belongs to another user")
 
     def tmpdir(self, sid: str) -> Path:
         """The session's own TMPDIR, <private base>/<session id>, created with mode 0700 so other users and sessions
@@ -209,7 +214,9 @@ class Executor:
             path = resolve_path(Path(repo).expanduser())
             if not any(path == root or path.is_relative_to(root) for root in self.repo_roots):
                 raise OpError(f"{repo} isn't under an allowed project directory "
-                              f"({', '.join(str(r) for r in self.repo_roots)}); see runner/config.json")
+                              f"({', '.join(str(r) for r in self.repo_roots)}); see runner/config.json",
+                              shown="the project's repository isn't under a directory that the runner may use; see "
+                                    "runner/config.json there")
             repo = str(path)
         return Project(repo, params.get("base_branch") or "")
 
@@ -260,9 +267,9 @@ class Executor:
         except ToolError as e:
             raise OpError(str(e), "tool") from e
         except projects.GitError as e:
-            raise OpError(str(e), "git") from e
+            raise OpError(str(e), "git", e.shown) from e
         except (OSError, UnicodeError) as e:
-            raise OpError(f"{type(e).__name__}: {e}", "tool") from e
+            raise OpError(f"{type(e).__name__}: {e}", "tool", projects.shown(e)) from e
 
     # tools
     def op_file(self, p: dict):
@@ -493,7 +500,8 @@ class Executor:
                                 base_only=base_only)
 
     def op_refresh_origin(self, p: dict):
-        return projects.refresh_origin(self.project(p), self.workspace(p["session"]), p.get("base_branch") or "")
+        said = projects.refresh_origin(self.project(p), self.workspace(p["session"]), p.get("base_branch") or "")
+        return {"shown": said} if said and p.get("shown") else said     # an older Server takes the text alone
 
     def op_save_branch(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
@@ -518,7 +526,7 @@ class Executor:
         except projects.GitError as e:
             if not e.saved or "saved" not in p:     # a Server that keeps no record of it takes the error as such
                 raise
-            result = {"merged": False, "message": "", "error": str(e), "saved": e.saved[:12]}
+            result = {"merged": False, "message": "", "error": str(e), "shown": e.shown, "saved": e.saved[:12]}
         result["head"] = p["expect_head"]
         return result
 
@@ -763,7 +771,7 @@ class Runner:
             value = self.executor.handle(rid, op, params)
             payload = {"id": rid, "ok": True, "value": value}
         except OpError as e:
-            payload = {"id": rid, "ok": False, "error": str(e), "kind": e.kind}
+            payload = {"id": rid, "ok": False, "error": str(e), "kind": e.kind, "shown": e.shown}
         except Exception as e:  # noqa: BLE001
             log.exception("request %s (%s) crashed", rid, op)
             payload = {"id": rid, "ok": False, "error": f"runner error: {type(e).__name__}: {e}", "kind": "internal"}

@@ -608,7 +608,7 @@ def test_attributes_on_the_way_to_one_file_have_a_limit(tmp_path, monkeypatch, s
             (at / "f").write_bytes(b"1\n")
     (at / "f").write_bytes(b"1\n")
     monkeypatch.setattr(projects, "_ABOVE", 3 * MB, raising=False)
-    with pytest.raises(projects.GitError, match=r"d0/d1/d2/d3/\.gitattributes and those above it are larger than 3 MB"):
+    with pytest.raises(projects.GitError, match=r"'d0/d1/d2/d3/\.gitattributes' and those above it are larger than 3 MB"):
         store(case.ws, case.ws.parent)
     assert not list(case.ws.parent.glob("store/files.*")) and not list(case.ws.parent.glob("harness-files-*"))
     monkeypatch.setattr(projects, "_ABOVE", 8 * MB, raising=False)
@@ -697,7 +697,7 @@ def test_large_attributes_above_many_files_are_not_read_again_for_each(tmp_path,
             return given(tree, batch)
         return real(root, paths, folder, counted, *args[1:], **kwargs)
     monkeypatch.setattr(projects, "store_files", store_files)
-    with pytest.raises(projects.GitError, match=r"d0/\.gitattributes and those above it are larger than 10 MB together"):
+    with pytest.raises(projects.GitError, match=r"'d0/\.gitattributes' and those above it are larger than 10 MB together"):
         store(case.ws, case.ws.parent)
     assert len(batches) <= 1
     assert not list(case.ws.parent.glob("store/files.*")) and not list(case.ws.parent.glob("harness-files-*"))

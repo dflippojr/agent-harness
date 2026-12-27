@@ -96,7 +96,7 @@ class FakeRunner:
             value = await asyncio.to_thread(self.executor.handle, req["id"], req["op"], req["params"])
             self.hub.result(self.name, req["id"], True, value)
         except harness_runner.OpError as e:
-            self.hub.result(self.name, req["id"], False, error=str(e), kind=e.kind)
+            self.hub.result(self.name, req["id"], False, error=str(e), kind=e.kind, shown=e.shown)
         finally:
             self.inflight.discard(req["id"])
 
