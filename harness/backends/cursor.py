@@ -186,7 +186,7 @@ class CursorSession(TurnProcess):
 
     async def start(self) -> None:
         if self._command_override is None:
-            await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            await shared.clear_container(self.container)
             await shared.ready_domain("cursor", self.backend, self.app_id, self.api_key)
             await shared.check_network(self.backend.network, "cursor")
 
@@ -217,8 +217,3 @@ class CursorSession(TurnProcess):
         if not isinstance(line, str):  # False: nothing within the timeout
             return None
         return jsonl_record(line, "Cursor Agent")
-
-    async def stop(self) -> None:
-        await self._close_process(terminate=True)
-        if self._command_override is None:
-            await shared.run_cmd(["docker", "rm", "-f", self.container], timeout=30)

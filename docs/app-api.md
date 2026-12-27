@@ -724,7 +724,9 @@ credential serves only requests naming its end user; separating the end users' *
 
 **Concurrency.** One person's sessions on one backend share one login, whose refresh token rotates on use (#390). The
 harness therefore runs at most one session per (App, end user, backend) at a time and queues the next until it ends.
-This applies to Codex too, whose refresh could race alike.
+This applies to Codex too, whose refresh could race alike. If the CLI of an ended session can't be stopped, its login
+stays in use: queued and new sessions of that person on that backend fail with `failure.code` `provider_unavailable`
+and `retryable: true`. The harness keeps trying to stop it, so try again in a few minutes.
 
 **Errors** carry `error.code`: `end_user_login_required` (409), `invalid_end_user`, `end_user_backend_unsupported`
 (400), `no_such_attempt` (404), `code_not_needed`, `code_already_submitted`, `attempt_not_waiting` (409),

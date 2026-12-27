@@ -583,7 +583,7 @@ def test_claude_start_removes_restart_orphan_before_reusing_name(tmp_path, monke
 
     async def fake_run_cmd(command, timeout):
         calls.append(("rm", command))
-        return 1, "", "not found"
+        return 1, "", "Error response from daemon: No such container: harness-orphan-claude"
 
     def fake_popen(command, **kwargs):
         calls.append(("popen", command))
