@@ -333,7 +333,7 @@ def test_a_file_that_git_takes_into_no_index(tmp_path, before):
     assert "+edited" in said["diff"] and "+new" in said["diff"]
     assert ".gitmodules" in {file["path"] for file in said["files"]}
     if before:
-        with pytest.raises(projects.GitError, match="could not store .gitmodules"):
+        with pytest.raises(projects.GitError, match="could not store '.gitmodules'"):
             changes.repo_diffs(ws, base, strict=True)
 
 
@@ -368,7 +368,7 @@ def test_a_repository_inside_that_cannot_be_opened(tmp_path, name, mode):
 
 def test_a_folder_without_a_repository_is_named_by_its_name(tmp_path):
     (tmp_path / "ws").mkdir()
-    with pytest.raises(projects.GitError, match="ws is not a git repository") as refused:
+    with pytest.raises(projects.GitError, match="'ws' is not a git repository") as refused:
         projects.git(tmp_path / "ws", "status")
     assert str(tmp_path) not in str(refused.value)
 

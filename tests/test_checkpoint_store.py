@@ -1,6 +1,7 @@
 """Checkpoint store (#261): exact restore, untouched branch and index, ignored files, CRLF."""
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,5 +195,60 @@ def test_busy_probe_leaves_the_workspace_byte_identical(tmp_path, monkeypatch):
     before = files()
     plan = checkpoints.Plan("", "", [], [], ["app.py", "locked.txt"])
     locked = checkpoints.Store.busy(ws, plan)
-    assert [x.split(":")[0] for x in locked] == ["locked.txt"]
+    assert [x.split(":")[0] for x in locked] == ["'locked.txt'"]
     assert files() == before
+
+
+# A git that gives no answer ------------------------------------------------------------------------------------
+@pytest.fixture
+def killed_reads(monkeypatch):
+    """From now on, a git that is asked for a ref of the store is killed, as when the computer runs out of memory."""
+    real = projects._run
+
+    def kill() -> None:
+        monkeypatch.setattr(projects, "_run", lambda args, *rest, **options: (
+            projects.GitResult(-9, "", "") if "rev-parse" in args else real(args, *rest, **options)))
+    return SimpleNamespace(kill=kill, stop=monkeypatch.undo)
+
+
+def test_a_checkpoint_replaces_none_when_git_cannot_tell_whether_there_is_one(repo, killed_reads):
+    ws, store = repo
+    old = store.snapshot(ws, "x", 2, "", "")
+    (ws / "edit.txt").write_text("after the rewind\n")
+    new = store.snapshot(ws, "x", 2, "", "", publish=False)
+    store.stage("x", 2, new, b"context")
+    done: set = set()
+    killed_reads.kill()
+    with pytest.raises(projects.GitError, match="checkpoint"):
+        store.publish("x", 2, new, done)
+    killed_reads.stop()
+    store.unpublish("x", 2, done)
+    assert sh(store.repo, "for-each-ref", "--format=%(refname) %(objectname)").split("\n")[:-1] == \
+        [f"{checkpoints.ref_name('x', 2)} {old}"]
+
+
+def test_a_checkpoint_of_a_new_turn_is_named(repo):
+    ws, store = repo
+    sha = store.snapshot(ws, "x", 1, "", "", publish=False)
+    store.stage("x", 1, sha, b"context")
+    done: set = set()
+    store.publish("x", 1, sha, done)
+    assert done == {"ref", "context"} and sh(store.repo, "rev-parse", checkpoints.ref_name("x", 1)).strip() == sha
+
+
+def test_a_store_with_a_reftable_says_when_git_cannot_tell_whether_it_holds_a_tree(tmp_path, killed_reads):
+    store = checkpoints.Store(tmp_path / "s1")
+    store.contexts.mkdir(parents=True)
+    made = subprocess.run(["git", "init", "-q", "--bare", "--ref-format=reftable", str(store.repo)],
+                          capture_output=True, timeout=60)
+    if made.returncode != 0:        # an older git: the folder alone decides that git is asked
+        subprocess.run(["git", "init", "-q", "--bare", str(store.repo)], check=True, timeout=60)
+        (store.repo / "reftable").mkdir()
+    assert store.holds("s1") is False
+    tree = subprocess.run(["git", "-C", str(store.repo), "hash-object", "-w", "-t", "tree", "--stdin"], input=b"",
+                          check=True, capture_output=True, timeout=60).stdout.decode().strip()
+    store.hold("s1", tree)
+    assert store.holds("s1") is True
+    killed_reads.kill()
+    with pytest.raises(projects.GitError):
+        store.holds("s1")

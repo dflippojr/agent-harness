@@ -14,7 +14,7 @@ from pathlib import Path
 from . import projects, storage
 from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Store, eligible, git_state, head_and_branch,
                           put_git_state, ref_name, reset_branch)
-from .projects import GitError
+from .projects import GitError, Refusal, git_could_not, several, tell
 
 log = logging.getLogger("harness.checkpointer")
 RECLAIM_EVERY = 10
@@ -76,7 +76,7 @@ class Checkpointer:
                         exc_info=not isinstance(e, (GitError, OSError, subprocess.SubprocessError)))
             self._discard(sid, made)
             stats["skipped"] = "snapshot_failed"
-            return self._skipped(sid, f"the snapshot failed ({str(e)[-160:]})")
+            return self._skipped(sid, f"the snapshot failed ({projects.shown(e)})")
 
     def _take(self, sid: str, only_if_changed: bool, stats: dict, made: dict,
               at: tuple[dict, int] | None = None) -> dict | None:
@@ -232,7 +232,7 @@ class Checkpointer:
         for c in self.db.sessions.checkpoints(sid, hidden=None):
             if c["turn"] == turn:
                 return c
-        raise GitError(f"session {sid} has no checkpoint {turn}", 404)
+        raise Refusal(f"session {sid} has no checkpoint {turn}", 404)
 
     def restore(self, sid: str, turn: int) -> Restored:
         """Restore the workspace to a checkpoint and return the model context and run fields saved with it;
@@ -255,15 +255,15 @@ class Checkpointer:
             plan = store.plan(workspace, ckpt["sha"], Path(tmp))
             locked = store.busy(workspace, plan)
             if locked:
-                raise GitError("nothing was rewound: files another program has open (close them and retry): "
-                               + "; ".join(locked)[:600], 409)
+                raise Refusal("nothing was rewound: files another program has open (close them and retry): "
+                              + several(locked, "; "), 409)
             before = git_state(workspace, ckpt["branch"]) if host_git else None
             store.hold(sid, plan.current)
             try:
                 reset_branch(workspace, ckpt["head"], ckpt["branch"])
                 failures = store.restore(workspace, ckpt["sha"], plan)
                 if failures:
-                    raise GitError("; ".join(failures)[:600], 409)
+                    raise Refusal(several(failures, "; "), 409)
             except (GitError, OSError, subprocess.SubprocessError) as e:
                 status = e.status if isinstance(e, GitError) and e.status != 500 else 409
                 error, undone = self._undo(sid, store, workspace, plan.current, before, e, status)
@@ -327,20 +327,20 @@ class Checkpointer:
               status: int) -> tuple[GitError, bool]:
         """Put the workspace back as it was before a failed rewind; returns the error to raise and whether the
         workspace was put back. The files are, also when the branch, HEAD or the index can't be."""
-        failures = []
+        failures, said = [], tell(f"the rewind of {sid} failed", error)
         try:
             put_git_state(workspace, before)
         except (GitError, OSError, subprocess.SubprocessError) as e:
-            failures.append(str(e))
+            failures.append(tell(f"the undo of a rewind of {sid} failed", e))
         try:
             failures += store.restore(workspace, tree)
         except (GitError, OSError, subprocess.SubprocessError) as e:
-            failures.append(str(e))
+            failures.append(tell(f"the undo of a rewind of {sid} failed", e))
         if failures:
             log.error("rewind of %s failed and could not be undone: %s; %s", sid, error, failures)
-            return GitError(f"the rewind failed ({str(error)[:300]}) and the workspace could not be put back "
-                            f"({'; '.join(failures)[:300]})", 500), False
-        return GitError(f"nothing was rewound: {str(error)[:600]}", status), True
+            return Refusal(f"the rewind failed ({said}) and the workspace could not be put back "
+                           f"({several(failures, '; ')})", 500), False
+        return Refusal(f"nothing was rewound: {said}", status), True
 
     def commit_rewind(self, sid: str, turn: int, saved: tuple[list, dict]) -> None:
         """One transaction (pass to `db.write`/`awrite`): put back the context and run fields `restore` returned,
@@ -371,7 +371,7 @@ class Checkpointer:
         fork.import_from(source, ckpt["sha"], ref_name(new_sid, turn))
         failures = fork.restore(workspace, ckpt["sha"])
         if failures:
-            raise GitError("could not rebuild the workspace at that checkpoint: " + "; ".join(failures)[:600], 500)
+            raise Refusal("could not rebuild the workspace at that checkpoint: " + several(failures, "; "), 500)
         if clone:
             try:
                 self._compare_content(workspace)
@@ -390,7 +390,7 @@ class Checkpointer:
             projects._run([*flags, "read-tree", "HEAD"], env=env)
             done = projects._run([*flags, "update-index", "-q", "--refresh"], env=env, check=False)
             if done.code > 1:       # 1: some files have changed
-                raise GitError(f"git update-index failed: {done.text[-300:]}")
+                raise git_could_not("could not read the index again", done)
 
     @staticmethod
     def _fork_clone(parent: dict, ckpt: dict, new_sid: str, workspace: Path) -> dict:

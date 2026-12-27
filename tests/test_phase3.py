@@ -162,7 +162,7 @@ def test_a_merge_that_ends_in_conflicts_records_what_it_saved(tmp_path):
         (src / "app.py").write_text("VALUE = 5\n")
         sh(src, "commit", "-q", "-a", "-m", "meanwhile")
         sh(ws, "commit", "-q", "--amend", "-m", "rewritten")
-        with pytest.raises(HarnessError, match="merge conflicts in app.py"):
+        with pytest.raises(HarnessError, match="merge conflicts in 'app.py'"):
             await m.review(sid, "merge")
         assert events(m, sid, "error")[-1]["saved"] == sh(src, "rev-parse", branch)[:12] == sh(ws, "rev-parse", "HEAD")[:12]
         sh(ws, "fetch", "-q", "origin")
@@ -190,7 +190,7 @@ def test_merge_refusals_leave_source_clean(tmp_path):
         with pytest.raises(HarnessError) as e:
             await m.review(s["id"], "merge")
         assert e.value.status == 409
-        assert "conflicts in app.py" in str(e.value)
+        assert "conflicts in 'app.py'" in str(e.value)
         assert sh(src, "status", "--porcelain") == ""
         assert (src / "app.py").read_text() == "VALUE = 3\n"
         # on another branch: refused before touching anything

@@ -153,6 +153,7 @@ class HarnessError(Exception):
     def __init__(self, status: int, message: str, code: str = "", keys: dict | None = None,
                  details: dict | None = None):
         super().__init__(message)
+        self.shown = message        # the harness's own (`projects.shown`)
         self.status = status
         self.code = code or {400: "invalid_request", 401: "authentication_required", 403: "forbidden",
                              404: "not_found", 409: "conflict", 413: "payload_too_large",
@@ -1236,7 +1237,7 @@ class Manager:
             except Exception as e:  # noqa: BLE001 - whatever ended it, it may have left the files changed
                 await self._unsettle_if_held(cp, s)
                 if isinstance(e, projects.GitError):
-                    raise HarnessError(e.status, str(e)) from e
+                    raise HarnessError(e.status, projects.tell(f"the rewind of {sid} ended", e)) from e
                 raise
             # All or nothing: the files are restored; if recording that fails, they are put back before the hold
             # ends, so the next send never runs the later conversation against the earlier files.
@@ -1253,7 +1254,7 @@ class Manager:
                     raise
                 if not undone and await self._unsettle(sid):
                     await self._settled_thread(cp.release, done)
-                raise HarnessError(error.status, str(error)) from e
+                raise HarnessError(error.status, error.shown) from e
             await self._settled_thread(cp.release, done)
 
     async def _settle_unfinished_rewinds(self) -> None:
@@ -1393,7 +1394,7 @@ class Manager:
         try:
             await self._settled_thread(cp.refuse_host_git_fork, parent, int(turn))  # before a workspace is allocated
         except projects.GitError as e:
-            raise HarnessError(e.status, str(e)) from e
+            raise HarnessError(e.status, projects.tell(f"no fork of {sid}", e)) from e
         new_sid = uuid.uuid4().hex[:10]
         workspace = self._new_workspace(False, "tower", owner_id, new_sid, app_id=app_id)
         # A hosted parent's CLI state can't be forked, and another backend can't read the parent's saved context:
@@ -1417,7 +1418,7 @@ class Manager:
         except (projects.GitError, OSError) as e:
             remove_tree(workspace)
             remove_tree(cp.store({**parent, "id": new_sid}).base)
-            raise HarnessError(getattr(e, "status", 500), str(e)) from e
+            raise HarnessError(getattr(e, "status", 500), projects.tell(f"no fork of {sid}", e)) from e
         now = time.time()
         moved = choice is not None and not choice["same"]
         # A fork is a new session: it gets its own trace, as `create` makes one, never its parent's (#1107).
@@ -1516,7 +1517,8 @@ class Manager:
         except RunnerError as e:
             if e.kind == "head_changed":
                 raise HarnessError(409, "the branch changed; review again", code="secret_scan_head_changed") from None
-            raise HarnessError(e.status, str(e)) from None
+            repo = str({**source, **params}.get("repo") or "")
+            raise HarnessError(e.status, projects.tell(f"{op} of {s['id']} on {s['target']}", e, repo)) from None
 
     async def changes(self, ref: str) -> dict:
         """The Changes view of a session. A session's views are read one after the other, and all who ask before the next
@@ -1564,7 +1566,7 @@ class Manager:
         try:
             return await asyncio.to_thread(workspace_changes, Path(s["workspace"]), s["base_commit"] or None, scan)
         except projects.GitError as e:  # the Windows refusal among them (#973): an error, never an empty diff
-            raise HarnessError(e.status, str(e)) from e
+            raise HarnessError(e.status, projects.tell(f"no changes of {sid}", e)) from e
 
     async def _unsupported_changes(self, s: dict) -> dict:
         data = await self.remote(s, "changes", {"base_commit": s["base_commit"]}, timeout=120)
@@ -1743,7 +1745,7 @@ class Manager:
         try:
             return await asyncio.to_thread(published, Path(s["workspace"]) / finding["repo"], finding["commit"], tips)
         except projects.GitError as e:
-            raise HarnessError(e.status, str(e)) from e
+            raise HarnessError(e.status, projects.tell(f"what {s['id']} pushed is unknown", e)) from e
 
     async def secret_findings_fix(self, ref: str) -> dict:
         """Ask agent to fix (rule and place, never the value): one draft review comment per open finding in the diff;
@@ -1946,7 +1948,7 @@ class Manager:
             except Exception as e:
                 if getattr(e, "code", "") == "audit_record_incomplete":
                     raise
-                failed[sid] = str(e)
+                failed[sid] = projects.tell(f"{sid} was not discarded", e)
         return failed
 
     async def _compare_drop(self, sid: str, context=None) -> None:
@@ -2040,9 +2042,10 @@ class Manager:
         try:
             state, detail, head = await self._review_local(sid, s, project, ws, action)
         except projects.GitError as e:
-            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}",
+            said = projects.tell(f"{action} of {sid} failed", e, project.repo)
+            await self.bus.aemit(sid, "error", {"message": f"{action} failed: {said}",
                                                 **({"saved": e.saved[:12]} if e.saved else {})})
-            raise HarnessError(e.status, str(e)) from e
+            raise HarnessError(e.status, said) from e
 
         def record_review() -> None:
             self.db.sessions.update_session(sid, review=state, review_detail=detail)
@@ -2085,11 +2088,11 @@ class Manager:
 
         def checked_out() -> None:
             if not (ws / ".git").exists():
-                raise projects.GitError(f"{action} refused: the workspace is not a git repository")
+                raise projects.Refusal(f"{action} refused: the workspace is not a git repository")
             ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True)
             if ref.out.strip() != f"refs/heads/{s['branch']}":
-                raise projects.GitError(f"{action} refused: the workspace is not on {s['branch']}; "
-                                        f"ask the agent to switch back to it")
+                raise projects.Refusal(f"{action} refused: the workspace is not on {s['branch']}; "
+                                       f"ask the agent to switch back to it")
         await self._settled_thread(checked_out)
         # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
         await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
@@ -2105,7 +2108,7 @@ class Manager:
         root = next((d for d in diffs if d["path"] == "."), None)
         head = root["head"] if root else ""
         if not head or root["branch"] != s["branch"] or await self._settled_thread(projects.head, ws) != head:
-            raise projects.GitError(f"{action} refused: the branch changed while it was scanned; review again")
+            raise projects.Refusal(f"{action} refused: the branch changed while it was scanned; review again")
         can_push = project is not None and (projects.is_url(project.repo)
                                              or self._member_github_project(s, project) is not None)
         await self._secret_gate(sid, diffs, action, can_push=can_push)
@@ -2153,7 +2156,7 @@ class Manager:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
                                            storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
         except GitHubAuthError as e:
-            failed = projects.GitError(str(e), e.status)
+            failed = projects.Refusal(str(e), e.status)     # GitHubAuthError has fixed texts
             failed.saved = saved
             raise failed from None
 
@@ -2170,7 +2173,8 @@ class Manager:
             result = await self.remote(s, action, params, timeout=600)
             if result.get("error") and action == "merge":       # it failed after the branch was saved
                 saved = {"saved": str(result.get("saved") or "")[:12]}
-                raise HarnessError(409, str(result["error"]))
+                failed = RunnerError(str(result["error"]), "git", shown=result.get("shown"))
+                raise HarnessError(409, projects.tell(f"merge of {sid} on {s['target']}", failed, project.repo))
         except HarnessError as e:
             await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}", **saved})
             raise
@@ -2910,7 +2914,7 @@ class Manager:
             shutil.rmtree(dest, ignore_errors=True)
             raise HarnessError(507, "cannot start a project: this clone exceeded the account disk quota") from None
         except clone.GitError as e:
-            raise HarnessError(e.status if hasattr(e, "status") else 400, str(e)) from e
+            raise HarnessError(e.status, projects.tell("a member's project was not cloned", e, source_url)) from e
         except clone.CloneRefused as e:
             raise HarnessError(400, str(e)) from e
         self._keep_clone_within(user_id, dest, limit)

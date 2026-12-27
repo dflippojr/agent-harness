@@ -7929,6 +7929,11 @@
             "title": "Ok",
             "type": "boolean"
           },
+          "shown": {
+            "default": "",
+            "title": "Shown",
+            "type": "string"
+          },
           "value": {
             "title": "Value"
           }

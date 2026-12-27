@@ -19,7 +19,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .fileops import remove_tree
 from .principal import PUBLIC_CLONE_HOSTS
-from .projects import NO_LAZY_FETCH, GitError, GitResult, isolated_git_dir, workspace_args
+from .projects import (NO_LAZY_FETCH, GitError, GitResult, Refusal, _failed, _known_failure, ending, isolated_git_dir, tell,
+                       workspace_args)
 from .storage import ContainmentError, require_contained
 
 _LOCAL_SCHEME = re.compile(r"^(file|git|ssh|git\+ssh|rsync)$", re.I)
@@ -37,7 +38,8 @@ class QuotaExceeded(Exception):
 
     def __init__(self, limit: int):
         self.limit = limit
-        super().__init__("this clone exceeded the account disk quota")
+        self.shown = "this clone exceeded the account disk quota"
+        super().__init__(self.shown)
 
 
 def _refuse_local(text: str) -> None:
@@ -176,7 +178,7 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
         _stop_clone(proc)
     if timed_out:
         _discard(dest, remove_on_fail)
-        raise GitError("clone timed out") from None
+        raise Refusal("clone timed out") from None
     result = GitResult(proc.returncode or 0, stdout or "", stderr or "")
     size = sum(dir_size(folder) for folder in folders if folder.exists())
     if over.is_set() or (max_bytes is not None and size > max_bytes):
@@ -184,7 +186,7 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
         raise QuotaExceeded(max_bytes or 0)
     if proc.returncode != 0:
         _discard(dest, remove_on_fail)
-        raise GitError(f"could not clone: {result.text[-1500:]}")
+        raise GitError(f"could not clone: {ending(result.text)}", shown=_known_failure(result))
     return result
 
 
@@ -309,7 +311,7 @@ def _isolated_git(workspace: Path, *args: str, timeout: int = 60) -> str:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if r.returncode != 0:
-        raise GitError(f"git {' '.join(args[:3])} failed: {(r.stdout + r.stderr).strip()[-1500:]}")
+        raise _failed(args[:3], GitResult(r.returncode, r.stdout, r.stderr))
     return r.stdout
 
 
@@ -365,7 +367,7 @@ def isolated_refresh_origin(workspace: Path, source: Path | str, root: Path, max
     except QuotaExceeded as e:
         return str(e)
     except GitError as e:
-        return str(e)[-500:]
+        return tell("could not refresh origin", e, src)
     return ""
 
 

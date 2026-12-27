@@ -294,7 +294,7 @@ def test_rewind_after_compaction_restores_the_saved_context(tmp_path):
 
 
 @needs_host_git
-def test_take_reports_a_reason_code_never_the_reason_text(shared, monkeypatch):
+def test_take_reports_a_reason_code_never_the_reason_text(shared, monkeypatch, caplog):
     m, s = shared.m, shared.s
     secret = str(Path(s["workspace"]) / "private-path")
 
@@ -303,7 +303,8 @@ def test_take_reports_a_reason_code_never_the_reason_text(shared, monkeypatch):
     monkeypatch.setattr(checkpoints.Store, "snapshot", fail)
     stats: dict = {}
     event = m.runner.checkpointer.take(s["id"], stats=stats)
-    assert event["status"] == "skipped" and secret in event["reason"]     # the user sees the detail
+    assert event["status"] == "skipped" and "git failed" in event["reason"]
+    assert secret in caplog.text and secret not in event["reason"]      # the log has the detail
     assert stats == {"turn": 3, "skipped": "snapshot_failed"}            # the trace span does not
 
 
@@ -527,7 +528,7 @@ def test_rewind_whose_record_fails_puts_the_files_back(tmp_path, monkeypatch):
         with pytest.raises(HarnessError) as e:
             await m.rewind(sid, 1)
         assert e.value.status == 500
-        assert "nothing was rewound" in str(e.value) and "disk I/O error" in str(e.value)
+        assert "nothing was rewound" in str(e.value) and "the log" in str(e.value) and "disk I/O" not in str(e.value)
         assert state() == before                                         # files, branch, index, context, turn_seq
         assert checkpoints.UNDO_PREFIX not in cp.store(m.db.sessions.get_session(sid))._git(None, None, "for-each-ref").out
         assert not m.operations and not m.unsettled                      # the hold ended; nothing to settle

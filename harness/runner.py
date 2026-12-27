@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import math
+import subprocess
 import time
 import uuid
 from collections import Counter, OrderedDict
@@ -1174,7 +1175,8 @@ class Runner(HostedRuns):
         except SandboxUnavailable as e:
             await self._fail_run(sid, "backend_unavailable", str(e), True, f"sandbox_unavailable: {e}")
         except (projects.GitError, RunnerError) as e:
-            await self._fail_run(sid, "workspace_error", str(e), False, f"workspace_error: {e}")
+            said = projects.tell(f"the run of {sid} ended", e)
+            await self._fail_run(sid, "workspace_error", said, False, f"workspace_error: {said}")
         except llm.LLMError as e:
             # The model call failed after its retries (#915): the model's failure, not a daemon bug, so no traceback.
             if await self._take_pending_cancel(sid):
@@ -1185,8 +1187,8 @@ class Runner(HostedRuns):
             if await self._take_pending_cancel(sid):
                 return
             log.exception("session %s crashed", sid)
-            await self._fail_run(sid, "internal_error", f"{type(e).__name__}: {e}", True,
-                                 f"internal_error: {type(e).__name__}: {e}")
+            said = f"{type(e).__name__}: {projects.shown(e) if isinstance(e, subprocess.SubprocessError) else e}"
+            await self._fail_run(sid, "internal_error", said, True, f"internal_error: {said}")
         finally:
             if watch is not None:
                 watch.cancel()
@@ -1943,7 +1945,7 @@ class Runner(HostedRuns):
             try:
                 return await asyncio.to_thread(clone.isolated_prepare, ws, project.repo, s["id"], root, budget)
             except clone.QuotaExceeded as e:
-                raise projects.GitError(str(e)) from e
+                raise projects.Refusal(str(e)) from e
         if base_only:
             return await asyncio.to_thread(projects.prepare, project, ws, s["id"], base_only=True)
         return await asyncio.to_thread(projects.prepare, project, ws, s["id"])
@@ -1959,18 +1961,25 @@ class Runner(HostedRuns):
         try:
             found = await sandbox_mod.running_session_containers(sid, install_identity(self.cfg.data_dir))
         except (SandboxUnavailable, OSError):
-            raise projects.GitError("could not ask Docker whether a container of this session is still running, so its "
-                                    "repository was not cloned; retry when Docker answers", 503) from None
+            raise projects.Refusal("could not ask Docker whether a container of this session is still running, so its "
+                                   "repository was not cloned; retry when Docker answers", 503) from None
         if found:
             self.sandbox(s).mark_left_running()
-            raise projects.GitError("a container of this session is still running, so its repository was not cloned; "
-                                    "it is removed as this run ends, so send the message again", 409)
+            raise projects.Refusal("a container of this session is still running, so its repository was not cloned; "
+                                   "it is removed as this run ends, so send the message again", 409)
 
     async def _refresh_origin(self, s: dict, project, ws: Path, remote: bool, member: bool):
         base = (s.get("base_branch") or "") if _app_base_only(s, project) else ""
         if remote:
             params = {"session": s["id"], **remote_source(self.db, s, project), "base_branch": base}
-            return await self.hub.call(s["target"], "refresh_origin", params, timeout=400)
+            answer = await self.hub.call(s["target"], "refresh_origin", {**params, "shown": True}, timeout=400)
+            if not answer:
+                return ""
+            said = answer.get("shown") if isinstance(answer, dict) else None    # an older runner sends git's text alone
+            if isinstance(said, str):
+                said = projects.without_login(said, project.repo)
+            failed = RunnerError(str(answer), "git", shown=said)
+            return projects.tell(f"origin of {s['id']} on {s['target']}", failed, project.repo)
         if member:
             from . import clone, storage
             from .fileops import dir_size
@@ -3143,9 +3152,9 @@ class Runner(HostedRuns):
                     "base_commit": s["base_commit"], "saved": last_saved}, timeout=300)
             else:
                 info = await work()
-        except (projects.GitError, RunnerError) as e:
-            await self.bus.aemit(sid, "error", {
-                "message": f"could not save the session branch: {projects.without_login(str(e), project.repo)}"})
+        except (projects.GitError, RunnerError, subprocess.TimeoutExpired) as e:
+            said = projects.tell(f"the branch of {sid} was not saved", e, project.repo)
+            await self.bus.aemit(sid, "error", {"message": f"could not save the session branch: {said}"})
             return
         not_saved = projects.without_login(info.pop("not_saved", ""), project.repo)
         if not_saved:

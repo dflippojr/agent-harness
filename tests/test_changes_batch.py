@@ -246,7 +246,7 @@ def test_when_the_batched_read_fails_each_file_is_read_on_its_own(tmp_path, monk
         return git(repo, *args, **kwargs)
     monkeypatch.setattr(changes, "git", failing)
     if strict:
-        with pytest.raises(projects.GitError, match="untracked file"):
+        with pytest.raises(projects.GitError, match="could not read 'b.txt'"):
             changes.repo_diffs(ws, base, strict=True)
     else:
         [entry] = changes.repo_diffs(ws, base)
@@ -278,7 +278,7 @@ def test_a_failed_history_read_fails_a_strict_read(tmp_path, monkeypatch):
             return projects.GitResult(128, "", "fatal")
         return real_git(repo, *args, **kwargs)
     monkeypatch.setattr(changes, "git", git)
-    with pytest.raises(projects.GitError, match="git log"):
+    with pytest.raises(projects.GitError, match="could not read the branch's commits"):
         changes.commit_diffs(ws, base, strict=True)
     assert changes.commit_diffs(ws, base) == []
 
