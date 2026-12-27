@@ -71,7 +71,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -427,7 +427,10 @@ def _read_pointer(state: _StateDir, name: str) -> str:
     except (OSError, GitError) as e:
         raise GitError(f"refusing git pointer {name}: not a regular file") from e
     with os.fdopen(fd, "rb") as handle:
-        return handle.read(1 << 16).decode("utf-8", errors="replace")
+        text = handle.read(_REF_BYTES + 1)
+    if len(text) > _REF_BYTES:
+        raise _too_large(name, _REF_BYTES)
+    return text.decode("utf-8", errors="replace")
 
 
 def _gitdir_line(text: str) -> str:
@@ -688,7 +691,17 @@ class _StateDir:
         """The content of regular file `name` from `offset` on (`most` bytes of it, if given), never through a link."""
         with os.fdopen(self.open_read(name), "rb") as handle:
             handle.seek(offset)
+            if most >= 0:       # Python sets aside what is asked for
+                most = min(most, max(0, os.fstat(handle.fileno()).st_size - offset) + 1)
             return handle.read(most)
+
+    def read_whole(self, name: str, most: int) -> bytes:
+        """The content of regular file `name`, never through a link, unless it is larger than `most` bytes
+        (`StateLimit`)."""
+        data = self.read_bytes(name, most=most + 1)
+        if len(data) > most:
+            raise _too_large(name, most)
+        return data
 
     def append(self, name: str, data: bytes) -> None:
         """Append `data` to regular file `name`, created if missing. One write in append mode, so a line another
@@ -817,7 +830,7 @@ def _copy_state_file(src: _StateDir, dst: _StateDir, name: str, in_ref_tree: boo
         os.close(source_fd)
 
 
-def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
+def _mirror_tree(src: _StateDir, dst: _StateDir, depth: int = 0) -> None:
     """Copy `src` onto `dst`, then remove dest entries that `src` no longer has.
 
     `shutil.copytree(..., dirs_exist_ok=True)` only adds/overwrites, so a fetch
@@ -826,6 +839,8 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
     Git in the container may be working in `src`: its lock files are not refs (no ref name ends in `.lock`) and are
     not copied, and an entry it removed since the listing is skipped.
     """
+    if depth > _STATE_DEPTH:
+        raise _too_deep()
     seen = set()
     for name in src.names():
         kind = src.kind(name)
@@ -839,7 +854,7 @@ def _mirror_tree(src: _StateDir, dst: _StateDir) -> None:
                 seen.discard(name)
                 continue
             with sub as sub_src, dst.ensure_subdir(name) as sub_dst:
-                _mirror_tree(sub_src, sub_dst)
+                _mirror_tree(sub_src, sub_dst, depth + 1)
         elif kind == _FILE:
             _copy_state_file(src, dst, name, in_ref_tree=True)
         else:
@@ -937,6 +952,8 @@ class _RefState:
         logs: dict[str, tuple[int, int]] = {}
 
         def walk(directory: _StateDir, prefix: str, visit) -> None:
+            if prefix.count("/") > _STATE_DEPTH + 2:        # `refs/` is a part of it
+                raise _too_deep()
             for name in directory.names():
                 if directory.kind(name) == _DIR:
                     with directory.subdir(name) as sub:
@@ -945,14 +962,14 @@ class _RefState:
                     visit(directory, name, prefix + name)
 
         def ref(directory: _StateDir, name: str, full: str) -> None:
-            refs[full] = directory.read_bytes(name).strip()
+            refs[full] = directory.read_whole(name, _REF_BYTES).strip()
 
         def log(directory: _StateDir, name: str, full: str) -> None:
             st = os.stat(directory._at(name), dir_fd=directory.fd, follow_symlinks=False)
             logs[full] = (st.st_ino, st.st_size)
 
         with _StateDir.open(git_dir) as d:
-            files = {name: d.read_bytes(name) for name in _STATE_FILES if d.kind(name) != _MISSING}
+            files = {name: d.read_whole(name, _most_of(name)) for name in _STATE_FILES if d.kind(name) != _MISSING}
             refs.update(_packed_refs(files.get("packed-refs", b"")))
             if d.kind("refs") == _DIR:
                 with d.subdir("refs") as sub:
@@ -978,15 +995,16 @@ class _EntryLock:
     """Git's own lock on entry `name` of `directory`: the file `<name>.lock`, created exclusively. While it is held no
     other git process changes the entry, so the entry can be compared and then replaced."""
 
-    def __init__(self, directory: _StateDir, name: str, fd: int):
+    def __init__(self, directory: _StateDir, name: str, fd: int, most: int):
         self.directory, self.name, self.fd, self.held = directory, name, fd, True
+        self.most = most        # bytes that the entry may have
 
     def current(self) -> bytes | None:
         """The entry's content, or None when there is no file (git may leave an empty directory at a ref's name)."""
         kind = self.directory.kind(self.name)
         if kind not in (_FILE, _DIR, _MISSING):
             raise GitError(f"refusing symlinked or special git state {self.name}")
-        return self.directory.read_bytes(self.name) if kind == _FILE else None
+        return self.directory.read_whole(self.name, self.most) if kind == _FILE else None
 
     def commit(self, data: bytes, times: tuple[int, int] | None = None) -> None:
         """Make `data` the entry's content: written to the lock file, which is renamed over the entry. `times`: its
@@ -1027,7 +1045,7 @@ def _entry_lock(root: _StateDir, path: str, deadline: float):
                     raise _RefConflict(f"{path} is locked by another git process") from e
                 _sleep(0.02)
                 continue
-            lock = _EntryLock(at, name, fd)
+            lock = _EntryLock(at, name, fd, _most_of(path))
             try:
                 yield lock
             finally:
@@ -1154,7 +1172,7 @@ def _read_if_file(root: _StateDir, path: str) -> bytes | None:
             if kind != (_FILE if len(opened) == len(parents) else _DIR):
                 return None
             if kind == _FILE:
-                return at.read_bytes(name)
+                return at.read_whole(name, _most_of(path))
             at = at.subdir(part)
             opened.append(at)
         return None
@@ -1552,6 +1570,11 @@ _T = TypeVar("_T")
 # can get 4 GB of them.
 _NAMES, _COPIED, _COPIED_IN_ALL = 100_000, 4 << 30, 16 << 30
 _BLOCK = 4096
+# What the host reads into memory of the files in a workspace's git dir. A ref, or a file with a path or some ids: git
+# takes a path of 4 KB at most. The refs in packed-refs or FETCH_HEAD, with about 100 bytes each, and the reflogs of a
+# worktree. The index: a file has about 112 bytes. And how deep the folders of refs and logs may be.
+_REF_BYTES, _STATE_TEXT, _STATE_INDEX, _SHALLOW_BYTES = 8 << 10, 64 << 20, 256 << 20, 8 << 20
+_STATE_DEPTH = 64
 # What a copy leaves free of the disk it is on: 1 GB, or a twentieth of a small one.
 _LEFT_FREE, _LEFT_FREE_PART = 1 << 30, 20
 # Seconds between the tries of `when_there_is_room`: a minute together, and less where a person waits for the answer.
@@ -1575,6 +1598,27 @@ class FilesLimit(ObjectsLimit):
     def __init__(self, message: str, status: int = 409, late: bool = False):
         super().__init__(message, status)
         self.late = late
+
+
+class StateLimit(ObjectsLimit):
+    """The same for its refs, logs, index and settings."""
+    what = "refs and logs"
+
+
+def _most_of(path: str) -> int:
+    """The bytes that file `path` of a workspace's git dir may have for the host to read it."""
+    return {"index": _STATE_INDEX, "packed-refs": _STATE_TEXT, "FETCH_HEAD": _STATE_TEXT, "shallow": _SHALLOW_BYTES,
+            "config": _CONFIG_BYTES}.get(path, _REF_BYTES)
+
+
+def _too_large(name: str, most: int) -> StateLimit:
+    size = f"{most >> 10} KB" if most < 1 << 20 else f"{most >> 20} MB"
+    return StateLimit(f"the workspace's git file {_shown_name(name)} is larger than {size}")
+
+
+def _too_deep() -> StateLimit:
+    return StateLimit(f"the workspace has branches, tags or logs in folders that are nested more than {_STATE_DEPTH} "
+                      "deep; delete them or give them shorter names")
 
 
 def _no_room(why: str, kind: type[ObjectsLimit] = ObjectsLimit) -> ObjectsLimit:
@@ -2069,7 +2113,7 @@ def _move_file(source: _StateDir, target: _StateDir, name: str) -> None:
 
 def read_state_file(git_dir: Path, name: str) -> bytes | None:
     """The content of regular file `name` below canonical git dir `git_dir`, or None when there is none. A link at it
-    or on the way is refused (GitError)."""
+    or on the way is refused (GitError), and so is a file larger than `_most_of` gives (`StateLimit`)."""
     try:
         with _StateDir.open(git_dir) as d:
             return _read_if_file(d, name)
@@ -2893,8 +2937,11 @@ class _SharedReads:
         self.stack, self.exact = stack, exact
         self.taken = stack.enter_context(_Taken())
         self.dirs: dict[Path, tuple[tuple[Path, Path, Path], list[str], dict]] = {}
+        self.linked: dict[Path, tuple[list[str], dict]] = {}    # `_reads_of_a_worktree`
 
     def enter(self, repo: Path, within: Path | None) -> tuple[list[str], dict]:
+        if repo in self.linked:
+            return self.linked[repo]
         # A GitError here is the call's own, as without sharing; the next read tries again.
         resolved = _resolve_workspace_git(repo) if within is None else _resolve_workspace_git(repo, within)
         if self.exact and str(resolved[2]) != os.path.normpath(str(repo)):
@@ -3640,29 +3687,41 @@ def reason_to_keep(project: Any, workspace: Path, sid: str, branch: str, base_co
 
 
 def _work_only_here(workspace: Path, known: list[str]) -> str:
-    """What the workspace, or a repository checked out inside it, holds that is nowhere else: a commit of HEAD, of a
-    local branch, of a stash or of a paused rebase that neither `origin` nor `known` has, or an uncommitted file. ''
-    only when git has said for each of them that there is none; GitError when it can't tell. What git ignores isn't
-    looked at, but for linked worktrees, and neither are commits that only a tag or the reflog still names: tags come
-    with the clone, too, and git doesn't record who made one."""
-    ends, seen, waiting = time.monotonic() + WORK_SECONDS, set(), [(workspace, "")]
-    count = 0
+    """What the workspace, a repository checked out inside it, or a linked worktree of either holds that is nowhere
+    else: a commit of HEAD, of a local branch, of a stash or that git keeps for a command (`_parked_commits`) that
+    neither `origin` nor `known` has, such a command that isn't finished, or an uncommitted file. '' only when git has
+    said for each of them that there is none; GitError when it can't tell. What git ignores isn't looked at, but for
+    linked worktrees, and neither are commits that only a tag or a repository's own reflog still names: tags come with
+    the clone, too, and git doesn't record who made one."""
+    ends, seen, count, base = time.monotonic() + WORK_SECONDS, set(), 0, known[0]
+    waiting = [_Checkout(workspace, of_the_workspace=True)]
     while waiting:
-        (repo, recorded), count = waiting.pop(), count + 1
+        place, count = waiting.pop(), count + 1
         if count > WORK_REPOSITORIES:
             return "it has too many repositories inside to check"
-        top = repo == workspace
-        within, which = (None, "it") if top else (workspace, "a repository inside it")
-        metadata = _resolve_workspace_git(repo, within)[1]
-        seen.add(metadata)
-        with shared_reads():
-            if not top:
-                known = _from_a_remote(repo, within, ends, metadata, recorded)
-            # `--all` is HEAD and every ref. Stashes behind the last one are in its reflog, so the last one is enough.
-            if _told(repo, within, ends, "rev-list", "--max-count=1", "--exclude=refs/remotes/*",
-                     "--exclude=refs/tags/*", "--all", *_parked_commits(metadata), "--stdin",
-                     "--not", "--remotes=origin", input_="".join(f"^{commit}\n" for commit in known)):
-                return f"{which} has commits or stashed changes that exist only there"
+        repo, linked, top = place.repo, place.linked, place.repo == workspace and place.linked is None
+        within, which = (None, "it") if top else (workspace, f"a {'linked worktree' if linked else 'repository'} inside it")
+        git_dir, metadata = linked or _resolve_workspace_git(repo, within)[:2]
+        seen |= {git_dir, metadata}
+        with shared_reads() if linked is None else _reads_of_a_worktree(workspace, place):
+            if linked is None:          # for its worktrees as well
+                if not top:
+                    known = _from_a_remote(repo, within, ends, metadata, place.recorded)
+                parked = _parked_commits(metadata, top)
+                named = _told(repo, within, ends, "rev-list", "--no-walk", "--ignore-missing", "--stdin",
+                              input_="".join(f"{commit}\n" for commit in parked.named)).split() if parked.named else []
+                # `--all` is HEAD and every ref. Stashes behind the last one are in its reflog, so the last one is
+                # enough.
+                if _told(repo, within, ends, "rev-list", "--max-count=1", "--exclude=refs/remotes/*",
+                         "--exclude=refs/tags/*", "--all", *parked.commits, "--stdin", "--not", "--remotes=origin",
+                         input_="".join(f"{commit}\n" for commit in (*named, *(f"^{commit}" for commit in known)))):
+                    return f"{which} has commits or stashed changes that exist only there"
+                if parked.unfinished:
+                    return f"{which} has a rebase or another git command that is not finished"
+            if place.gone:
+                if _told(repo, within, ends, "diff", "--cached", "--name-only", "-z"):
+                    return f"{which} has files that were not committed"
+                continue
             # "<tag> <mode> <object> <stage>\t<path>": the tag is a small letter or S for a file `status` passes over.
             listed = _told(repo, within, ends, "ls-files", "-v", "--stage", "-z").split("\0")
             inside = {entry.partition("\t")[2] for entry in listed if entry[2:].startswith(f"{GITLINK:o} ")}
@@ -3670,24 +3729,163 @@ def _work_only_here(workspace: Path, known: list[str]) -> str:
             status = _told(repo, within, ends, "status", "--porcelain=v1", "-z", "--no-renames",
                            "--untracked-files=normal").split("\0")
             changed = [(entry[:2], entry[3:]) for entry in status if entry]
-            pointers = _pointers(repo, within, ends, known[0] if top else "HEAD", inside) if inside else {}
+            commit = base if place.of_the_workspace else "HEAD"
+            pointers = _pointers(repo, within, ends, commit, inside) if inside else {}
         if top and changed:         # what `_uncommitted` leaves out as well: no commit can hold it
             hidden = inside & _ignored_submodules(workspace)
             changed = [(code, path) for code, path in changed if code not in (" M", " D") or path not in hidden]
         if changed:
             return f"{which} has files that were not committed"
-        if any(os.path.lexists(repo / path) for path in passed_over):
+        if any(_is_there(repo / path) for path in passed_over):
             return f"{which} has files that git was told not to look at"
+        # A folder with tracked files can have a repository of its own, which `status` says nothing about.
+        inside |= {path for path in _folders_above(entry.partition("\t")[2] for entry in listed)
+                   if _is_there(repo / path / ".git")}
         for path in sorted(inside):
-            if os.path.lexists(repo / path / ".git"):
-                waiting.append((repo / path, pointers.get(path, "")))
+            if _is_there(repo / path / ".git"):
+                waiting.append(_Checkout(repo / path, pointers.get(path, "")))
             elif _holds_entries(repo / path):       # git shows nothing of such a folder
                 return "a repository inside it has lost its .git, but not its files"
-        if _worktree_changed(workspace, metadata, ends):
-            return "a linked worktree inside it has files that were not committed"
-    if any(_submodule_repositories(metadata) - seen for metadata in list(seen)):
+        if linked is None:
+            waiting += _linked_worktrees(workspace, metadata, top, ends)
+    if any(_submodule_repositories(folder) - seen for folder in list(seen)):
         return "it has the repository of a submodule that is no longer checked out"
     return ""
+
+
+def _is_there(path: Path) -> bool:
+    """Whether something, a link as well, is at `path`. GitError when that can't be told, as in a closed folder."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError) as e:
+        raise GitError(f"could not look at a place inside it: {getattr(e, 'strerror', None) or e}") from e
+    return True
+
+
+def _folders_above(paths: Iterable[str]) -> set[str]:
+    """The folders that `paths` lie in, at any depth."""
+    folders: set[str] = set()
+    for path in paths:
+        folder = path.rpartition("/")[0]
+        while folder and folder not in folders:
+            folders.add(folder)
+            folder = folder.rpartition("/")[0]
+    return folders
+
+
+@dataclass(frozen=True)
+class _Checkout:
+    """Where `_work_only_here` looks: a repository, for which the one around it `recorded` a commit, or a worktree that
+    is `linked` to one. Of that, its own git dir and the repository's; `gone`: its folder isn't in the workspace."""
+    repo: Path
+    recorded: str = ""
+    linked: tuple[Path, Path] | None = None
+    of_the_workspace: bool = False      # the workspace's own repository, or a worktree of it
+    gone: bool = False
+
+
+def _on_the_host(pointer: str, root: Path) -> str:
+    """A path in a pointer file of git: one in the sandbox is one in the workspace `root`."""
+    inside = pointer.startswith(f"{SANDBOX_WORKSPACE}/")
+    return str(root / pointer[len(SANDBOX_WORKSPACE) + 1:]) if inside else pointer
+
+
+def _leads_to(folder: _StateDir, git_dir: Path, root: _StateDir) -> bool:
+    """Whether the `.git` in a worktree's folder is the file that names its `git_dir`. Anything else there can be, or
+    lead to, a repository that nobody has looked into."""
+    if folder.kind(".git") != _FILE:
+        return False
+    try:
+        pointer = _on_the_host(_gitdir_line(_read_pointer(folder, ".git")), root.path)
+        return root.path.joinpath(*_pointer_parts(pointer, folder.path.relative_to(root.path).parts, root.path,
+                                                  "directory")) == git_dir
+    except StateLimit:
+        raise
+    except GitError:
+        return False
+
+
+def _refuse_moved_worktrees(root: Path, names: set[str], ends: float) -> None:
+    """GitError when a `.git` file in the workspace `root` names one of the worktrees `names`, which aren't where git
+    recorded them: somebody moved it without git."""
+    waiting = [root]
+    with _StateDir.open(root) as held:
+        while waiting:
+            if time.monotonic() > ends:
+                raise GitError("it ran into the time limit")
+            folder, git_file = waiting.pop(), False
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            waiting.append(folder / entry.name)
+                        elif entry.name == ".git":
+                            git_file = entry.is_file(follow_symlinks=False)
+            except OSError as e:
+                raise GitError(f"could not look for a linked worktree inside it: {e.strerror or e}") from e
+            if not git_file:
+                continue
+            parts = folder.relative_to(root).parts
+            with _open_parts(held, parts, "worktree") as place:
+                text = _read_pointer(place, ".git")
+            try:
+                pointer = os.path.normpath(_gitdir_line(text)).replace("\\", "/").split("/")
+            except GitError:        # it isn't git's
+                continue
+            if pointer[-2:-1] == ["worktrees"] and pointer[-1] in names:
+                raise GitError(f"a linked worktree inside it was moved to {_shown_name('/'.join(parts))}; run "
+                               "`git worktree repair` with that folder in it")
+
+
+def _linked_worktrees(workspace: Path, metadata: Path, top: bool, ends: float) -> list[_Checkout]:
+    """The worktrees that a repository in the workspace lists. Git records where one is as an absolute path: the
+    sandbox's, or the host's. One that isn't there any more is gone, unless another folder has it (GitError)."""
+    root, found = _resolve(workspace), []
+    base = metadata.relative_to(root).parts
+    for name in _folder_names(metadata / "worktrees"):
+        git_dir = metadata / "worktrees" / name
+        pointer = _on_the_host((read_state_file(git_dir, "gitdir") or b"").decode("utf-8", "replace").strip(), root)
+        path = Path(os.path.normpath(root.joinpath(*base, "worktrees", name, pointer)))
+        parts: tuple[str, ...] = ()
+        if not pointer or _lexically_within(path, root):        # otherwise it is elsewhere
+            *parents, last = _pointer_parts(pointer, (*base, "worktrees", name), root, "worktree") or ("",)
+            if not parents or last != ".git":
+                raise GitError("a linked worktree inside it is recorded at a place that can't be one")
+            parts = tuple(parents)
+        gone = not parts or not _is_there(root.joinpath(*parts))
+        found.append(_Checkout(root if gone else root.joinpath(*parts), "", (git_dir, metadata), top, gone))
+    if missing := {place.linked[0].name for place in found if place.gone and place.linked}:
+        _refuse_moved_worktrees(root, missing, ends)
+    return found
+
+
+@contextmanager
+def _reads_of_a_worktree(workspace: Path, place: _Checkout):
+    """`shared_reads` for a linked worktree, which has a HEAD and an index of its own.
+
+    Git goes to the folder by its name. So it is held meanwhile, and has to be the same one afterwards (GitError)."""
+    assert place.linked is not None
+    git_dir, metadata = place.linked
+    with shared_reads(), _StateDir.open(_resolve(workspace)) as root:
+        parts = place.repo.relative_to(root.path).parts
+        with _open_parts(root, parts, "worktree") as held:
+            if not place.gone and not _leads_to(held, git_dir, root):
+                raise GitError("a linked worktree inside it has another .git than its own")
+            with isolated_git_dir(place.repo, _isolate_env(), within=workspace, read_only=True,
+                                  resolved=(git_dir, metadata, place.repo)) as (flags, env, tmp):
+                own = read_state_file(git_dir, "HEAD") or b""      # the copied one is the repository's
+                head_names(own)
+                (tmp / "HEAD").write_bytes(own)
+                shared = _SHARED_READS.get()
+                assert shared is not None
+                shared.linked[place.repo] = flags, env
+                yield
+            with _open_parts(root, parts, "worktree") as now:
+                if held.fd is not None and now.fd is not None and \
+                        not os.path.samestat(os.fstat(held.fd), os.fstat(now.fd)):      # Windows' handles hold it
+                    raise GitError("a linked worktree inside it was replaced meanwhile")
 
 
 def _told(repo: Path, within: Path | None, ends: float, *args: str, input_: str | None = None) -> str:
@@ -3718,7 +3916,11 @@ def _from_a_remote(repo: Path, within: Path | None, ends: float, metadata: Path,
     no such commit itself) and what it was cloned at (the first entry of the reflog)."""
     commits = [recorded] if recorded else []
     commits += (read_state_file(metadata, "shallow") or b"").decode("ascii", "replace").split()
-    cloned = _CLONED.match(read_state_file(metadata / "logs", "HEAD") or b"") if _is_folder(metadata / "logs") else None
+    cloned = None
+    if _is_folder(metadata / "logs"):
+        with _StateDir.open(metadata / "logs") as logs:
+            if logs.kind("HEAD") != _MISSING:
+                cloned = _CLONED.match(logs.read_bytes("HEAD", most=_BLOCK))
     commits += [cloned.group(1).decode()] if cloned else []
     if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
         raise GitError("refusing git state that holds no commit id")
@@ -3729,61 +3931,139 @@ def _from_a_remote(repo: Path, within: Path | None, ends: float, metadata: Path,
                  input_="\n".join(commits) + "\n").split()
 
 
-def _parked_commits(metadata: Path) -> list[str]:
-    """The commits that a repository holds outside its refs: where its linked worktrees are without a branch (their
-    branches are its own), and the uncommitted files that a paused rebase there or in it has put aside."""
-    commits, worktrees = [], [metadata / "worktrees" / name for name in _folder_names(metadata / "worktrees")]
-    for folder in worktrees:
-        commits.append(head_names(read_state_file(folder, "HEAD") or b"")[0])
-    for folder in (metadata, *worktrees):
-        for rebase in ("rebase-merge", "rebase-apply"):
-            if os.path.lexists(folder / rebase):
-                aside = (read_state_file(folder / rebase, "autostash") or b"").decode("ascii", "replace").strip()
-                if aside and not _COMMIT_ID.fullmatch(aside):
-                    raise GitError("refusing git state that holds no commit id")
-                commits.append(aside)
-    return [commit for commit in commits if commit]
+@dataclass(frozen=True)
+class _Parked:
+    commits: list[str]          # that have to be there
+    named: list[str]            # that may be gone by now, or be no commits
+    unfinished: bool
 
 
-def _worktree_changed(workspace: Path, metadata: Path, ends: float) -> bool:
-    """Whether a linked worktree that lies inside the workspace has files that were not committed. Git records where it
-    is as an absolute path: the sandbox's, or the host's."""
-    base = metadata.relative_to(_resolve(workspace)).parts
-    for name in _folder_names(metadata / "worktrees"):
-        pointer = (read_state_file(metadata / "worktrees" / name, "gitdir") or b"").decode("utf-8", "replace").strip()
-        if pointer.startswith(f"{SANDBOX_WORKSPACE}/"):
-            pointer = str(_resolve(workspace) / pointer[len(SANDBOX_WORKSPACE) + 1:])
-        try:
-            parts = _pointer_parts(pointer, (*base, "worktrees", name), _resolve(workspace), "worktree")[:-1]
-        except GitError:        # it is elsewhere
+# What git keeps of a command that isn't finished: todo lists, patches, notes, and what a bisect began at and has found.
+_UNFINISHED = ("rebase-merge", "rebase-apply", "sequencer", "NOTES_MERGE_WORKTREE", "BISECT_START", "BISECT_LOG")
+_PSEUDO_REF = re.compile(r"[A-Z][A-Z_]*")
+# What else git has in the git dir of a linked worktree: what is read elsewhere (its HEAD, index, refs, reflogs and
+# submodules), settings, messages, notes for git itself, and AUTO_MERGE, a tree that git made from two commits.
+_OF_A_WORKTREE = frozenset((
+    "HEAD", "index", "refs", "logs", "modules", "commondir", "gitdir", "locked", "config.worktree", "info",
+    "AUTO_MERGE", "MERGE_MSG", "MERGE_MODE", "MERGE_RR", "SQUASH_MSG", "COMMIT_EDITMSG", "TAG_EDITMSG",
+    "BISECT_NAMES", "BISECT_TERMS", "BISECT_ANCESTORS_OK", "BISECT_FIRST_PARENT", "BISECT_RUN"))
+
+
+class _Texts:
+    """Reads files of git dirs into memory, so many bytes together."""
+
+    def __init__(self) -> None:
+        self.left = _STATE_TEXT
+
+    def lines(self, folder: _StateDir, name: str) -> list[bytes]:
+        data = folder.read_bytes(name, most=self.left + 1)
+        self.left -= len(data)
+        if self.left < 0:
+            raise StateLimit(f"the reflogs of its worktrees, and files such as MERGE_HEAD, take more than "
+                             f"{_STATE_TEXT >> 20} MB")
+        if data.count(b"\n") > len(data) // 40 + 1:         # each has a commit id
+            raise GitError(f"{_shown_name(name)} has lines that git doesn't write")
+        return [line for line in data.split(b"\n") if line]
+
+
+def _parked_commits(metadata: Path, of_the_workspace: bool) -> _Parked:
+    """What the git dir of a repository, and that of each of its linked worktrees, names outside of the refs that they
+    share: where a worktree is without a branch, a worktree's own refs and reflogs, the uncommitted files that a paused
+    rebase has put aside, and what files like MERGE_HEAD or ORIG_HEAD name. Of these every file counts whose name is in
+    capitals, with each line that is a commit id, and FETCH_HEAD with what came from a folder: a server still has what
+    came from there. Two in the workspace's own repository don't count: ORIG_HEAD, which a rewind of the harness
+    writes, and REBASE_HEAD, which a finished rebase leaves behind.
+
+    GitError for anything else in a worktree's git dir."""
+    commits, unfinished, left_behind = [], False, ("ORIG_HEAD", "REBASE_HEAD")
+    named: set[str] = set()
+    texts = _Texts()
+    worktrees = [metadata / "worktrees" / name for name in _folder_names(metadata / "worktrees")]
+    try:
+        for folder in (metadata, *worktrees):
+            linked = folder != metadata
+            if linked:
+                commits.append(head_names(read_state_file(folder, "HEAD") or b"")[0])
+                for value in _RefState.read(folder).refs.values():
+                    if _symbolic(value) is None:        # where that leads is a ref itself
+                        commits.append(value.decode("ascii", "replace"))
+            with _StateDir.open(folder) as git_dir:
+                names = git_dir.names()
+                for name in names:
+                    if name in _UNFINISHED:
+                        unfinished = True
+                    elif name == "FETCH_HEAD":
+                        named |= _fetched_from_a_folder(texts.lines(git_dir, name))
+                    elif name in _OF_A_WORKTREE or name in left_behind and of_the_workspace and not linked:
+                        continue
+                    elif _PSEUDO_REF.fullmatch(name):
+                        lines = [line.decode("ascii", "replace") for line in texts.lines(git_dir, name)]
+                        ids = {line for line in lines if _COMMIT_ID.fullmatch(line)}
+                        if not ids and (linked or name.endswith("_HEAD")):
+                            raise GitError(f"refusing git state {name} that holds no commit id")
+                        named |= ids
+                    elif linked:
+                        raise GitError(f"refusing git state {name} of a linked worktree")
+                if linked and "logs" in names:
+                    with git_dir.subdir("logs") as logs:
+                        _add_logged_commits(logs, texts, named)
+            for rebase in ("rebase-merge", "rebase-apply"):
+                if rebase in names:
+                    aside = read_state_file(folder / rebase, "autostash") or b""
+                    commits.append(aside.decode("ascii", "replace").strip())
+    except OSError as e:
+        raise GitError(f"could not read git state: {e.strerror or e}") from e
+    commits = [commit for commit in commits if commit]
+    if not all(_COMMIT_ID.fullmatch(commit) for commit in commits):
+        raise GitError("refusing git state that holds no commit id")
+    return _Parked(commits, sorted(named), unfinished)
+
+
+_ON_A_SERVER = re.compile(rb"(?!file://)[^/]+:")      # as git tells an address from a path
+
+
+def _fetched_from_a_folder(lines: list[bytes]) -> set[str]:
+    """The commits in FETCH_HEAD that came from a repository on this disk, which may be gone. A line has a commit id, a
+    note and `branch 'x' of <address>`, or the address alone."""
+    found = set()
+    for line in lines:
+        commit, _, rest = line.partition(b"\t")
+        address = rest.partition(b"\t")[2]
+        address = address.rpartition(b" of ")[2]
+        if not _ON_A_SERVER.match(address):
+            found.add(commit.decode("ascii", "replace"))
+    if not all(_COMMIT_ID.fullmatch(commit) for commit in found):
+        raise GitError("refusing git state FETCH_HEAD that holds no commit id")
+    return found
+
+
+def _add_logged_commits(logs: _StateDir, texts: _Texts, found: set[str], depth: int = 0) -> None:
+    """Add the commits that the reflogs in a folder name. A line begins with the commit before and the one after."""
+    if depth > _STATE_DEPTH:
+        raise _too_deep()
+    for name in logs.names():
+        if logs.kind(name) == _DIR:
+            with logs.subdir(name) as below:
+                _add_logged_commits(below, texts, found, depth + 1)
             continue
-        folder = _resolve(workspace).joinpath(*parts)
-        if not parts or not os.path.lexists(folder):
-            continue
-        with _StateDir.open(_resolve(workspace)) as root, _open_parts(root, parts, "worktree"):
-            pass                # no link on the way
-        left = ends - time.monotonic()
-        if left <= 0:
-            raise GitError("it ran into the time limit")
-        where = (metadata / "worktrees" / name, metadata, folder)
-        with isolated_git_dir(folder, _isolate_env(), within=workspace, read_only=True, resolved=where) as (flags, env, _):
-            told = _run([*flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"],
-                        timeout=left, check=False, env=env, lossless=True)
-        if told.code != 0 or told.err.strip():
-            raise GitError(f"git status: {told.err.strip()[-300:] or f'exit code {told.code}'}")
-        if told.out:
-            return True
-    return False
+        for line in texts.lines(logs, name):
+            ids = [word.decode("ascii", "replace") for word in line.split(b" ", 2)[:2]]
+            if len(ids) != 2 or not all(_COMMIT_ID.fullmatch(commit) for commit in ids):
+                raise GitError("refusing a reflog that can't be read")
+            found |= {commit for commit in ids if commit.strip("0")}
 
 
 def _folder_names(folder: Path) -> list[str]:
     """The folders in a folder of a git dir, none when it doesn't exist. A link in its place is refused (GitError)."""
-    if not os.path.lexists(folder):
+    if not _is_there(folder):
         return []
     if not _is_folder(folder):
         raise GitError(f".git/{folder.name} is not a folder")
-    with os.scandir(folder) as entries:
-        return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(entry.name for entry in entries if entry.is_dir(follow_symlinks=False))
+    except OSError as e:
+        raise GitError(f"could not look into .git/{folder.name}: {e.strerror or e}") from e
 
 
 def _holds_entries(folder: Path) -> bool:
@@ -3792,6 +4072,8 @@ def _holds_entries(folder: Path) -> bool:
             return next(entries, None) is not None
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as e:
+        raise GitError(f"could not look at a place inside it: {e.strerror or e}") from e
 
 
 def _submodule_repositories(metadata: Path) -> set[Path]:
@@ -3801,7 +4083,7 @@ def _submodule_repositories(metadata: Path) -> set[Path]:
         folder, steps = waiting.pop(), steps + 1
         if steps > 10 * WORK_REPOSITORIES:
             raise GitError("too many folders of submodules")
-        if os.path.lexists(folder / "HEAD"):
+        if _is_there(folder / "HEAD"):
             found.add(folder)
             waiting.append(folder / "modules")
         else:
