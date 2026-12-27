@@ -164,6 +164,17 @@ def _test_clock(monkeypatch):
     pattern_search._scanned_literal.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _collector_waits():
+    """The garbage collector doesn't run by itself during a test of this file. Some of them end at the recursion limit,
+    where the clean-up of an object that an earlier test left behind has too little stack left."""
+    was_on = gc.isenabled()
+    gc.disable()
+    yield
+    if was_on:
+        gc.enable()
+
+
 def test_the_prepared_patterns_are_held_up_to_a_total_size_as_well_as_a_count(monkeypatch):
     pattern_search.clear_compiled()
     monkeypatch.setattr(pattern_search, "_COMPILED_SIZE", 1000)
