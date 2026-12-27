@@ -30,7 +30,7 @@ from typing import Awaitable, Callable
 from .digests import sha256_hex
 from .policy import MCP_SERVER
 from .request_body import BODY_PARSE_ERRORS, loads_body
-from .sandbox import run_cmd
+from .sandbox import container_not_found, run_cmd
 
 log = logging.getLogger(__name__)
 
@@ -372,4 +372,7 @@ class McpRelay:
         for thread in self._threads:
             await asyncio.to_thread(thread.join, 0.5)
         if self._command_override is None:
-            await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            code, out, err = await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            if code != 0 and not container_not_found(f"{out}\n{err}", self.container):
+                log.warning("could not remove MCP relay container %s: %s", self.container,
+                            (err or out).strip()[-300:] or f"exit code {code}")

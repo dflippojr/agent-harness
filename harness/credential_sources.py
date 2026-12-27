@@ -7,7 +7,8 @@ the owner's token or an App's API key, which `runner._backend_credential` still 
 - says what the session's container gets: `docker_args` (mounts and env by name) and `secret_env` (values the docker
   client passes by name, never on the command line);
 - checks the credential is usable before the container starts (`ready`), refusing with a stable `code`;
-- names a `lock_key` when two sessions on one credential must not run at once (one refresh token, #390), and a
+- names a `lock_key` when two sessions on one credential must not run at once (one refresh token, #390): the next one
+  starts once the CLI of the one before has ended; and a
   `label` the usage log records as the credential source.
 
 A source never falls back: a session it selects either runs on that source's credential or is refused. Sources are
@@ -18,6 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+from typing import Coroutine
+
+log = logging.getLogger("harness.credential_sources")
 
 
 class CredentialRefused(Exception):
@@ -62,10 +67,27 @@ def select(app_id: str, end_user: str) -> CredentialSource | None:
 
 
 class KeyedLocks:
-    """One asyncio lock per key, dropped once nobody holds or waits for it. `hold(key)` queues behind the holder."""
+    """One asyncio lock per key, dropped once nobody holds or waits for it. `hold(key)` queues behind the holder. A
+    holder that may leave something behind that still uses the credential calls `keep` before it lets go."""
 
     def __init__(self) -> None:
         self._locks: dict[str, list] = {}  # key -> [lock, holders and waiters]
+        self._kept: dict[str, tuple[asyncio.Task, CredentialRefused]] = {}
+
+    def keep(self, key: str, freed: Coroutine, refusal: CredentialRefused) -> None:
+        """Until `freed` has returned, `hold(key)` raises `refusal`, also for those that wait already: they learn why
+        they can't go on instead of waiting without an end. If `freed` raises (logged) or is cancelled, the key stays
+        kept and nothing tries again, so `freed` has to get over its own errors."""
+        def ended(task: asyncio.Task) -> None:
+            if task.cancelled():
+                return
+            if (error := task.exception()) is not None:
+                log.error("a kept credential stays in use: %s: %s", type(error).__name__, error, exc_info=error)
+            elif key in self._kept and self._kept[key][0] is task:
+                del self._kept[key]
+        task = asyncio.create_task(freed, name="credential-kept")
+        self._kept[key] = (task, refusal)
+        task.add_done_callback(ended)
 
     @contextlib.asynccontextmanager
     async def hold(self, key: str):
@@ -73,6 +95,9 @@ class KeyedLocks:
         entry[1] += 1
         try:
             async with entry[0]:
+                if key in self._kept:
+                    kept = self._kept[key][1]
+                    raise CredentialRefused(kept.code, str(kept))
                 yield
         finally:
             entry[1] -= 1

@@ -16,8 +16,10 @@ module, so a test that patches them here still reaches every backend.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import json
+import logging
 import subprocess
 import threading
 from pathlib import Path
@@ -29,6 +31,8 @@ from . import sandbox as docker_sandbox
 from .config import BackendConfig, SandboxConfig
 from .mcp_server import McpRelay, McpRelayError
 from .sandbox import run_cmd
+
+log = logging.getLogger("harness.cli_backends")
 
 # The bind-mount target every provider CLI runs in, and the proxy env every container needs.
 WORKSPACE = "/workspace"
@@ -108,6 +112,59 @@ class CliBackendError(Exception):
     def __init__(self, message: str = "", code: str = ""):
         super().__init__(message)
         self.code = code
+
+
+class CliNotStopped(CliBackendError):
+    """A CLI's `stop` could not make sure that the CLI has ended, so it may still use its login. It can be called
+    again."""
+
+
+# How a CLI container that no longer runs reads. One that is `created` may be about to start.
+ENDED_STATES = ("exited", "dead", "removing")
+KILL_SECONDS = 10       # how long a killed process gets to end
+RELAY_STOP_SECONDS = 45  # with the time a process gets to end, less than `hosted_runs.CLI_STOP_SECONDS`
+
+
+async def end_container(container: str) -> None:
+    """Remove the CLI container `container` and everything that runs in it. Returns once it is gone, or no longer runs
+    (`--rm` may be removing it already); otherwise raises CliNotStopped. A removal that fails is logged."""
+    code, out, err = await run_cmd(["docker", "rm", "-f", container], timeout=30)
+    text = f"{out}\n{err}"
+    if code == 0 or docker_sandbox.container_not_found(text, container):
+        return
+    problem = text.strip()[-300:] or f"exit code {code}"
+    await run_cmd(["docker", "kill", container], timeout=10)    # what runs in it ends even while it stays
+    code, out, err = await run_cmd(["docker", "container", "inspect", "--format", "{{.State.Status}}", container],
+                                   timeout=10)
+    if (code == 0 and out.strip() in ENDED_STATES) or docker_sandbox.container_not_found(f"{out}\n{err}", container):
+        log.info("CLI container %s has ended, though its removal failed: %s", container, problem)
+        return
+    log.warning("could not remove CLI container %s, which may still run: %s", container, problem)
+    raise CliNotStopped(f"could not remove CLI container {container}: {problem}")
+
+
+async def clear_container(container: str) -> None:
+    """Remove what an earlier process or turn left of `container` before its name is used again. If that fails (logged)
+    the new container can't start, because its name is taken."""
+    with contextlib.suppress(CliNotStopped):
+        await end_container(container)
+
+
+async def end_process(proc: subprocess.Popen | None, terminate: bool = True) -> bool:
+    """End a CLI's process: 2 seconds to end by itself (told to with `terminate`), then a kill. Whether it has ended."""
+    if proc is None or proc.poll() is not None:
+        return True
+    if terminate:
+        proc.terminate()
+    try:
+        await asyncio.to_thread(proc.wait, 2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            await asyncio.to_thread(proc.wait, KILL_SECONDS)
+        except subprocess.TimeoutExpired:
+            return False
+    return True
 
 
 async def check_network(network: str, backend: str) -> None:
@@ -198,7 +255,7 @@ class JsonlProcess:
             # The Windows daemon restart script force-stops Python. That skips
             # our finally block and can leave `docker run`'s container behind.
             # Remove only this session's deterministic container before reuse.
-            await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            await clear_container(self.container)
             await ready_domain(self.name, self.backend, self.app_id, self.api_key, self.end_user)
             await check_network(self.backend.network, self.name)   # before the MCP relay, which joins it too
             if self.mcp is not None:
@@ -265,26 +322,36 @@ class JsonlProcess:
         return jsonl_record(line, self.label)
 
     async def stop(self) -> None:
-        proc = self.process
-        self.process = None
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                await asyncio.to_thread(proc.wait, 2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                await asyncio.to_thread(proc.wait)
+        """End the CLI and its MCP relay. Returns once the CLI has ended; otherwise raises, and can be called again. The
+        relay has no login, so a relay that doesn't stop is only logged."""
+        ended = await end_process(self.process)
         for thread in self._threads:
             await asyncio.to_thread(thread.join, 0.5)
         if self._command_override is None:
-            await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
-            if self.mcp is not None:
-                await self.mcp.stop()
+            # Side by side, so a slow relay takes no time from the CLI's own stop; a cancel ends both.
+            problem, _ = await asyncio.gather(end_container(self.container), self._stop_relay(), return_exceptions=True)
+            if problem is not None:
+                raise problem
+        if not ended:
+            raise CliNotStopped(f"the {self.label} process did not end")
+        self.process = None
+
+    async def _stop_relay(self) -> None:
+        if self.mcp is None:
+            return
+        try:
+            await asyncio.wait_for(self.mcp.stop(), RELAY_STOP_SECONDS)
+        except Exception as e:  # noqa: BLE001 - whatever it is, the CLI's own end is what counts
+            log.warning("could not stop the MCP relay of session %s: %s: %s", self.session_id, type(e).__name__, e)
 
 
 class TurnProcess:
     """One print-mode process per turn (Cursor Agent, kind: cli backends): its reader threads, the follow-ups queued
-    while it runs, and closing it. A subclass sets `process`, `_events`, `_stderr`, `_threads` and `_followups`."""
+    while it runs, and closing it. A subclass sets `container`, `process`, `_events`, `_stderr`, `_threads`, `_followups`
+    and `_command_override`."""
+
+    container: str
+    _command_override: list[str] | None
 
     def _spawn(self, argv: list[str], env: dict) -> None:
         loop = asyncio.get_running_loop()
@@ -337,23 +404,25 @@ class TurnProcess:
         prompts, self._followups = self._followups, []
         await self._close_process(terminate=False)
         if self._command_override is None:
-            await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
+            await clear_container(self.container)
         return "Messages received while the prior turn was running:\n\n" + "\n\n".join(prompts)
 
     async def _close_process(self, terminate: bool) -> None:
-        proc = self.process
-        self.process = None
-        if proc is not None and proc.poll() is None:
-            if terminate:
-                proc.terminate()
-            try:
-                await asyncio.to_thread(proc.wait, 2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                await asyncio.to_thread(proc.wait)
+        ended = await end_process(self.process, terminate)
         for thread in self._threads:
             await asyncio.to_thread(thread.join, 0.5)
+        if not ended:
+            raise CliNotStopped("the CLI's process did not end")
+        self.process = None
         self._threads = []
+
+    async def stop(self) -> None:
+        """End the CLI. Returns once it has ended; otherwise raises, and can be called again."""
+        try:
+            await self._close_process(terminate=True)
+        finally:
+            if self._command_override is None:
+                await end_container(self.container)
 
 
 # --- config-declared print-mode CLIs (#168) -------------------------------------------------------------------------
