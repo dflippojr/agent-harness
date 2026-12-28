@@ -25,7 +25,7 @@ import unicodedata
 from functools import cached_property
 from pathlib import Path
 
-from .fileops import FileOps, ToolError, normalize_path, resolve_path, unshown
+from .fileops import FileOps, ToolError, normalize_path, resolve_path, unshown, with_png_ending
 from .storage import is_reparse_point
 from .tools import clone_dest
 
@@ -283,7 +283,9 @@ class CallPaths:
     @cached_property
     def all(self) -> list[CallPath]:
         value = self.args.get(self.key)
-        if value is None or value == "":
+        if self.name == "generate_image":
+            value = with_png_ending(str(value or ""))
+        elif value is None or value == "":
             if self.name in _DEFAULT_HERE:
                 value = "."
             elif self.name == "git_clone":
