@@ -22,6 +22,7 @@ from harness_modules.notifications.service import Notifier, _shows
 from test_codex_approval_ids import FakeCli, _ask, _drop, _permission, _request, _session
 from test_codex_approval_ids import manager as manager  # the fixture
 from test_daemon import make_cfg
+from waits import scaled
 
 COMMAND = {"command": "make test", "cwd": "/workspace"}
 FIELD = "\u25b8 "  # starts each field of a card; no value can contain it
@@ -89,7 +90,7 @@ async def _restart(m: Manager, sid: str, decided: str = "") -> None:
 def _declined(m: Manager, event: PermissionRequest) -> dict:
     """The event's one recorded decision, after checking that it was refused without a card."""
     sid, cli = _session(m, "codex"), FakeCli()
-    asyncio.run(asyncio.wait_for(m.runner._permission_request(sid, cli, event, recovered=False), 5))
+    asyncio.run(asyncio.wait_for(m.runner._permission_request(sid, cli, event, recovered=False), scaled(5)))
     assert cli.answers == [(event.request_id, "deny")]
     assert m.db.sessions.approvals(sid) == []
     [data] = [e["data"] for e in m.db.sessions.events(sid) if e["type"] == "tool_call"]
@@ -184,7 +185,7 @@ def test_the_same_request_asked_again_after_a_restart_keeps_its_one_card(asking,
         task = await _ask(m, sid, cli, _as(SAME[name](2), "call_B"), recovered=True)
         [card] = m.db.sessions.approvals(sid)
         m.decide(sid, card["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [(2, "allow")]
 
     asyncio.run(body())
@@ -330,7 +331,7 @@ def test_a_change_inside_the_workspace_still_needs_no_card(tmp_path):
     sid, cli = _session(m, "codex"), FakeCli()
     try:
         asyncio.run(asyncio.wait_for(m.runner._permission_request(
-            sid, cli, _file(_change(move_path="src/b.py"), _change("c", "delete", "x")), recovered=False), 5))
+            sid, cli, _file(_change(move_path="src/b.py"), _change("c", "delete", "x")), recovered=False), scaled(5)))
         assert cli.answers == [(1, "allow")]
     finally:
         m.db.close()

@@ -17,6 +17,7 @@ from harness.db import Database
 from harness.metrics import _canary_metrics, _Out
 from harness.runner import Runner
 from harness.scheduler import GpuScheduler
+from waits import scaled
 
 
 def _db(tmp_path) -> Database:
@@ -340,7 +341,7 @@ def test_a_bad_slot_time_disables_the_nightly_with_a_log_instead_of_killing_the_
     async def body():
         n = Nightly(Fake(), CanaryConfig(enabled=True, at=185), sha=lambda: "abc")
         n.start()
-        await asyncio.wait_for(n._task, 1)  # the loop ends on its own, without raising
+        await asyncio.wait_for(n._task, scaled(30))  # the loop ends on its own, without raising
         await n.stop()
     with caplog.at_level("ERROR", logger="harness.canary"):
         run(body())
@@ -446,7 +447,7 @@ def test_an_ineligible_member_waiter_neither_preempts_nor_starves_the_canary():
         assert sch.holder == "canary" and c.done()  # not starved behind a waiter that can't run
         assert not sch.real_waiting()
         host = _gate_host(sch)
-        await asyncio.wait_for(Runner._gpu_gate(host, "canary"), 1)  # no preemption, no spin
+        await asyncio.wait_for(Runner._gpu_gate(host, "canary"), scaled(30))  # no preemption, no spin
         assert sch.holder == "canary" and host.yields == {} and host.acquires == 0
         # the member's cap frees up: now it is a real session that would be granted, and it goes first
         capped.clear()

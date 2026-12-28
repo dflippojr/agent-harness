@@ -573,7 +573,7 @@ def test_reject_during_review_stays_rejected_and_reopenable(tmp_path):
                            reviewer=reviewer)
         reviewer.start()
         store._propose_locked(bundle(), "s1")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         row = SkillRecordStore(db).list_skill_proposals()[0]
         store.reject(row["id"], "nope")
         assert SkillRecordStore(db).skill_proposal(row["id"])["status"] == "rejected"
@@ -615,7 +615,7 @@ def test_delete_during_review_allows_repropose_and_install(tmp_path):
                            reviewer=reviewer)
         reviewer.start()
         store._propose_locked(bundle(), "s1")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         row = SkillRecordStore(db).list_skill_proposals()[0]
         store.delete_draft(row["id"])
         assert SkillRecordStore(db).skill_proposal(row["id"]) is None
@@ -1100,7 +1100,7 @@ def test_gpu_preempt_keeps_review_loop_alive(tmp_path):
                            reviewer=reviewer)
         reviewer.start()
         store._propose_locked(bundle(), "s1")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         idle["value"] = False
         deadline = time.time() + 3
         while time.time() < deadline:
@@ -1118,7 +1118,8 @@ def test_gpu_preempt_keeps_review_loop_alive(tmp_path):
         started.clear()
         idle["value"] = True
         reviewer._wake.set()
-        await asyncio.wait_for(started.wait(), timeout=3)
+        # Less than the 15 s after which the loop looks for work without being woken.
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         assert runs["n"] == 2
         deadline = time.time() + 3
         while time.time() < deadline and SkillRecordStore(db).list_skill_review_jobs()[0]["status"] != "done":
@@ -1152,7 +1153,7 @@ def test_stop_does_not_requeue_hosted_review_as_gpu_preempt(tmp_path):
         row = SkillRecordStore(db).list_skill_proposals()[0]
         reviewer.start()
         reviewer.enqueue(row["id"], row["content_hash"], mode="hosted")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         await reviewer.stop()
         job = SkillRecordStore(db).list_skill_review_jobs()[0]
         assert job["status"] == "running"
@@ -1186,7 +1187,7 @@ def test_stop_leaves_local_review_running_for_reconcile(tmp_path):
                            reviewer=reviewer)
         reviewer.start()
         store._propose_locked(bundle(), "s1")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         await reviewer.stop()
         job = SkillRecordStore(db).list_skill_review_jobs()[0]
         assert job["status"] == "running"
@@ -1223,7 +1224,7 @@ def test_hosted_review_ignores_gpu_busy(tmp_path):
         row = SkillRecordStore(db).list_skill_proposals()[0]
         reviewer.start()
         reviewer.enqueue(row["id"], row["content_hash"], mode="hosted")
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=scaled(3))
         deadline = time.time() + 3
         while time.time() < deadline and SkillRecordStore(db).list_skill_review_jobs()[0]["status"] != "done":
             await asyncio.sleep(0.05)

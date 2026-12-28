@@ -18,6 +18,7 @@ from test_claude_approval_card import _claude
 from test_codex_approval_card import COMMAND, FIELD, _change, _command, _elicitation, _file, _network, _restart
 from test_codex_approval_ids import FakeCli, _ask, _drop, _permission, _session, manager  # noqa: F401 (a fixture)
 from test_daemon import make_cfg
+from waits import scaled
 
 BASH = {"command": "make test"}
 ENV = {"environmentId": "local"}  # every Codex command request names one
@@ -89,7 +90,7 @@ def _statuses(m: Manager, sid: str) -> list[str]:
 def test_a_new_request_needs_no_person_here(eager):
     """What the tests below rely on."""
     sid, cli = _session(eager, "claude"), FakeCli()
-    asyncio.run(asyncio.wait_for(eager.runner._permission_request(sid, cli, _claude("Bash", BASH), True), 5))
+    asyncio.run(asyncio.wait_for(eager.runner._permission_request(sid, cli, _claude("Bash", BASH), True), scaled(5)))
     assert cli.answers == [("r-1", "allow")]
 
 
@@ -129,7 +130,7 @@ def test_an_open_card_in_the_former_form_is_replaced_and_a_person_decides(eager,
         assert (closed["type"], closed["data"]) == ("approval_decided",
                                                     {"id": "a-old", "status": "cancelled", "note": REPLACED})
         m.decide(sid, new["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [(event.request_id, "allow")]
         assert m.db.sessions.get_session(sid)["status"] == "running"  # so its clock goes on
 
@@ -145,7 +146,7 @@ def test_a_replaced_card_does_not_end_the_run_when_its_time_is_over(eager):
         await _restart(m, sid)
         task = await _ask(m, sid, cli, event, recovered=True)
         m.decide(sid, m.db.sessions.approvals(sid)[-1]["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         with m.db.lock:
             m.db.conn.execute("UPDATE approvals SET created_at = ? WHERE id = 'a-old'", (time.time() - 61,))
         run = asyncio.create_task(asyncio.sleep(30))
@@ -212,7 +213,7 @@ def test_two_cards_for_the_same_call_are_both_replaced_and_a_person_decides_each
         first = await _ask(m, sid, cli, event, recovered=True)
         assert _statuses(m, sid) == ["cancelled", "cancelled", "pending"]
         m.decide(sid, m.db.sessions.approvals(sid)[-1]["id"], approve=True)
-        await asyncio.wait_for(first, 5)
+        await asyncio.wait_for(first, scaled(5))
         assert cli.answers == [("r-2", "allow")]
         second = await _ask(m, sid, cli, _claude("Bash", BASH, "r-3", "toolu-9"), recovered=True)
         assert _statuses(m, sid)[-1] == "pending" and cli.answers == [("r-2", "allow")]
@@ -235,7 +236,7 @@ def test_a_card_that_a_later_request_can_still_match_stays_open(eager):
         same = await _ask(m, sid, cli, _command(3, **COMMAND, reason="two"), recovered=True)
         assert _statuses(m, sid) == ["pending"] * 3
         m.decide(sid, "a-1", approve=True)
-        await asyncio.wait_for(same, 5)
+        await asyncio.wait_for(same, scaled(5))
         assert cli.answers == [(3, "allow")]
         await _drop(other)
 

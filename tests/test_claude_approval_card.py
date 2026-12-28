@@ -18,6 +18,7 @@ from harness_modules.notifications.service import Notifier
 from test_codex_approval_card import FAKES, FIELD, _fields, _restart
 from test_codex_approval_ids import FakeCli, _ask, _drop, _session
 from test_daemon import make_cfg
+from waits import scaled
 
 BASH = {"command": "make test", "timeout": 60000}
 SAYS = "About this request, written by the model"
@@ -189,7 +190,7 @@ def test_the_same_call_asked_again_after_a_restart_keeps_its_one_card(asking, na
         task = await _ask(m, sid, cli, _claude(tool, again, "r-2", call_id, description=after), recovered=True)
         [card] = m.db.sessions.approvals(sid)
         m.decide(sid, card["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [("r-2", "allow")]
 
     asyncio.run(body())
@@ -268,7 +269,8 @@ def test_text_in_a_request_never_looks_like_a_field(asking, place, fake):
     event = PLACES[place](fake)
     if place == "path" and unshown_change(event.tool, event.args):
         cli = FakeCli()
-        asyncio.run(asyncio.wait_for(asking.runner._permission_request(_session(asking, "claude"), cli, event, False), 5))
+        asyncio.run(asyncio.wait_for(asking.runner._permission_request(_session(asking, "claude"), cli, event, False),
+                                     scaled(5)))
         assert cli.answers == [("r-1", "deny")] and asking.db.sessions.pending_approvals() == []
         text = _shown(event)
     elif fake == "\ud800":  # half a character: JSON can hold it, the database cannot
@@ -388,7 +390,7 @@ def test_the_answer_to_claude_is_what_it_was(asking, approve, answer):
         cli.send = send
         task = await _ask(m, sid, cli, _claude("Bash", BASH, description="Run the tests"))
         m.decide(sid, m.db.sessions.approvals(sid)[0]["id"], approve=approve, note="" if approve else "no")
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
 
     asyncio.run(body())
     assert sent == [{"type": "control_response",

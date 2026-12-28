@@ -24,6 +24,7 @@ from harness.config import BackendConfig, SandboxConfig
 from harness.manager import Manager
 from test_daemon import make_cfg, wait_status
 from test_phase8 import FAKE_CLAUDE
+from waits import scaled
 
 FAILED = "Error response from daemon: could not kill container: tried to kill container, but did not receive an exit event"
 IN_PROGRESS = "Error response from daemon: removal of container {name} is already in progress"
@@ -547,7 +548,7 @@ def test_a_stop_ends_when_the_process_does_not(tmp_path, monkeypatch, kind):
         engine.states[cli.container] = "running"
         cli.process = Stuck()
         with pytest.raises(cli_backends.CliNotStopped):
-            await asyncio.wait_for(cli.stop(), 5)
+            await asyncio.wait_for(cli.stop(), scaled(30))
         assert engine.states == {}
         cli.process.code = -9
         await cli.stop()
@@ -602,10 +603,11 @@ def test_a_slow_relay_is_stopped_beside_the_cli(tmp_path, monkeypatch, then):
             engine.free.set()
             await until(lambda: not engine.states)
             relay.free.set()
-            await asyncio.wait_for(stopping, 2)
+            # Here and below: less than RELAY_STOP_SECONDS (45), which would end the stop by itself.
+            await asyncio.wait_for(stopping, scaled(5))
         else:
             stopping.cancel()
-            done, _ = await asyncio.wait({stopping}, timeout=2)
+            done, _ = await asyncio.wait({stopping}, timeout=scaled(5))
             assert done and stopping.cancelled() and relay.over is relay.began
         assert cli_backends.KILL_SECONDS + cli_backends.RELAY_STOP_SECONDS + 4 < hosted_runs.CLI_STOP_SECONDS
     asyncio.run(body())

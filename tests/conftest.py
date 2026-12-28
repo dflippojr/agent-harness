@@ -4,6 +4,7 @@ import re
 import shutil
 import tempfile
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,8 +20,10 @@ response_model_capture.install()
 
 from harness import backend_state, cli_domains, manager as manager_mod, metrics, sandbox, secret_scan, stables_shell
 from harness.fileops import grant_tree_owner_access
+from harness.policy_checks import PolicyChecks
 from harness_modules.local_model import service as gpu_guard
 from harness_modules.local_model.warmup import READY, ModelWarmer
+from leftover_objects import collector_waits, left_behind  # noqa: F401 - fixtures
 from stray_drive_guard import pytest_sessionfinish  # noqa: F401 - pytest finds this hook by name
 from suite_timing import pytest_runtest_logreport, pytest_terminal_summary  # noqa: F401 - likewise
 import shared_setup
@@ -122,6 +125,29 @@ def fresh_sandbox_checks(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolated_local_supervision(monkeypatch, tmp_path):
     isolate_local_supervision(monkeypatch, tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def policy_workers_end_with_the_test():
+    """Every Manager starts four threads for its policy decisions, and most tests never stop theirs. A few thousand idle
+    ones in a worker process slow the tests that measure how long the event loop is held, so the pools a test opened
+    are closed after it. A pool of a module-scoped fixture was opened before this one and stays open. Its own patcher,
+    so a test's `monkeypatch.undo()` does not drop it; weak references, so a test can still drop a pool."""
+    opened: list[weakref.ref[PolicyChecks]] = []
+    real_init = PolicyChecks.__init__
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        opened.append(weakref.ref(self))
+
+    patcher = pytest.MonkeyPatch()
+    patcher.setattr(PolicyChecks, "__init__", init)
+    yield
+    patcher.undo()
+    for ref in opened:
+        checks = ref()
+        if checks is not None:
+            checks.close()
 
 
 @pytest.fixture(autouse=True)

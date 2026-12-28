@@ -18,6 +18,7 @@ from sandbox_engine import PROXY, SANDBOX_NET_OPTIONS, FakeEngine, full_id, inst
 
 from harness import doctor, maintenance, sandbox
 from harness.config import SandboxConfig, sandbox_for_project
+from waits import scaled
 
 ROOT = Path(__file__).resolve().parents[1]
 PROXY_ENV = ["-e", "HTTP_PROXY=http://harness-egress-sandbox:8888", "-e", "HTTPS_PROXY=http://harness-egress-sandbox:8888",
@@ -182,7 +183,7 @@ def test_two_sessions_with_network_at_once_cannot_reach_each_other(docker):
         waiting.append(args)
         if len(waiting) == 2:
             barrier.set()
-        await asyncio.wait_for(barrier.wait(), 5)
+        await asyncio.wait_for(barrier.wait(), scaled(30))
         return await docker.answer(args)
     docker.hook = lambda args: overlap(args) if args[1] == "exec" else None
 

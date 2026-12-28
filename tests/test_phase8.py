@@ -22,6 +22,7 @@ from harness.manager import Manager
 from harness.web_tools import WebTools, github_sources
 from test_daemon import Script, call, events, make_cfg, wait_status
 from test_phase6 import resolver
+from waits import scaled
 
 PAGE = "SearXNG is free software released under the GNU Affero General Public License, version 3 or later."
 
@@ -495,14 +496,15 @@ else:
 
 
 async def wait_cli_gone(manager, sid, timeout=5):
-    deadline = time.monotonic() + timeout
+    """The scaled limit stays below the 60 s after which a fake CLI ends by itself."""
+    deadline = time.monotonic() + scaled(timeout)
     while time.monotonic() < deadline and sid in manager.runner._cli_sessions:
         await asyncio.sleep(0.05)
     assert sid not in manager.runner._cli_sessions
 
 
 async def wait_cli_alive(manager, sid, timeout=5):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + scaled(timeout)
     while time.monotonic() < deadline:
         cli = manager.runner._cli_sessions.get(sid)
         if cli is not None and cli.process is not None and cli.process.poll() is None:

@@ -14,6 +14,7 @@ from harness.settings_keys import build_registry
 from harness_modules.local_model import doctor
 from test_daemon import make_cfg, Script
 from harness.llm import Completion
+from waits import looks_no_more, scaled
 
 ROUTES = {"/models/status", "/models/warm", "/gpu", "/gpu/{action}", "/resources",
           "/resources/diagnostics", "/resources/{action}", "/api/v1/models/status", "/api/v1/models/warm"}
@@ -79,7 +80,9 @@ def test_images_refuses_gpu_takeover_without_supervision(tmp_path):
     m.db.close()
 
 
-def test_recovered_images_fail_visibly_without_supervision(tmp_path):
+def test_recovered_images_fail_visibly_without_supervision(tmp_path, monkeypatch):
+    from harness_modules.images import service
+    looks_no_more(monkeypatch, service)  # `wait` would look again every 10 s
     m = manager(tmp_path)
     m.cfg.images.enabled = True
     m.cfg.images.work_dir = str(tmp_path / 'images')
@@ -101,7 +104,7 @@ def test_recovered_images_fail_visibly_without_supervision(tmp_path):
         svc.start()
         try:
             for job in jobs:
-                result = await asyncio.wait_for(svc.wait(job['id']), 2)
+                result = await asyncio.wait_for(svc.wait(job['id']), scaled(30))
                 assert result['status'] == 'failed' and 'supervision module' in result['error']
                 assert result['finished_at'] is not None
             assert all(event.is_set() for event in events)

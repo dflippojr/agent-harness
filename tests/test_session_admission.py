@@ -10,6 +10,7 @@ import sys
 import time
 
 import pytest
+from functools import partial
 from fastapi.testclient import TestClient
 
 from harness.backends.claude import call_card
@@ -27,7 +28,7 @@ from test_daemon import Script, call, make_cfg, wait_status
 from test_household import ALICE, OWNER, H, create_member, household
 from test_phase6 import wait_for
 from test_phase8 import FAKE_CLAUDE, _claude_manager
-from waits import scaled
+from waits import LOOKS_NO_MORE, scaled
 
 LIMITS = "/api/admin/v1/apps/{}/limits"
 
@@ -219,7 +220,7 @@ def test_a_session_back_from_an_offline_mac_keeps_its_place_under_the_cap(tmp_pa
         await asyncio.sleep(0.1)
         assert m.scheduler.holder is None and not other.done()  # the parked one still holds the App's slot
         mac.back()
-        await asyncio.wait_for(waiting, 5)
+        await asyncio.wait_for(waiting, scaled(30))
         assert m.scheduler.holder == "macsess001" and not other.done()
         assert m.db.sessions.get_session("macsess001")["status"] == "running" and m.runner.admitted == {}
         other.cancel()
@@ -240,8 +241,8 @@ def test_a_mac_session_recovered_after_a_restart_keeps_its_place_under_a_lowered
         waiting = asyncio.create_task(m.runner._wait_for_target("macsess002"))  # the recovered run's setup
         await _until(lambda: m.db.sessions.get_session("macsess002")["status"] == "waiting_target")
         mac.back()
-        await asyncio.wait_for(waiting, 5)
-        await asyncio.wait_for(m.runner._acquire("macsess002"), 5)
+        await asyncio.wait_for(waiting, scaled(30))
+        await asyncio.wait_for(m.runner._acquire("macsess002"), scaled(30))
         assert m.scheduler.holder == "macsess002" and m.runner.admitted == {}
     asyncio.run(body())
 
@@ -363,8 +364,8 @@ def test_a_running_session_saved_before_places_were_recorded_keeps_its_place_onc
         waiting = asyncio.create_task(m.runner._wait_for_target("oldrun0001"))
         await _until(lambda: m.db.sessions.get_session("oldrun0001")["status"] == "waiting_target")
         mac.back()
-        await asyncio.wait_for(waiting, 5)
-        await asyncio.wait_for(m.runner._acquire("oldrun0001"), 5)
+        await asyncio.wait_for(waiting, scaled(30))
+        await asyncio.wait_for(m.runner._acquire("oldrun0001"), scaled(30))
         assert m.scheduler.holder == "oldrun0001"
     asyncio.run(body())
 
@@ -470,7 +471,7 @@ def test_a_message_waits_for_a_run_still_ending_before_it_restarts_the_session(t
             ending.set()
         else:
             old.cancel()
-        await asyncio.wait_for(sending, 5)
+        await asyncio.wait_for(sending, scaled(30))
         s = await wait_status(m, "winding001", "done", "failed", timeout=10)
         assert (s["status"], s["answer"]) == ("done", "ok")
         await m.stop()
@@ -595,7 +596,7 @@ def test_an_apps_hosted_sessions_waiting_on_a_slot_cannot_both_pass_its_running_
     asyncio.run(body())
 
 
-def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tmp_path):
+def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tmp_path, monkeypatch):
     """After a restart an App's queued session may reach admission before its parked one: waiting for the parked one
     to end must not keep that one from coming back (and its approval from expiring)."""
     async def body():
@@ -604,18 +605,20 @@ def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tm
         assert m.db.apps.set_app_limits(app_id, {"max_running": 1})
         _insert(m, "queued0002", "queued", app_id=app_id)
         _insert(m, "parked0002", "waiting_approval", app_id=app_id)
+        # It would look again every 5 s: here only the end of the parked one may let the queued one in.
+        monkeypatch.setattr(m.scheduler, "wait_eligible", partial(m.scheduler.wait_eligible, poll=LOOKS_NO_MORE))
         async def admit(sid):
             async with contextlib.AsyncExitStack() as stack:
                 await m.runner._admit_hosted(sid, m.db.sessions.get_session(sid), stack)
         waiting = asyncio.create_task(admit("queued0002"))
         await asyncio.sleep(0.1)
         assert not waiting.done()
-        await asyncio.wait_for(admit("parked0002"), 2)
+        await asyncio.wait_for(admit("parked0002"), scaled(30))
         await asyncio.sleep(0.1)
         assert not waiting.done()  # the parked one still holds the App's only running slot
         m.db.sessions.update_session("parked0002", status="done")
         m.runner._unreserve("parked0002")
-        await asyncio.wait_for(waiting, 2)
+        await asyncio.wait_for(waiting, scaled(30))
     asyncio.run(body())
 
 
@@ -1291,7 +1294,7 @@ def test_a_cancelled_app_tool_wait_does_not_wait_for_the_gpu_again(tmp_path, mon
             resumed.append(True)
         call_ = asyncio.create_task(m.app_tools.call(m.db.sessions.get_session("apptool001"), "c1", "lookup", {},
                                                      on_wait=parked.set, on_resume=resume))
-        await asyncio.wait_for(parked.wait(), 5)
+        await asyncio.wait_for(parked.wait(), scaled(30))
         call_.cancel()
         await asyncio.gather(call_, return_exceptions=True)
         assert resumed == []
@@ -1332,7 +1335,8 @@ def test_a_deadline_watch_leaves_the_next_run_alone(tmp_path):
         m.db.sessions.update_session("nextrun002", run={"started_at": 2000.0, HOLDS_PLACE: True})
         m.runner._clocks["nextrun002"] = RunClock(spent=5)   # the old run's, spent
         old = asyncio.create_task(asyncio.sleep(60))
-        await asyncio.wait_for(m.runner._watch_deadlines("nextrun002", old, 1000.0), 2)
+        # It ends at its first look, not at the next one 30 s later.
+        await asyncio.wait_for(m.runner._watch_deadlines("nextrun002", old, 1000.0), scaled(5))
         assert not old.cancelled() and "nextrun002" not in m.runner._deadline_hit
         await m.runner._end_on_deadline("nextrun002", "budget_time", 1000.0)
         assert m.db.sessions.get_session("nextrun002")["status"] == "queued"

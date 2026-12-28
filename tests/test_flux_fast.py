@@ -1065,7 +1065,7 @@ def _delayed_interrupt_scenario(tmp_path, cancel_budget: float | None = None, st
         assert state["running"] == "p1"
 
         cancelling = asyncio.create_task(m.images.cancel(first["id"]))
-        await asyncio.wait_for(interrupt_received.wait(), timeout=2)
+        await asyncio.wait_for(interrupt_received.wait(), timeout=scaled(30))
         assert not cancelling.done()
         assert state["prompts"] == ["p1"]
 
@@ -1288,10 +1288,10 @@ def test_cancel_during_exclusive_gate_wait_does_not_boot_comfy(tmp_path):
         m.images.runner.gate = gate
         job = m.images.submit("behind the language model")
         task = asyncio.create_task(m.images._run_batch(job["id"]))
-        await asyncio.wait_for(gate.waiting.wait(), timeout=2)
+        await asyncio.wait_for(gate.waiting.wait(), timeout=scaled(30))
         await m.images.cancel(job["id"])
         gate.allow.set()
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=scaled(30))
         assert (await m.images.wait(job["id"]))["status"] == "failed"
         assert server.calls == []
         assert comfy_starts == []

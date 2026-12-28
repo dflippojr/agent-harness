@@ -20,6 +20,7 @@ from test_codex_approval_card import COMMAND, _command, _restart
 from test_codex_approval_ids import FakeCli, _ask, _drop, _session
 from test_daemon import make_cfg, wait_status
 from test_phase8 import _claude_manager
+from waits import scaled
 
 OVER = "The turn is over, so nothing waits for this decision any more."
 REFUSED = "Asked again and refused, with no new card."
@@ -98,7 +99,7 @@ def test_a_person_decides_the_call_when_the_server_stops_before_its_new_card_is_
         monkeypatch.setattr(checks, "decide", never)
         event = _command(3, **COMMAND, **ENV)
         task = asyncio.create_task(m.runner._permission_request(sid, cli, event, recovered=True))
-        await asyncio.wait_for(asked.wait(), 5)
+        await asyncio.wait_for(asked.wait(), scaled(30))
         await _drop(task)
         monkeypatch.setattr(checks, "decide", decide)
         await _restart_again(m, sid)
@@ -118,7 +119,7 @@ def test_a_former_card_is_forgotten_once_its_new_card_is_stored(eager):
         new = m.db.sessions.approvals(sid)[-1]["id"]
         assert _kept(m, sid) == [new]
         m.decide(sid, new, approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [(2, "deny"), (3, "allow")] and _kept(m, sid) == []
 
     asyncio.run(body())
@@ -150,7 +151,7 @@ def test_a_declined_request_leaves_a_card_that_a_later_request_can_match(eager):
         task = await _ask(m, sid, cli, _command(3, **COMMAND), recovered=True)
         assert _statuses(m, sid) == ["pending"]
         m.decide(sid, "a-old", approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [(2, "deny"), (3, "allow")]
 
     asyncio.run(body())
@@ -213,7 +214,7 @@ async def _come_back(m: Manager, name: str, sid: str, cli: FakeCli, event: Permi
     task = await _ask(m, sid, cli, event, recovered=True)
     assert cli.answers == [] and _statuses(m, sid) == ["pending", "pending"]  # a person decides the new card
     m.decide(sid, m.db.sessions.approvals(sid)[-1]["id"], approve=True)
-    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(task, scaled(5))
     assert cli.answers == [(event.request_id, "allow")]
 
 
@@ -228,7 +229,7 @@ def test_a_card_left_open_still_answers_a_later_request(eager, name):
         task = await _ask(m, sid, cli, later, recovered=True)
         assert len(cli.answers) == 1 and len(m.db.sessions.approvals(sid)) == 2
         m.decide(sid, left, approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers[1:] == [(later.request_id, "allow")]
 
     asyncio.run(body())
@@ -450,7 +451,7 @@ def test_a_denial_of_a_new_card_that_the_cli_never_heard_is_kept(eager, monkeypa
         task = await _ask(m, sid, Gone(), asked("r-1"))
         m.decide(sid, None, approve=False)
         with pytest.raises(ConnectionError):
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, scaled(5))
         monkeypatch.setattr(m.runner, "_review_ask", review)
         await _restart(m, sid)
         cli = FakeCli()
@@ -470,7 +471,7 @@ def test_a_card_that_was_answered_is_kept_for_no_restart(eager, approve):
         task = await _ask(m, sid, cli, _bash("Run the tests"), recovered=True)
         assert m.db.sessions.get_session(sid)["run"]["unanswered_approvals"] == ["a-old"]
         m.decide(sid, "a-old", approve=approve)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert m.db.sessions.get_session(sid)["run"]["unanswered_approvals"] == []
 
     asyncio.run(body())

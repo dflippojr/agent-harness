@@ -57,11 +57,11 @@ def test_scheduler_pause_holds_grants_and_front_requeue():
         await asyncio.sleep(0)
         assert s.positions() == {"a": 1, "b": 2}
         s.set_paused(False)
-        await asyncio.wait_for(waiter_a, 1)
+        await asyncio.wait_for(waiter_a, scaled(30))
         assert s.holder == "a"
         assert not waiter_b.done()
         s.release("a")
-        await asyncio.wait_for(waiter_b, 1)
+        await asyncio.wait_for(waiter_b, scaled(30))
     asyncio.run(body())
 
 
@@ -81,7 +81,7 @@ def test_scheduler_waits_for_snapshot_to_drain():
         await b
         assert not drained.done()
         s.release("b")
-        await asyncio.wait_for(drained, 1)
+        await asyncio.wait_for(drained, scaled(30))
     asyncio.run(body())
 
 

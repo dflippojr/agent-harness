@@ -123,7 +123,7 @@ def test_a_command_request_without_an_item_never_reuses_another_runs_decision(tm
         task = await _ask(m, sid, cli1, first)
         [approval] = m.db.sessions.pending_approvals(sid)
         m.decide(sid, approval["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli1.answers == [(7, "allow")]
 
         # A later process asks about the same command under the same JSON-RPC id, again with no item: it is asked

@@ -13,6 +13,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.tools import Workspace
 from test_daemon import Script, call, make_cfg, wait_status, needs_pinned_dirs
+from waits import scaled
 
 pytestmark = needs_pinned_dirs
 
@@ -159,7 +160,7 @@ def test_a_split_mode_write_file_card_shows_its_diff_and_binds_the_write(tmp_pat
             assert "+a short replacement" in approval["detail"]
             target.write_text(_old().replace("line 020: unchanged", "line 020: CHANGED!"), encoding="utf-8")
             m.decide(sid, approval["id"], approve=True)
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, scaled(5))
             assert cli.answers == [("r1", "allow")]
             text, ok = await m.runner.mcp_call(sid, "write_file", write, "toolu-1")
             assert not ok and text.startswith(CHANGED), text

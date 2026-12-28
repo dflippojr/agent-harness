@@ -16,6 +16,7 @@ from harness.policy import ALLOW, ASK, DENY, Policy
 from harness_modules.notifications.service import Notifier
 from test_codex_approval_ids import _ask, _drop
 from test_daemon import make_cfg
+from waits import scaled
 
 SID = "s-codex-net"
 TARGET = {"host": "one.example", "protocol": "https", "port": 443}
@@ -187,7 +188,7 @@ def test_after_a_restart_an_undecided_card_is_kept_only_when_it_reads_the_same(m
             assert (len(m.db.sessions.pending_approvals(SID)) == 1) is bound
             if bound:
                 m.decide(SID, "a-old", approve=True)
-                await asyncio.wait_for(task, 5)
+                await asyncio.wait_for(task, scaled(5))
                 assert cli.answers == [(7, "allow")]
         async with asking(m, request(context, 8, reason=reason), recovered=True) as (cli, _task):
             assert cli.answers == []

@@ -23,6 +23,7 @@ from harness.session_store import SessionStore
 from harness.manager import HarnessError, Manager
 from sdk.harness_client import Harness, HarnessError as SDKError
 from test_daemon import Script, make_cfg
+from waits import scaled
 
 PRIVATE = "SECRET_PROMPT_HEALTH_FINANCE_TOOL_PATH_LOGIN_CODE_CLAIM"
 DAY = 86400
@@ -700,8 +701,8 @@ def test_login_poll_cannot_observe_completion_before_audit_settles(monkeypatch):
                 view.result(timeout=0.05)
         finally:
             release.set()
-        terminal.result(timeout=5)
-        result = view.result(timeout=5)
+        terminal.result(timeout=scaled(30))
+        result = view.result(timeout=scaled(30))
     assert result["state"] == "completed"
     assert result["error"] == {"code": "audit_record_incomplete", "operation_id": "completion-operation",
                                "may_have_completed": True, "retryable": False}
