@@ -600,6 +600,8 @@ def _unlistable(patch: pytest.MonkeyPatch, folder: Path) -> None:
     real = os.scandir
 
     def scandir(path="."):
+        if isinstance(path, int):  # an open folder: how shutil.rmtree lists one, also pytest's when it clears tmp_path
+            return real(path)
         if os.path.normcase(os.path.abspath(path)) == os.path.normcase(str(folder)):
             raise PermissionError(13, "Permission denied", os.fspath(path))
         return real(path)
