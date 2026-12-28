@@ -10,11 +10,13 @@ Synthetic data only.
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,7 @@ from harness import pattern_search
 from harness.policy import ALLOW, DENY, Policy
 from harness.policy_checks import PolicyChecks
 from test_find_time_limit import SLOW_PATTERN, SLOW_TEXT
+from waits import scaled
 
 LIMIT_SECONDS = 0.3
 SLACK_SECONDS = 0.25
@@ -291,12 +294,133 @@ def test_stop_then_start_while_slow_decisions_run_never_exceeds_the_worker_ceili
 
 
 def test_pools_that_are_dropped_do_not_leave_threads_behind():
-    import gc
     before = len(_policy_threads())
     for _ in range(10):
         PolicyChecks(workers=2)
     gc.collect()
     assert _until(lambda: len(_policy_threads()) <= before), f"{len(_policy_threads()) - before} threads left behind"
+
+
+async def _decided(checks):
+    assert (await checks.decide("session-a", fast)).action == ALLOW
+
+
+async def _raised(checks):
+    def broken(_budget):
+        raise ValueError("synthetic failure")
+
+    with pytest.raises(ValueError):
+        await checks.decide("session-a", broken)
+
+
+async def _cancelled_in_the_queue(checks):
+    held, started, gate = _held_work()
+    running = asyncio.create_task(checks.decide("session-a", held))
+    await _until_state(started.is_set, True, scaled(5))
+    queued = asyncio.create_task(checks.decide("session-b", fast))
+    await _until_state(lambda: checks.outstanding, 2, scaled(5))
+    queued.cancel()
+    await asyncio.gather(queued, return_exceptions=True)
+    gate.set()
+    assert (await running).action == ALLOW
+
+
+async def _past_its_limit(checks):
+    def stuck(budget):
+        time.sleep(3 * LIMIT_SECONDS)  # its worker is still busy with it when the pool is dropped
+        return fast(budget)
+
+    decision = await checks._run("session-a", stuck, pattern_search.Deadline(LIMIT_SECONDS))
+    assert decision.undecided and "time limit" in decision.reason, decision
+
+
+def _gone(threads) -> bool:
+    gc.collect()  # each time: a worker may let go of its last decision a moment after the caller has it
+    return not any(t.is_alive() for t in threads)
+
+
+@pytest.mark.parametrize("use", [_decided, _raised, _cancelled_in_the_queue, _past_its_limit])
+def test_a_pool_that_was_used_and_is_dropped_leaves_no_threads(use):
+    checks = PolicyChecks(workers=1)
+    threads = checks._current[0].threads
+    asyncio.run(use(checks))
+    del checks
+    assert _until(lambda: _gone(threads), scaled(5)), "a worker still keeps the pool it belongs to"
+
+
+def test_a_pool_dropped_while_it_decides_ends_only_after_what_it_has_accepted():
+    checks = PolicyChecks(workers=1)
+    threads, dropped = checks._current[0].threads, weakref.ref(checks)
+    held, started, gate = _held_work()
+    running = checks._submit("session-a", held, pattern_search.Deadline(scaled(30)))
+    queued = checks._submit("session-b", fast, pattern_search.Deadline(scaled(30)))
+    assert started.wait(scaled(5))
+    del checks
+    gc.collect()
+    kept = dropped() is not None
+    gate.set()
+    assert kept, "the pool was collected while its worker ran a decision"
+    assert running.result(scaled(5)).action == ALLOW
+    assert queued.result(scaled(5)).action == ALLOW
+    assert _until(lambda: _gone(threads), scaled(5)), "a worker still keeps the pool it belongs to"
+
+
+COLLECTED_BY_ITS_OWN_WORKER = '''
+import gc
+import queue
+import sys
+import threading
+import time
+from harness.pattern_search import Deadline
+from harness.policy import ALLOW, Decision
+from harness.policy_checks import PolicyChecks
+
+started, dropped = threading.Event(), threading.Event()
+
+
+def decide(_budget):
+    started.set()
+    dropped.wait(30)
+    return Decision(ALLOW, "")
+
+
+def collect_while_it_waits(frame, _event, _arg):
+    """Garbage collection can come at any point. Here it comes while the worker holds the lock of a queue.Queue."""
+    if dropped.is_set() and frame.f_code is queue.Queue.get.__code__ and frame.f_locals["self"].mutex.locked():
+        gc.collect()
+    return collect_while_it_waits
+
+
+class Owner:
+    pass
+
+
+gc.disable()  # only where this script asks for it
+threading.settrace(collect_while_it_waits)
+owner = Owner()
+owner.itself = owner  # a cycle, so that only garbage collection ends the pool
+owner.checks = PolicyChecks(workers=1)
+threading.settrace(None)
+worker = owner.checks._current[0].threads[0]
+decision = owner.checks._submit("s", decide, Deadline(60))
+assert started.wait(30)
+del owner
+dropped.set()
+assert decision.result(30).action == ALLOW
+deadline = time.monotonic() + 20
+while worker.is_alive() and time.monotonic() < deadline:
+    gc.collect()
+    time.sleep(0.01)
+sys.exit("the worker did not end" if worker.is_alive() else 0)
+'''
+
+
+def test_a_worker_that_collects_its_own_pool_while_it_waits_for_work_still_ends():
+    """In a process of its own: a worker that waits for itself also stops garbage collection for the whole process."""
+    root = Path(__file__).resolve().parent.parent
+    run = subprocess.run([sys.executable, "-c", COLLECTED_BY_ITS_OWN_WORKER], cwd=root, capture_output=True, text=True,
+                         timeout=300)
+    assert run.returncode == 0, run.stdout + run.stderr
 
 
 def test_the_daemon_stopping_refuses_policy_decisions_and_starting_again_accepts_them(tmp_path):
@@ -378,12 +502,16 @@ from harness.policy import ALLOW, Decision
 from harness.policy_checks import PolicyChecks
 
 
+KEPT = []  # as a Manager that something still refers to: only closing it ends its workers
+
+
 def workers():
     return [t.name for t in threading.enumerate() if t.name.startswith("policy-check")]
 
 
 def test_first():
     checks = PolicyChecks(workers=2)
+    KEPT.append(checks)
     assert asyncio.run(checks.decide("s", lambda budget: Decision(ALLOW, ""))).action == ALLOW
     assert len(workers()) == 2
 
