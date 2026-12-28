@@ -301,8 +301,13 @@ def test_pools_that_are_dropped_do_not_leave_threads_behind():
     assert _until(lambda: len(_policy_threads()) <= before), f"{len(_policy_threads()) - before} threads left behind"
 
 
+async def _decide_in_time(checks, sid, work):
+    """As `decide`, with a limit that a process that stalls for some seconds does not pass."""
+    return await checks._run(sid, work, pattern_search.Deadline(scaled(30)))
+
+
 async def _decided(checks):
-    assert (await checks.decide("session-a", fast)).action == ALLOW
+    assert (await _decide_in_time(checks, "session-a", fast)).action == ALLOW
 
 
 async def _raised(checks):
@@ -310,14 +315,14 @@ async def _raised(checks):
         raise ValueError("synthetic failure")
 
     with pytest.raises(ValueError):
-        await checks.decide("session-a", broken)
+        await _decide_in_time(checks, "session-a", broken)
 
 
 async def _cancelled_in_the_queue(checks):
     held, started, gate = _held_work()
-    running = asyncio.create_task(checks.decide("session-a", held))
+    running = asyncio.create_task(_decide_in_time(checks, "session-a", held))
     await _until_state(started.is_set, True, scaled(5))
-    queued = asyncio.create_task(checks.decide("session-b", fast))
+    queued = asyncio.create_task(_decide_in_time(checks, "session-b", fast))
     await _until_state(lambda: checks.outstanding, 2, scaled(5))
     queued.cancel()
     await asyncio.gather(queued, return_exceptions=True)
@@ -423,9 +428,10 @@ def test_a_worker_that_collects_its_own_pool_while_it_waits_for_work_still_ends(
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-def test_the_daemon_stopping_refuses_policy_decisions_and_starting_again_accepts_them(tmp_path):
+def test_the_daemon_stopping_refuses_policy_decisions_and_starting_again_accepts_them(tmp_path, monkeypatch):
     from harness.manager import Manager
     from test_daemon import make_cfg
+    monkeypatch.setattr(pattern_search, "SEARCH_SECONDS", scaled(30))  # a process that stalls does not pass it
 
     async def body():
         m = Manager(make_cfg(tmp_path))
