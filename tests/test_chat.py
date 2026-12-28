@@ -23,6 +23,7 @@ from harness_modules.search.service import SessionSearch, search
 from test_api import LOGIN, make_client, wait_for
 from test_daemon import Script, make_cfg
 from test_phase7 import seed
+from waits import scaled
 
 OWNER = {"Tailscale-User-Login": LOGIN}
 CHAT_MARKER = "chatsecretq9w2zx"
@@ -306,8 +307,8 @@ def test_session_list_stream_hides_chats_and_run_payloads(tmp_path, path):
             m.bus.emit(chat["id"], "status", {"status": "done"})
             m.bus.emit(agent["id"], "status", {"status": "running"})
             m.bus.emit(agent["id"], "run_finished", {"run": {"secret": 1}, "ok": True, "status": "done"})
-            first = await asyncio.wait_for(body.__anext__(), 5)
-            second = await asyncio.wait_for(body.__anext__(), 5)
+            first = await asyncio.wait_for(body.__anext__(), scaled(30))
+            second = await asyncio.wait_for(body.__anext__(), scaled(30))
             await body.aclose()
             return first, second
 

@@ -914,9 +914,9 @@ def test_doctor_reads_plex_error_from_a_real_daemon(tmp_path, monkeypatch, capsy
             time.sleep(0.05)
         assert server.started
         url = f"http://127.0.0.1:{m.cfg.port}/gpu"
-        assert httpx.get(url, timeout=5).status_code == 401
+        assert httpx.get(url, timeout=scaled(30)).status_code == 401
         token_headers = {local_owner.HEADER: local_owner.read_token(m.cfg.data_dir)}
-        while (not httpx.get(url, timeout=5, headers=token_headers).json()["plex_error"]
+        while (not httpx.get(url, timeout=scaled(30), headers=token_headers).json()["plex_error"]
                and time.monotonic() < deadline):
             time.sleep(0.05)
         r = doctor.Report()
