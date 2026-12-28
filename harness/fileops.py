@@ -403,19 +403,30 @@ def resolve_path(p: Path) -> Path:
     return Path(text[4:]) if text.startswith("\\\\?\\") else resolved
 
 
+_CANT_RESOLVE_FILENAME = 1921  # Windows' own number for links in a circle, which Python gives the errno EINVAL
+
+
 def _resolved(p: Path, shown: str) -> Path:
     """resolve_path; ToolError, with the path as the tool knows it, for links that lead in a circle. `Path.resolve` raises
-    RuntimeError for them up to Python 3.12 and gives the path back later."""
+    RuntimeError for them up to Python 3.12 and gives the path back later, with a link still in it."""
     try:
         found = resolve_path(p)
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-            os.stat(found)
-        return found
     except RuntimeError:
-        pass
+        found = None
     except OSError as e:
         if e.errno != errno.ELOOP:
-            return resolve_path(p)
+            raise
+        found = None
+    if found is not None:
+        try:
+            os.stat(found)
+            return found
+        except (FileNotFoundError, NotADirectoryError):
+            return found
+        except OSError as e:
+            if e.errno != errno.ELOOP and getattr(e, "winerror", None) != _CANT_RESOLVE_FILENAME and \
+                    not any(os.path.islink(part) for part in (found, *found.parents)):
+                return found
     raise ToolError(f"links on the way to {shown} lead in a circle")
 
 

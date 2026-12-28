@@ -4,6 +4,7 @@ commands change on its way meanwhile never leads it to another place."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import stat
@@ -212,6 +213,65 @@ def loops(request, monkeypatch):
     """Up to Python 3.12 `Path.resolve` raises for links that lead in a circle; later it gives the path back."""
     if request.param != "as this Python does":
         monkeypatch.setattr(fileops, "resolve_path", lambda p: Path(os.path.realpath(p)))
+
+
+class WindowsError1921(OSError):
+    """What `os.stat` raises on Windows for a link in a circle: a number of Windows' own, and as errno only EINVAL."""
+
+    def __init__(self, path):
+        super().__init__(errno.EINVAL, "The name of the file cannot be resolved by the system", str(path))
+        self.winerror = 1921
+
+
+@pytest.fixture(params=["with its number", "with another number"])
+def windows(request, monkeypatch):
+    """Links in a circle as Windows reports them, with a Python that gives their path back; also with an error that nobody
+    knows, where only the link that is still there tells."""
+    real = os.stat
+
+    def stat(path, *args, **kwargs):
+        try:
+            return real(path, *args, **kwargs)
+        except OSError as e:
+            if e.errno != errno.ELOOP:
+                raise
+        error = WindowsError1921(path)
+        if request.param != "with its number":
+            error.winerror = 1
+        raise error
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(fileops, "resolve_path", lambda p: Path(os.path.realpath(p)))
+
+
+@pytest.mark.parametrize("name", ["l", "l/x", "a", "a/x"])
+def test_a_circle_is_refused_as_windows_reports_it(tmp_path, ws, windows, name):
+    for link, to in (("l", "l"), ("a", "b"), ("b", "a")):
+        os.symlink(to, ws / link)
+    with pytest.raises(ToolError, match="lead in a circle") as error:
+        FileOps(ws, 8000).write_file(name, "x")
+    assert str(tmp_path) not in str(error.value)
+    assert os.readlink(ws / "l") == "l" and FileOps(ws, 8000).list_files() == "(empty directory)"
+
+
+def test_other_links_go_on_as_before_as_windows_reports_circles(ws, windows):
+    (ws / "folder").mkdir()
+    os.symlink("missing", ws / "to a missing file")
+    os.symlink("folder", ws / "to a folder", target_is_directory=True)
+    files = FileOps(ws, 8000)
+    files.write_file("to a missing file", "one")
+    files.write_file("to a folder/new", "two")
+    assert (ws / "missing").read_text() == "one" and (ws / "folder" / "new").read_text() == "two"
+
+
+def test_a_path_that_can_not_be_looked_at_for_another_reason_is_resolved(ws, monkeypatch):
+    """A junction in a circle is no link for Python, so there the number tells; without either, nothing is refused here."""
+    raised = OSError(errno.EINVAL, "no")
+    monkeypatch.setattr(os, "stat", lambda *_args, **_kwargs: (_ for _ in ()).throw(raised))
+    monkeypatch.setattr(fileops, "resolve_path", lambda p: p)
+    assert fileops._resolved(ws / "x", "x") == ws / "x"
+    raised.winerror = 1921
+    with pytest.raises(ToolError, match="x lead in a circle"):
+        fileops._resolved(ws / "x", "x")
 
 
 @pytest.mark.parametrize("filename", ["l/x.png", "l.png"])
