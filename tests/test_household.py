@@ -739,7 +739,7 @@ def test_disable_member_awaits_cancel_before_granting_gpu(tmp_path):
         assert not owner.done()
         await m.disable_member(alice["user_id"])
         assert still_running.is_set()
-        await asyncio.wait_for(owner, timeout=1)
+        await asyncio.wait_for(owner, timeout=scaled(30))
         assert m.scheduler.holder == "owner-run"
         m.scheduler.release("owner-run")
     asyncio.run(body())
@@ -971,14 +971,14 @@ def test_scheduler_ineligible_waiters_do_not_block_eligible(tmp_path):
         s.release("running-member")
         assert s.holder is None
         assert not blocked.done()
-        await asyncio.wait_for(s.acquire("owner"), timeout=1)
+        await asyncio.wait_for(s.acquire("owner"), timeout=scaled(30))
         assert s.holder == "owner"
         assert not blocked.done()
         s.release("owner")
         assert s.holder is None
         eligible["blocked"] = True
         s.recheck()
-        await asyncio.wait_for(blocked, timeout=1)
+        await asyncio.wait_for(blocked, timeout=scaled(30))
         assert s.holder == "blocked"
         s.release("blocked")
     asyncio.run(body())

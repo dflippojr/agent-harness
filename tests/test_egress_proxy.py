@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from harness import egress_proxy as ep
+from waits import scaled
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "ops/egress/sandbox-proxy.conf"
@@ -288,7 +289,8 @@ async def proxied(net: Net, request: bytes, then: bytes = b"", policy: ep.Policy
             response = await reader.readuntil(b"\r\n\r\n")
             writer.write(then)
             await writer.drain()
-        response += await asyncio.wait_for(reader.read(), 5)
+        # Below HEADER_TIMEOUT (30 s) on a slow runner too, after which the proxy hangs up whatever the client did.
+        response += await asyncio.wait_for(reader.read(), scaled(5))
         writer.close()
         return response, logs
     finally:
@@ -449,7 +451,8 @@ def test_an_idle_tunnel_is_closed():
         reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
         writer.write(b"CONNECT pkg.example:443 HTTP/1.1\r\n\r\n")
         assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
-        assert await asyncio.wait_for(reader.read(), 5) == b""     # closed by the proxy, not by the test
+        # Closed by the proxy, not by the test, and before the 30 s after which it looks at a long idle limit again.
+        assert await asyncio.wait_for(reader.read(), scaled(5)) == b""
         writer.close()
         server.close()
         upstream.close()
@@ -489,12 +492,12 @@ class Slots:
         self.upstream.close()
 
     async def request(self, source="127.0.0.1", host=b"a.example"):
-        """Send a CONNECT from `source`; return the stream pair and the response head (b"" if none came in 5 s)."""
+        """Send a CONNECT from `source`; return the stream pair and the response head (b"" if none came in time)."""
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port, local_addr=(source, 0))
         writer.write(b"CONNECT " + host + b":443 HTTP/1.1\r\n\r\n")
         await writer.drain()
         try:
-            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), scaled(30))
         except TimeoutError:
             head = b""
         return reader, writer, head
@@ -517,7 +520,7 @@ def test_one_source_over_its_cap_gets_429_at_once_and_another_source_is_served()
             reader, writer, head = await slots.request(host=b"b.example")
             assert head.startswith(b"HTTP/1.1 429 Too Many Requests\r\n")
             assert loop.time() - start < 1
-            body = await asyncio.wait_for(reader.read(), 5)
+            body = await asyncio.wait_for(reader.read(), scaled(30))
             assert body.count(b"\n") == 1 and b"127.0.0.1" in body
             assert slots.logs[-1].endswith(" b.example 443 deny (127.0.0.1 has 2 requests open, the most one "
                                            "address may have)")
@@ -543,7 +546,7 @@ def test_with_every_global_slot_held_a_request_gets_503_within_the_slot_timeout(
             waited = loop.time() - start
             assert head.startswith(b"HTTP/1.1 503 Service Unavailable\r\n")
             assert 0.25 <= waited < 3
-            body = await asyncio.wait_for(reader.read(), 5)
+            body = await asyncio.wait_for(reader.read(), scaled(30))
             assert body.count(b"\n") == 1
             assert slots.logs[-1].endswith(" b.example 443 fail (no free client slot within 0.3 s)")
             writer.close()
@@ -569,7 +572,7 @@ def test_a_finished_tunnel_frees_its_global_and_its_per_source_slot():
                 await writer.wait_closed()
                 for upstream in slots.upstreams:
                     upstream.close()
-                assert await asyncio.wait_for(reader.read(), 5) == b""
+                assert await asyncio.wait_for(reader.read(), scaled(5)) == b""
             _, writer, head = await slots.request()
             assert head.startswith(b"HTTP/1.1 200")
             writer.close()
@@ -583,7 +586,7 @@ def test_a_request_refused_before_it_tunnels_frees_its_slots():
             for _ in range(3):
                 reader, writer, head = await slots.request(host=b"10.0.0.1")
                 assert head.startswith(b"HTTP/1.1 403")
-                await asyncio.wait_for(reader.read(), 5)
+                await asyncio.wait_for(reader.read(), scaled(30))
                 writer.close()
             _, writer, head = await slots.request()
             assert head.startswith(b"HTTP/1.1 200")

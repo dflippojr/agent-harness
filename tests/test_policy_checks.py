@@ -10,8 +10,12 @@ Synthetic data only.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -364,3 +368,41 @@ def test_a_pool_waiting_for_its_old_workers_reopens_off_the_event_loop(short_lim
     assert reopened is False
     assert decision is not None, "the pool never opened again once the old worker had exited"
     assert started_on_submit == [], f"workers were started while a decision was submitted: {started_on_submit}"
+
+
+LEAVES_A_POOL_OPEN = '''
+import asyncio
+import threading
+import time
+from harness.policy import ALLOW, Decision
+from harness.policy_checks import PolicyChecks
+
+
+def workers():
+    return [t.name for t in threading.enumerate() if t.name.startswith("policy-check")]
+
+
+def test_first():
+    checks = PolicyChecks(workers=2)
+    assert asyncio.run(checks.decide("s", lambda budget: Decision(ALLOW, ""))).action == ALLOW
+    assert len(workers()) == 2
+
+
+def test_second():
+    deadline = time.monotonic() + 20
+    while workers() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert workers() == []
+'''
+
+
+def test_the_workers_of_a_pool_that_a_test_leaves_open_end_with_that_test(tmp_path):
+    """Most tests make a Manager and never stop it. The idle workers of a few hundred of those slow the tests that
+    measure how long the event loop is held, so tests/conftest.py closes each test's pools after it."""
+    (tmp_path / "test_inner.py").write_text(LEAVES_A_POOL_OPEN, encoding="utf-8")
+    root = Path(__file__).resolve().parent.parent
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(root / "tests"), str(root)]), "PYTEST_ADDOPTS": ""}
+    run = subprocess.run([sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:xdist", "-p", "no:cacheprovider",
+                          "-q", f"--basetemp={tmp_path / 'inner'}", str(tmp_path / "test_inner.py")],
+                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stdout + run.stderr

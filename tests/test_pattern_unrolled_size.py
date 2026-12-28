@@ -24,7 +24,10 @@ from harness.fileops import FileOps, ToolError
 from harness.web_tools import WebTools
 from harness_modules.memory_library import service as memory_service
 from harness_modules.search.service import find_passages
+from leftover_objects import LeftBehind
 from test_daemon import make_cfg
+
+pytestmark = pytest.mark.usefixtures("collector_waits")  # some of these tests end at the recursion limit
 
 NESTED = "(?:" * 22 + "a" + "){1,2}" * 22
 UNROLLED_TOO_LARGE = {"one large count": "a{1000000}", "nested repeats": NESTED}
@@ -164,17 +167,6 @@ def _test_clock(monkeypatch):
     pattern_search._scanned_literal.cache_clear()
 
 
-@pytest.fixture(autouse=True)
-def _collector_waits():
-    """The garbage collector doesn't run by itself during a test of this file. Some of them end at the recursion limit,
-    where the clean-up of an object that an earlier test left behind has too little stack left."""
-    was_on = gc.isenabled()
-    gc.disable()
-    yield
-    if was_on:
-        gc.enable()
-
-
 def test_the_prepared_patterns_are_held_up_to_a_total_size_as_well_as_a_count(monkeypatch):
     pattern_search.clear_compiled()
     monkeypatch.setattr(pattern_search, "_COMPILED_SIZE", 1000)
@@ -257,40 +249,6 @@ def test_compiling_a_count_or_nesting_too_large_raises_re_error(kind):
             compile(TOO_LARGE[kind])
 
 
-class _LeftBehind:
-    """In a cycle of its own, so only the garbage collector clears it. Its clean-up takes a call, and leaves another one
-    behind while `going`: whenever the collector runs, there is one to clear."""
-    going = False
-
-    def __init__(self, cleared: list[int]):
-        self.itself, self.cleared = self, cleared
-
-    def __del__(self):
-        self._tidy()
-
-    def _tidy(self):
-        self.cleared.append(1)
-        if _LeftBehind.going:
-            _LeftBehind(self.cleared)
-
-
-@pytest.fixture
-def left_behind(monkeypatch):
-    """What an earlier test may leave to the collector, which runs after every few new objects. The list has an entry
-    for each that was cleared."""
-    cleared: list[int] = []
-    thresholds = gc.get_threshold()
-    monkeypatch.setattr(_LeftBehind, "going", True)
-    _LeftBehind(cleared)
-    gc.set_threshold(1)
-    try:
-        yield cleared
-    finally:
-        gc.set_threshold(*thresholds)
-        _LeftBehind.going = False
-        gc.collect()
-
-
 @pytest.mark.parametrize("compile", [pattern_search.compile_pattern, pattern_search.compile_file_pattern])
 def test_nesting_too_deep_is_a_bad_pattern_whatever_is_left_to_the_collector(compile, left_behind):
     """A clean-up near the recursion limit has too little stack left, and pytest's report of that has too little as well:
@@ -298,6 +256,6 @@ def test_nesting_too_deep_is_a_bad_pattern_whatever_is_left_to_the_collector(com
     with pytest.raises(re.error, match="nests too deeply"):
         compile(DEEP_NESTING)
     assert left_behind == []
-    _LeftBehind.going = False
+    LeftBehind.going = False
     gc.collect()
     assert left_behind == [1]

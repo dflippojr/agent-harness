@@ -22,6 +22,7 @@ from harness_modules.hub.entries import EXAMPLE, EntriesError, initialize, load
 from harness_modules.hub.service import connection_state
 from sdk.harness_client import Harness
 from test_daemon import make_cfg
+from waits import scaled
 
 PATH = "/api/admin/v1/hub"
 CATALOG = "ahpub.dflippojr.agent-harness-web"
@@ -376,7 +377,9 @@ def test_status_timeout_returns_safe_error_for_sync_and_async_hooks(monkeypatch,
 
     async def exercise():
         try:
-            detail = await asyncio.wait_for(service._detail(SimpleNamespace(status=asleep if async_hook else blocked)), 1)
+            # Below the product's own STATUS_TIMEOUT (6 s) on a slow runner too: the short one set above is what ends it.
+            detail = await asyncio.wait_for(
+                service._detail(SimpleNamespace(status=asleep if async_hook else blocked)), scaled(1))
             assert detail == {"state": "error"}
         finally:
             release.set()
@@ -412,7 +415,7 @@ def test_inventory_probes_modules_concurrently(monkeypatch, async_hook):
         installed = make_dataclass("Installed", [("first", bool), ("second", bool)])(True, True)
         cfg = SimpleNamespace(installed=installed, capabilities=lambda: {"modules": {"first": True, "second": True}})
         manager = SimpleNamespace(cfg=cfg, modules=[runtime("first"), runtime("second")])
-        inventory = await asyncio.wait_for(service.inventory(manager), 2)
+        inventory = await asyncio.wait_for(service.inventory(manager), scaled(30))
         assert [row["status"] for row in inventory["modules"]] == [{"state": "ready"}] * 2
 
     asyncio.run(exercise())
@@ -447,7 +450,7 @@ def test_repeated_timed_out_sync_probes_do_not_multiply_or_occupy_shared_executo
 
     def blocked():
         calls.append(True)
-        release.wait(3)
+        release.wait(scaled(60))  # longer than the test waits for a free thread
         return {"state": "ready"}
 
     rt = SimpleNamespace(status=blocked)
@@ -461,10 +464,11 @@ def test_repeated_timed_out_sync_probes_do_not_multiply_or_occupy_shared_executo
             for _ in range(5):
                 assert await service._detail(rt) == {"state": "error"}
             assert calls == [True]
-            assert await asyncio.wait_for(asyncio.to_thread(lambda: "snapshot still runs"), 1) == "snapshot still runs"
+            snapshot = await asyncio.wait_for(asyncio.to_thread(lambda: "snapshot still runs"), scaled(30))
+            assert snapshot == "snapshot still runs"
         finally:
             release.set()
-            await asyncio.wait_for(service._sync_waiter(rt), 1)
+            await asyncio.wait_for(service._sync_waiter(rt), scaled(30))
         # The short deadline exercises stuck hooks above, not scheduling a fresh healthy thread on a busy runner.
         monkeypatch.setattr(service, "STATUS_TIMEOUT", 1)
         assert await service._detail(rt) == {"state": "ready"}

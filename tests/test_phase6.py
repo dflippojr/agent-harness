@@ -21,6 +21,7 @@ from harness.manager import Manager
 from harness.web_tools import WebTools, blocked_reason, strip_base64_images
 
 from test_daemon import Script, call, events, make_cfg, wait_status
+from waits import scaled
 
 PUBLIC = "93.184.216.34"
 
@@ -305,8 +306,8 @@ def test_inference_gate_endpoint_first_with_fairness():
     asyncio.run(body())
 
 
-async def _wait_until(predicate, timeout=2):
-    deadline = time.monotonic() + timeout
+async def _wait_until(predicate, timeout=30):
+    deadline = time.monotonic() + scaled(timeout)
     while time.monotonic() < deadline:
         if predicate():
             return
@@ -333,7 +334,7 @@ def test_inference_gate_queued_endpoint_refused_when_exclusive():
         assert not (gate.exclusive_active and gate.endpoint_active)
 
         await initial.release()
-        exclusive = await asyncio.wait_for(exclusive_task, 2)
+        exclusive = await asyncio.wait_for(exclusive_task, scaled(30))
         assert gate.exclusive_active is True
         assert gate.endpoint_active == 0
 
@@ -344,7 +345,7 @@ def test_inference_gate_queued_endpoint_refused_when_exclusive():
         assert gate.agent_active == 0
 
         with pytest.raises(GpuExclusive):
-            await asyncio.wait_for(endpoint_task, 2)
+            await asyncio.wait_for(endpoint_task, scaled(30))
         assert gate.exclusive_active is True
         assert gate.endpoint_active == 0
         assert gate.endpoint_waiting == 0

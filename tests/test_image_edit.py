@@ -524,12 +524,12 @@ def test_delete_running_image_waits_for_worker_before_removing_files(tmp_path):
         m.images.comfy.interrupt = no_interrupt
         await m.start(maintenance=False)
         job = m.images.submit("delete while running")
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=scaled(30))
         deleting = asyncio.create_task(m.images.delete(job["id"]))
         await asyncio.sleep(0)
         assert not deleting.done()
         release.set()
-        result = await asyncio.wait_for(deleting, timeout=2)
+        result = await asyncio.wait_for(deleting, timeout=scaled(30))
         assert result == {"deleted": job["id"], "parent_id": ""}
         assert ImageStore(m.db).get_image(job["id"]) is None
         assert not m.images.path(job).exists()
@@ -571,11 +571,11 @@ def test_cancel_running_edit_records_cancelled_not_failed(tmp_path):
         m.images.comfy.interrupt = no_interrupt
         await m.start(maintenance=False)
         edit = m.images.submit_edit(parent["id"], "cancel me", png_mask())
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=scaled(30))
         cancelling = asyncio.create_task(m.images.cancel(edit["id"]))
         release.set()
         await cancelling
-        cancelled = await asyncio.wait_for(m.images.wait(edit["id"]), timeout=2)
+        cancelled = await asyncio.wait_for(m.images.wait(edit["id"]), timeout=scaled(30))
         assert cancelled["status"] == "cancelled"
         assert cancelled["error"] == "cancelled"
         await m.stop()

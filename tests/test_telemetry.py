@@ -16,6 +16,7 @@ from harness.manager import Manager
 from harness.metrics import _Out, _histogram_lines
 
 from test_daemon import Script, make_cfg
+from waits import scaled
 
 
 def test_histogram_records_cumulative_buckets_sum_and_count():
@@ -100,7 +101,7 @@ def test_loop_probe_task_ends_cancelled_and_stop_is_clean():
         probe.start()
         task = probe._task
         await asyncio.sleep(0.02)
-        await asyncio.wait_for(probe.stop(), 1)
+        await asyncio.wait_for(probe.stop(), scaled(30))
         assert task.cancelled()
         with pytest.raises(asyncio.CancelledError):
             await task

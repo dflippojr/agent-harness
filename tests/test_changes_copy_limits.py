@@ -16,6 +16,7 @@ from host_git import needs_host_git
 from test_api import make_client, wait_for
 from test_changes_from_copies import CALLS, plain_git, repository, sh, write  # noqa: F401  # a fixture among them
 from test_phase4 import executor
+from waits import scaled
 
 from harness import changes, projects, secret_scan
 from harness.config import Project
@@ -482,7 +483,7 @@ def slow_views(tmp_path, monkeypatch):
         with one_by_one:
             begun.append(ws)
             number = len(begun)     # now: a thread may wake up when a later view has begun
-        assert go.wait(20)
+        assert go.wait(scaled(60))  # longer than the test waits for a free thread
         if number == 3:
             raise projects.Refusal("the third")
         return {"repos": [], "number": number}
@@ -504,7 +505,7 @@ def test_the_views_of_a_session_take_one_thread(slow_views):
         further = [asyncio.create_task(m.changes(one)) for _ in range(40)]
         other = asyncio.create_task(m.changes(two))
         await until(lambda: len(begun) == 2)        # another session's view goes on
-        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), 5) == "free"
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "free"), scaled(30)) == "free"
         go.set()
         said = await asyncio.gather(first, other, *further, return_exceptions=True)
         # Those who asked while the first was read share one that began after they asked, whatever comes of it.

@@ -27,6 +27,7 @@ from test_codex_approval_ids import FakeCli, _ask, _drop, _session
 from test_daemon import wait_status
 from test_leftover_cards import _bash, _closed, _kept, _open, _restart_again
 from test_phase8 import _claude_manager
+from waits import scaled
 
 LEFT = "Nobody decided it in time and nothing waits for it, so the run goes on without it."
 EXPIRED = "Expired: nobody decided it in time."
@@ -221,7 +222,7 @@ def test_a_card_that_its_request_waits_for_ends_the_run_at_its_deadline(eager, s
             assert "a-old" not in m.runner._recovery_unanswered[sid]  # so the watch never takes it for a leftover
             _time_is_over(m, "a-old")
             m.runner.approval_events["a-old"].set()
-            await asyncio.wait([run], timeout=5)
+            await asyncio.wait([run], timeout=scaled(5))
             assert type(run.exception()).__name__ == "ApprovalExpired"
             card = m.db.sessions.get_approval("a-old")
             assert (card["status"], card["note"], cli.answers) == ("denied", EXPIRED, [])
@@ -247,7 +248,7 @@ def test_a_card_counts_as_waited_for_from_the_moment_a_request_has_it(eager, mon
         monkeypatch.setattr(m.runner, "_await_approval_status", held_up)
         async with _working(m, sid, cli):
             cli.says.put_nowait(OTHER)
-            await asyncio.wait_for(has_it.wait(), 5)
+            await asyncio.wait_for(has_it.wait(), scaled(30))
             [waiting] = m.db.sessions.pending_approvals(sid)
             _time_is_over(m, waiting["id"])
             await _until(lambda: not m.db.sessions.pending_approvals(sid))
@@ -266,7 +267,8 @@ def test_a_card_counts_as_waited_for_until_the_cli_works(eager):
         await _restart(m, sid)
         _time_is_over(m, "a-old")
         run = asyncio.create_task(asyncio.sleep(30))
-        await asyncio.wait_for(m.runner._watch_deadlines(sid, run, None), 5)
+        # It ends the run at its first look, not at the next one 30 s later.
+        await asyncio.wait_for(m.runner._watch_deadlines(sid, run, None), scaled(5))
         await asyncio.gather(run, return_exceptions=True)
         assert run.cancelled() and m.runner._deadline_hit.pop(sid) == "approval_expired"
         assert m.db.sessions.get_approval("a-old")["note"] == EXPIRED
@@ -327,7 +329,7 @@ def test_a_person_decides_a_call_that_comes_back_after_its_card_closed(eager, mo
         assert cli.answers == [] and _statuses(m, sid) == [*before, "pending"]
         new = m.db.sessions.approvals(sid)[-1]
         m.decide(sid, new["id"], approve=False)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert cli.answers == [("r-2", "deny")]
 
     asyncio.run(body())
@@ -345,7 +347,7 @@ def test_a_closed_card_asks_for_a_person_once(eager, monkeypatch, tool):
         assert _kept(m, sid) == ["a-old"]
         task = await _ask(m, sid, cli, event, recovered=True)
         m.decide(sid, m.db.sessions.approvals(sid)[-1]["id"], approve=True)
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, scaled(5))
         assert _kept(m, sid) == []
         again = _claude(event.tool, event.args if tool == TOOL else BASH, "r-3", "toolu-3")
         await _drop(await _ask(m, sid, cli, again, recovered=True))
@@ -370,7 +372,7 @@ def test_a_request_that_is_being_decided_when_its_old_card_closes_still_gets_a_p
         monkeypatch.setattr(checks, "decide", slow)
         async with _working(m, sid, cli) as run:
             cli.says.put_nowait(_bash("Try the tests"))
-            await asyncio.wait_for(asked.wait(), 5)
+            await asyncio.wait_for(asked.wait(), scaled(30))
             _time_is_over(m, "a-old")
             await _until(lambda: _statuses(m, sid) == ["cancelled"])
             go_on.set()

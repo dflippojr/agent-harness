@@ -397,7 +397,7 @@ def test_worker_container_start_waits_for_memory(tmp_path, monkeypatch):
         assert not gate.done()
         assert events(m, s["id"], "waiting_memory")[0]["waiting_for"] == "claude worker container"
         ram.available = 24 * GIB
-        await asyncio.wait_for(gate, 2)
+        await asyncio.wait_for(gate, scaled(30))
         assert events(m, s["id"], "memory_recovered")
     asyncio.run(body())
 
@@ -683,7 +683,7 @@ def test_a_hold_stops_a_load_waiting_on_health_without_polling(tmp_path, monkeyp
         assert not load.done()
         m.guard.detector.signals = [GAME]
         await m.guard.check()  # PAUSING: the warmer hears about it
-        await asyncio.wait_for(load, 2)
+        await asyncio.wait_for(load, scaled(30))
     asyncio.run(body())
 
 
@@ -696,7 +696,7 @@ def test_load_gives_up_when_health_never_answers(tmp_path, monkeypatch):
         m = guarded_manager(tmp_path)
         model = m.cfg.models[m.cfg.default_model]
         m.guard.control.flag, m.guard.control.health = True, False
-        await asyncio.wait_for(m.warmer.ensure_loaded(model), 2)
+        await asyncio.wait_for(m.warmer.ensure_loaded(model), scaled(30))
         assert m.guard.control.starts == 1
     asyncio.run(body())
 
@@ -1177,12 +1177,12 @@ def test_image_takeover_during_a_load_keeps_the_pause_flag(tmp_path, monkeypatch
                 break
             await asyncio.sleep(0.01)
         control.go.set()  # the unlink lands after the takeover began
-        done = await asyncio.wait_for(m.images.wait(job["id"]), 5)
+        done = await asyncio.wait_for(m.images.wait(job["id"]), scaled(30))
         assert done["status"] == "done"
-        await asyncio.wait_for(load, 2)  # the load stopped
+        await asyncio.wait_for(load, scaled(30))  # the load stopped
         assert control.flag and flags_while_comfy == [True, True]  # run-qwen.ps1 never saw the flag gone
         control.health = True  # the hold is over: the next model call loads normally
-        await asyncio.wait_for(m.warmer.ensure_loaded(model), 2)
+        await asyncio.wait_for(m.warmer.ensure_loaded(model), scaled(30))
         assert control.starts == 2 and not control.flag
         await m.stop()
     asyncio.run(body())
@@ -1196,7 +1196,7 @@ def test_a_load_queued_before_an_image_takeover_leaves_the_flag(tmp_path):
         model = m.cfg.models[m.cfg.default_model]
         wake = m.warmer._start_wake(model)  # e.g. selecting the local model, just before Generate
         m.images.phase = "switching"         # the batch took the GPU before the load task ran
-        await asyncio.wait_for(wake, 2)
+        await asyncio.wait_for(wake, scaled(30))
         assert control.flag and control.starts == 0
     asyncio.run(body())
 
@@ -1215,8 +1215,8 @@ def test_guard_hold_during_a_load_keeps_the_pause_flag(tmp_path, monkeypatch):
         check = asyncio.create_task(m.guard.check())  # PAUSING, then (nothing running) stop
         await _until(lambda: m.guard.state != CLEAR)
         control.go.set()
-        await asyncio.wait_for(check, 2)
-        await asyncio.wait_for(load, 2)
+        await asyncio.wait_for(check, scaled(30))
+        await asyncio.wait_for(load, scaled(30))
         assert m.guard.state == PAUSED and control.flag and control.stops == 1
     asyncio.run(body())
 
@@ -1238,7 +1238,7 @@ def test_unload_during_a_load_now_aborts_it_and_keeps_the_model_unloaded(tmp_pat
         unload = asyncio.create_task(m.guard.unload(before_stop=m.warmer.unpin))
         await asyncio.sleep(0.02)
         control.go.set()  # the unlink lands after the unload began
-        assert await asyncio.wait_for(unload, 2)
+        assert await asyncio.wait_for(unload, scaled(30))
         await asyncio.sleep(0.2)  # several keepalive periods
         assert control.flag and control.stops == 1 and control.starts == 1
         assert not m.warmer.pinned() and m.warmer.waking_for(model) is None
@@ -1259,7 +1259,7 @@ def test_unload_during_the_health_wait_stops_the_load(tmp_path, monkeypatch):
         await m.warmer.load_now(model, 3600)
         await _until(lambda: control.starts == 1)
         assert not control.flag  # waiting on /health
-        assert await asyncio.wait_for(m.guard.unload(before_stop=m.warmer.unpin), 2)
+        assert await asyncio.wait_for(m.guard.unload(before_stop=m.warmer.unpin), scaled(30))
         await asyncio.sleep(0.05)
         assert control.flag and control.starts == 1 and not m.warmer.pinned()
         assert m.warmer.waking_for(model) is None
@@ -1951,10 +1951,10 @@ def test_a_reading_taken_before_a_lazy_reload_finished_is_no_recovery(tmp_path, 
         poll = await _poll_with_the_read_held(m.guard, vram)
         control.health = True
         m.warmer.notify()
-        await asyncio.wait_for(load, 2)
+        await asyncio.wait_for(load, scaled(30))
         assert await m.warmer.state(model) == READY  # loaded by the time the reading comes back
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True and m.guard.state == CLEAR
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -1967,10 +1967,10 @@ def test_a_reading_taken_while_the_model_slept_is_no_recovery_though_it_woke_mea
         llama.sleeping = True
         poll = await _poll_with_the_read_held(m.guard, vram)
         await m.warmer.warm(model)
-        await asyncio.wait_for(m.warmer.ensure_loaded(model), 2)
+        await asyncio.wait_for(m.warmer.ensure_loaded(model), scaled(30))
         assert not llama.sleeping and await m.warmer.state(model) == READY
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -1984,7 +1984,7 @@ def test_a_reading_the_model_fell_asleep_during_is_no_recovery(tmp_path, monkeyp
         poll = await _poll_with_the_read_held(m.guard, vram)
         llama.sleeping = True
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         llama.sleeping = False
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
@@ -2023,7 +2023,7 @@ def test_a_reading_across_an_automatic_sleep_and_an_inference_reload_is_no_recov
         assert not llama.sleeping and await m.warmer.state(model) == READY
         assert not m.runner.generating
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -2070,10 +2070,10 @@ def test_a_request_admitted_before_the_reading_that_reloads_the_model_during_it_
         poll = await _poll_with_the_read_held(m.guard, vram)
         llama.sleeping = True
         dispatch.set()
-        await asyncio.wait_for(request, 2)
+        await asyncio.wait_for(request, scaled(30))
         assert not llama.sleeping and await m.warmer.state(model) == READY
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -2134,7 +2134,7 @@ def test_a_cancelled_tokenizer_request_releases_its_hold_and_recovery_still_reti
         if cancelled_during == "admission":  # the load itself carries on and finishes
             control.health = True
             m.warmer.notify()
-            await asyncio.wait_for(m.warmer.ensure_loaded(model), 2)
+            await asyncio.wait_for(m.warmer.ensure_loaded(model), scaled(30))
         assert await m.warmer.state(model) == READY and not m.guard.busy()
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -2149,7 +2149,7 @@ def test_a_reading_taken_under_a_running_turns_lease_is_no_recovery(tmp_path, mo
         poll = await _poll_with_the_read_held(m.guard, vram)
         m.runner.generating.discard("cli-turn")  # its requests went through the forwarder; the warmer saw none of them
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         await _then_a_loaded_high_reading_retires_it_and_the_floor_guards_again(m)
     asyncio.run(body())
@@ -2165,7 +2165,7 @@ def test_a_reading_spanning_an_unload_and_reload_is_no_recovery_though_ready_bot
         await m.warmer.ensure_loaded(model)
         assert m.guard.control.stops == 2 and await m.warmer.state(model) == READY
         vram.go.set()
-        await asyncio.wait_for(poll, 2)
+        await asyncio.wait_for(poll, scaled(30))
         assert m.guard.status()["override"] is True
         await m.guard.check()
         assert m.guard.status()["override"] is False

@@ -18,8 +18,9 @@ OVERFLOW = "a{4294967296}"
 NESTED = "(" * 1000 + "a" + ")" * 1000
 
 
+@pytest.mark.usefixtures("collector_waits")
 @pytest.mark.parametrize("pattern", [OVERFLOW, NESTED], ids=["overflow", "nested"])
-def test_a_find_pattern_that_cannot_compile_fails_the_read_not_the_session(tmp_path, pattern):
+def test_a_find_pattern_that_cannot_compile_fails_the_read_not_the_session(tmp_path, pattern, left_behind):
     cfg = search_cfg(tmp_path)
 
     async def body():
