@@ -20,14 +20,15 @@ from test_daemon import events
 from test_failed_clone_keeps_files import until
 from test_household import ALICE, H, create_member, household
 
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="Windows limits the length of a path")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs folder handles, folder modes or very long paths")
+deep = pytest.mark.usefixtures("nothing_deep_is_left")
 DEEP = 1500         # past Python's recursion limit and the usual limit of open files
 DEEPER = 5000       # past the longest path that the system takes
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def nothing_deep_is_left(tmp_path):
-    """pytest itself can't remove such a tree."""
+    """pytest itself can't remove such a tree. Only for tests that make one: a Server's data may still be open."""
     yield
     for child in tmp_path.iterdir():
         if child.is_dir() and not child.is_symlink():
@@ -65,6 +66,7 @@ def nested(top: Path, depth: int, last: bytes = b"x" * 1000) -> Path:
 
 
 @posix_only
+@deep
 @pytest.mark.parametrize("depth", [DEEP, DEEPER])
 def test_a_deep_tree_is_measured_and_removed(tmp_path, depth):
     tree = nested(tmp_path / "tree", depth)
@@ -75,6 +77,7 @@ def test_a_deep_tree_is_measured_and_removed(tmp_path, depth):
 
 
 @posix_only
+@deep
 def test_a_deep_tree_is_removed_with_few_files_open(tmp_path):
     import resource
     tree = nested(tmp_path / "tree", 300)
@@ -88,6 +91,7 @@ def test_a_deep_tree_is_removed_with_few_files_open(tmp_path):
 
 
 @posix_only
+@deep
 def test_a_deep_tree_with_many_branches_is_measured_whole(tmp_path, monkeypatch):
     """Also beside a folder that can be listed and not entered, from which there is no way back up."""
     tree = nested(tmp_path / "tree", 0)
@@ -115,7 +119,6 @@ def test_a_deep_tree_with_many_branches_is_measured_whole(tmp_path, monkeypatch)
     assert size == 1000 + 60 * 5 and not tree.exists()
 
 
-@posix_only
 @pytest.mark.parametrize("passes", [True, False])
 def test_a_removal_that_lost_its_way_does_not_say_that_the_tree_is_gone(tmp_path, monkeypatch, tree_by_path, passes):
     """The way back up is missing for a moment, or for good, and the tree is still there."""
@@ -144,7 +147,13 @@ def tree_by_path(monkeypatch):
     return ops
 
 
-@posix_only
+@pytest.fixture(params=["as this system does", "by path, as Windows does"])
+def both_ways(request):
+    if request.param != "as this system does":
+        request.getfixturevalue("tree_by_path")
+
+
+@pytest.mark.usefixtures("both_ways")
 def test_a_link_that_leads_nowhere_is_refused_and_a_missing_tree_is_fine(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(tmp_path / "missing")
@@ -156,6 +165,7 @@ def test_a_link_that_leads_nowhere_is_refused_and_a_missing_tree_is_fine(tmp_pat
 
 
 @posix_only
+@deep
 @pytest.mark.parametrize("walk", [fileops.remove_tree, fileops.dir_size])
 def test_a_folder_that_can_not_be_compared_on_the_way_up_leaves_no_file_open(tmp_path, monkeypatch, walk):
     monkeypatch.setattr(fileops, "_LONG_PATH", 700)
@@ -176,6 +186,7 @@ def test_a_folder_that_can_not_be_compared_on_the_way_up_leaves_no_file_open(tmp
 
 
 @posix_only
+@deep
 def test_many_removals_of_one_deep_tree_at_once_all_succeed(tmp_path):
     for i in range(10):
         tree = tmp_path / f"tree{i}"
@@ -189,11 +200,11 @@ def test_many_removals_of_one_deep_tree_at_once_all_succeed(tmp_path):
 
 def removal_with(monkeypatch, tree: Path, meanwhile) -> None:
     """Remove `tree` in the order of the names, last first; `meanwhile` runs once, just before `trigger` in it goes."""
-    monkeypatch.setattr(fileops._FdTreeOps, "listdir", staticmethod(lambda at: sorted(os.listdir(at))))
+    monkeypatch.setattr(type(fileops._tree_ops()), "listdir", staticmethod(lambda at: sorted(os.listdir(at))))
     real, done = os.unlink, []
 
     def unlink(path, *args, **kwargs):
-        if path == "trigger" and not done:
+        if os.path.basename(path) == "trigger" and not done:
             done.append(path)
             meanwhile()
         return real(path, *args, **kwargs)
@@ -205,7 +216,7 @@ def removal_with(monkeypatch, tree: Path, meanwhile) -> None:
         assert done
 
 
-@posix_only
+@pytest.mark.usefixtures("both_ways")
 @pytest.mark.parametrize("between", [0, 40])
 def test_a_folder_moved_away_during_the_removal_does_not_lead_it_out(tmp_path, monkeypatch, between):
     """Nothing beside its new place is removed, whether the folder it came from is still open or far above."""
@@ -220,7 +231,7 @@ def test_a_folder_moved_away_during_the_removal_does_not_lead_it_out(tmp_path, m
     assert sorted(os.listdir(outside)) == ["keep", "low"] and not tree.exists()
 
 
-@posix_only
+@pytest.mark.usefixtures("both_ways")
 @pytest.mark.parametrize("between", [0, 40])
 def test_a_new_folder_with_the_number_of_a_removed_one_is_not_taken_for_it(tmp_path, monkeypatch, between):
     outside, tree = tmp_path / "outside", tmp_path / "tree"
@@ -246,7 +257,7 @@ def test_a_new_folder_with_the_number_of_a_removed_one_is_not_taken_for_it(tmp_p
     assert len(list(outside.glob("new*/keep"))) == 50
 
 
-@posix_only
+@pytest.mark.usefixtures("both_ways")
 def test_what_refuses_to_go_does_not_keep_the_rest(tmp_path, monkeypatch):
     tree = tmp_path / "tree"
     for folder in "abc":
@@ -256,7 +267,7 @@ def test_what_refuses_to_go_does_not_keep_the_rest(tmp_path, monkeypatch):
     real = os.unlink
 
     def unlink(path, *args, **kwargs):
-        if path == "f2" and not refused:
+        if os.path.basename(path) == "f2" and not refused:
             refused.append(path)
             raise PermissionError(13, "Permission denied", path)
         return real(path, *args, **kwargs)
@@ -292,13 +303,14 @@ def test_an_empty_folder_that_can_not_be_entered_goes(tmp_path, monkeypatch):
     assert not (tmp_path / "tree").exists()
 
 
-@posix_only
+@pytest.mark.usefixtures("both_ways")
 @pytest.mark.parametrize("step", ["listdir", "rmdir"])
 def test_two_removals_of_one_tree_at_once_both_succeed(tmp_path, monkeypatch, step):
     tree = tmp_path / "tree"
     (tree / "sub" / "low").mkdir(parents=True)
     (tree / "sub" / "file").write_text("x", encoding="utf-8")
-    real, second = getattr(fileops._FdTreeOps(), step), []
+    ops = fileops._tree_ops()
+    real, second = getattr(ops, step), []
 
     def meanwhile(*args):
         found = real(*args) if step == "listdir" else None
@@ -306,12 +318,13 @@ def test_two_removals_of_one_tree_at_once_both_succeed(tmp_path, monkeypatch, st
             second.append(step)
             fileops.remove_tree(tree)
         return found if step == "listdir" else real(*args)
-    monkeypatch.setattr(fileops._FdTreeOps, step, staticmethod(meanwhile))
+    monkeypatch.setattr(type(ops), step, staticmethod(meanwhile))
     fileops.remove_tree(tree)
     assert second and not tree.exists()
 
 
 @posix_only
+@deep
 def test_a_folder_moved_away_while_a_tree_is_measured_adds_nothing_from_its_new_place(tmp_path, monkeypatch):
     outside, tree = tmp_path / "outside", nested(tmp_path / "tree", 400)
     low = tree / "/".join(["d"] * 390)
@@ -372,6 +385,7 @@ def test_folders_that_are_moved_all_the_time_do_not_make_a_tree_look_small(tmp_p
 
 
 @posix_only
+@deep
 def test_the_count_goes_on_where_a_moved_folder_was(tmp_path, monkeypatch):
     """The walk is far below a folder that is moved away, and finds the one it came from by its name."""
     tree = nested(tmp_path / "tree", 500)
@@ -390,6 +404,7 @@ def test_the_count_goes_on_where_a_moved_folder_was(tmp_path, monkeypatch):
 
 
 @posix_only
+@deep
 def test_a_size_that_can_not_be_counted_is_unknown(tmp_path, monkeypatch):
     """The folder that the walk has to come back to is gone from its place, and far above."""
     tree, away = nested(tmp_path / "tree", 500), tmp_path / "away"
@@ -412,6 +427,7 @@ def test_a_size_that_can_not_be_counted_is_unknown(tmp_path, monkeypatch):
 
 
 @posix_only
+@deep
 @pytest.mark.parametrize("depth, free", [(500, 0), (500, 10), (3000, 1), (3000, 10)])
 def test_running_out_of_open_files_is_no_small_size(tmp_path, monkeypatch, depth, free):
     import resource
@@ -524,7 +540,6 @@ def test_a_folder_that_can_not_be_removed_does_not_stop_the_others(tmp_path, mon
         assert any(record.exc_info for record in caplog.records) == ours
 
 
-@posix_only
 def test_an_account_whose_workspaces_can_not_be_listed_does_not_stop_the_others(tmp_path, monkeypatch):
     client, m = household(tmp_path)
     with client:
@@ -557,6 +572,7 @@ def deep_repository(path: Path) -> Path:
 
 
 @needs_host_git
+@deep
 def test_a_deep_clone_that_is_too_large_is_removed_and_the_sweep_goes_on(tmp_path):
     client, m = household(tmp_path)
     with client:

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
 
 from harness import storage
+from test_fileops_checked_open import _dir_link
 from test_namespace_audit import create, setup  # noqa: F401 - a fixture
-
-
-posix_only = pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs folder modes that count")
 
 
 def where(m, sid: str, what: str) -> Path:
@@ -52,16 +49,38 @@ def test_an_erase_that_failed_once_can_be_repeated(setup, monkeypatch, caplog, w
     assert m.db.app_session_ids(apps[0][0]["id"]) == []
 
 
-@posix_only
-@pytest.mark.parametrize("mode", [0o600, 0o400, 0o000])
-def test_a_workspace_that_can_not_be_looked_at_is_not_taken_for_erased(setup, caplog, mode):  # noqa: F811
+def refuse_looks_into(folder: Path, monkeypatch) -> None:
+    """What a folder that is shut gives, where a mode doesn't shut it: on Windows, and for root."""
+    shut = {folder, folder.resolve()}
+
+    def refusing(real):
+        def look(path=".", *args, **kwargs):
+            if not isinstance(path, int) and not shut.isdisjoint(Path(os.fsdecode(path)).parents):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        return look
+    for name in ("stat", "lstat", "scandir", "listdir"):
+        monkeypatch.setattr(os, name, refusing(getattr(os, name)))
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400, 0o000, None])
+def test_a_workspace_that_can_not_be_looked_at_is_not_taken_for_erased(setup, monkeypatch, caplog, mode):  # noqa: F811
     m, client, _, _apps, headers = setup
     sid = create(client, headers[0])
     m.db.sessions.update_session(sid, status="done")
     folder = where(m, sid, "workspace")
-    folder.parent.chmod(mode)
+    if mode is not None:
+        folder.parent.chmod(mode)
     try:
-        first = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+        with monkeypatch.context() as patch:
+            try:
+                os.lstat(folder)
+                refuse_looks_into(folder.parent, patch)
+            except PermissionError:
+                pass        # the mode shuts it
+            with pytest.raises(PermissionError):
+                os.lstat(folder)
+            first = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
     finally:
         folder.parent.chmod(0o700)
     assert folder.exists() and m.db.sessions.get_session(sid) is not None
@@ -70,13 +89,12 @@ def test_a_workspace_that_can_not_be_looked_at_is_not_taken_for_erased(setup, ca
     assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204 and not folder.exists()
 
 
-@posix_only
 def test_a_workspace_that_leads_out_of_the_accounts_folder_is_left_alone(setup, tmp_path):  # noqa: F811
     m, client, _, _apps, headers = setup
     sid = create(client, headers[0])
     m.db.sessions.update_session(sid, status="done")
     folder, outside = where(m, sid, "workspace"), tmp_path / "outside"
     folder.rename(outside)
-    folder.symlink_to(outside, target_is_directory=True)
+    _dir_link(folder, outside)
     assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204
     assert (outside / "stuck").exists() and m.db.sessions.get_session(sid) is None
