@@ -682,7 +682,7 @@ def test_login_poll_cannot_observe_completion_before_audit_settles(monkeypatch):
     entered, release, reading = threading.Event(), threading.Event(), threading.Event()
     def finish(attempt):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(scaled(30))  # longer than the test waits before it sets this
         attempt.audit_incomplete = "completion-operation"
     monkeypatch.setattr("harness.backend_state.forget_end_user_login", lambda *args: None)
     logins = EndUserLogins(SimpleNamespace(), command=lambda *args: [])
@@ -693,10 +693,10 @@ def test_login_poll_cannot_observe_completion_before_audit_settles(monkeypatch):
         return logins._view(attempt)
     with ThreadPoolExecutor(max_workers=2) as pool:
         terminal = pool.submit(logins._watch, attempt)
-        assert entered.wait(5)
+        assert entered.wait(scaled(5))
         view = pool.submit(read)
         try:
-            assert reading.wait(5)
+            assert reading.wait(scaled(5))
             with pytest.raises(TimeoutError):
                 view.result(timeout=0.05)
         finally:

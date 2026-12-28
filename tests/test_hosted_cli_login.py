@@ -154,8 +154,10 @@ class Runs:
         assert runner._locks._locks == {}
 
 
-async def until(true, timeout: float = 15) -> None:
-    async with asyncio.timeout(timeout):
+async def until(true, seconds: float = 10) -> None:
+    """At scale 4 still less than what would end a wait here without its event: the stop of a relay (45 s) and the end
+    of a CLI that was not stopped (60 s)."""
+    async with asyncio.timeout(scaled(seconds)):
         while not true():
             await asyncio.sleep(0.01)
 
@@ -598,7 +600,7 @@ def test_a_slow_relay_is_stopped_beside_the_cli(tmp_path, monkeypatch, then):
         stopping = asyncio.create_task(cli.stop())
         await until(lambda: engine.calls)
         if then == "ends":
-            await until(lambda: relay.began, timeout=2)
+            await until(lambda: relay.began, 2)     # at scale 4 less than KILL_SECONDS (10)
             assert engine.running() == [cli.container]
             engine.free.set()
             await until(lambda: not engine.states)
