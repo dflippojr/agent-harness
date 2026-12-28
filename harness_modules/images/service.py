@@ -51,7 +51,7 @@ from typing import Callable
 import httpx
 import yaml
 
-from harness.modules import ImagesConfig, ToolError
+from harness.modules import FileOps, ImagesConfig, ToolError, normalize_path, with_png_ending
 
 from . import edit as image_edit
 from . import upscale as upscale_mod
@@ -260,13 +260,13 @@ def mode_provenance(model: str) -> dict:
 
 
 def workspace_png_name(filename: str) -> str:
-    """Workspace-relative PNG path. Rejects escapes before any bytes are written or transferred."""
-    name = str(filename or "").strip().replace("\\", "/").lstrip("/")
-    if not name.lower().endswith(".png"):
-        name += ".png"
-    parts = Path(name).parts
-    if not name or Path(name).is_absolute() or ".." in parts:
+    """Workspace-relative PNG path, read as the policy reads it. Rejects escapes, and a name that the file tools or a
+    runner would read as another one, before any bytes are written or transferred."""
+    name = normalize_path(with_png_ending(str(filename or "")))
+    if Path(name).is_absolute() or ".." in Path(name).parts:
         raise ToolError(f"filename escapes the workspace: {filename}")
+    if normalize_path(name) != name:
+        raise ToolError(f"the name after the slash starts with a space; leave it out: {filename}")
     return name
 
 
@@ -1571,11 +1571,10 @@ class ImageService:
     # agent tool
     async def call(self, _name: str, args: dict, workspace_root: Path | None = None, put_bytes=None) -> str:
         filename = workspace_png_name(args.get("filename") or "")
-        target: Path | None = None
+        files = target = None
         if workspace_root is not None:
-            target = (workspace_root / filename).resolve()
-            if not target.is_relative_to(workspace_root.resolve()):
-                raise ToolError(f"filename escapes the workspace: {filename}")
+            files = FileOps(workspace_root, 8000, prefixes=())
+            target = files.resolve(filename)    # where the name leads now, before the wait
         elif put_bytes is None:
             raise ToolError("generate_image needs a workspace path or a runner transfer")
         requested = upscale_mod.parse_choice(args.get("upscale"))
@@ -1591,14 +1590,27 @@ class ImageService:
         result = await self._upscaled_result(job, requested, args.get("_session", ""))
         if put_bytes is not None:
             await put_bytes(filename, self.path(result).read_bytes())
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.path(result), target)
+        elif files is not None and target is not None:
+            await asyncio.to_thread(self._save, files, target, filename, self.path(result))
         extra = ""
         if requested != "none":
             extra = f", upscaled {requested} with {result.get('upscale_model') or 'Real-ESRGAN'}"
         return (f"Saved {filename} ({result['width']}x{result['height']}, {job['model']} model, seed {job['seed']}, "
                 f"{result['seconds']:.0f} s{extra}). The user can see it in the app's Images screen.")
+
+    @staticmethod
+    def _save(files: FileOps, target: Path, filename: str, picture: Path) -> None:
+        """Write the picture where `filename` led when it was asked for, as the file tools write (`write_replacing`).
+        The job took minutes: when the name leads elsewhere now, since a folder or the file became a link, nothing is
+        written."""
+        try:
+            if files.resolve(filename) != target:
+                raise ToolError("its path leads to another place now than when the picture was asked for")
+            files.write_replacing(target, filename, picture.read_bytes())
+        except ToolError as e:
+            raise ToolError(f"{filename} was not saved in the workspace: {e}. The user can see the picture in the app's "
+                            "Images screen. To have one in the workspace, call the tool again with another "
+                            "filename") from e
 
     async def _upscaled_result(self, job: dict, requested: str, session_id: str) -> dict:
         """The finished job, or its finished upscale child when one was requested."""
