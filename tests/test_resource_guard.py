@@ -25,7 +25,7 @@ from harness_modules.local_model.warmup import LOW_MEMORY, PAUSED as MODEL_PAUSE
 from test_daemon import Script, events, make_cfg, wait_status
 from test_phase5 import GAME, FakeControl, FakeDetect, make_guard
 from test_phase8 import FAKE_CLAUDE
-from waits import scaled
+from waits import looks_no_more, scaled
 
 REAL_WARMER_STATE = ModelWarmer.state  # at import, before the autouse fixtures replace it
 
@@ -1157,8 +1157,10 @@ def guarded_image_manager(tmp_path, control):
 
 
 def test_image_takeover_during_a_load_keeps_the_pause_flag(tmp_path, monkeypatch):
+    import harness_modules.images.service as images
     import harness_modules.local_model.warmup as warmup
     monkeypatch.setattr(warmup, "HEALTH_POLL_SECONDS", 3600)  # only a notify ends the /health wait
+    looks_no_more(monkeypatch, images)  # and only the end of the image the wait for it, which looks every 10 s
 
     async def body():
         control = SlowUnlink()

@@ -23,7 +23,7 @@ from harness.config import GuestAccess
 from harness.fileops import ToolError
 
 from test_phase6 import image_manager, wait_for
-from waits import scaled
+from waits import looks_no_more, scaled
 
 LOGIN = "me@example.com"
 
@@ -552,7 +552,10 @@ def test_agent_image_tool_reports_deleted_job_without_key_error(tmp_path):
     asyncio.run(body())
 
 
-def test_cancel_running_edit_records_cancelled_not_failed(tmp_path):
+def test_cancel_running_edit_records_cancelled_not_failed(tmp_path, monkeypatch):
+    from harness_modules.images import service
+    looks_no_more(monkeypatch, service)  # `wait` would look again every 10 s
+
     async def body():
         m, _, _ = edit_manager(tmp_path)
         parent = m.images.ingest_upload(png_rgb())

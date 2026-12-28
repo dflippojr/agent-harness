@@ -21,7 +21,7 @@ from harness.manager import Manager
 from harness.web_tools import WebTools, blocked_reason, strip_base64_images
 
 from test_daemon import Script, call, events, make_cfg, wait_status
-from waits import scaled
+from waits import LOOKS_NO_MORE, scaled
 
 PUBLIC = "93.184.216.34"
 
@@ -315,12 +315,14 @@ async def _wait_until(predicate, timeout=30):
     raise AssertionError("timed out waiting for gate state")
 
 
-def test_inference_gate_queued_endpoint_refused_when_exclusive():
+def test_inference_gate_queued_endpoint_refused_when_exclusive(monkeypatch):
     """A request already queued behind a starved agent must not enter once images hold the GPU."""
     from harness.scheduler import GpuExclusive, InferenceGate
 
     async def body():
         gate = InferenceGate(fair_seconds=0)  # fairness is immediate; no GPU or model server
+        # A waiter's timer would wake all of them every 5 s, the exclusive one too: here only a release may.
+        monkeypatch.setattr(gate, "_recheck_seconds", LOOKS_NO_MORE)
         initial = await gate.endpoint_request()
         assert gate.endpoint_active == 1
 

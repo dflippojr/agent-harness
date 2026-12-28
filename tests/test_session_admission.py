@@ -10,6 +10,7 @@ import sys
 import time
 
 import pytest
+from functools import partial
 from fastapi.testclient import TestClient
 
 from harness.backends.claude import call_card
@@ -27,7 +28,7 @@ from test_daemon import Script, call, make_cfg, wait_status
 from test_household import ALICE, OWNER, H, create_member, household
 from test_phase6 import wait_for
 from test_phase8 import FAKE_CLAUDE, _claude_manager
-from waits import scaled
+from waits import LOOKS_NO_MORE, scaled
 
 LIMITS = "/api/admin/v1/apps/{}/limits"
 
@@ -595,7 +596,7 @@ def test_an_apps_hosted_sessions_waiting_on_a_slot_cannot_both_pass_its_running_
     asyncio.run(body())
 
 
-def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tmp_path):
+def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tmp_path, monkeypatch):
     """After a restart an App's queued session may reach admission before its parked one: waiting for the parked one
     to end must not keep that one from coming back (and its approval from expiring)."""
     async def body():
@@ -604,6 +605,8 @@ def test_a_session_waiting_on_its_cap_does_not_block_a_parked_one_coming_back(tm
         assert m.db.apps.set_app_limits(app_id, {"max_running": 1})
         _insert(m, "queued0002", "queued", app_id=app_id)
         _insert(m, "parked0002", "waiting_approval", app_id=app_id)
+        # It would look again every 5 s: here only the end of the parked one may let the queued one in.
+        monkeypatch.setattr(m.scheduler, "wait_eligible", partial(m.scheduler.wait_eligible, poll=LOOKS_NO_MORE))
         async def admit(sid):
             async with contextlib.AsyncExitStack() as stack:
                 await m.runner._admit_hosted(sid, m.db.sessions.get_session(sid), stack)
