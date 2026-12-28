@@ -226,7 +226,7 @@ class WindowsError1921(OSError):
 @pytest.fixture(params=["with its number", "with another number"])
 def windows(request, monkeypatch):
     """Links in a circle as Windows reports them, with a Python that gives their path back; also with an error that nobody
-    knows, where only the link that is still there tells."""
+    knows, where only the link that is still there tells. A name through such a link is a missing path there."""
     real = os.stat
 
     def stat(path, *args, **kwargs):
@@ -235,6 +235,8 @@ def windows(request, monkeypatch):
         except OSError as e:
             if e.errno != errno.ELOOP:
                 raise
+        if not os.path.islink(path):
+            raise FileNotFoundError(errno.ENOENT, "The system cannot find the path specified", str(path))
         error = WindowsError1921(path)
         if request.param != "with its number":
             error.winerror = 1
@@ -258,9 +260,12 @@ def test_other_links_go_on_as_before_as_windows_reports_circles(ws, windows):
     os.symlink("missing", ws / "to a missing file")
     os.symlink("folder", ws / "to a folder", target_is_directory=True)
     files = FileOps(ws, 8000)
+    os.symlink("missing folder", ws / "to a missing folder", target_is_directory=True)
     files.write_file("to a missing file", "one")
+    files.write_file("to a missing folder/new", "three")
     files.write_file("to a folder/new", "two")
     assert (ws / "missing").read_text() == "one" and (ws / "folder" / "new").read_text() == "two"
+    assert (ws / "missing folder" / "new").read_text() == "three"
 
 
 def test_a_path_that_can_not_be_looked_at_for_another_reason_is_resolved(ws, monkeypatch):

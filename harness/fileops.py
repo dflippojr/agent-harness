@@ -421,9 +421,7 @@ def _resolved(p: Path, shown: str) -> Path:
         try:
             os.stat(found)
             return found
-        except (FileNotFoundError, NotADirectoryError):
-            return found
-        except OSError as e:
+        except OSError as e:    # for a name behind such a link, Windows only says that the path is missing
             if e.errno != errno.ELOOP and getattr(e, "winerror", None) != _CANT_RESOLVE_FILENAME and \
                     not any(os.path.islink(part) for part in (found, *found.parents)):
                 return found
