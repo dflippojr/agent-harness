@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -143,8 +144,7 @@ def clone_public(url: str, dest: Path, root: Path, max_bytes: int | None = None)
     try:
         require_contained(dest, root)
     except ContainmentError as exc:
-        import shutil
-        shutil.rmtree(dest, ignore_errors=True)
+        _remove_tree(dest)
         raise CloneRefused("clone resolved outside the account root") from exc
     return result
 
@@ -154,12 +154,13 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
                env: dict[str, str] | None = None, on_start=None, also: Path | None = None) -> GitResult:
     """Run an isolated git clone, optionally killing it if `dest`, with folder `also`, grows past `max_bytes`.
 
-    Fetch into an existing workspace passes `remove_on_fail=False` so a quota kill does not
-    delete the session tree. The member GitHub broker (issue #63) passes its own minimal `env` and an
-    `on_start(proc)` hook that registers the process so disconnect/disable can stop it.
+    A clone that fails is removed, but never a `dest` that was there before it: that holds somebody's files. A fetch
+    into an existing workspace also passes `remove_on_fail=False`. The member GitHub broker (issue #63) passes its
+    own minimal `env` and an `on_start(proc)` hook that registers the process so disconnect/disable can stop it.
     """
-    from .fileops import dir_size
+    from .fileops import SizeUnknown, dir_size
 
+    remove_on_fail = remove_on_fail and not os.path.lexists(dest)
     proc = subprocess.Popen(
         [cmd[0], *workspace_args(cmd[1:])], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", errors="replace", env=env if env is not None else isolated_clone_env(),
@@ -180,7 +181,13 @@ def _run_clone(cmd: list[str], dest: Path, *, timeout: int = 600,
         _discard(dest, remove_on_fail)
         raise Refusal("clone timed out") from None
     result = GitResult(proc.returncode or 0, stdout or "", stderr or "")
-    size = sum(dir_size(folder) for folder in folders if folder.exists())
+    try:
+        size = sum(dir_size(folder) for folder in folders if folder.exists())
+    except SizeUnknown as e:
+        if max_bytes is not None:
+            _discard(dest, remove_on_fail)
+            raise Refusal(f"the clone was not kept: {e}") from e
+        size = 0
     if over.is_set() or (max_bytes is not None and size > max_bytes):
         _discard(dest, remove_on_fail)
         raise QuotaExceeded(max_bytes or 0)
@@ -246,13 +253,14 @@ def _finish_after_stop(proc: subprocess.Popen, *, timed_out: bool) -> tuple[str,
 
 def _watch_size(proc: subprocess.Popen, folders: list[Path], max_bytes: int, over: threading.Event) -> None:
     """Watcher thread: stop the clone once `folders` grow past `max_bytes`."""
-    from .fileops import dir_size
+    from .fileops import SizeUnknown, dir_size
 
     while proc.poll() is None:
-        if sum(dir_size(folder) for folder in folders if folder.exists()) > max_bytes:
-            over.set()
-            _stop_clone(proc)
-            return
+        with suppress(SizeUnknown):     # the next look, or the last one of `_run_clone`, decides
+            if sum(dir_size(folder) for folder in folders if folder.exists()) > max_bytes:
+                over.set()
+                _stop_clone(proc)
+                return
         time.sleep(0.05)
 
 
@@ -279,26 +287,26 @@ def _remove_tree(path: Path) -> None:
 def isolated_prepare(workspace: Path, source: Path | str, sid: str, root: Path,
                      max_bytes: int | None = None) -> dict:
     """Session checkout from a member-managed source, without owner git helpers."""
-    from .projects import AGENT_EMAIL, AGENT_NAME, branch_name, require_host_git
+    from .projects import AGENT_EMAIL, AGENT_NAME, branch_name, cloned_beside, require_host_git
 
     require_host_git()  # every later host git call on this workspace would refuse; clone nothing
     require_contained(workspace, root, allow_missing=True)
-    workspace.mkdir(parents=True, exist_ok=True)
-    src = str(source)
-    cmd = [
-        "git", "-c", "core.quotepath=off", *_NO_HELPERS,
-        "clone", "--no-hardlinks", "--config", "core.autocrlf=false", "--", src, str(workspace),
-    ]
-    _run_clone(cmd, workspace, max_bytes=max_bytes)
-    require_contained(workspace, root)
-    def git_c(*args: str) -> str:
-        return _isolated_git(workspace, *args)
-    base_branch = git_c("rev-parse", "--abbrev-ref", "HEAD").strip()
-    base_commit = git_c("rev-parse", "HEAD").strip()
-    branch = branch_name(sid)
-    git_c("checkout", "-q", "-b", branch)
-    git_c("config", "user.name", AGENT_NAME)
-    git_c("config", "user.email", AGENT_EMAIL)
+    with cloned_beside(workspace, sid) as tree:
+        cmd = [
+            "git", "-c", "core.quotepath=off", *_NO_HELPERS,
+            "clone", "--no-hardlinks", "--config", "core.autocrlf=false", "--", str(source), str(tree),
+        ]
+        _run_clone(cmd, tree, max_bytes=max_bytes)
+
+        def git_c(*args: str) -> str:
+            return _isolated_git(tree, *args)
+        base_branch = git_c("rev-parse", "--abbrev-ref", "HEAD").strip()
+        base_commit = git_c("rev-parse", "HEAD").strip()
+        branch = branch_name(sid)
+        git_c("checkout", "-q", "-b", branch)
+        git_c("config", "user.name", AGENT_NAME)
+        git_c("config", "user.email", AGENT_EMAIL)
+        require_contained(workspace, root)
     return {"branch": branch, "base_branch": base_branch, "base_commit": base_commit}
 
 
@@ -347,6 +355,7 @@ def isolated_refresh_origin(workspace: Path, source: Path | str, root: Path, max
     record, never the workspace's `origin` URL or remote config, and runs through a throwaway GIT_DIR (#529): the
     workspace is agent-writable, so its hooks, fsmonitor, uploadpack and other config must not run on the host.
     """
+    from .fileops import SizeUnknown, dir_size
     require_contained(workspace, root)
     src = str(source)
     if not _member_origin_allowed(src, root):
@@ -360,11 +369,10 @@ def isolated_refresh_origin(workspace: Path, source: Path | str, root: Path, max
             _run_clone(cmd, workspace, timeout=300, max_bytes=max_bytes, remove_on_fail=False, env=env, also=objects)
             # The fetched objects, refs and reflogs are not in the workspace yet; count them before they are.
             if max_bytes is not None:
-                from .fileops import dir_size
                 if (dir_size(workspace) - _ref_state_size(workspace / ".git") + _ref_state_size(tmp)
                         + dir_size(objects) > max_bytes):
                     raise QuotaExceeded(max_bytes)
-    except QuotaExceeded as e:
+    except (QuotaExceeded, SizeUnknown) as e:
         return str(e)
     except GitError as e:
         return tell("could not refresh origin", e, src)

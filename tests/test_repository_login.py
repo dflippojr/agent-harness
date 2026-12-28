@@ -373,20 +373,24 @@ def test_a_new_workspace_does_not_hold_the_login(tmp_path, host, base_only):
 
 @needs_host_git
 def test_a_clone_that_is_cut_off_leaves_no_login_on_disk(tmp_path, host, monkeypatch):
-    real = subprocess.run
+    """Nor would a Server that stopped just then: what git had written until then holds none."""
+    real, written = subprocess.run, []
 
     def run(cmd, *args, **kwargs):
         done = real(cmd, *args, **kwargs)
         if "clone" in cmd:
             assert done.returncode == 0
+            tree = Path(cmd[-1])
+            assert (tree / ".git" / "config").is_file()
+            written.append(files_with_the_login(tree))
             raise subprocess.TimeoutExpired(cmd, 600)
         return done
 
     monkeypatch.setattr(projects.subprocess, "run", run)
     with pytest.raises(subprocess.TimeoutExpired):
         projects.prepare(Project(name="proj", repo=f"http://alice:{TOKEN}@{host}/o/r.git"), tmp_path / "ws", "login05")
-    assert (tmp_path / "ws" / ".git" / "config").is_file()
-    assert files_with_the_login(tmp_path / "ws") == []
+    assert written == [[]]
+    assert not any((tmp_path / "ws").iterdir()) and not list(tmp_path.glob(".clone-*"))
 
 
 def used_workspace(tmp_path: Path, address: str) -> Path:

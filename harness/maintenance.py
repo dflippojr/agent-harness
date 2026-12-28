@@ -33,12 +33,13 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from . import projects, audit_context, operation_audit, storage
 from .config import Config
 from .db import Database, raise_pending_cancel
-from .fileops import remove_tree
+from .fileops import SizeUnknown, remove_tree
 from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
@@ -257,30 +258,48 @@ class Maintenance:
             return []
         return [dict(zip(("name", "state", "size"), line.split("\t"), strict=False)) for line in text.splitlines()]
 
-    def _workspace_roots(self) -> list:
+    def _workspace_roots(self, kept: Callable[[str, Exception], None]) -> list[Path]:
+        """The folders with the workspaces of each account. `kept` hears of what can't be looked at."""
         from .storage import is_reparse_point
         roots = [self.cfg.workspaces_dir]
         for parent in (self.cfg.data_dir / "users", self.cfg.data_dir / "apps"):  # members' and Apps' (#330)
-            if parent.is_dir() and not is_reparse_point(parent):
-                for child in parent.iterdir():
+            try:
+                children = list(parent.iterdir()) if parent.is_dir() and not is_reparse_point(parent) else []
+            except OSError as e:
+                kept(parent.name, e)
+                continue
+            for child in children:
+                try:
                     if child.is_dir() and not is_reparse_point(child):
                         roots.append(child / "workspaces")
+                except OSError as e:
+                    kept(child.name, e)
         return roots
 
     def _workspaces(self, now: float, report: dict) -> None:
+        """One workspace that can't be removed must not end the sweep, whatever it raises (#1066), nor may one account
+        whose workspaces can't be listed: the report names it."""
         from .storage import is_reparse_point
         retention = self.cfg.cleanup.workspace_retention_days * 86400
-        for root in self._workspace_roots():
-            if not root.is_dir():
+
+        def kept(name: str, e: Exception, what: str = "list the workspaces") -> None:
+            report["kept"].append({"session": name, "reason": f"could not {what}: {type(e).__name__}: {e}"})
+        for root in self._workspace_roots(kept):
+            try:
+                paths = sorted(root.iterdir()) if root.is_dir() else []
+            except OSError as e:
+                kept(root.parent.name, e)
                 continue
-            for path in sorted(root.iterdir()):
-                if not path.is_dir() or is_reparse_point(path):
-                    continue
-                try:  # one workspace that can't be removed must not abort the sweep (#1066)
-                    self._clean_workspace(path, now, retention, report, root)
-                except OSError as e:
-                    report["kept"].append({"session": path.name,
-                                           "reason": f"could not remove the workspace: {type(e).__name__}: {e}"})
+            for path in paths:
+                try:
+                    if path.is_dir() and not is_reparse_point(path):
+                        self._clean_workspace(path, now, retention, report, root)
+                except Exception as e:  # noqa: BLE001 - see above
+                    kept(path.name, e, "remove the workspace")
+                    fault = f"workspaces: {type(e).__name__}: {e}"[:500]
+                    if not isinstance(e, OSError) and fault not in report["errors"]:    # not about this one folder
+                        log.exception("cleanup of workspace %s failed", path.name)
+                        report["errors"].append(fault)
 
     def _clean_workspace(self, path, now: float, retention: float, report: dict, root: Path | None = None) -> None:
         s = self.db.sessions.get_session(path.name)
@@ -455,18 +474,24 @@ class Maintenance:
     # reporting
     async def usage(self) -> dict:
         def measure() -> dict:
+            def mb(path: Path) -> float:
+                try:
+                    return round(dir_size(path) / 2**20, 1)
+                except SizeUnknown as e:    # the page opens all the same, as for an account that can't be measured
+                    log.warning("%s is shown as 0 MB: %s", path, e)
+                    return 0.0
             root = self.cfg.workspaces_dir
             sizes = []
             if root.is_dir():
                 for path in root.iterdir():
                     if path.is_dir():
-                        sizes.append({"session": path.name, "mb": round(dir_size(path) / 2**20, 1)})
+                        sizes.append({"session": path.name, "mb": mb(path)})
             ckpt_root = checkpoints_dir(self.cfg, OWNER_USER_ID)
             checkpoints = []
             if ckpt_root.is_dir():
                 for path in ckpt_root.iterdir():
                     if path.is_dir():
-                        checkpoints.append({"session": path.name, "mb": round(dir_size(path) / 2**20, 1)})
+                        checkpoints.append({"session": path.name, "mb": mb(path)})
             disk = shutil.disk_usage(self.cfg.data_dir)
             return {"workspaces": sorted(sizes, key=lambda x: -x["mb"]),
                     "workspaces_mb": round(sum(x["mb"] for x in sizes), 1),

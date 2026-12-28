@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -663,29 +662,178 @@ def unshown(path: str) -> str | None:
             "name the file exactly. It was not asked and nothing was written: use a path without it.")
 
 
+_PATH_BYTES = 700  # of a path given to the system in one call: with a name after it, macOS takes 1024 and Linux 4096
+_LONG_PATH = 3800 if sys.platform == "linux" else _PATH_BYTES  # bytes from which on a folder is counted by handles
+
+
+def _open_long(path: str) -> int:
+    """A descriptor on the folder `path`, which may be longer than the system takes in one call: it is opened in steps."""
+    at = os.open(os.sep if path.startswith(os.sep) else os.curdir, os.O_RDONLY | _O_DIRECTORY)
+    try:
+        rest = os.fsencode(path).strip(b"/")
+        while rest:
+            cut = len(rest) if len(rest) <= _PATH_BYTES else rest.rindex(b"/", 0, _PATH_BYTES)
+            step, rest = rest[:cut], rest[cut:].lstrip(b"/")
+            below = os.open(step, os.O_RDONLY | _O_DIRECTORY | (0 if rest else _O_NOFOLLOW), dir_fd=at)
+            os.close(at)
+            at = below
+    except BaseException:
+        os.close(at)
+        raise
+    return at
+
+
+class SizeUnknown(ToolError):
+    """What a folder holds could not be counted: never taken for a small size."""
+
+    def __init__(self) -> None:
+        super().__init__("the size of a folder could not be measured, because its folders were moved or too many files "
+                         "were open meanwhile")
+
+
+def _enough_handles(e: OSError) -> None:
+    """For an OSError that leaves something out of a count: SizeUnknown if this process ran out of open files."""
+    if e.errno in (errno.EMFILE, errno.ENFILE):
+        raise SizeUnknown from e
+
+
+class _Way:
+    """The folders from where a walk began down to where it is, the last one in `levels`.
+
+    The nearest ones (`keeps` of the operations) stay open, so the way back up to them needs no name, and nothing that is
+    moved or put in their place leads it elsewhere. One further up is closed. The way back to it is `..`, and it must be
+    the folder it was: otherwise it is found by the names from `start`, where there is one, or that is an error."""
+
+    class Level:
+        def __init__(self, name: str, handle: Any):
+            self.name, self.handle, self.identity = name, handle, ()
+            self.left: list[str] = []      # names in it that the walk still has to look at
+
+    def __init__(self, ops: _TreeOps, start: str = ""):
+        self.ops, self.start = ops, start
+        self.levels: list[_Way.Level] = []
+
+    @property
+    def here(self) -> Any:
+        return self.levels[-1].handle
+
+    def down(self, name: str, handle: Any) -> None:
+        self.levels.append(self.Level(name, handle))
+        if len(self.levels) > self.ops.keeps + 1:
+            far = self.levels[-self.ops.keeps - 2]
+            if far.handle is not None:      # it is closed already when the walk only went back up a little
+                far.identity = self.ops.identity(far.handle)
+                self.ops.close(far.handle)
+                far.handle = None
+
+    def up(self) -> None:
+        below = self.levels.pop()
+        try:
+            if self.levels and self.levels[-1].handle is None:
+                self.levels[-1].handle = self._back(below.handle, self.levels[-1].identity)
+        finally:
+            self.ops.close(below.handle)
+
+    def _back(self, below: Any, identity: tuple) -> Any:
+        if not self.start:
+            up = self.ops.open_up(below)
+            if self._is(up, identity):
+                return up
+            raise OSError(errno.EBUSY, "a folder was moved while its tree was removed", self.levels[-1].name)
+        def by_names() -> int:
+            return _open_long(os.path.join(self.start, *(level.name for level in self.levels[1:])))
+        for wait in (0, 0, 0.001, 0.01, 0.05):     # a folder that is moved to and fro is in its place again
+            time.sleep(wait)
+            for find in (lambda: self.ops.open_up(below), by_names):
+                try:
+                    up = find()
+                    if self._is(up, identity[:2]):
+                        return up
+                except OSError as e:
+                    _enough_handles(e)
+        raise SizeUnknown
+
+    def _is(self, up: Any, identity: tuple) -> bool:
+        """Whether the open folder `up` is the one with that identity, or a part of it. If not, `up` is closed."""
+        same = False
+        try:
+            same = self.ops.identity(up)[:len(identity)] == identity
+        finally:
+            if not same:
+                self.ops.close(up)
+        return same
+
+    def close(self) -> None:
+        for level in self.levels:
+            if level.handle is not None:
+                self.ops.close(level.handle)
+
+
+def _file_stats(path: str) -> Iterator[os.stat_result]:
+    """The stat of each file and link below the folder `path`, however deep. SizeUnknown when the walk can't get back to
+    where it has to go on."""
+    way = _Way(_FdTreeOps(), path)
+    way.down("", _open_long(path))
+    fresh = True
+    try:
+        while way.levels:
+            if fresh:
+                try:
+                    with os.scandir(way.here) as entries:
+                        for entry in entries:
+                            with contextlib.suppress(OSError):
+                                if entry.is_dir(follow_symlinks=False):
+                                    way.levels[-1].left.append(entry.name)
+                                else:
+                                    yield entry.stat(follow_symlinks=False)
+                except OSError as e:
+                    _enough_handles(e)
+            fresh = False
+            if not way.levels[-1].left:
+                way.up()
+                continue
+            name = way.levels[-1].left.pop()
+            try:
+                way.down(name, way.ops.open_dir(name, way.here))
+                fresh = True
+            except OSError as e:
+                _enough_handles(e)
+    finally:
+        way.close()
+
+
 def dir_size(path: Path) -> int:
-    """The size of all files in `path`; one with several names there counts once."""
+    """The size of all files in `path`, however deep; one with several names there counts once. SizeUnknown when a part of
+    a deep tree can't be counted, or this process has too many files open."""
     total = 0
     linked: set[tuple[int, int]] = set()
+    by_handle = _DIR_FD and os.scandir in os.supports_fd
+
+    def size(st: os.stat_result) -> int:
+        if st.st_nlink > 1:
+            if (st.st_dev, st.st_ino) in linked:
+                return 0
+            linked.add((st.st_dev, st.st_ino))
+        return st.st_size
     stack = [str(path)]
     while stack:
+        at = stack.pop()
         try:
-            with os.scandir(stack.pop()) as it:
-                for entry in it:
+            if by_handle and len(os.fsencode(at)) > _LONG_PATH:
+                for st in _file_stats(at):
+                    total += size(st)
+                continue
+            with os.scandir(at) as entries:
+                for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                        if st.st_nlink > 1:
-                            if (st.st_dev, st.st_ino) in linked:
-                                continue
-                            linked.add((st.st_dev, st.st_ino))
-                        total += st.st_size
+                        else:
+                            total += size(entry.stat(follow_symlinks=False))
                     except OSError:
                         pass
-        except OSError:
-            pass
+        except OSError as e:
+            _enough_handles(e)
     return total
 
 
@@ -711,6 +859,7 @@ class _FdTreeOps:
     name swapped for a link after the walk listed it can't redirect the change. Used wherever POSIX descriptors work.
     """
 
+    keeps = 32      # of the folders above where a walk is stay open
     stat = staticmethod(os.fstat)
     listdir = staticmethod(os.listdir)
     close = staticmethod(os.close)
@@ -720,7 +869,7 @@ class _FdTreeOps:
         return _CHMOD_NOFOLLOW
 
     def open_parent(self, path: Path) -> int:
-        return os.open(path.parent, os.O_RDONLY | _O_DIRECTORY)
+        return os.open(path.parent, (_O_PATH or os.O_RDONLY) | _O_DIRECTORY)    # it is entered, not listed
 
     def pin(self, name: str, parent: int) -> int | None:
         """A descriptor for `name` that does not follow a link, or None where it can't be opened.
@@ -745,6 +894,23 @@ class _FdTreeOps:
     def open_dir(self, name: str, parent: int) -> int:
         return os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=parent)
 
+    def open_up(self, directory: int) -> int:
+        return os.open(os.pardir, os.O_RDONLY | _O_DIRECTORY, dir_fd=directory)
+
+    def identity(self, directory: int) -> tuple[int, ...]:
+        """With the time of its last change: a number that is free again is given to new folders."""
+        st = os.fstat(directory)
+        return st.st_dev, st.st_ino, st.st_ctime_ns
+
+    def is_dir(self, name: str, parent: int) -> bool:
+        return stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+
+    def unlink(self, name: str, parent: int) -> None:
+        os.unlink(name, dir_fd=parent)
+
+    def rmdir(self, name: str, parent: int) -> None:
+        os.rmdir(name, dir_fd=parent)
+
 
 class _PinnedPath(NamedTuple):
     path: str
@@ -759,6 +925,7 @@ class _PathTreeOps:
     between is a residual race that descriptors don't have; on Windows chmod only toggles the read-only flag.
     """
 
+    keeps = 0              # a path keeps no folder in its place, so each step back up is checked
     chmod_by_name = True   # what stat_name returned is not a link, so a name is as good as a handle
     listdir = staticmethod(os.listdir)
 
@@ -800,11 +967,28 @@ class _PathTreeOps:
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), full)
         return full
 
+    def open_up(self, directory: str) -> str:
+        return os.path.dirname(directory)
+
+    def identity(self, directory: str) -> tuple[int, int]:
+        st = os.lstat(directory)
+        return st.st_dev, st.st_ino
+
+    def is_dir(self, name: str, parent: str) -> bool:
+        full = os.path.join(parent, name)
+        return stat.S_ISDIR(os.lstat(full).st_mode) and not _is_reparse_point(full)
+
+    def unlink(self, name: str, parent: str) -> None:
+        os.unlink(os.path.join(parent, name))   # on Windows this removes a junction too, never what it leads to
+
+    def rmdir(self, name: str, parent: str) -> None:
+        os.rmdir(os.path.join(parent, name))
+
     def close(self, handle: str) -> None:
         pass
 
 
-# What the owner-access walk needs of a tree, which `_FdTreeOps` and `_PathTreeOps` each provide. A handle is a
+# What the walks below need of a tree, which `_FdTreeOps` and `_PathTreeOps` each provide. A handle is a
 # descriptor or a path, whichever the implementation works in, so the walk takes the operations as `Any`:
 #   open_parent(path) -> handle of the directory `path` is in; raises OSError where there is none
 #   pin(name, parent) -> handle for the entry `name` that does not follow a link; None where it can't be had
@@ -813,6 +997,12 @@ class _PathTreeOps:
 #       missing name;  chmod_name(name, parent, mode) -> set its mode without following a link
 #   chmod_by_name -> whether chmod_name may be used;  open_dir(name, parent) -> handle for the directory `name`,
 #       raising OSError for a link or a non-directory;  listdir(directory) -> its names;  close(handle)
+# and, for the walks that go back up (`_Way`):
+#   keeps -> how many folders above the walk stay open;  open_up(directory) -> handle of the directory that `directory` is
+#       in now;  identity(directory) -> equal for one directory only
+# and, for the removal alone:
+#    is_dir(name, parent) -> whether `name` itself is a directory, not a link to one
+#   unlink(name, parent) -> remove a file or a link itself;  rmdir(name, parent) -> remove an empty directory
 _TreeOps = Any
 
 
@@ -841,33 +1031,94 @@ def _grant_unpinned_dir(ops: _TreeOps, name: str, parent: Any) -> bool:
     return ops.chmod_by_name
 
 
-def _grant_entry(ops: _TreeOps, name: str, parent: Any) -> None:
-    """Owner access for the entry `name` in `parent`, then for everything under it if it is a directory."""
+def _grant_one(ops: _TreeOps, name: str, parent: Any) -> bool:
+    """Owner access for the entry `name` in `parent` itself. Returns whether it is a directory to go into."""
     pinned = ops.pin(name, parent)
     if pinned is None:
-        is_dir = _grant_unpinned_dir(ops, name, parent)
-    else:
-        try:
-            st = ops.stat(pinned)
-            is_dir = stat.S_ISDIR(st.st_mode)
-            if not stat.S_ISLNK(st.st_mode):
-                with contextlib.suppress(OSError):
-                    ops.chmod(pinned, stat.S_IMODE(st.st_mode) | (stat.S_IRWXU if is_dir else stat.S_IWUSR))
-        except OSError:
-            return
-        finally:
-            ops.close(pinned)
-    if not is_dir:
-        return
+        return _grant_unpinned_dir(ops, name, parent)
     try:
-        child = ops.open_dir(name, parent)
+        st = ops.stat(pinned)
+        is_dir = stat.S_ISDIR(st.st_mode)
+        if not stat.S_ISLNK(st.st_mode):
+            with contextlib.suppress(OSError):
+                ops.chmod(pinned, stat.S_IMODE(st.st_mode) | (stat.S_IRWXU if is_dir else stat.S_IWUSR))
+        return is_dir
     except OSError:
-        return
-    try:
-        for entry in ops.listdir(child):
-            _grant_entry(ops, entry, child)
+        return False
     finally:
-        ops.close(child)
+        ops.close(pinned)
+
+
+def _grant_entry(ops: _TreeOps, name: str, parent: Any) -> None:
+    """Owner access for the entry `name` in `parent`, then for everything under it if it is a directory. A handle stays
+    open for each level, so what is deeper than the process may open handles for stays as it was."""
+    levels: list[tuple[Any, Iterator[str]]] = [(parent, iter([name]))]
+    try:
+        while levels:
+            directory, names = levels[-1]
+            entry = next(names, None)
+            if entry is None:
+                levels.pop()
+                if levels:      # `parent` is the caller's
+                    ops.close(directory)
+            elif _grant_one(ops, entry, directory):
+                try:
+                    child = ops.open_dir(entry, directory)
+                except OSError:
+                    continue
+                levels.append((child, iter(())))
+                levels[-1] = child, iter(ops.listdir(child))
+    finally:
+        for directory, _ in levels[1:]:
+            ops.close(directory)
+
+
+def _remove_dir(ops: _TreeOps, name: str, parent: Any) -> None:
+    """Remove the directory `name` in `parent` with everything in it, however deep, without recursion.
+
+    Each entry gets owner access just before it is entered or removed. The way down never follows a link, and `_Way`
+    leads back up. What somebody else removed meanwhile is fine. What refuses to go is left, the rest still goes, and
+    the first such error is raised at the end."""
+    first: OSError | None = None
+    _grant_one(ops, name, parent)
+    way = _Way(ops)
+    way.down(name, ops.open_dir(name, parent))
+    try:
+        way.levels[-1].left = ops.listdir(way.here)
+        while True:
+            try:
+                if way.levels[-1].left:
+                    entry = way.levels[-1].left.pop()
+                    _grant_one(ops, entry, way.here)
+                    if ops.is_dir(entry, way.here):
+                        way.down(entry, ops.open_dir(entry, way.here))
+                        way.levels[-1].left = ops.listdir(way.here)
+                    else:
+                        ops.unlink(entry, way.here)
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                first = first or e
+                continue
+            if len(way.levels) == 1:
+                break
+            done = way.levels[-1].name
+            way.up()
+            try:
+                ops.rmdir(done, way.here)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                first = first or e
+    finally:
+        way.close()
+    try:
+        ops.rmdir(name, parent)
+    except OSError as e:
+        first = first or e
+    if first is not None:
+        raise first
 
 
 def grant_tree_owner_access(path: Path) -> None:
@@ -889,15 +1140,33 @@ def grant_tree_owner_access(path: Path) -> None:
 
 
 def remove_tree(path: Path) -> None:
-    """shutil.rmtree that also removes read-only files and directories with no owner access.
+    """Remove the directory `path` with everything in it, however deep, also read-only files and directories with no
+    owner access: git objects are read-only, and a failed step can leave a directory that its owner can't list.
 
-    Git objects are read-only, and a failed step can leave a directory that its owner can't list. Access is granted
-    to the whole tree first, so the removal itself doesn't fail on permissions.
-    """
-    if not path.exists():
-        return
-    grant_tree_owner_access(path)
-    shutil.rmtree(path)
+    A link in it is removed and never followed (`_remove_dir`). A missing `path` is fine; a link or a file there is
+    refused with an OSError. When something can't be removed, the walk goes on, and the first such OSError is raised at
+    the end.
+
+    When the walk doesn't find its way back, because a folder was moved or is gone, the removal begins again, a few times.
+    So two removals of one tree at once usually both succeed; with many deep branches one can end in an OSError although
+    the tree is gone. For a file that is added to a folder already looked through, it doesn't begin again: OSError."""
+    ops: _TreeOps = _tree_ops()
+    for wait in (0.0, 0.02, 0.05, 0.1, 0.2, None):
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        try:
+            parent = ops.open_parent(path)
+            try:
+                return _remove_dir(ops, path.name, parent)
+            finally:
+                ops.close(parent)
+        except OSError as e:
+            # A folder was moved, or somebody else is removing the tree too: begin again with what is there now.
+            if wait is None or not (isinstance(e, FileNotFoundError) or e.errno == errno.EBUSY):
+                raise
+            time.sleep(wait)
 
 
 def _read_at(dfd: int, name: str, shown: str, link: str) -> tuple[bytes | None, os.stat_result | None]:

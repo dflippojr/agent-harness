@@ -14,7 +14,9 @@ import time
 import uuid
 import weakref
 from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, NoReturn
 
 from .bus import EventBus
 from . import claims, cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
@@ -2386,16 +2388,37 @@ class Manager:
                                   "kept, retry") from None
 
     def _erase_files(self, s: dict) -> None:
+        """Remove the session's files. EraseIncomplete when one stays: a retry only repeats the removals."""
         from . import storage
         dirs = storage.session_dirs(self.cfg, s)
         if s["target"] == "tower" and s.get("workspace"):
+            workspace = Path(s["workspace"])
             try:
-                remove_tree(storage.require_contained(Path(s["workspace"]), dirs["workspaces"]))
-            except storage.ContainmentError:
+                workspace = storage.require_contained(workspace, dirs["workspaces"])
+            except storage.ContainmentError as e:
+                if isinstance(e.__cause__, OSError):    # nobody can say that it is outside, or that it is gone
+                    self._erase_failed(workspace, e.__cause__)
                 log.warning("not removing a session workspace outside the workspaces root")
-        remove_tree(dirs["checkpoints"] / s["id"])
-        (dirs["transcripts"] / f"{s['id']}.md").unlink(missing_ok=True)
+            else:
+                self._erase_path(workspace, remove_tree)
+            own = dirs["workspaces"] / s["id"]
+            for left in self._erase_path(dirs["workspaces"], lambda _root: projects.unfinished_clones(own, s["id"])):
+                self._erase_path(left, remove_tree)
+        self._erase_path(dirs["checkpoints"] / s["id"], remove_tree)
+        self._erase_path(dirs["transcripts"] / f"{s['id']}.md", lambda path: path.unlink(missing_ok=True))
         self._erase_app_branch(s)
+
+    @staticmethod
+    def _erase_path(path: Path, step: Callable[[Path], Any]) -> Any:
+        try:
+            return step(path)
+        except OSError as e:
+            Manager._erase_failed(path, e)
+
+    @staticmethod
+    def _erase_failed(path: Path, e: OSError) -> NoReturn:
+        log.warning("an erase is incomplete, %s stays: %s: %s", path, type(e).__name__, e)
+        raise EraseIncomplete("files of this session could not be removed; the session is kept, retry") from None
 
     async def _erase_remote_app_branch(self, s: dict) -> None:
         """An App session on a runner: its branch and working directory there go with it (best effort: a runner that
@@ -2865,13 +2888,14 @@ class Manager:
 
     def _keep_clone_within(self, user_id: str, dest: Path, limit: int) -> None:
         """After a clone: remove it again when the account is over its quota with it, or can't be measured."""
+        from . import clone
         from .storage import quota_message
         try:
             used = self._account_disk_used(user_id, "project", settled=True)
             if used > limit:
                 raise HarnessError(507, f"cannot start a project: {quota_message(used, limit)}")
         except HarnessError:
-            shutil.rmtree(dest, ignore_errors=True)
+            clone._remove_tree(dest)
             raise
 
     def _clone_member_github(self, user_id: str, slug: str, account: dict, repo: str) -> tuple[str, str]:
@@ -2911,7 +2935,7 @@ class Manager:
         try:
             clone.clone_public(source_url, dest, root, max_bytes=remaining)
         except clone.QuotaExceeded:
-            shutil.rmtree(dest, ignore_errors=True)
+            clone._remove_tree(dest)
             raise HarnessError(507, "cannot start a project: this clone exceeded the account disk quota") from None
         except clone.GitError as e:
             raise HarnessError(e.status, projects.tell("a member's project was not cloned", e, source_url)) from e
