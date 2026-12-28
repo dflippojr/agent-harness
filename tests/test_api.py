@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
-from harness import config as config_mod
+from harness import config as config_mod, runner
 from harness.config import NotifyConfig
 from harness.digests import sha256_hex
 from harness.llm import Completion
@@ -18,6 +18,7 @@ from harness.manager import Manager
 
 from test_daemon import Script, call, make_cfg
 from host_git import needs_host_git
+from waits import looks_no_more, scaled
 
 LOGIN = "me@example.com"
 PUBLIC = "https://tower.example.ts.net"
@@ -37,8 +38,9 @@ def make_client(tmp_path, steps, rules=None):
     return TestClient(create_app(m)), m, sent
 
 
-def wait_for(fn, timeout=30.0):
-    end = time.monotonic() + timeout
+def wait_for(fn):
+    """For a decided approval see `looks_no_more` too: a run reads its approval again within this time."""
+    end = time.monotonic() + scaled(30)
     while time.monotonic() < end:
         value = fn()
         if value:
@@ -238,7 +240,8 @@ def test_session_list_has_whole_chat_summary(tmp_path):
         assert "answer_preview" not in card
 
 
-def test_approval_notification_and_token_buttons(tmp_path):
+def test_approval_notification_and_token_buttons(tmp_path, monkeypatch):
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
     steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
@@ -271,9 +274,10 @@ def test_approval_notification_and_token_buttons(tmp_path):
         assert done["click"].endswith(f"/#/s/{sid}")
 
 
-def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path):
+def test_approval_requested_is_heard_only_once_the_session_waits(tmp_path, monkeypatch):
     """#1077: whoever hears `approval_requested` (the ntfy notifier, an event stream) and reads the session at once
     finds it `waiting_approval`, with the approval in `pending_approvals`, and has already heard that status."""
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
     steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="done")]
     client, m, _ = make_client(tmp_path, steps, rules=rules)
@@ -470,8 +474,9 @@ def test_guest_demo_access(tmp_path):
         assert loaded[1].until == future
 
 
-def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path):
+def test_approval_link_is_kept_as_a_digest_and_still_decides(tmp_path, monkeypatch):
     """The notification's approve link decides the approval; the store keeps only the link's SHA-256, issued once."""
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
     steps = [Completion(tool_calls=[call("read_file", 0, path="a.txt")]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)
@@ -505,8 +510,9 @@ def _pending_link(tmp_path):
     return client, m, sent
 
 
-def test_a_refused_one_tap_request_logs_its_path_without_the_link(tmp_path, caplog):
+def test_a_refused_one_tap_request_logs_its_path_without_the_link(tmp_path, monkeypatch, caplog):
     """The refusal log names the one-tap route with the link left out; the link still decides afterwards."""
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     from datetime import datetime, timedelta, timezone
 
     from harness.config import GuestAccess
@@ -534,7 +540,8 @@ def test_a_refused_one_tap_request_logs_its_path_without_the_link(tmp_path, capl
         wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done")
 
 
-def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothing(tmp_path):
+def test_a_decision_note_with_an_unpaired_surrogate_gets_a_422_and_decides_nothing(tmp_path, monkeypatch):
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     client, m, sent = _pending_link(tmp_path)
     with client:
         sid = client.post("/sessions", json={"prompt": "read a file", "project": "guarded"}).json()["id"]

@@ -56,11 +56,11 @@ class WorkingCli(FakeCli):
 
 
 async def _until(what, seconds: float = 5) -> None:
-    for _ in range(int(seconds * 100)):
-        if what():
-            return
+    """5 s at scale 4 is less than the 30 s after which the watch of the deadlines looks by itself."""
+    deadline = time.monotonic() + scaled(seconds)
+    while not what():
+        assert time.monotonic() < deadline, "it did not happen in time"
         await asyncio.sleep(0.01)
-    raise AssertionError("it did not happen in time")
 
 
 def _time_is_over(m: Manager, aid: str) -> None:

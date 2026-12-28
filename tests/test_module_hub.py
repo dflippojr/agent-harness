@@ -390,7 +390,7 @@ def test_status_timeout_returns_safe_error_for_sync_and_async_hooks(monkeypatch,
 @pytest.mark.parametrize("async_hook", [False, True])
 def test_inventory_probes_modules_concurrently(monkeypatch, async_hook):
     from harness_modules.hub import service
-    monkeypatch.setattr(service, "STATUS_TIMEOUT", 0.2)
+    monkeypatch.setattr(service, "STATUS_TIMEOUT", scaled(5))  # both probes start within it
     monkeypatch.setattr(service, "_snapshot", lambda manager, now: ([], []))
     barrier = threading.Barrier(2)
 
@@ -399,7 +399,7 @@ def test_inventory_probes_modules_concurrently(monkeypatch, async_hook):
         both = asyncio.Event()
 
         def sync_status():
-            barrier.wait(1)
+            barrier.wait(scaled(5))
             return {"state": "ready"}
 
         def runtime(name):

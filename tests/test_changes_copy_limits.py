@@ -533,6 +533,6 @@ def test_a_view_goes_on_when_one_who_asked_leaves(slow_views):
 
 
 async def until(true) -> None:
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(scaled(10)):     # less than `slow_views` holds a view
         while not true():
             await asyncio.sleep(0.01)

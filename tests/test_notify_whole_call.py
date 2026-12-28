@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from harness import delegate_edit
+from harness import delegate_edit, runner
 from harness.backends.claude import ClaudeTranslator
 from harness.backends.card_text import with_remark
 from harness.backends.codex import COMMAND_APPROVAL, ELICITATION, FILE_APPROVAL, CodexTranslator
@@ -18,6 +18,7 @@ from harness.manager import HarnessError, Manager
 from harness_modules.notifications.service import Notifier
 from test_api import PUBLIC as SERVER, make_client, wait_for
 from test_daemon import call, make_cfg
+from waits import looks_no_more
 
 SID = "s-whole-1"
 PUBLIC = "https://harness.example"
@@ -752,7 +753,8 @@ def test_letters_of_other_languages_keep_the_button(notify):
 
 # --- the decision itself ----------------------------------------------------------------------------------------------
 
-def test_a_running_server_sends_a_long_call_with_deny_only_and_deny_decides_it(tmp_path):
+def test_a_running_server_sends_a_long_call_with_deny_only_and_deny_decides_it(tmp_path, monkeypatch):
+    looks_no_more(monkeypatch, runner)  # a run that waits for a decision would read the approval again every 30 s
     rules = [{"tool": "read_file", "action": "ask", "reason": "test gate"}]  # a call every platform can ask about
     steps = [Completion(tool_calls=[call("read_file", 0, path="d/" * 1000)]), Completion(content="all done")]
     client, m, sent = make_client(tmp_path, steps, rules=rules)

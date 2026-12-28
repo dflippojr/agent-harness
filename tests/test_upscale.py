@@ -14,11 +14,11 @@ from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
 
 from harness.fileops import ToolError
-from harness_modules.images import upscale as upscale_mod
+from harness_modules.images import service, upscale as upscale_mod
 from harness.api import create_app
 
 from test_phase6 import PNG, image_manager, wait_for
-from waits import scaled
+from waits import looks_no_more, scaled
 
 
 def rgba_png(width: int, height: int, color=(10, 20, 30, 128)) -> bytes:
@@ -323,7 +323,7 @@ def test_dimension_cap_and_oom_failure(tmp_path):
     asyncio.run(body())
 
 
-def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path):
+def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path, monkeypatch):
     """#1171: the retry reuses the job's id, so the first cancel must not end it too."""
     from types import SimpleNamespace
 
@@ -331,6 +331,7 @@ def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path):
         m, _, state = image_manager(tmp_path, weights=True)
         await m.start(maintenance=False)
         parent = await m.images.wait(m.images.submit("a lighthouse")["id"])
+        looks_no_more(monkeypatch, service)  # `wait` would look again every 10 s
         guard = SimpleNamespace(active=False, manual=True)
         m.runner.guard = guard  # holds the queue, so the upscale stays queued
 
@@ -347,15 +348,17 @@ def test_an_upscale_cancelled_in_the_queue_can_be_asked_for_again(tmp_path):
         done = await asyncio.wait_for(m.images.wait(first["id"]), timeout=scaled(5))
         assert (done["status"], done["error"]) == ("done", "")
         # The cancelled requests left their queue entries behind. They must not run the job again.
-        await m.images.wait(m.images.submit("the next job")["id"])
+        await asyncio.wait_for(m.images.wait(m.images.submit("the next job")["id"]), timeout=scaled(5))
         kinds = [n["class_type"] for g in state["graphs"] for n in g.values()]
         assert kinds.count("ImageUpscaleWithModel") == 1
         await m.stop()
     asyncio.run(body())
 
 
-def test_a_job_cancelled_before_the_worker_starts_leaves_no_cancel_mark(tmp_path):
+def test_a_job_cancelled_before_the_worker_starts_leaves_no_cancel_mark(tmp_path, monkeypatch):
     """A row a daemon restart left as running can be cancelled before the worker takes it up again."""
+    looks_no_more(monkeypatch, service)  # `wait` would look again every 10 s
+
     async def body():
         m, _, state = image_manager(tmp_path, weights=True)
         job = m.images.submit("interrupted by a restart")

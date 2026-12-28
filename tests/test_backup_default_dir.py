@@ -126,7 +126,7 @@ def test_the_suite_guard_fails_a_run_that_ends_with_the_folder(tmp_path, body, l
         (tmp_path / "stray").mkdir()
     run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "stray_drive_guard", "-p", "no:cacheprovider",
                           "test_sample.py"], cwd=tmp_path, capture_output=True, text=True, timeout=60,
-                         env={**os.environ, "PYTHONPATH": str(GUARD_DIR)})
+                         env={**os.environ, "PYTHONPATH": str(GUARD_DIR), "PYTEST_ADDOPTS": ""})
     assert run.returncode == code, run.stdout + run.stderr
     assert ("a literal stray folder is in" in run.stdout + run.stderr) is blamed
 
