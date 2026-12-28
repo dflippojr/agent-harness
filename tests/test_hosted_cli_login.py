@@ -24,7 +24,7 @@ from harness.config import BackendConfig, SandboxConfig
 from harness.manager import Manager
 from test_daemon import make_cfg, wait_status
 from test_phase8 import FAKE_CLAUDE
-from waits import scaled
+from waits import LOOKS_NO_MORE, scaled
 
 FAILED = "Error response from daemon: could not kill container: tried to kill container, but did not receive an exit event"
 IN_PROGRESS = "Error response from daemon: removal of container {name} is already in progress"
@@ -156,14 +156,20 @@ class Runs:
 
 async def until(true, seconds: float = 10) -> None:
     """At scale 4 still less than what would end a wait here without its event: the stop of a relay (45 s) and the end
-    of a CLI that was not stopped (60 s)."""
+    of a CLI that was not stopped (60 s). The next try to stop a CLI is put off (`no_later_try`)."""
     async with asyncio.timeout(scaled(seconds)):
         while not true():
             await asyncio.sleep(0.01)
 
 
+@pytest.fixture(autouse=True)
+def no_later_try(monkeypatch):
+    """A stop that failed is tried again after 15 s: that must not end a wait for the first one."""
+    monkeypatch.setattr(hosted_runs, "CLI_STOP_RETRY_SECONDS", LOOKS_NO_MORE)
+
+
 @pytest.fixture
-def short_limits(monkeypatch):
+def short_limits(monkeypatch, no_later_try):
     monkeypatch.setattr(hosted_runs, "CLI_STOP_SECONDS", 0.3, raising=False)
     monkeypatch.setattr(hosted_runs, "CLI_STOP_RETRY_SECONDS", 0.05, raising=False)
 
