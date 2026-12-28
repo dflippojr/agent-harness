@@ -403,6 +403,31 @@ def resolve_path(p: Path) -> Path:
     return Path(text[4:]) if text.startswith("\\\\?\\") else resolved
 
 
+_CANT_RESOLVE_FILENAME = 1921  # Windows' own number for links in a circle, which Python gives the errno EINVAL
+
+
+def _resolved(p: Path, shown: str) -> Path:
+    """resolve_path; ToolError, with the path as the tool knows it, for links that lead in a circle. `Path.resolve` raises
+    RuntimeError for them up to Python 3.12 and gives the path back later, with a link still in it."""
+    try:
+        found = resolve_path(p)
+    except RuntimeError:
+        found = None
+    except OSError as e:
+        if e.errno != errno.ELOOP:
+            raise
+        found = None
+    if found is not None:
+        try:
+            os.stat(found)
+            return found
+        except OSError as e:    # for a name behind such a link, Windows only says that the path is missing
+            if e.errno != errno.ELOOP and getattr(e, "winerror", None) != _CANT_RESOLVE_FILENAME and \
+                    not any(os.path.islink(part) for part in (found, *found.parents)):
+                return found
+    raise ToolError(f"links on the way to {shown} lead in a circle")
+
+
 @functools.lru_cache(maxsize=None)
 def _final_path_by_handle():
     import ctypes
@@ -482,11 +507,11 @@ def open_inside(root: Path, name: str) -> int | None:
     A link may lead to it inside `root`; what counts is where the opened file is, not what the path showed before."""
     try:
         root_r = resolve_path(root)
-        path = resolve_path(root_r / name)
+        path = _resolved(root_r / name, name)
         if not _within(root_r, path):
             return None
         fd = os.open(path, os.O_RDONLY | _O_BINARY | _O_NOFOLLOW | _O_NONBLOCK)
-    except (OSError, ValueError):
+    except (OSError, ValueError, ToolError):
         return None
     try:
         if stat.S_ISREG(os.fstat(fd).st_mode) and _opened_inside(root_r, fd, path):
@@ -607,7 +632,7 @@ def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines:
     the target is broken rather than written through, and a failed write leaves the old file whole.
     """
     root_r = resolve_path(root)
-    dest = resolve_path(target)
+    dest = _resolved(target, target.name)
     refusal = f"{target} is outside {root}"
     if dest == root_r or not dest.is_relative_to(root_r):
         raise ToolError(refusal)
@@ -649,6 +674,12 @@ def normalize_path(path: str | None, prefixes: tuple[str, ...] = ("/workspace",)
             path = path[len(prefix):]
             break
     return path.lstrip("/") or "."
+
+
+def with_png_ending(filename: str) -> str:
+    """The name generate_image saves a picture under, which the policy judges: one without the ending gets it."""
+    name = filename.strip()
+    return name if name.lower().endswith(".png") else name + ".png"
 
 
 _UNSHOWN = {"Cc", "Cf", "Cs", "Zl", "Zp"}  # control, format (bidirectional and zero-width too), surrogate, line breaks
@@ -1155,7 +1186,7 @@ class FileOps:
 
     def resolve(self, path: str | None) -> Path:
         rel = normalize_path(path, self.prefixes)
-        candidate = resolve_path(self.root / rel)
+        candidate = _resolved(self.root / rel, str(path))
         if not self.contains(candidate):
             raise ToolError(f"path escapes the workspace: {path}")
         return candidate
@@ -1229,12 +1260,20 @@ class FileOps:
         """Replace the file at the resolved path `p` with `data`, creating its parent directories."""
         if p == self.root:
             raise ToolError(f"not a file: {shown}")
-        p.parent.mkdir(parents=True, exist_ok=True)
+        if not self.root.is_dir():      # its session was removed meanwhile: don't make it again
+            raise ToolError(f"{shown} was not written: the workspace is gone")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        except (FileExistsError, NotADirectoryError):
+            raise ToolError(f"{shown} was not written: a file is where one of its folders should be") from None
         _replace_within(self.root, p, data, f"path escapes the workspace: {shown}")
 
     def _inside(self, p: Path) -> bool:
-        """For entries found while walking: a symlink pointing out of the workspace is skipped."""
-        return not p.is_symlink() or self.contains(resolve_path(p))
+        """For entries found while walking: a symlink pointing out of the workspace, or in a circle, is skipped."""
+        try:
+            return not p.is_symlink() or self.contains(_resolved(p, p.name))
+        except ToolError:
+            return False
 
     def _walk(self, d: Path, depth: int, max_depth: int, entries: list[str]) -> None:
         for child in sorted(d.iterdir()):
@@ -1312,7 +1351,7 @@ class FileOps:
         stopped = False
         for f in files:
             try:
-                text = self.read_checked(resolve_path(f) if f.is_symlink() else f, str(f))
+                text = self.read_checked(_resolved(f, f.name) if f.is_symlink() else f, str(f))
             except (UnicodeDecodeError, OSError, ToolError):
                 continue
             lines = split_file_lines(text)
