@@ -55,11 +55,13 @@ def undecided(reason: str) -> Decision:
 
 
 class _Workers:
-    """One generation of worker threads and its queue. The threads hold only the queue, so a dropped pool's
-    finalizer can stop them."""
+    """One generation of worker threads and its queue. An idle thread holds only the queue, so a dropped pool's
+    finalizer can stop it."""
 
-    def __init__(self, workers: int, capacity: int):
-        self.queue: queue.Queue = queue.Queue(maxsize=capacity + workers)  # never full for an admitted decision
+    def __init__(self, workers: int):
+        # Not a queue.Queue: the finalizer may run on a worker that is inside get(), and its put() would wait for the
+        # lock that worker holds. The admission tokens bound the length.
+        self.queue: queue.SimpleQueue = queue.SimpleQueue()
         self.closed = False
         n = next(_generations)
         self.threads = [threading.Thread(target=_work, args=(self.queue,), name=f"policy-check-{n}-{i}", daemon=True)
@@ -78,7 +80,7 @@ class _Workers:
         return any(t.is_alive() for t in self.threads)
 
 
-def _work(q: queue.Queue) -> None:
+def _work(q: queue.SimpleQueue) -> None:
     while True:
         item = q.get()
         if item is None:
@@ -98,6 +100,8 @@ def _work(q: queue.Queue) -> None:
             release()  # before deliver: a caller that wakes on the outcome also sees the count
         if deliver is not None:
             deliver()
+        # `release` refers to the pool: kept while waiting for the next item, it would keep a dropped pool alive.
+        del item, future, work, deadline, workers, release, deliver
 
 
 def _close_all(holder: list[_Workers]) -> None:
@@ -113,7 +117,7 @@ class PolicyChecks:
         self._transition = threading.Lock()  # close and open, one at a time
         self._by_session: dict[str, int] = {}
         self.outstanding = 0
-        self._current: list[_Workers] = [_Workers(self.workers, self.total)]  # the open generation, or the closed one
+        self._current: list[_Workers] = [_Workers(self.workers)]  # the open generation, or the closed one
         self._reopen = False  # open() was asked for while the closed generation's workers were still running
         weakref.finalize(self, _close_all, self._current)
 
@@ -205,7 +209,7 @@ class PolicyChecks:
             return True
 
     def _start_fresh(self) -> None:
-        fresh = _Workers(self.workers, self.total)
+        fresh = _Workers(self.workers)
         with self._lock:
             self._current[0] = fresh
             self._reopen = False
