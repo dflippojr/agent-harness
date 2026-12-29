@@ -330,7 +330,7 @@ class SessionStore(CoreStore):
     def list_review_comments(self, sid: str) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
-                "SELECT * FROM review_comments WHERE session_id = ? ORDER BY created_at, id", (sid,)).fetchall()
+                "SELECT * FROM review_comments WHERE session_id = ? ORDER BY created_at, rowid", (sid,)).fetchall()
         return [{**dict(r), "quoted": json.loads(r["quoted"])} for r in rows]
 
     # secret-scan dismissals: by fingerprint, so they follow the same value to later heads
