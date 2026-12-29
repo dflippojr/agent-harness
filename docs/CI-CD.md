@@ -116,7 +116,8 @@ The rule walks back from `main`'s tip to the tested commit. Every commit on the 
 
 Otherwise the tested commit counts as superseded and is not deployed. That covers any other change (even one that a
 later commit reverts), a merge, a force push that drops the tested commit, more than 20 docs commits, and a commit that
-git cannot read. The author does not count, because anybody can set it.
+git cannot read. The author does not count, because anybody can set it. When the rule itself cannot run on the tower,
+the job fails before it changes anything.
 
 - **What is deployed** is the tested commit itself, not the tip. Its CI run on `main` passed and the images carry its
   id; the docs commits have no such run. The live checkout stays behind `main` by those commits until the next commit

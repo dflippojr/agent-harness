@@ -1068,6 +1068,24 @@ def test_linux_deploy_judges_what_follows_the_tested_commit_as_guard_does(tmp_pa
     assert layout["state"]["cli"].read_text(encoding="utf-8") == "sha256:old-cli"
 
 
+@pytest.mark.parametrize(("broken", "message"), [
+    ("rule", "could not judge the commits after"), ("python", "deployment Python is missing")])
+def test_linux_deploy_changes_nothing_when_it_cannot_judge_a_docs_commit(tmp_path, deploy_venv, tip_origin, broken, message):
+    layout = tip_layout(tmp_path, deploy_venv, tip_origin)
+    release_of(layout, tip_origin.id(tips.TESTED), tip_origin.id(tips.DOCS))
+    if broken == "rule":
+        (layout["release"] / "scripts" / "ci_gate.py").write_text("raise RuntimeError\n", encoding="utf-8")
+    else:
+        (layout["deploy"] / ".venv-path").write_text(str(tmp_path / "gone"), encoding="utf-8")
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert message in status["error"]
+    assert status["systemctl"] == []
+    assert tips.git(layout["deploy"], "rev-parse", "HEAD") == tip_origin.id(tips.LIVE)
+    assert layout["state"]["sandbox"].read_text(encoding="utf-8") == "sha256:old-sandbox"
+    assert layout["state"]["cli"].read_text(encoding="utf-8") == "sha256:old-cli"
+
+
 def test_linux_deploys_around_a_docs_commit_only_move_forward(tmp_path, deploy_venv, tip_origin):
     layout = tip_layout(tmp_path, deploy_venv, tip_origin)
     tested, docs, following = (tip_origin.id(mark) for mark in (tips.TESTED, tips.DOCS, tips.NEXT))
