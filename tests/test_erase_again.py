@@ -98,3 +98,31 @@ def test_a_workspace_that_leads_out_of_the_accounts_folder_is_left_alone(setup, 
     _dir_link(folder, outside)
     assert client.delete(f"/api/v1/sessions/{sid}", headers=headers[0]).status_code == 204
     assert (outside / "stuck").exists() and m.db.sessions.get_session(sid) is None
+
+
+@pytest.mark.parametrize("by", ["an old path", "a link"])
+def test_an_outside_workspace_that_can_not_be_looked_at_holds_up_no_erase(setup, tmp_path, monkeypatch, by):  # noqa: F811
+    """The data was restored in another place, and the old one belongs to someone else now."""
+    m, client, _, _apps, headers = setup
+    sid = create(client, headers[0])
+    m.db.sessions.update_session(sid, status="done")
+    folder, outside = where(m, sid, "workspace"), tmp_path / "old" / "outside"
+    outside.parent.mkdir()
+    folder.rename(outside)
+    if by == "a link":
+        _dir_link(folder, outside)
+    else:
+        m.db.sessions.update_session(sid, workspace=str(outside))
+    outside.parent.chmod(0)
+    try:
+        with monkeypatch.context() as patch:
+            try:
+                os.lstat(outside)
+                refuse_looks_into(outside.parent, patch)
+            except PermissionError:
+                pass        # the mode shuts it
+            answer = client.delete(f"/api/v1/sessions/{sid}", headers=headers[0])
+    finally:
+        outside.parent.chmod(0o700)
+    assert answer.status_code == 204, answer.text
+    assert (outside / "stuck").exists() and m.db.sessions.get_session(sid) is None

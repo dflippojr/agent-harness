@@ -223,6 +223,15 @@ def require_contained(path: Path, root: Path, *, allow_missing: bool = True) -> 
     return candidate
 
 
+def names_a_path_inside(path: Path, root: Path) -> bool:
+    """Whether `path` lies in `root` by its name, links followed as far as they can be read: also for one that
+    `require_contained` could not look at."""
+    try:
+        return _is_within(resolve_path(path), resolve_path(root))
+    except (OSError, RuntimeError):
+        return _is_within(path.absolute(), root.absolute())
+
+
 def _escapes_via_link(path: Path, root: Path) -> bool:
     """True when `path` is a symlink/junction whose target is outside `root`."""
     try:

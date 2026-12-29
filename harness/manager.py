@@ -2409,7 +2409,8 @@ class Manager:
             try:
                 workspace = storage.require_contained(workspace, dirs["workspaces"])
             except storage.ContainmentError as e:
-                if isinstance(e.__cause__, OSError):    # nobody can say that it is outside, or that it is gone
+                # One that is in there by its name but can't be looked at isn't gone. An outside one is never ours.
+                if isinstance(e.__cause__, OSError) and storage.names_a_path_inside(workspace, dirs["workspaces"]):
                     self._erase_failed(workspace, e.__cause__)
                 log.warning("not removing a session workspace outside the workspaces root")
             else:
