@@ -91,7 +91,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | PUT | `/api/admin/v1/backends/{name}` | owner (`admin` scope) | Settings → Backends: persist the default model (and effort, for hosted CLIs). | `harness/api.py` `update_backend` |
 | POST | `/api/admin/v1/canary/alert-test` | owner (`admin` scope) | Send a sample canary alert (silence or regression) through ntfy, titled as a test; with notifications off, only return it. | `harness/api.py` `canary_alert_test` |
 | GET | `/api/admin/v1/chats` | owner (`admin` scope) | The caller's chats, newest first, up to `limit` (1 to 200, default 50). | `harness/api.py` `list_chats` |
-| POST | `/api/admin/v1/chats` | owner (`admin` scope) | Starts a chat and returns before its first reply finishes; backend, model and effort are optional. | `harness/api.py` `create_chat` |
+| POST | `/api/admin/v1/chats` | owner (`admin` scope) | Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200). | `harness/api.py` `create_chat` |
 | GET | `/api/admin/v1/chats/options` | owner (`admin` scope) | Backends, models and efforts a new chat can start with, and the default backend. | `harness/api.py` `chat_options` |
 | GET | `/api/admin/v1/chats/snippet-languages` | owner (`admin` scope) | Languages the snippet runner supports, with their aliases and size limits. | `harness/api.py` `snippet_languages` |
 | DELETE | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Deletes an idle chat and its workspace; 409 while a reply or snippet is running. | `harness/api.py` `delete_chat` |
@@ -100,7 +100,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | PUT | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `rename_chat` |
 | POST | `/api/admin/v1/chats/{ref}/cancel` | owner (`admin` scope) | Stops a chat's running reply and returns once it has ended; 409 when no reply is active. | `harness/api.py` `cancel_chat` |
 | GET | `/api/admin/v1/chats/{ref}/events` | owner (`admin` scope) | Server-sent events for one chat, replaying events after `after`; `follow=false` ends after the replay. | `harness/api.py` `chat_events` |
-| POST | `/api/admin/v1/chats/{ref}/messages` | owner (`admin` scope) | Sends a chat message and returns before the reply finishes; snippets run since the last message are included. | `harness/api.py` `send_chat_message` |
+| POST | `/api/admin/v1/chats/{ref}/messages` | owner (`admin` scope) | Sends a chat message and returns before the reply finishes; snippets run since the last message are included. A retried Idempotency-Key sends nothing again. | `harness/api.py` `send_chat_message` |
 | POST | `/api/admin/v1/chats/{ref}/snippets` | owner (`admin` scope) | Run one snippet the owner chose, in a fresh sandbox. The result arrives as a snippet_result event. | `harness/api.py` `run_snippet` |
 | POST | `/api/admin/v1/chats/{ref}/snippets/{run_id}/cancel` | owner (`admin` scope) | Asks a running snippet to stop; 409 if it is not running, and the final result arrives as a snippet_result event. | `harness/api.py` `cancel_snippet` |
 | GET | `/api/admin/v1/config` | owner | Return every admin setting with the active and pending revisions and restart state; the ETag is the active revision. | `harness/config_api.py` `admin_config` |
@@ -138,7 +138,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | GET | `/api/admin/v1/jobs/preview` | owner (`admin` scope) | The next few run times of a schedule, or why it's invalid. | `harness_modules/jobs/routes.py` `preview_cron` |
 | DELETE | `/api/admin/v1/jobs/{jid}` | owner (`admin` scope) | Delete a scheduled job and record the deletion in the audit log. | `harness_modules/jobs/routes.py` `delete_job` |
 | GET | `/api/admin/v1/jobs/{jid}` | owner (`admin` scope) | Return one scheduled job with its 15 most recent runs. | `harness_modules/jobs/routes.py` `get_job` |
-| PUT | `/api/admin/v1/jobs/{jid}` | owner (`admin` scope) | Replace a scheduled job's settings after validation and recompute its next run. | `harness_modules/jobs/routes.py` `update_job` |
+| PUT | `/api/admin/v1/jobs/{jid}` | owner (`admin` scope) | Replace a scheduled job's settings after validation; its next run is recomputed, but a due run of an unchanged schedule still starts. | `harness_modules/jobs/routes.py` `update_job` |
 | POST | `/api/admin/v1/jobs/{jid}/run` | owner (`admin` scope) | Run a job now, outside its schedule (the next scheduled run is unchanged). | `harness_modules/jobs/routes.py` `run_job` |
 | GET | `/api/admin/v1/keys` | owner (`admin` scope) | Key metadata only; a key's secret is returned once, by the create response. | `harness/api.py` `list_keys` |
 | POST | `/api/admin/v1/keys` | owner (`admin` scope) | Mints an API key and returns its secret only in this response; a Hub's owner-kind request gets 403. | `harness/api.py` `create_key` |
@@ -191,7 +191,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/runners/{name}/update` | owner (`admin` scope) | Ask an online Mac runner to update itself and wait for the outcome; 409 if offline, too old, or failed. | `harness_modules/runners/routes.py` `runner_update` |
 | GET | `/api/admin/v1/search` | owner (`admin` scope) | Full-text search over past sessions. Passages mark matches with \u0002 ... \u0003. | `harness_modules/search/routes.py` `search_sessions` |
 | GET | `/api/admin/v1/sessions` | owner (`admin` scope) | One page of the caller's sessions, newest first. The first page (no `before`) also holds every session that is active or waits on an approval, whatever its age; `X-Next-Before` names the next older page (#663). | `harness/api.py` `list_sessions` |
-| POST | `/api/admin/v1/sessions` | owner (`admin` scope) | Starts an agent session and returns before its run finishes. | `harness/api.py` `create_session` |
+| POST | `/api/admin/v1/sessions` | owner (`admin` scope) | Starts an agent session and returns before its run finishes; a retried Idempotency-Key returns the first one's session (200). | `harness/api.py` `create_session` |
 | GET | `/api/admin/v1/sessions/{ref}` | owner (`admin` scope) | Current state of one session, with its queue position and any pending approvals. | `harness/api.py` `get_session` |
 | PATCH | `/api/admin/v1/sessions/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `patch_session` |
 | PUT | `/api/admin/v1/sessions/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `patch_session` |
@@ -203,7 +203,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/sessions/{ref}/checkpoints/{turn}/fork` | owner (`admin` scope) | Starts a new session from this checkpoint with a non-blank prompt, and returns before its run finishes. | `harness/api.py` `fork_checkpoint` |
 | POST | `/api/admin/v1/sessions/{ref}/checkpoints/{turn}/rewind` | owner (`admin` scope) | Rewinds the session to this checkpoint; 409 while it runs, and hosted CLI sessions cannot rewind. | `harness/api.py` `rewind_checkpoint` |
 | GET | `/api/admin/v1/sessions/{ref}/events` | owner (`admin` scope) | Server-sent events: replays persisted events after `after`, then streams live ones. Ephemeral events (token deltas, queue moves) have `seq: null` and are never replayed. | `harness/api.py` `events` |
-| POST | `/api/admin/v1/sessions/{ref}/messages` | owner (`admin` scope) | Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call. | `harness/api.py` `send_message` |
+| POST | `/api/admin/v1/sessions/{ref}/messages` | owner (`admin` scope) | Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call. A retried Idempotency-Key sends nothing again. | `harness/api.py` `send_message` |
 | GET | `/api/admin/v1/sessions/{ref}/metrics` | owner (`admin` scope) | Owner-only per-turn context-efficiency metrics for one agent session (#159). | `harness/api.py` `session_metrics` |
 | POST | `/api/admin/v1/sessions/{ref}/rerun` | owner (`admin` scope) | Starts a new session repeating this one's original prompt, project and taint, optionally on another backend or model; 409 for App tools-only sessions. | `harness/api.py` `rerun` |
 | GET | `/api/admin/v1/sessions/{ref}/review-comments` | owner (`admin` scope) | Draft line comments on the session's Changes diff, not yet sent to the agent. | `harness/api.py` `review_comments` |
