@@ -122,6 +122,8 @@ class CliNotStopped(CliBackendError):
 # How a CLI container that no longer runs reads. One that is `created` may be about to start.
 ENDED_STATES = ("exited", "dead", "removing")
 KILL_SECONDS = 10       # how long a killed process gets to end
+EXIT_SECONDS = 5        # how long a CLI that closed its end of a pipe gets to end, before the error says that it hasn't
+STDERR_SECONDS = 2      # how long what a CLI that has ended wrote to stderr is waited for
 RELAY_STOP_SECONDS = 45  # with the time a process gets to end, less than `hosted_runs.CLI_STOP_SECONDS`
 
 
@@ -284,7 +286,8 @@ class JsonlProcess:
 
         def stderr_reader() -> None:
             assert process.stderr is not None
-            self._stderr.extend(process.stderr)
+            for line in process.stderr:     # one by one: `_exited` may look before the end
+                self._stderr.append(line)
 
         self._threads = [threading.Thread(target=stdout_reader, daemon=True),
                          threading.Thread(target=stderr_reader, daemon=True)]
@@ -292,16 +295,42 @@ class JsonlProcess:
             thread.start()
 
     async def _write(self, item: dict) -> None:
-        def write() -> None:
-            if self.process is None or self.process.stdin is None or self.process.poll() is not None:
-                raise CliBackendError(f"{self.label} is not running")
+        process = self.process
+        if process is None or process.stdin is None:
+            raise CliBackendError(f"{self.label} is not running")
+        stdin = process.stdin
+
+        def write() -> bool:
+            if process.poll() is not None:
+                return False
             with self._write_lock:
-                self.process.stdin.write(json.dumps(item, ensure_ascii=False) + "\n")
-                self.process.stdin.flush()
+                stdin.write(json.dumps(item, ensure_ascii=False) + "\n")
+                stdin.flush()
+            return True
         try:
-            await asyncio.to_thread(write)
+            if await asyncio.to_thread(write):
+                return
         except OSError as e:
-            raise CliBackendError(f"could not write to {self.label}: {e}") from e
+            if await self._exit_code(process) is None:
+                raise CliBackendError(f"could not write to {self.label}: {e}") from e
+        raise await self._exited(process)
+
+    @staticmethod
+    async def _exit_code(process: subprocess.Popen) -> int | None:
+        """The exit code of a CLI that has closed a pipe, which it does shortly before it ends. None: it still runs."""
+        try:
+            return await asyncio.to_thread(process.wait, EXIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None
+
+    async def _exited(self, process: subprocess.Popen | None) -> CliBackendError:
+        """The error for a CLI that has ended, whoever noticed: its exit code and all it wrote to stderr. A child of the
+        CLI can keep stderr open, so that is waited for only so long, and the error has what came until then."""
+        code = await self._exit_code(process) if process is not None else None
+        for thread in self._threads[1:]:    # the reader of stderr
+            await asyncio.to_thread(thread.join, STDERR_SECONDS)
+        error = "".join(tuple(self._stderr)).strip()
+        return CliBackendError(f"{self.label} exited with code {code}: {error}".rstrip())
 
     @property
     def unread(self) -> bool:
@@ -316,9 +345,7 @@ class JsonlProcess:
         except asyncio.TimeoutError:
             return None
         if line is None:
-            code = self.process.poll() if self.process is not None else None
-            error = "".join(self._stderr).strip()
-            raise CliBackendError(f"{self.label} exited with code {code}: {error}".rstrip())
+            raise await self._exited(self.process)
         return jsonl_record(line, self.label)
 
     async def stop(self) -> None:
