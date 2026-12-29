@@ -15,6 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from scripts import ci_gate  # noqa: E402
+from tests import main_tip_cases as tips  # noqa: E402
 
 ROOT = Path(__file__).parents[1]
 CI = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
@@ -193,6 +194,8 @@ def test_gate_command_exit_code(monkeypatch, capsys):
 
 def _gh(test_conclusion: str | None, tip: str):
     def run(command):
+        if command[:2] == ["git", "fetch"]:
+            raise subprocess.CalledProcessError(128, command)  # there is no repository behind these answers
         assert command[:2] == ["gh", "api"]
         if command[2].endswith("/jobs?per_page=100"):
             jobs = [{"name": "changes", "conclusion": "success"}, {"name": "gate", "conclusion": "success"}]
@@ -217,6 +220,49 @@ def test_deploy_refuses_a_run_whose_test_job_did_not_pass(conclusion):
 def test_deploy_refuses_an_older_commit_finishing_after_a_newer_one():
     allowed, reason = ci_gate.deploy_decision("o/r", "1", "a" * 40, _gh("success", "b" * 40))
     assert allowed is False and "superseded" in reason
+
+
+@pytest.fixture(scope="module")
+def tip_origin(tmp_path_factory):
+    return tips.write_origin(tmp_path_factory.mktemp("tips"))
+
+
+def _checkout(origin: tips.Origin, folder: Path, commit: str, *, sparse: bool) -> Path:
+    """What actions/checkout leaves for `ref: <commit>`: that one commit, for `guard` without file contents."""
+    tips.git(folder, "init", "-q", "-b", "main")
+    tips.git(folder, "remote", "add", "origin", origin.path.as_uri())
+    tips.git(folder, "fetch", "-q", "--no-tags", "--depth=1", *(["--filter=blob:none"] if sparse else []),
+             "origin", commit)
+    tips.git(folder, "update-ref", "--no-deref", "HEAD", commit)
+    return folder
+
+
+def _github(test_conclusion: str, tip: str):
+    """The answers of `_gh`; git runs for real, in the current directory."""
+    answer = _gh(test_conclusion, tip)
+
+    def run(command):
+        if command[0] == "gh":
+            return answer(command)
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    return run
+
+
+@pytest.mark.parametrize("sparse", [True, False], ids=["guard", "publish-images"])
+@pytest.mark.parametrize("case", tips.CASES, ids=lambda case: case.name)
+def test_deploy_judges_what_follows_the_tested_commit(case, sparse, tip_origin, tmp_path, monkeypatch):
+    tested, tip = tip_origin.id(tips.TESTED), tip_origin.id(case.tip)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, tested, sparse=sparse))
+    allowed, reason = ci_gate.deploy_decision("o/r", "1", tested, _github("success", tip))
+    assert allowed is case.deploys, reason
+    assert tested in reason and (case.deploys or "superseded" in reason)
+
+
+@pytest.mark.parametrize("conclusion", ["skipped", "failure"])
+def test_deploy_refuses_an_untested_commit_under_a_docs_commit(conclusion, tip_origin, tmp_path, monkeypatch):
+    tested = tip_origin.id(tips.TESTED)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, tested, sparse=True))
+    assert ci_gate.deploy_decision("o/r", "1", tested, _github(conclusion, tip_origin.id(tips.DOCS)))[0] is False
 
 
 def test_deploy_command_writes_the_output(monkeypatch, tmp_path):
