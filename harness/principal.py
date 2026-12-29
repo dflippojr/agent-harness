@@ -1,10 +1,12 @@
-"""Central principal model: owner | member | guest | app | device.
+"""Central principal model: owner | member | guest | app | device | ticket | token.
 
 Authorization and ownership use opaque `user_id` values. Display names and Tailscale logins are
 labels only. The durable machine-owner scope stays `user_id = "owner"` so existing paths do not move.
 
 Resolution for a Tailscale login is: owner allowlist, enabled member, active guest, deny. A login
-cannot occupy more than one role. Localhost (missing login) is always the owner.
+cannot occupy more than one role. Localhost (missing login) is the owner, except for a request that only a stream
+ticket or a token that isn't the owner's let on (harness/local_owner.py): its kind is `ticket` or `token`, with no
+user id. What the token may do is up to its route, which checks it.
 
 Open-owner legacy mode — empty `allowed_logins` treats every tailnet login as owner — remains only
 when no member accounts exist. Member records plus an empty allowlist fail closed at startup.
@@ -12,13 +14,13 @@ when no member accounts exist. Member records plus an empty allowlist fail close
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from .config import Config, GuestAccess
 
 OWNER_USER_ID = "owner"
-KINDS = ("owner", "member", "guest", "app", "device")
+KINDS = ("owner", "member", "guest", "app", "device", "ticket", "token")
 PUBLIC_CLONE_HOSTS = ("github.com", "gitlab.com", "codeberg.org")
 DEFAULT_DISK_QUOTA_BYTES = 20 * 2**30  # 20 GiB
 DEFAULT_MAX_RUNNING = 1
@@ -28,7 +30,7 @@ AUDIT_RETENTION_DAYS = 365
 
 @dataclass(frozen=True)
 class Principal:
-    kind: str  # owner | member | guest | app | device
+    kind: str  # owner | member | guest | app | device | ticket | token
     user_id: str
     allowed: bool
     login: str | None = None
@@ -119,6 +121,12 @@ def require_owner_allowlist(cfg: Config, member_count: int) -> None:
 def _owner(login: str | None) -> Principal:
     return Principal(kind="owner", user_id=OWNER_USER_ID, allowed=True, login=login,
                      display_name="", bundled=True)
+
+
+def credential_principal(resolved: Principal, kind: str) -> Principal:
+    """`resolved` for a request that only a stream ticket or a token (`kind`) let on: nobody, so no route can take it
+    for the owner. A refusal in `resolved` stays one."""
+    return replace(resolved, kind=kind, user_id="", bundled=False)
 
 
 NOT_ALLOWED_DETAIL = "this tailnet login is not allowed"

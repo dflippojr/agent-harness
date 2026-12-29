@@ -27,6 +27,7 @@ from harness.admin import PREFIX
 from harness.api import create_app
 from harness.config import GoogleSigninConfig, GuestAccess, Project
 from harness.llm import Completion
+from harness.log_redaction import RedactQuery
 from harness.manager import Manager
 from harness.principal import resolve_human
 
@@ -1036,7 +1037,7 @@ def test_access_log_redacts_callback_query():
     record = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
                                ("127.0.0.1:1", "GET", gs.CALLBACK_PATH + "?state=s3cr3t&code=4/abc", "1.1", 303),
                                None)
-    gs.RedactCallbackQuery().filter(record)
+    RedactQuery().filter(record)
     text = record.getMessage()
     assert "s3cr3t" not in text and "4/abc" not in text and gs.CALLBACK_PATH in text
 

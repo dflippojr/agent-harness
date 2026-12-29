@@ -337,9 +337,14 @@ const events = new EventSource(`${daemon}${stream.events_url}`);
 ```
 
 The ticket is valid for 60 seconds to establish or briefly reconnect the stream, and is bound to the app, session,
-and origin. It contains no bearer/provider credential, is stored only as a hash, and stops working immediately if the
-app is revoked. Track the latest event `seq`. After a long iOS suspension, close the old `EventSource`, mint a fresh
-ticket, and reconnect with `&after=<last-seq>`; normal short reconnects also resume via `Last-Event-ID`.
+and origin. It opens no other address or method. It contains no bearer/provider credential, is stored only as a hash,
+and stops working immediately if the app is revoked. Track the latest event `seq`. After a long iOS suspension, close
+the old `EventSource`, mint a fresh ticket, and reconnect with `&after=<last-seq>`; normal short reconnects also resume
+via `Last-Event-ID`.
+
+An open stream ends, without a last event, once its session is deleted or its retention time is over. A native
+`EventSource` then reconnects once, gets `404` (or `401` if the ticket has expired) and stays closed. A client with a
+reconnect loop of its own must stop at a `404`.
 
 ## Zero-touch pairing
 

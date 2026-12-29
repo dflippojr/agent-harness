@@ -3,9 +3,9 @@
 `tailscale serve` adds the caller's identity to every request it forwards; the daemon keeps it only when tailscaled is
 the connection's peer (harness/tailscale_peer.py). A request without that identity reached the loopback listener some
 other way, so it must say who it is: it carries the local owner token (a random secret the daemon keeps in data_dir),
-or a credential its route checks itself (an API token, an inference key, a runner token, or a stream ticket). Only the
-health and metrics endpoints and the App discovery document (`GET /api/v1`, which holds no credentials and lists no
-projects; docs/app-api.md) answer without one.
+or a credential its route checks itself (an API token, an inference key, a runner token, or, on the event stream only,
+a stream ticket). Only the health and metrics endpoints and the App discovery document (`GET /api/v1`, which holds no
+credentials and lists no projects; docs/app-api.md) answer without one.
 """
 
 from __future__ import annotations
@@ -77,8 +77,21 @@ def _bearer(request) -> str:
     return header[7:].strip() if header.lower().startswith("bearer ") else ""
 
 
+def _reaches_event_stream(request) -> bool:
+    """Whether the app hands this request to `GET /api/v1/sessions/{ref}/events`, the one route that checks a stream
+    ticket. The app's own routes decide, in their order, so no other reading of the address can disagree with them."""
+    from starlette.routing import Match  # here, not above: the CLI imports this module for the token alone
+    from .apps import events
+    for route in request.app.routes:
+        if route.matches(request.scope)[0] is Match.FULL:
+            return request.method == "GET" and getattr(route, "endpoint", None) is events
+    return False
+
+
 def admitted(request, m, path: str) -> bool:
-    """Whether a request that carries no Tailscale identity may continue to its route."""
+    """Whether a request that carries no Tailscale identity may continue to its route. One let on by a credential that
+    isn't the owner's, which its route still has to check, is marked with the kind of it, `request.state.admitted_by`:
+    the access guard gives it no owner identity."""
     if path in OPEN_PATHS:
         return True
     if path == DISCOVERY_PATH and request.method in ("GET", "HEAD"):
@@ -94,18 +107,23 @@ def admitted(request, m, path: str) -> bool:
     if expected and sent and hmac.compare_digest(sent.encode(), expected.encode()):
         return True
     token = _bearer(request)
-    if path.startswith("/v1/") and (token or request.headers.get("x-api-key")):
-        return True  # the inference endpoint checks its keys itself
     key = m.db.credentials.api_key_by_secret(token) if token else None
-    if key is not None:
+    if key is not None and key.get("kind") == "owner" and "admin" in (key.get("scopes") or "").split():
         # The owner's admin token is the owner anywhere. Other tokens only reach the API routes that check them.
-        if key.get("kind") == "owner" and "admin" in (key.get("scopes") or "").split():
-            # A route that never calls `require_admin` (the unversioned event streams) ends its stream when this key
-            # is revoked or released (#1061). Only the id is kept: the stream reads the row again, revoked or not.
-            request.state.admitted_key_id = key["id"]
-            return True
+        # A route that never calls `require_admin` (the unversioned event streams) ends its stream when this key
+        # is revoked or released (#1061). Only the id is kept: the stream reads the row again, revoked or not.
+        request.state.admitted_key_id = key["id"]
+        return True
+    if path.startswith("/v1/") and (token or request.headers.get("x-api-key")):
+        request.state.admitted_by = "token"
+        return True  # the inference endpoint checks its keys itself
+    if key is not None:
+        request.state.admitted_by = "token"
         return api
     if token and path.startswith("/runners/"):
+        request.state.admitted_by = "token"
         return True  # runner routes check the runner token themselves
-    return bool(request.query_params.get("ticket") and path.startswith("/api/v1/sessions/")
-                and path.endswith("/events"))
+    if request.query_params.get("ticket") and _reaches_event_stream(request):
+        request.state.admitted_by = "ticket"
+        return True
+    return False

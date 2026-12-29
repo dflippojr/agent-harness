@@ -520,6 +520,7 @@ class Manager:
         with self._held(s["id"], "delete"):  # refused while a cleanup (or other operation) holds the chat
             self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
             self.db.sessions.delete_session(s["id"])
+            self.bus.end(s["id"])
 
     @contextlib.contextmanager
     def _held(self, sid: str, op: str):
@@ -2346,7 +2347,11 @@ class Manager:
         await self._erase_cli_history(s)
         await self._erase_remote_app_branch(s)
         await self._settled_thread(self._erase_files, s)
-        await self._settled_thread(self.db.sessions.delete_session, sid)
+        try:
+            await self._settled_thread(self.db.sessions.delete_session, sid)
+        finally:
+            if self.db.sessions.get_session(sid) is None:  # so also when this erase was cancelled meanwhile
+                self.bus.end(sid)
         log.info("session erasure completed")
         return True
 
