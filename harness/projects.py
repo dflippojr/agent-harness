@@ -3950,21 +3950,35 @@ def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_onl
     return {"branch": branch, "base_branch": base_branch, "base_commit": base_commit}
 
 
-def refresh_origin(project: Project, workspace: Path, base_branch: str = "") -> str:
+def refresh_origin(project: Project, workspace: Path, base_branch: str = "", own_branch: str = "") -> str:
     """Fetch the source so `origin/<base>` is current when the agent starts a run. Returns an error or ''.
 
     Fetches from `project.repo`, not the workspace's `origin` URL, which the agent can rewrite and which holds no
-    login. With `base_branch`, only that branch is fetched. First takes a login that an earlier version left in the
-    workspace out of it, and raises LoginStays if that fails (`drop_login`).
+    login. With `base_branch`, only that branch is fetched, and from a URL source the session's `own_branch`, which
+    `push` records in the workspace: clean-up takes work that has such a record for saved, so the record goes first and
+    comes back only with a branch that is still there. First takes a login that an earlier version left in the workspace
+    out of it, and raises LoginStays if that fails (`drop_login`).
     """
     drop_login(workspace, project.repo)
+    if base_branch and own_branch and is_url(project.repo):
+        try:
+            git(workspace, "update-ref", "-d", f"refs/remotes/origin/{own_branch}")
+        except GitError as e:
+            return tell("could not refresh origin", e, project.repo)
+        error = "" if base_branch == own_branch else _fetch_origin(project, workspace, base_branch)
+        return error or _fetch_origin(project, workspace, own_branch, may_be_missing=True)
+    return _fetch_origin(project, workspace, base_branch)
+
+
+def _fetch_origin(project: Project, workspace: Path, base_branch: str, may_be_missing: bool = False) -> str:
+    """`refresh_origin` for one branch, or for all without one."""
     refspec = (f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if base_branch
                else "+refs/heads/*:refs/remotes/origin/*")
     try:
         result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
     except ObjectsLimit as e:       # the run starts all the same: its agent can run `git gc`
         return tell("could not refresh origin", e, project.repo)
-    if result.code == 0:
+    if result.code == 0 or may_be_missing and not result.refused and "couldn't find remote ref" in result.text:
         return ""
     return tell("could not refresh origin", result.refused or GitError(ending(result.text, project.repo),
                                                                        shown=_known_failure(result)), project.repo)

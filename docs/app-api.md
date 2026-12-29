@@ -597,6 +597,10 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
   A tool field the API doesn't know (a typo, or Anthropic's `input_schema`) is a `422` at session create naming the
   field, with a hint to use `parameters`; the tool is never registered as a no-argument tool.
 - `project` must exist in the harness's `projects.yaml` (`GET /api/v1` lists them). Omitted, it is `scratch`.
+- A session that an App or a device token started starts from the project's own base branch. When the project's
+  repository is on the server's or a runner's own disk (a path or a `file://` address), its workspace holds that branch
+  alone, and the session's own once it was pushed.
+- `metadata` is yours: the API stores it and gives it back as you sent it.
 - The session's `git_clone` tool takes `https://` addresses only. `local:<name>`, the repositories on the server's own
   disk, is for the owner's own sessions: a session that an App or a device token started gets a tool error, the same
   one whether or not a repository of that name exists. That holds for the session's whole life, after further messages,
