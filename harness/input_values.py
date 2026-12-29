@@ -1,8 +1,9 @@
 """Checks for values that decode, or look, fine and that a later step can't take: numbers written as text, a session's
-metadata nested so deep that no answer can hold it, and, in what a runner says about itself, numbers that JSON or 64 bits
-can't hold. Each is refused where it comes in, before anything is stored."""
+metadata nested too deep for the answers that show it, and, in what a runner says about itself, numbers that JSON or
+64 bits can't hold. Each is refused where it comes in, before anything is stored."""
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from typing import Annotated, Any
 
@@ -11,10 +12,14 @@ from pydantic import Field
 NUMBER_DIGITS = 18            # any number this long fits the database's 64-bit integers
 LARGEST_POSITION = 2**53 - 1  # the largest whole number every JSON reader keeps exact
 
-METADATA_LEVELS = 255       # objects and lists open at once in a session's metadata, itself included: the deepest an
-                            # answer can hold (pydantic's serializer stops there)
+# The levels that pydantic's serializer writes into an answer: RECURSION_GUARD_LIMIT in src/recursion_guard.rs of
+# pydantic-core. A value inside the innermost object or list counts as a level too.
+WINDOWS_ANSWER_LEVELS = 99
+ANSWER_LEVELS = WINDOWS_ANSWER_LEVELS if sys.platform == "win32" else 255
+METADATA_LEVELS = 64        # objects and lists open at once in a new session's metadata, itself included: the same on
+                            # every system, and less than a Server on Windows can answer with
 METADATA_TOO_DEEP = f"metadata may nest at most {METADATA_LEVELS} levels deep"
-METADATA_NOT_SHOWN = f"(not shown: nested over {METADATA_LEVELS} levels deep)"
+METADATA_NOT_SHOWN = "(not shown: nested too deep for an answer)"
 
 Position = Annotated[int, Field(ge=-LARGEST_POSITION, le=LARGEST_POSITION)]
 """A count or a row position in a query string."""
@@ -45,13 +50,17 @@ def nests_deeper(value: Any, levels: int) -> bool:
     return any(level > levels and isinstance(item, (dict, list)) for level, item in levels_and_values(value))
 
 
+def fits_an_answer(value: Any, around: int = 0) -> bool:
+    """Whether this system can write a decoded JSON `value` that stands inside `around` objects or lists."""
+    return all(around + level <= ANSWER_LEVELS for level, _ in levels_and_values(value))
+
+
 def shown_metadata(metadata: dict) -> dict:
-    """A session's metadata as an answer can hold it: a value that nests too deep is replaced by a text, and the rest
-    is shown as it is."""
-    if not nests_deeper(metadata, METADATA_LEVELS):
+    """A stored session's metadata as this system can answer with it, which may be deeper than METADATA_LEVELS: a value
+    that nests too deep for that is replaced by a text, and the rest is shown as it is."""
+    if fits_an_answer(metadata):
         return metadata
-    return {key: METADATA_NOT_SHOWN if nests_deeper(value, METADATA_LEVELS - 1) else value
-            for key, value in metadata.items()}
+    return {key: value if fits_an_answer(value, around=1) else METADATA_NOT_SHOWN for key, value in metadata.items()}
 
 
 def unusable(value: Any, levels: int) -> str:

@@ -146,7 +146,7 @@ class CreateAppSession(BaseModel):
 
     @field_validator("metadata")
     @classmethod
-    def _metadata_an_answer_can_hold(cls, value: dict) -> dict:
+    def _metadata_within_the_limit(cls, value: dict) -> dict:
         if nests_deeper(value, METADATA_LEVELS):
             raise ValueError(METADATA_TOO_DEEP)
         return value

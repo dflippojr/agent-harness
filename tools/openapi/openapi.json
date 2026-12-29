@@ -3419,7 +3419,7 @@
           "metadata": {
             "additionalProperties": true,
             "default": {},
-            "description": "The App's own data, returned with the session. Objects and lists may nest at most 255 levels deep, the metadata object included.",
+            "description": "The App's own data, returned with the session. Objects and lists may nest at most 64 levels deep, the metadata object included.",
             "title": "Metadata",
             "type": "object"
           },

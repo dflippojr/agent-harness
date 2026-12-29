@@ -10,11 +10,12 @@ import re
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
+from pydantic_core import _pydantic_core
 
-from harness import credential_audit
+from harness import credential_audit, input_values
 from harness.api import create_app, resume_after
 from harness.config import GuestAccess
-from harness.input_values import METADATA_LEVELS
+from harness.input_values import ANSWER_LEVELS, METADATA_LEVELS, METADATA_NOT_SHOWN, WINDOWS_ANSWER_LEVELS
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 from harness_modules.runners.routes import RunnerPoll
@@ -259,17 +260,17 @@ def test_metadata_nested_too_deep_is_refused_before_anything_exists(app_client, 
 
 
 @pytest.mark.parametrize("kind", [dict, list])
-def test_metadata_may_nest_255_levels(app_client, kind):
+def test_metadata_may_nest_64_levels(app_client, kind):
     """The plain number, as in docs/app-api.md, with the metadata object itself."""
     client, _, _, auth = app_client
-    assert create(client, auth, {"a": nested(254, kind)}).status_code == 201
-    assert create(client, auth, {"a": nested(255, kind)}).status_code == 422
+    assert create(client, auth, {"a": nested(63, kind)}).status_code == 201
+    assert create(client, auth, {"a": nested(64, kind)}).status_code == 422
 
 
 @pytest.mark.parametrize("kind", [dict, list])
 def test_metadata_up_to_the_limit_is_stored_and_read_everywhere(app_client, kind):
     client, _, _, auth = app_client
-    for levels in (100, METADATA_LEVELS - 1):
+    for levels in (30, METADATA_LEVELS - 1):
         metadata = {"a": nested(levels, kind)}
         answer = create(client, auth, metadata)
         assert answer.status_code == 201 and answer.json()["metadata"] == metadata
@@ -288,40 +289,79 @@ def test_metadata_up_to_the_limit_is_stored_and_read_everywhere(app_client, kind
         assert [s["id"] for s in client.get(path, headers=headers).json()] == [sid], path
 
 
-def stored_deep(client, m, app_id, auth, levels: int) -> str:
-    """A stored session whose metadata nests `levels` levels."""
+def stored_deep(client, m, app_id, auth, levels: int, inside: str = "") -> str:
+    """A stored session whose metadata nests `levels` levels, the innermost with the JSON text `inside`."""
     sid = create(client, auth, {"ticket": 991}).json()["id"]
-    text = json.dumps({"ticket": 991, "a": 0}).replace("0}", '{"b":' * (levels - 2) + "{}" + "}" * (levels - 1))
+    text = json.dumps({"ticket": 991, "a": 0}).replace("0}", '{"b":' * (levels - 2) + "{" + inside + "}" * levels)
     store = m.db.for_app(app_id)
     store.write(lambda: store.conn.execute("UPDATE sessions SET app_metadata = ?, status = 'done' WHERE id = ?",
                                            (text, sid)))
     return sid
 
 
-@pytest.mark.parametrize("levels", [METADATA_LEVELS + 1, 400, 900])
+@pytest.mark.parametrize("levels", [256, 400, 900])
 def test_a_stored_session_with_deeper_metadata_is_readable(app_client, levels):
     client, m, app_id, auth = app_client
     sid = stored_deep(client, m, app_id, auth, levels)
     answer = client.get(f"{SESSIONS}/{sid}", headers=auth)
     assert answer.status_code == 200
     assert answer.json()["metadata"]["ticket"] == 991
-    assert answer.json()["metadata"]["a"] == f"(not shown: nested over {METADATA_LEVELS} levels deep)"
+    assert answer.json()["metadata"]["a"] == METADATA_NOT_SHOWN
     assert [s["id"] for s in client.get(SESSIONS, headers=auth).json()] == [sid]
 
 
-def test_a_rerun_of_a_stored_session_with_deeper_metadata_is_refused(app_client):
+def test_this_system_answers_as_deep_as_the_constant_says():
+    """On Windows in CI this checks the 99 that the tests below imitate elsewhere."""
+    assert ANSWER_LEVELS == _pydantic_core._recursion_limit
+
+
+def metadata_answers(client, sid, auth) -> list[dict]:
+    """The stored metadata in each answer that shows one session: read and renamed."""
+    answers = [client.get(f"{SESSIONS}/{sid}", headers=auth),
+               client.patch(f"{SESSIONS}/{sid}", headers=auth, json={"title": "t"})]
+    assert [a.status_code for a in answers] == [200, 200]
+    return [a.json()["metadata"] for a in answers]
+
+
+@pytest.mark.parametrize("system", [WINDOWS_ANSWER_LEVELS, ANSWER_LEVELS], ids=["windows", "this-system"])
+def test_a_stored_session_is_shown_whole_as_far_as_the_system_can_answer(app_client, monkeypatch, system):
+    """Metadata over the limit for new sessions; the lower depth of Windows is imitated elsewhere."""
     client, m, app_id, auth = app_client
-    sid = stored_deep(client, m, app_id, auth, 400)
+    monkeypatch.setattr(input_values, "ANSWER_LEVELS", system)
+    for levels, inside, whole in ((METADATA_LEVELS + 1, '"c": 1', True), (system - 1, '"c": 1', True), (system, "", True),
+                                  (system, '"c": 1', False), (system + 1, "", False)):
+        sid = stored_deep(client, m, app_id, auth, levels, inside)
+        stored = m.db.for_app(app_id).sessions.get_session(sid)["app_metadata"]
+        shown = stored if whole else {"ticket": 991, "a": METADATA_NOT_SHOWN}
+        assert metadata_answers(client, sid, auth) == [shown, shown], (levels, inside)
+
+
+def test_new_metadata_leaves_room_for_what_a_server_on_windows_can_answer(app_client, monkeypatch):
+    """The deepest new metadata, with a value inside and with all that an answer puts around it, in as many levels as
+    Windows has: the levels that this system has more are filled up. Fails everywhere if METADATA_LEVELS is too high."""
+    client, m, app_id, auth = app_client
+    monkeypatch.setattr("harness.manager.shown_metadata", lambda metadata: metadata)
+    more_here = _pydantic_core._recursion_limit - WINDOWS_ANSWER_LEVELS
+    sid = stored_deep(client, m, app_id, auth, METADATA_LEVELS + more_here, '"c": 1')
+    stored = m.db.for_app(app_id).sessions.get_session(sid)["app_metadata"]
+    assert metadata_answers(client, sid, auth) == [stored, stored]
+
+
+@pytest.mark.parametrize("levels", [METADATA_LEVELS + 1, 400])
+def test_a_rerun_of_a_stored_session_with_deeper_metadata_is_refused(app_client, levels):
+    client, m, app_id, auth = app_client
+    sid = stored_deep(client, m, app_id, auth, levels)
     answer = client.post(f"{SESSIONS}/{sid}/rerun", headers=auth)
     assert answer.status_code == 422 and f"at most {METADATA_LEVELS} levels" in answer.json()["detail"]
     assert [s["id"] for s in client.get(SESSIONS, headers=auth).json()] == [sid]
 
 
 @needs_host_git
-def test_a_fork_of_a_stored_session_with_deeper_metadata_is_refused(tmp_path):
+@pytest.mark.parametrize("levels", [METADATA_LEVELS + 1, 400])
+def test_a_fork_of_a_stored_session_with_deeper_metadata_is_refused(tmp_path, levels):
     async def body():
         m, s = await started(tmp_path)
-        m.db.sessions.update_session(s["id"], app_metadata={"a": nested(400)})
+        m.db.sessions.update_session(s["id"], app_metadata={"a": nested(levels - 1)})
         folders = sorted(tmp_path.rglob("workspaces/*"))
         rows = len(m.db.accounts.audit_page(500)["items"])
         with pytest.raises(HarnessError) as refused:
