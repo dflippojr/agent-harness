@@ -239,8 +239,9 @@ def test_bodies_need_a_length_within_the_cap(chain, monkeypatch):
     conn.close()
     monkeypatch.setattr(proxy, "MAX_BODY", 4)
     assert request(port, "POST", "/api/v1/sessions", body=b"12345")[0] == 413
-    status, _, _ = request(port, "POST", "/api/v1/sessions", headers={"Content-Length": "x"}, body=None)
-    assert status == 400
+    for length, expected in (("x", 400), ("²", 400), ("9" * 5000, 413)):
+        status, _, _ = request(port, "POST", "/api/v1/sessions", headers={"Content-Length": length}, body=None)
+        assert status == expected, length[:9]
     assert upstream.requests == []
 
 

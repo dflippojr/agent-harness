@@ -29,7 +29,7 @@ from typing import Callable
 from harness.modules import (
     RunnerConfig, ToolOutputConfig, runner_compatibility, PROTOCOLS,
     FILE_TOOLS, MAX_PUT_BYTES, ToolError, shell_result, tool_schemas, ToolOutput, run_verify,
-    RunnerError, RunnerOffline, RemoteWorkspaceContract, without_login,
+    RunnerError, RunnerOffline, RemoteWorkspaceContract, without_login, log_safe,
 )
 
 log = logging.getLogger("harness.remote")
@@ -142,11 +142,11 @@ class RunnerHub:
         if st.instance and instance != st.instance:
             self._fail_restarted(name, st)
         st.instance = instance
-        st.info = info or st.info
+        st.info = info
         st.last_seen = time.monotonic()
         st.seen.set()
         if not was_online:
-            log.info("runner %s online (%s)", name, instance[:8])
+            log.info("runner %s online (%s)", name, log_safe(instance[:8]))
             if self.on_change:
                 self.on_change(name, True)
 

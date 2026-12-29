@@ -14,8 +14,9 @@ from . import audit_context
 
 log = logging.getLogger("harness.credential_audit")
 
-# An unauthenticated redeem can be tried by anyone who reaches the port: past this many unknown-caller denials of one
-# action in an hour, more of them are dropped instead of growing the table without bound.
+# Anyone who reaches the port can try an unauthenticated redeem, or send a request with a login that has no account:
+# past this many unknown-caller denials of one action in an hour, more of them are dropped instead of growing the table
+# without bound.
 UNKNOWN_DENIAL_HOURLY_CAP = 200
 
 

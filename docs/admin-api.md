@@ -261,7 +261,7 @@ same; only the prefix and the owner credential check are new.
 | GPU and models | `/gpu`, `/gpu/{pause\|resume}`, `/models`, `/models/status`, `/models/warm`, `/backends` |
 | Smart approvals | `/smart-approvals` (`GET` status, `PUT` `{mode: off\|shadow\|auto}`; last writer with Settings `smart_approvals.mode`; `off` calls no reviewer) |
 | Images (the images module, [`modules.md`](modules.md): absent on the service profile) | `/images`, `/images/uploads`, `/images/warmup`, `/images/cooldown`, `/images/{iid}`, `/images/{iid}/edit`, `/images/{iid}/upscale`, `/images/{iid}/cancel`, `/maintenance/image-archive/retention/{preview\|apply}` |
-| Runners | `GET /runners` (status only; poll/results stay on the runner token) |
+| Runners | `GET /runners` (status only; poll/results stay on the runner token). `info` is what the runner said about itself in the last poll that was accepted. A poll whose `info` holds a number that isn't finite or is outside the range of a signed 64-bit integer, or nests over 32 levels, or whose `instance` is longer than 200 characters, gets 422 and changes nothing. `free_gb`, `workspaces` or `last_update` of a type the server can't use is left out; so is a `workspaces` that is empty, longer than 1024 characters, or holds a control character or a line break, and a new session is then told the default folder |
 | Memory | `/memory`, `/memory/profile` |
 | Skills | `/skills`, `/skills/enabled`, `/skills/proposals/{pid}`, install/reject/reopen/review, `/skills/{slug}/enable`, disable, rollback, uninstall, projects, export |
 | Notifications | `/notify/test` |
@@ -428,7 +428,10 @@ A successful pairing redemption is attributed to the key it minted (`actor_kind`
 key), which proves possession of the bootstrap code and not a person; the metadata links the approved pairing id. An
 unknown, expired, reused or origin-mismatched attempt records `unknown` with a `reason` enum only, never the submitted
 code, origin, name or guessed id, and at most 200 such rows per action per hour (further ones are dropped, so an
-unauthenticated caller cannot grow the table). An unknown target (a mistyped id) leaves `target_id` empty; a retry on an
+unauthenticated caller cannot grow the table). A request from a tailnet login without an account is recorded the same
+way: action `auth`, outcome `denied`, actor `unknown`, an empty target and never the login, within the same hourly limit.
+The rows of a member or guest whose access is off or has ended name that person, have no limit and don't count towards
+it. An unknown target (a mistyped id) leaves `target_id` empty; a retry on an
 already-revoked key records `noop` with `reason: already_revoked`. Secret values, secret references, file paths, model
 lists, ciphertext, last-four snippets, token prefixes and hashes are never stored. These rows hold registry/account
 metadata only, so erasing an App's payload leaves them (365-day retention, as for the other admin and credential events).

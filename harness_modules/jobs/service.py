@@ -29,7 +29,7 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from harness.modules import operation_audit, audit_context
+from harness.modules import operation_audit, audit_context, whole_number
 from harness.modules import parse_job_status as parse_status, job_summary as summary  # noqa: F401 -- tests import them from here
 
 from .store import JobStore
@@ -67,9 +67,9 @@ def _field_part(part: str, text: str, lo: int, hi: int, names: dict | None) -> r
         raise CronError(f"empty list item in {text!r}")
     if "/" in part:
         part, step_text = part.split("/", 1)
-        if not step_text.isdigit() or int(step_text) < 1:
-            raise CronError(f"bad step in {text!r}")
-        step = int(step_text)
+        step = whole_number(step_text) or 0
+        if step < 1:
+            raise CronError(f"bad step in {_quoted(text)}")
     if part in ("*", ""):  # "" only from `/5`: an empty base before a step is a wildcard
         start, end = lo, (6 if hi == 7 else hi)  # * in day-of-week: 0-6
     elif "-" in part:
@@ -83,12 +83,17 @@ def _field_part(part: str, text: str, lo: int, hi: int, names: dict | None) -> r
     return range(start, end + 1, step)
 
 
+def _quoted(text: str) -> str:
+    """A part of a schedule in an error, cut when it is long."""
+    return repr(text if len(text) <= 60 else text[:60] + "…")
+
+
 def _value(text: str, lo: int, hi: int, names: dict | None) -> int:
     if names and text[:3] in names:
         return names[text[:3]]
-    if not text.isdigit():
-        raise CronError(f"{text!r} isn't a number")
-    n = int(text)
+    n = whole_number(text)
+    if n is None:
+        raise CronError(f"{_quoted(text)} isn't a number")
     if not lo <= n <= hi:
         raise CronError(f"{n} is outside {lo}-{hi}")
     return n

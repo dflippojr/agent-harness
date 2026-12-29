@@ -127,6 +127,16 @@ A list in a request body holds at most 1,000 items, and `tools` at most 64 befor
 fields than it knows plus 32: a tool knows 4, so 36 at most. Within those limits each wrong item and unknown field gets
 its own error.
 
+A new session's `metadata` may nest at most 64 levels of objects and lists, itself included, on every system the Server
+runs on. Deeper metadata is refused with 422 and no session is created. Earlier versions accepted deeper metadata, so an
+App that sends more than 64 levels has to flatten it or send it as text. A rerun or fork of a stored session with deeper
+metadata is refused the same way. Such a stored session can be read: its metadata is shown whole as far as the Server's
+system can answer with it (99 levels on Windows, 255 elsewhere; a value inside the innermost object or list counts as
+one), and each top-level value that is too deep for that is replaced as a whole by the text
+`(not shown: nested too deep for an answer)`. `limit` on `GET /api/v1/sessions`, `before_id` on `GET /api/v1/audit` and
+`after` on an event stream are whole numbers within 2^53, else 422. A `Last-Event-ID` of digits that aren't a whole
+number of at most 18 digits (0-9) gets 400; other text that is no event id is ignored.
+
 ## App configuration
 
 `GET /api/v1/config/schema`, `GET /api/v1/config`, and `PATCH /api/v1/config` require a live app token. They return

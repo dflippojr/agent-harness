@@ -95,10 +95,12 @@ class AccountStore(CoreStore):
 
     @_reads
     def unknown_denials_since(self, action: str, since: float) -> int:
+        """Refusals of callers the server doesn't know. The rows of a member or guest without a context have the actor
+        kind `unknown` too, but name the person: they don't count."""
         with self.lock:
             return self.conn.execute(
                 "SELECT COUNT(*) FROM account_audit WHERE action = ? AND outcome = 'denied' "
-                "AND actor_kind = 'unknown' AND ts >= ?", (action, since)).fetchone()[0]
+                "AND actor_kind = 'unknown' AND actor_id = 'unknown' AND ts >= ?", (action, since)).fetchone()[0]
 
     @_reads
     def list_audit(self, limit: int = 200) -> list[dict]:

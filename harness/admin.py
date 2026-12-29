@@ -33,6 +33,7 @@ from . import compat
 from . import response_docs as docs
 from .response_docs import documented
 from .body_fields import BodyList
+from .input_values import Position
 from .app_usage import AppsUsageResponse, snapshot as app_usage_snapshot
 from .manager import HarnessError
 from .origins import check_key_origin, daemon_origins, normalize_origin_or_403 as _normalized_origin
@@ -544,7 +545,7 @@ def register(app: FastAPI, mgr, module_paths: frozenset[str] = frozenset(), cfg=
         return await asyncio.to_thread(mgr(request).db.accounts.list_audit, limit)
 
     @app.get(PREFIX + "/audit", responses=documented(docs.AuditPage))
-    async def audit_review(request: Request, limit: int = 200, before_id: int | None = None,
+    async def audit_review(request: Request, limit: int = 200, before_id: Position | None = None,
                            actor_id: str | None = None, key_id: str | None = None, target_id: str | None = None,
                            action: str | None = None, outcome: str | None = None, since: float | None = None,
                            until: float | None = None):

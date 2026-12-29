@@ -49,6 +49,7 @@ from .origins import LOOPBACK_HOSTS, daemon_origins, normalize_origin
 from .principal import credential_principal
 from .validation_errors import bounded_errors
 from .webgzip import WebGzipMiddleware
+from .input_values import NUMBER_DIGITS, Position, whole_number
 
 
 # Static files get their type from `mimetypes`, which on Windows also reads the registry, where .js/.mjs can
@@ -296,8 +297,12 @@ def _access_refusal(request: Request, m: Manager, ident, login: str | None,
     if not ident.allowed:
         log.warning("refused %s %s from tailnet login %s (%s)",
                     request.method, logged_path, login, ident.detail)
-        m.db.accounts.insert_audit(ident.user_id or "unknown", ident.user_id or "", "auth", "denied",
-                                   ident.detail or "not allowed")
+        detail = ident.detail or "not allowed"
+        if ident.kind in ("member", "guest"):
+            m.db.accounts.insert_audit(ident.user_id, ident.user_id, "auth", "denied", detail)
+        else:  # nobody the server knows: the actor is `unknown`, and the rows have a cap
+            credential_audit.record(m.db, credential_audit.unknown_context("unknown"), "auth", "", "denied", "",
+                                    detail=detail)
         return JSONResponse({"detail": ident.detail or "this tailnet login is not allowed"},
                             status_code=403, headers=cors_headers)
     guest_block = access_mod.guest_forbidden(ident, request.method, request.url.path)
@@ -1307,14 +1312,25 @@ async def _conversation_events(request: Request, m: Manager, sid: str, after: in
         m.bus.unsubscribe(sid, sub)
 
 
+def resume_after(request: Request, after: int) -> int:
+    """The event to resume after: `after`, or the later one that a reconnecting EventSource names in Last-Event-ID.
+    Digits that are no usable number are refused; other text was never an id of this server and is ignored."""
+    text = request.headers.get("last-event-id", "")
+    if not text.isdigit():
+        return after
+    last = whole_number(text)
+    if last is None:
+        raise HarnessError(400, f"Last-Event-ID must be a whole number of at most {NUMBER_DIGITS} digits (0-9)")
+    return max(after, last)
+
+
 def conversation_event_stream(request: Request, sid: str, after: int, follow: bool):
-    if request.headers.get("last-event-id", "").isdigit():  # EventSource reconnects resume by itself
-        after = max(after, int(request.headers["last-event-id"]))
+    after = resume_after(request, after)
     return _event_stream_response(_conversation_events(request, mgr(request), sid, after, follow))
 
 
 @api_router.get("/sessions/{ref}/events")
-async def events(ref: str, request: Request, after: int = 0, follow: bool = True):
+async def events(ref: str, request: Request, after: Position = 0, follow: bool = True):
     """Server-sent events: replays persisted events after `after`, then streams live ones.
     Ephemeral events (token deltas, queue moves) have `seq: null` and are never replayed."""
     _, sid, _ = owned_session(request, ref)
@@ -1322,7 +1338,7 @@ async def events(ref: str, request: Request, after: int = 0, follow: bool = True
 
 
 @api_router.get("/chats/{ref}/events")
-async def chat_events(ref: str, request: Request, after: int = 0, follow: bool = True):
+async def chat_events(ref: str, request: Request, after: Position = 0, follow: bool = True):
     """Server-sent events for one chat, replaying events after `after`; `follow=false` ends after the replay."""
     _, sid, _ = owned_chat(request, ref)
     return conversation_event_stream(request, sid, after, follow)

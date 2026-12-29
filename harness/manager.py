@@ -24,6 +24,7 @@ from . import claims, cli_domains, local_owner, review_comments, tailscale_peer,
 from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
                       workspace_changes)
 from .maintenance import Maintenance, remove_tree
+from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, nests_deeper, shown_metadata
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
@@ -571,6 +572,7 @@ class Manager:
                context=None, **options) -> dict:
         """Start a session. Beyond the first seven arguments the keywords are `CreateOptions` fields."""
         opts = CreateOptions(**options)
+        self._check_metadata(opts.app_metadata)
         chat = opts.kind == "chat"
         tools_only = opts.kind == TOOLS_ONLY
         project, target, app, app_tools, skills, owner_id = self._create_scope(opts, prompt, project, target)
@@ -642,6 +644,12 @@ class Manager:
         if sid not in self.tasks:     # else its access ended meanwhile, and that cancels it
             self._spawn(sid)
         return self.db.sessions.get_session(sid)
+
+    @staticmethod
+    def _check_metadata(metadata: dict | None) -> None:
+        """Every new session's metadata, also what a rerun or a fork takes over from a stored one."""
+        if nests_deeper(metadata, METADATA_LEVELS):
+            raise HarnessError(422, METADATA_TOO_DEEP)
 
     @staticmethod
     def check_end_user(end_user: str, app: dict | None, backend: str | None) -> None:
@@ -1347,7 +1355,9 @@ class Manager:
         await self._idle_for_checkpoint(sid)
         if not prompt.strip():
             raise HarnessError(400, "prompt is empty")
-        choice = self._fork_choice(self.db.sessions.get_session(sid), backend, model)
+        parent = self.db.sessions.get_session(sid)
+        self._check_metadata(parent.get("app_metadata"))  # the fork would take it over
+        choice = self._fork_choice(parent, backend, model)
         override = {"backend": choice["backend"], "model": choice["model"]} if choice else {}
         async with self._exclusive(sid, "fork", CHECKPOINT_IDLE):
             async with operation_audit.async_operation(self.db, context, sid, "checkpoint.fork",
@@ -2581,6 +2591,8 @@ class Manager:
         out = {k: v for k, v in s.items() if k not in ("context", "inbox")}
         # Sessions from before the activity counts (#639) have no such keys; zero them so the response always carries them.
         out["totals"] = {**efficiency.empty_activity(), **(s.get("totals") or {})}
+        if s.get("app_metadata"):
+            out["app_metadata"] = shown_metadata(s["app_metadata"])
         out["failure"] = self._failure(s)
         out["queue_position"] = (self.scheduler.positions() if positions is None else positions).get(s["id"])
         model = self.cfg.models.get(s["model"])
