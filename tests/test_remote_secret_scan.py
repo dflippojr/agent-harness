@@ -92,6 +92,7 @@ def test_remote_history_matrix(tmp_path, action):
             if action == "merge":
                 assert (await m.review(s["id"], action))["review"] == "merged"
                 assert KEY not in (src / "settings.py").read_text()
+                assert not sh(src, "for-each-ref", f"refs/heads/{s['branch']}")     # the runner is told where it began
             else:
                 with pytest.raises(HarnessError) as error:
                     await m.review(s["id"], action)

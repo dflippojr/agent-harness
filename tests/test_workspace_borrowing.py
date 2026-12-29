@@ -113,6 +113,7 @@ def test_a_runners_clone_goes_on_borrowing(tmp_path, kind, made):
                                                "tips": [info["base_commit"]]}) is True
     merged = ex.handle("r", "merge", {**given, "title": "t", "expect_head": scan["head"]})
     assert merged["merged"] is True and sh(source, "show", f"{info['base_branch']}:f") == "2"
+    assert sh(source, "for-each-ref", f"refs/heads/{info['branch']}") == ""     # it knows where the session began
     assert ex.handle("r", "cleanup_workspace", given) == {"removed": True} and not ws.exists()
     assert {path.name for path in ex.workspaces.iterdir()} == set()
 

@@ -35,7 +35,7 @@ from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
                      base_unconfirmed, pull_request_branch,
                      MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
-                     remote_source)
+                     remote_source, when_repository_is_free)
 from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
@@ -1247,6 +1247,12 @@ class Manager:
         claim does not depend on it: `_claim` waits for its threads itself."""
         return await finish_then_cancel(asyncio.to_thread(fn, *args, **kwargs))
 
+    async def _in_repository(self, step, /, *args, wait: float | None = -1, **kwargs):
+        """`_settled_thread` for a step in a project's own repository, once that is free: `REPOSITORY_WAIT` at most, or as
+        long as it takes with None. A cancel ends the wait."""
+        return await when_repository_is_free(step, *args, wait=projects.REPOSITORY_WAIT if wait == -1 else wait,
+                                             thread=self._settled_thread, **kwargs)
+
     async def _idle_for_checkpoint(self, sid: str) -> dict:
         s = self.db.sessions.get_session(sid)
         if s["target"] != "tower" or s.get("kind", "agent") != "agent":
@@ -2132,9 +2138,10 @@ class Manager:
             scanned = await self._scanned_head(sid, s, project, ws, action)
             self._refuse_ended(s)
         if action == "merge":
-            result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
+            result = await self._in_repository(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"], source_ref=scanned,
-                                             last_saved=projects.saved_head(self.db.sessions.events(sid)))
+                                             last_saved=projects.saved_head(self.db.sessions.events(sid)),
+                                             start=s["base_commit"], may=lambda: self._refuse_ended(s))
             return ("merged" if result["merged"] else ""), result["message"], scanned
         if action == "push":
             github = self._member_github_project(s, project)
@@ -2143,7 +2150,10 @@ class Manager:
             return ("pushed", await self._settled_thread(projects.push, project, ws, s["branch"], source_ref=scanned),
                     scanned)
         if action == "discard":
-            await self._settled_thread(projects.discard, project, s["branch"])
+            # The owner may discard what an ended access left, so only an end during the wait counts.
+            ended = access_ended(self.db, s)
+            await self._in_repository(projects.discard, project, s["branch"], wait=None,
+                                      may=lambda: None if ended else self._refuse_ended(s))
             await self.runner.sandbox(s).remove()
             if not s["workspace_removed"]:
                 await self._settled_thread(self.maintenance.remove_workspace, sid)
@@ -2222,8 +2232,9 @@ class Manager:
         from . import storage
         from .github_auth import GitHubAuthError
         uid = session_user_id(s)
-        saved = await self._settled_thread(projects.publish_local, project, ws, s["branch"], source_ref,
-                                           last_saved=projects.saved_head(self.db.sessions.events(s["id"])))
+        saved = await self._in_repository(projects.publish_local, project, ws, s["branch"], source_ref,
+                                          last_saved=projects.saved_head(self.db.sessions.events(s["id"])),
+                                          may=lambda: self._refuse_ended(s))
         try:
             return await self._settled_thread(self.github_auth.push, uid, row["source_url"], Path(row["repo"]),
                                            storage.repos_dir(self.cfg, uid), s["branch"], source_ref)
@@ -2235,7 +2246,8 @@ class Manager:
     async def _review_remote(self, sid: str, s: dict, project, action: str) -> dict:
         if action not in ("merge", "push", "discard"):
             raise HarnessError(404, f"unknown review action {action!r}")
-        params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"]}
+        params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"],
+                  "base_commit": s["base_commit"]}
         if action in ("merge", "push"):
             data = await self._remote_scan_input(s, net=action == "merge")
             await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
@@ -2411,6 +2423,7 @@ class Manager:
         await self._erase_cli_history(s)
         await self._erase_remote_app_branch(s)
         await self._settled_thread(self._erase_files, s)
+        await self._erase_app_branch(s)
         try:
             await self._settled_thread(self.db.sessions.delete_session, sid)
         finally:
@@ -2482,7 +2495,6 @@ class Manager:
                 self._erase_path(left, remove_tree)
         self._erase_path(dirs["checkpoints"] / s["id"], remove_tree)
         self._erase_path(dirs["transcripts"] / f"{s['id']}.md", lambda path: path.unlink(missing_ok=True))
-        self._erase_app_branch(s)
 
     @staticmethod
     def _erase_path(path: Path, step: Callable[[Path], Any]) -> Any:
@@ -2510,7 +2522,7 @@ class Manager:
         except HarnessError:
             log.warning("could not delete an erased App session's branch on its runner")
 
-    def _erase_app_branch(self, s: dict) -> None:
+    async def _erase_app_branch(self, s: dict) -> None:
         """An App session's published agent/<sid> branch in a local source goes with the session. Owner sessions'
         branches are the owner's to keep or discard in review."""
         if not s.get("app_id") or not s.get("branch"):
@@ -2519,7 +2531,8 @@ class Manager:
         if project is None or not project.repo:
             return
         try:
-            projects.discard(project, s["branch"])
+            # Without a limit: nothing would delete the branch later.
+            await self._in_repository(projects.discard, project, s["branch"], wait=None)
         except projects.GitError:
             log.warning("could not delete an erased App session's branch from its local source")
 

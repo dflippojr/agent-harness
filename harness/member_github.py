@@ -32,7 +32,7 @@ from pathlib import Path
 
 from . import github_auth as ga
 from .github_auth import ERRORS, GitHubAuthError
-from .projects import workspace_args
+from .projects import hold_repository, workspace_args
 
 log = logging.getLogger(__name__)
 
@@ -645,8 +645,8 @@ class MemberGitHub:
                              hooks)
         return canonical, hooks
 
-    def fetch(self, user_id: str, canonical: str, repo: Path, root: Path) -> str:
-        """Fetch the stored origin into the managed repository, then fast-forward its branch when possible.
+    def fetch(self, user_id: str, canonical: str, repo: Path, root: Path, *, forward: bool = True) -> str:
+        """Fetch the stored origin into the managed repository, then, with `forward`, fast-forward its branch when possible.
 
         Returns '' or 'diverged' (the managed branch has local merges, so it was left as is).
         """
@@ -657,6 +657,14 @@ class MemberGitHub:
                                 "--", canonical, "+refs/heads/*:refs/remotes/origin/*"],
                       timeout=300, generation=generation)
             self._used(user_id)
+            return _fast_forward(self.cfg, user_id, repo) if forward else ""
+        finally:
+            lock.release()
+
+    def fast_forward(self, user_id: str, repo: Path) -> str:
+        """The last step of `fetch` on its own, which can be tried again while the repository is in use."""
+        lock, _ = self._begin(user_id)
+        try:
             return _fast_forward(self.cfg, user_id, repo)
         finally:
             lock.release()
@@ -686,6 +694,11 @@ class MemberGitHub:
 
 def _fast_forward(cfg, user_id: str, repo: Path) -> str:
     """Fast-forward the managed checkout to origin/<branch>; credential-free (no network)."""
+    with hold_repository(repo):
+        return _fast_forward_held(cfg, user_id, repo)
+
+
+def _fast_forward_held(cfg, user_id: str, repo: Path) -> str:
     git = ga.git_executable(cfg)
     env = ga.broker_env(cfg, user_id)
     base = ["-c", "credential.helper=", "-c", "core.fsmonitor=false",

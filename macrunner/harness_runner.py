@@ -526,7 +526,8 @@ class Executor:
         self._review_head(ws, sid, p)
         try:
             result = projects.merge(project, ws, sid, p["branch"], p["base_branch"], p["title"],
-                                    source_ref=p["expect_head"], last_saved=p.get("saved") or "")
+                                    source_ref=p["expect_head"], last_saved=p.get("saved") or "",
+                                    start=p.get("base_commit") or "")      # an older Server doesn't send it
         except projects.GitError as e:
             if not e.saved or "saved" not in p:     # a Server that keeps no record of it takes the error as such
                 raise

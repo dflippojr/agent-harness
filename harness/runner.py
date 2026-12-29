@@ -302,16 +302,31 @@ def _borrows_nothing(db, s: dict, project) -> bool:
     return cloned is not None and cloned != projects.without_login(project.repo, project.repo)
 
 
-async def _when_there_is_room(waits, step, *args):
+async def _when_there_is_room(waits, step, *args, **kwargs):
     """`projects.when_there_is_room`, with each try in a thread and the waits in none."""
     while True:
         try:
-            return await asyncio.to_thread(step, *args)
+            return await asyncio.to_thread(step, *args, **kwargs)
         except projects.ObjectsLimit as e:
             wait = next(waits, None) if e.status == 503 else None
             if wait is None:
                 raise
         await asyncio.sleep(wait)
+
+
+async def when_repository_is_free(step, /, *args, wait: float | None, thread=asyncio.to_thread, **kwargs):
+    """`step` in a thread, once nothing else in this process works in the project's repository. It is tried again and again
+    for `wait` seconds (None: until it is free), and no thread waits meanwhile, nor does a cancel. `step` must do nothing
+    that matters before it takes the repository (`projects.hold_repository`)."""
+    until, pause = None if wait is None else time.monotonic() + wait, 0.05
+    while True:
+        try:
+            return await thread(projects.without_waiting, step, *args, **kwargs)
+        except projects.RepositoryBusy:
+            if until is not None and time.monotonic() >= until:
+                raise
+        await asyncio.sleep(pause)
+        pause = min(2 * pause, 1.0)
 
 
 def remote_source(db, s: dict, project) -> dict:
@@ -2099,15 +2114,18 @@ class Runner(HostedRuns):
         actionable message (for example, reconnect GitHub). The credential never reaches the sandbox.
         """
         gh = self.github_auth
+        if gh is None:
+            return
         uid = session_user_id(s)
-        row = self.db.accounts.get_member_project(uid, project.name) if gh is not None else None
+        row = self.db.accounts.get_member_project(uid, project.name)
         if not row or row.get("source_auth") != "github":
             return
         from . import storage
         from .github_auth import GitHubAuthError
         try:
-            state = await asyncio.to_thread(gh.fetch, uid, row["source_url"], Path(row["repo"]),
-                                            storage.repos_dir(self.cfg, uid))
+            await asyncio.to_thread(gh.fetch, uid, row["source_url"], Path(row["repo"]),
+                                    storage.repos_dir(self.cfg, uid), forward=False)
+            state = await when_repository_is_free(gh.fast_forward, uid, Path(row["repo"]), wait=None)
         except GitHubAuthError as e:
             await self.bus.aemit(s["id"], "error", {"message": f"could not refresh from GitHub: {e} "
                                                         "This session uses the last fetched copy."})
@@ -3274,8 +3292,9 @@ class Runner(HostedRuns):
             waits = iter(projects.ROOM_WAITS)   # for all steps together, and no thread waits
             saved = await _when_there_is_room(waits, projects.save_work, ws,
                                               f"Uncommitted work at the end of a run (session {sid})")
-            published = await _when_there_is_room(waits, lambda: projects.publish_local(
-                project, ws, s["branch"], last_saved=last_saved))
+            published = await when_repository_is_free(
+                projects.publish_local, project, ws, s["branch"], last_saved=last_saved, wait=projects.REPOSITORY_WAIT,
+                thread=functools.partial(_when_there_is_room, waits))
             head = await _when_there_is_room(waits, projects.head, ws)
             return {**saved, "published": bool(published), "head": head[:12], "saved": published[:12],
                     **await asyncio.to_thread(projects.saved_commits, ws, s["base_commit"])}
