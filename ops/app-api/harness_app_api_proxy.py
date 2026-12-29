@@ -30,6 +30,7 @@ import re
 import socket
 import sys
 import threading
+import time
 from urllib.parse import unquote
 
 API = "/api/v1"
@@ -59,6 +60,9 @@ MAX_CONNECTIONS = 32
 CLIENT_TIMEOUT = 30.0
 UPSTREAM_TIMEOUT = 300.0
 CHUNK = 64 * 1024
+# What is still read, and thrown away, of a refused request's body: this much, and for this long in all.
+REFUSED_BODY_BYTES = 1024 * 1024
+REFUSED_BODY_SECONDS = 5.0
 
 
 def path_allowed(target: str) -> bool:
@@ -102,7 +106,7 @@ def handler_for(upstream_port: int):
         server_version = "harness-app-api-proxy"
         sys_version = ""
 
-        def _refuse(self, status: int) -> None:
+        def _refuse(self, status: int, body_read: bool = False) -> None:
             self.close_connection = True
             body = b'{"detail":"not available through the App API proxy"}' if status == 404 else b""
             self.send_response(status)
@@ -111,6 +115,32 @@ def handler_for(upstream_port: int):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
+            if not body_read:
+                self._discard_body()
+
+        def send_error(self, code, message=None, explain=None):
+            """The base class's own refusals: a method without a handler, or a request it can't parse."""
+            super().send_error(code, message, explain)
+            self._discard_body()
+
+        def _discard_body(self) -> None:
+            """After a refusal: read what still comes of the request, within limits, and throw it away. A connection
+            closed before that is reset, and the client can lose the answer (#1334)."""
+            headers = getattr(self, "headers", None)  # None: refused before they were read
+            lengths = headers.get_all("Content-Length", []) if headers else []
+            if headers is not None and "Transfer-Encoding" not in headers and all(n.strip() == "0" for n in lengths):
+                return  # no body
+            left, deadline = REFUSED_BODY_BYTES, time.monotonic() + REFUSED_BODY_SECONDS
+            try:
+                self.connection.shutdown(socket.SHUT_WR)  # the client sees the answer's end, and closes its side
+                while left > 0 and (seconds := deadline - time.monotonic()) > 0:
+                    self.connection.settimeout(seconds)
+                    data = self.connection.recv(min(left, CHUNK))
+                    if not data:
+                        return
+                    left -= len(data)
+            except OSError:
+                pass  # too slow, or gone
 
         def _forward(self) -> None:
             if self.command not in METHODS:
@@ -156,7 +186,7 @@ def handler_for(upstream_port: int):
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException, ValueError):
                 conn.close()
-                self._refuse(502)
+                self._refuse(502, body_read=True)
                 return
             try:
                 self.close_connection = True
