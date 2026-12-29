@@ -500,7 +500,8 @@ class Executor:
                                 base_only=base_only)
 
     def op_refresh_origin(self, p: dict):
-        said = projects.refresh_origin(self.project(p), self.workspace(p["session"]), p.get("base_branch") or "")
+        said = projects.refresh_origin(self.project(p), self.workspace(p["session"]), p.get("base_branch") or "",
+                                       projects.branch_name(p["session"]))
         return {"shown": said} if said and p.get("shown") else said     # an older Server takes the text alone
 
     def op_save_branch(self, p: dict):

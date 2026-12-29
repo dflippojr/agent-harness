@@ -29,6 +29,7 @@ from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
+                     base_unconfirmed, pull_request_branch,
                      MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
                      remote_source)
 from .scheduler import GpuScheduler
@@ -2039,6 +2040,10 @@ class Manager:
             raise HarnessError(409, "the session's workspace is gone")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
+        if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
+            raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
+                                    "whether its base branch is the project's own. Its work is in the project's "
+                                    f"repository: merge {s['branch']} there yourself")
         if s["target"] != "tower":
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
@@ -2549,7 +2554,7 @@ class Manager:
     def _pull_request_url(s: dict, project, github: dict | None) -> str:
         """Issue #665: after a push to GitHub, GitHub's compare page that opens a PR for the session branch. It needs no
         token and carries only the session title and, for issue sessions, `Closes #N`, never agent text. A PR session
-        pushes its own branch, not the PR's head, so its compare page targets that head branch (`github_base_branch`)."""
+        pushes its own branch, not the PR's head, so its compare page targets that head branch (`pull_request_branch`)."""
         from urllib.parse import quote, urlencode
         from . import github_tasks
         if s.get("review") != "pushed" or not s.get("branch") or project is None:
@@ -2565,8 +2570,7 @@ class Manager:
         if (not isinstance(item, dict) or str(item.get("repo") or "").lower() != repo.lower()
                 or not isinstance(item.get("number"), int)):
             item = {}
-        override = meta.get("github_base_branch")
-        base = (override if isinstance(override, str) else "") or s.get("base_branch") or ""
+        base = pull_request_branch(s) or s.get("base_branch") or ""
         if not base:
             return ""
         query = {"expand": "1", "title": str(s.get("title") or "")[:200]}
