@@ -3076,7 +3076,10 @@ class Runner(HostedRuns):
         self._unended.add(sid)
         self._note_recovered(sid)
         try:
-            await finish_then_cancel(self._record_cancel_and_end(sid))
+            try:
+                await finish_then_cancel(self._record_cancel_and_end(sid))
+            finally:
+                await self._stop_cli_first(sid)     # whatever failed before
         finally:
             self.scheduler.release(sid)
             self.admitted.pop(sid, None)
@@ -3087,20 +3090,27 @@ class Runner(HostedRuns):
         """Of the sessions for which `theirs` is true, those whose hosted CLI may still run, or whose sandbox could not
         be stopped and can't be removed now either. For sessions whose access has ended: no run needs the sandbox."""
         def mine(sid: str) -> bool:
-            s = self.db.sessions.get_session(sid)
+            # An erased session has no row any more, but the stop of its CLI knows whose it was.
+            s = self.db.sessions.get_session(sid) or next((stop.whose for stop in self._cli_stops.get(sid, [])), None)
             return s is not None and theirs(s)
+
+        def stays(sandbox) -> bool:
+            return bool(getattr(sandbox, "stop_failed", False) or getattr(sandbox, "staying", None))
         left = {sid for sid in self.clis_not_ended() if mine(sid)}
         for sid, sandbox in list(self._sandboxes.items()):
-            if getattr(sandbox, "stop_failed", False) and mine(sid):
+            if stays(sandbox) and mine(sid):
                 await sandbox.remove()
-                if sandbox.stop_failed:
+                if stays(sandbox):
                     left.add(sid)
         return sorted(left)
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
         self._note_recovered(sid)
-        await self._end_run(sid)
+        try:
+            await self._end_run(sid)
+        finally:
+            await self._stop_cli_first(sid)     # whatever failed before
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
         """Give each tool call the run ends without a result one, so the next run's context answers every call."""

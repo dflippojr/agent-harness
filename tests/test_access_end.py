@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import access_end, cli_backends, cli_domains, end_users, hosted_runs, storage
+from harness import access_end, cli_backends, cli_domains, end_users, hosted_runs, sandbox, storage
 from harness import clone as clone_mod
 from harness.admin import PREFIX
 from harness.api import create_app
@@ -653,6 +653,7 @@ class Containers:
         self.works_from_next_start = False
         self.held: threading.Event | None = None        # the next removal waits for this inside `docker rm`
         self.holding = threading.Event()
+        self.held_failed = False    # the removal that waited has failed
         monkeypatch.setattr(cli_backends, "run_cmd", self.run_cmd)
         runner.cli_factory = self.cli
         runner._cli_credentials = lambda *_args: (
@@ -665,6 +666,7 @@ class Containers:
             held, self.held = self.held, None
             self.holding.set()
             await asyncio.to_thread(held.wait, scaled(20))
+            self.held_failed = self.fails
         if self.fails:
             return 1, "", "made to fail"
         if cli:
@@ -789,6 +791,7 @@ def test_a_run_that_is_cancelled_before_its_cli_starts_leaves_the_earlier_one_to
             assert client.post(f"/api/v1/sessions/{sid}/cancel", headers=who.headers).status_code == 200
         finally:
             go_on.set()
+        wait_for(lambda: engine.held_failed)        # so that this try is not the one that removes the container
         assert engine.running and "started" not in engine.log
         engine.fails = False
         wait_for(lambda: not engine.running)
@@ -833,6 +836,92 @@ def test_a_revoke_names_a_cli_that_does_not_end_until_it_has(tmp_path, monkeypat
         wait_for(lambda: not engine.running and not m.runner.clis_not_ended())
         assert who.end().status_code == 204
         assert who.end().status_code == 404
+
+
+@pytest.mark.parametrize("way", ["its end was interrupted", "no run works on it"])
+def test_a_cli_is_removed_when_the_end_of_its_session_fails_before(tmp_path, monkeypatch, way):
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, "an App")
+    failed = []
+
+    async def broken(_sid):
+        failed.append(way)
+        raise OSError("made to fail")
+    with client:
+        engine.fails = False
+        wait_for(lambda: not m.tasks and not m.runner.clis_not_ended())
+        engine.running.add(f"harness-{sid}-claude")
+        monkeypatch.setattr(m.runner, "_run_finished", broken)
+        if way == "no run works on it":
+            m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, status="running"))
+        else:
+            m.db.for_session(sid).write(lambda: m.db.sessions.patch_run(sid, **{END_PENDING: True}))
+        end = m.runner.cancel_idle if way == "no run works on it" else m.runner.end_pending_run
+        with pytest.raises(OSError, match="made to fail"):
+            client.portal.call(lambda: end(sid))
+        assert failed and not engine.running and not m.runner.clis_not_ended()
+        assert who.end().status_code == 204
+        assert who.end().status_code == 404
+
+
+def test_a_cli_whose_session_was_erased_is_named_until_it_has_ended(tmp_path, monkeypatch):
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, "an App")
+
+    async def no_history(_session):
+        return None
+    with client:
+        other = Someone(client, m, "device")
+        wait_for(lambda: sid not in m.tasks)
+        monkeypatch.setattr(m, "_erase_cli_history", no_history)     # it is in a Docker volume
+        assert client.delete(f"/api/v1/sessions/{sid}", headers=who.headers).status_code == 204
+        assert m.db.sessions.get_session(sid) is None and engine.running
+        assert other.end().status_code == 204       # it isn't theirs
+        answer = who.end()
+        assert answer.status_code == 503, answer.text
+        assert answer.json()["error"]["details"] == {"failed": ["stopping their work"]}
+        engine.fails = False
+        wait_for(lambda: not engine.running and not m.runner.clis_not_ended())
+        assert who.end().status_code == 204
+
+
+def test_a_sandbox_that_an_earlier_process_left_is_named_until_it_is_gone(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    client, m = server(tmp_path, cfg=cfg)
+    with client:
+        who = Someone(client, m, "app")
+        sid = who.start("say ok")
+        wait_for(lambda: who.status(sid) == "done" and sid not in m.tasks)
+        m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, status="running"))
+        who.mark()
+    client, m = server(tmp_path, cfg=cfg)
+    who.client, who.m = client, m
+    left, works, tries = ["a" * 64], [False], []
+
+    async def docker(cmd, **_kwargs):
+        if cmd[1] != "rm":
+            return 1, "", "made to fail"
+        tries.append(cmd[-1])
+        if works[0]:
+            left.clear()
+        return (0, "", "") if works[0] else (1, "", "made to fail")
+
+    async def listed(_self):
+        return list(left)
+
+    async def no_network(*_args):
+        return True
+    monkeypatch.setattr(sandbox.Sandbox, "_left_behind", listed)
+    monkeypatch.setattr(sandbox, "remove_egress_network", no_network)
+    monkeypatch.setattr(sandbox, "run_cmd", docker)
+    with client:
+        wait_for(lambda: who.status(sid) == "cancelled" and sid not in m.tasks)
+        assert len(tries) == 1
+        for _ in range(2):
+            answer = who.end()
+            assert answer.status_code == 503, answer.text
+            assert answer.json()["error"]["details"] == {"failed": ["stopping their work"]}
+        works[0] = True
+        assert who.end().status_code == 204 and not left
+        assert who.end().status_code == 404 and len(tries) == 4
 
 
 @pytest.mark.parametrize("kind", ["member", "app"])

@@ -313,8 +313,9 @@ all the same. Send the same request again to finish, or restart the server, whic
 is also named while the container of a hosted CLI or a sandbox of theirs could not be stopped: the server tries to
 remove a CLI's again every 15 seconds, and a sandbox's with the next request. A restart doesn't
 finish that: the server no longer knows of the container then. Enabling a member
-brings back no cancelled work; if some of it could not be stopped, the answer is a `503` with code `work_not_stopped`
-and the member stays off.
+brings back no cancelled work; if a session of theirs is still active and can't be cancelled, the answer is a `503` with
+code `work_not_stopped` and the member stays off. A container that is still to be removed doesn't hold that up: the
+session's next run waits for a removal that is under way and removes what is left before it starts.
 
 Session admission (#524). A member's sessions parked on an approval, the Mac, an App tool reply or a provider limit
 count toward both `max_queued` (new sessions past it get `429`) and `max_running` (a queued session waits for the GPU
@@ -501,8 +502,9 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
 - **Undo.** `POST /api/admin/v1/apps/{app_id}/restore` during the grace keeps the App's id, store, folder, scopes,
   origins, retention and its own settings (`/api/v1/config`, kept but unused while it is revoked), and returns the
   key row with a new token in `key`, shown once (`Cache-Control: no-store`); the revoked token stays dead, and the
-  sessions that the revoke cancelled stay cancelled. `503` `work_not_stopped` when some work could not be stopped: the
-  App stays revoked. `404`
+  sessions that the revoke cancelled stay cancelled. `503` `work_not_stopped` when a session is still active and can't be cancelled: the
+  App stays revoked. As for a member, a container that is still to be removed doesn't hold that
+  up, but the next run for an end user is refused until their earlier CLI has ended. `404`
   when nothing is pending for that id (never revoked, already restored, or erased). The Apps card's **Undo** button
   does this.
 - **After the grace.** The sweep stops the App's running sessions, then erases its store and folder. The registry

@@ -123,10 +123,11 @@ class _HeldSlot:
 
 class _CliStop:
     """The stop of a session's CLI, until the CLI has ended. It goes by the container names, which the session's next CLI
-    gets too. `trying` is the latest try; once `taken` is set by that next run (`_take_over_stops`), no other follows."""
+    gets too. `trying` is the latest try; once `taken` is set by that next run (`_take_over_stops`), no other follows.
+    `whose` has the session's `owner_id` and `app_id`, for when its row is gone; None if they weren't known."""
 
-    def __init__(self, cli: Transport | LeftOverCli, trying: asyncio.Task):
-        self.cli, self.trying, self.taken = cli, trying, asyncio.Event()
+    def __init__(self, cli: Transport | LeftOverCli, trying: asyncio.Task, whose: dict | None):
+        self.cli, self.trying, self.taken, self.whose = cli, trying, asyncio.Event(), whose
         self.later: asyncio.Task | None = None      # `_stop_cli_later`, when no lock on a login has it
 
 
@@ -996,7 +997,8 @@ class HostedRuns:
         cli = self._cli_sessions.pop(sid, None) or left_over
         if cli is None:
             return
-        stop = _CliStop(cli, asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}"))
+        whose = self._whose(sid)
+        stop = _CliStop(cli, asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}"), whose)
         self._cli_stops.setdefault(sid, []).append(stop)
         if await self._cli_ended(sid, stop.trying):
             self._stop_over(sid, stop)
@@ -1014,22 +1016,27 @@ class HostedRuns:
                 "in a few minutes."))
         elif stop.taken.is_set():   # the next run waits for this try, and removes what it leaves
             return
-        elif left_over is not None or self._access_can_end(sid):
+        elif left_over is not None or self._access_can_end(whose):
             stop.later = asyncio.create_task(self._stop_cli_later(sid, stop), name=f"stop-cli-later-{sid}")
         else:       # the session's next run removes it, under the same container names
             if not stop.trying.done():
                 await self._cut_short(stop.trying)
             self._stop_over(sid, stop)
 
-    def _access_can_end(self, sid: str) -> bool:
-        """Is the session a member's or an App's? Their access may end while its CLI is still there, and then no next run
-        removes that. Not knowing it must not fail the end of the run."""
+    def _whose(self, sid: str) -> dict | None:
+        """See `_CliStop`. Not knowing it must not fail the end of the run."""
         try:
             s = self.db.sessions.get_session(sid)
-            return s is not None and (bool(s.get("app_id")) or session_user_id(s) != OWNER_USER_ID)
-        except Exception:  # noqa: BLE001 - one try more does no harm
+        except Exception:  # noqa: BLE001 - the stop matters more
             log.exception("session %s: could not look whose it is", sid)
-            return True
+            return None
+        return None if s is None else {"owner_id": s.get("owner_id") or "", "app_id": s.get("app_id") or ""}
+
+    @staticmethod
+    def _access_can_end(whose: dict | None) -> bool:
+        """Is the session a member's or an App's? Their access may end while its CLI is still there, and then no next run
+        removes that. The same if nobody knows whose it is, or that it was erased: one try more does no harm."""
+        return whose is None or bool(whose["app_id"]) or session_user_id(whose) != OWNER_USER_ID
 
     def _stop_over(self, sid: str, stop: _CliStop) -> None:
         stops = self._cli_stops.get(sid, [])
