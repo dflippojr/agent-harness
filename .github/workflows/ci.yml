@@ -554,9 +554,9 @@ jobs:
 
   deploy-linux:
     # The tower's Linux deployment path (#812): tests/test_deploy_ci_linux.py runs ops/harness/deploy-ci.ps1 under pwsh
-    # with fake git, docker and systemctl, and install/run-daemon.sh with a fake daemon. The suite jobs above run on
-    # Windows, where that module skips, so this job is its gate. GitHub-hosted only: the tower's runner deploys main
-    # and never runs pull request code. ubuntu-latest ships PowerShell 7. --noconftest: the module needs none of the
+    # with fake docker and systemctl and fake or real git, and install/run-daemon.sh with a fake daemon. The suite jobs
+    # above run on Windows, where that module skips, so this job is its gate. GitHub-hosted only: the tower's runner
+    # deploys main and never runs pull request code. ubuntu-latest ships PowerShell 7. --noconftest: the module needs none of the
     # Windows-oriented shared fixtures, and pytest is its only dependency.
     needs: changes
     if: needs.changes.outputs.tests == 'true'

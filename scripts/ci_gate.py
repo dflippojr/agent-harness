@@ -8,7 +8,8 @@
                                               # deploy-ci.ps1, after the queue wait: `guard`'s rule again
 
 `changes` and `deploy` write their outputs (`tests`, `deploy`) to $GITHUB_OUTPUT when that variable is set;
-`still-newest` answers with its exit code (0, or 3 when the commit is superseded). Each subcommand prints why.
+`still-newest` answers with its exit code (0, or 3 when the commit is superseded). Each subcommand prints why. When git
+or the API fails, `deploy` and `still-newest` give no answer and exit with another code.
 """
 
 from __future__ import annotations
@@ -186,22 +187,24 @@ def still_newest(commit: str, tip: str, checkout: str = ".") -> tuple[bool, str]
 
     Each commit is judged by itself, so a code commit and its later revert do not cancel out. What stands inside a
     region is not compared with what the generator writes. Text put there by hand under a `[skip ci]` subject passes,
-    but all it does is let the tested commit deploy; the text itself is not deployed with it. A merge, a rewritten
-    history or anything git cannot read counts as superseded. This reads git objects in `checkout` and never fetches
-    a commit itself (a checkout without file contents gets the few it needs from its origin).
+    but all it does is let the tested commit deploy; the text itself is not deployed with it. A merge or a
+    rewritten history counts as superseded. When git fails, there is no answer: CalledProcessError fails the job, so
+    that somebody sees it and can rerun it. This reads git objects in `checkout` and never fetches a commit itself (a
+    checkout without file contents gets the few it needs from its origin).
     """
-    at = tip
-    for _ in range(MAX_DOCS_COMMITS + 1):
-        if at == commit:
-            return True, (f"{commit} is main's tip" if at == tip else
-                          f"after {commit}, main has only docs regeneration commits, which have no CI run (tip {tip})")
+    at, walked = tip, 0
+    while at != commit:
+        # Before reading: the fetch in deploy_decision ends here, and its last commit can lack its parent.
+        if walked == MAX_DOCS_COMMITS:
+            return False, (f"main has moved to {tip}; {commit} counts as superseded: "
+                           f"{MAX_DOCS_COMMITS} docs regeneration commits back from the tip, it is not reached")
         try:
             at = _docs_regeneration_parent(checkout, at)
         except NotDocsRegeneration as why:
             return False, f"main has moved to {tip}; {commit} is superseded: {at} is not a docs regeneration ({why})"
-        except (subprocess.CalledProcessError, OSError, ValueError) as error:
-            return False, f"main has moved to {tip}; {commit} counts as superseded: {at} cannot be read ({error})"
-    return False, f"main has moved to {tip}; {commit} counts as superseded: over {MAX_DOCS_COMMITS} commits follow it"
+        walked += 1
+    return True, (f"{commit} is main's tip" if not walked else
+                  f"after {commit}, main has only docs regeneration commits, which have no CI run (tip {tip})")
 
 
 def deploy_decision(repository: str, run_id: str, head_sha: str, run: Runner | None = None) -> tuple[bool, str]:
@@ -210,6 +213,7 @@ def deploy_decision(repository: str, run_id: str, head_sha: str, run: Runner | N
     Main runs no longer cancel each other, so two can finish out of order. An older commit finishing after a newer one
     never publishes or deploys; the newer commit's own run does. A docs regeneration commit has no CI run, so it does
     not count as newer (`still_newest`). deploy-ci.ps1 applies the same rule again on the tower, after the queue wait.
+    A failed API call, fetch or read raises instead of refusing, so the job fails and nothing is deployed.
     """
     run = run or _run
     jobs = json.loads(run(["gh", "api", f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100"]))
@@ -219,12 +223,9 @@ def deploy_decision(repository: str, run_id: str, head_sha: str, run: Runner | N
     tip = run(["gh", "api", f"repos/{repository}/git/ref/heads/main", "--jq", ".object.sha"]).strip()
     if tip != head_sha:
         # The job's checkout holds only the tested commit: fetch the commits the rule may walk over, and where it ends.
-        try:
-            if not SHA.fullmatch(tip):
-                raise ValueError(f"{tip!r} is not a commit id")
-            run(["git", "fetch", "--no-tags", f"--depth={MAX_DOCS_COMMITS + 1}", "origin", tip])
-        except (subprocess.CalledProcessError, OSError, ValueError) as error:
-            return False, f"main has moved to {tip}; {head_sha} counts as superseded: the tip cannot be fetched ({error})"
+        if not SHA.fullmatch(tip):
+            raise ValueError(f"main's tip is not a commit id: {tip!r}")
+        run(["git", "fetch", "--no-tags", f"--depth={MAX_DOCS_COMMITS + 1}", "origin", tip])
     newest, reason = still_newest(head_sha, tip)
     return newest, f"`test` passed; {reason}" if newest else f"{reason}; its run does not publish or deploy"
 
@@ -257,11 +258,17 @@ def main(argv: list[str] | None = None) -> int:
         for failure in failures:
             print(f"::error::gate: {failure}")
         return 1 if failures else 0
-    if args.command == "still-newest":
-        allowed, reason = still_newest(args.commit, args.tip, args.checkout)
-        print(reason)
-        return 0 if allowed else SUPERSEDED_EXIT
-    allowed, reason = deploy_decision(args.repository, args.run_id, args.head_sha)
+    try:
+        if args.command == "still-newest":
+            allowed, reason = still_newest(args.commit, args.tip, args.checkout)
+            print(reason)
+            return 0 if allowed else SUPERSEDED_EXIT
+        allowed, reason = deploy_decision(args.repository, args.run_id, args.head_sha)
+    except subprocess.CalledProcessError as error:
+        # No answer is written, so nothing publishes or deploys. The error itself does not carry what git or gh said.
+        said = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else error.stderr or ""
+        print(f"::error::no deploy decision: {error} {' '.join(said.split())}")
+        return 1
     print(reason)
     _write_output("deploy", "true" if allowed else "false")
     return 0

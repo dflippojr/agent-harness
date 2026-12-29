@@ -2,8 +2,8 @@
 
 tests/test_deploy_ci.py covers the Windows path with Windows PowerShell; these run the same script under pwsh on
 Linux with fake docker and systemctl commands on PATH, and a fake git or, for what follows a tested commit on main
-(#1345), the real one with made-up repositories. The daemon is a systemd user unit, so a fake sudo on
-PATH only records calls, and every run asserts there were none.
+(#1345), the real one with made-up repositories. The daemon is a systemd user unit, so a fake sudo on PATH only
+records calls, and every run asserts there were none.
 """
 
 from __future__ import annotations

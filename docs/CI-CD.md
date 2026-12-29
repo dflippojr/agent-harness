@@ -33,9 +33,10 @@ after that workflow succeeds for the exact commit pushed to `main`:
    drops an endpoint the Hub calls fails it; AGENTS.md describes the deliberate-break flow (Hub PR first, then bump
    the pinned ref).
    **CI / deploy-linux** (#812) runs `tests/test_deploy_ci_linux.py` on GitHub-hosted `ubuntu-latest`, which ships
-   PowerShell 7: `ops/harness/deploy-ci.ps1` under `pwsh` with fake git, docker and systemctl (stop, start, rollback,
-   reruns), and `install/run-daemon.sh` with a fake daemon. The Windows suite jobs skip that module. It never runs on
-   the tower's `agent-harness-tower-linux` runner, which deploys `main` and never runs pull request code.
+   PowerShell 7: `ops/harness/deploy-ci.ps1` under `pwsh` with fake docker and systemctl, and fake git or real git with
+   made-up repositories (stop, start, rollback, reruns, what follows a tested commit), and `install/run-daemon.sh` with
+   a fake daemon. The Windows suite jobs skip that module. It never runs on the tower's `agent-harness-tower-linux`
+   runner, which deploys `main` and never runs pull request code.
    **CI / review-linux** (#806) runs `tests/test_review_runner.py` and `tests/test_runner_install.py` on GitHub-hosted
    `ubuntu-latest`, which ships PowerShell 7 and Pester: `ops/review/run-review.ps1`, its Pester suites and
    `ops/github/install-runner.sh` on Linux, where the review runners live. `REVIEW_TESTS_REQUIRE_PWSH=1` turns a
@@ -115,9 +116,11 @@ The rule walks back from `main`'s tip to the tested commit. Every commit on the 
 - change those files only between their `generated:begin` and `generated:end` markers.
 
 Otherwise the tested commit counts as superseded and is not deployed. That covers any other change (even one that a
-later commit reverts), a merge, a force push that drops the tested commit, more than 20 docs commits, and a commit that
-git cannot read. The author does not count, because anybody can set it. When the rule itself cannot run on the tower,
-the job fails before it changes anything.
+later commit reverts), a merge, a force push that drops the tested commit, and more than 20 docs commits. The
+job then ends green and deploys nothing. The author does not count, because anybody can set it.
+
+When there is no answer, because git fails (a fetch, or an object it cannot read) or the rule cannot run, the job fails
+before it changes anything. Rerun it once the cause is gone.
 
 - **What is deployed** is the tested commit itself, not the tip. Its CI run on `main` passed and the images carry its
   id; the docs commits have no such run. The live checkout stays behind `main` by those commits until the next commit
@@ -1381,6 +1384,8 @@ to the slot), and dispatch again.
 - CI failure, cancellation, pull-request run, or non-`main` run: no images and no deployment.
 - A docs-only push (`test` skipped) or a commit that is no longer `main`'s newest: `guard` stops it, so no images
   and no deployment. Docs regeneration commits do not count as newer.
+- A git call that fails while `guard`, `publish-images` or `deploy-ci.ps1` judges that (or, in the first two, a call to
+  GitHub's API): the job fails, with no deployment. Rerun it.
 - Image build/push failure: no deployment. Actions cache export failure is ignored because the cache is optional.
 - Docker unavailable, live checkout dirty, wrong branch, non-fast-forward history, or dependency resolution failure:
   deployment fails visibly before the daemon is stopped or the live checkout and virtual environment are changed.
@@ -1403,5 +1408,5 @@ to the slot), and dispatch again.
   the running daemon uses, so a redeploy over them is never safe. Recovery is by hand, and a rerun repeats the same
   check. A side-by-side environment left by an interrupted run of a commit that is not live still stops a deployment
   of that commit; remove it by hand.
-- A newer `main` commit superseding an older queued deployment makes the older deployment exit without changing the
-  tower; the serialized newer workflow run handles it.
+- A newer `main` commit (other than a docs regeneration commit) superseding an older queued deployment makes the older
+  deployment exit without changing the tower; the serialized newer workflow run handles it.
