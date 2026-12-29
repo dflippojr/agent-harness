@@ -51,7 +51,7 @@ from typing import Callable
 import httpx
 import yaml
 
-from harness.modules import FileOps, ImagesConfig, ToolError, normalize_path, with_png_ending
+from harness.modules import FileOps, ImagesConfig, ToolError, normalize_path, refuse_nul, with_png_ending
 
 from . import edit as image_edit
 from . import upscale as upscale_mod
@@ -261,7 +261,8 @@ def mode_provenance(model: str) -> dict:
 
 def workspace_png_name(filename: str) -> str:
     """Workspace-relative PNG path, read as the policy reads it. Rejects escapes, and a name that the file tools or a
-    runner would read as another one, before any bytes are written or transferred."""
+    runner would read as another one or can't have, before the picture is made."""
+    refuse_nul(str(filename or ""))
     name = normalize_path(with_png_ending(str(filename or "")))
     if Path(name).is_absolute() or ".." in Path(name).parts:
         raise ToolError(f"filename escapes the workspace: {filename}")
