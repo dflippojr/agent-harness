@@ -21,11 +21,13 @@ env:
 jobs:
   # Deploy order (#726). CI main runs no longer cancel each other, so runs for two commits can finish in either
   # order. `guard` lets a run publish and deploy only when its `test` job ran and passed (a docs-only push skips
-  # `test`, and CI still succeeds through `gate`) and its commit is still main's tip. So an older commit that
+  # `test`, and CI still succeeds through `gate`) and its commit is still main's newest. So an older commit that
   # finishes after a newer one publishes nothing and never moves the stable image tags back; the newer commit's run
-  # deploys it. Only runs that pass reach the job-level groups below, so a run queued there can be replaced only by
-  # a newer commit's. deploy-ci.ps1 re-checks the tip after that wait and refuses a non-fast-forward, so the tower
-  # never goes from a newer commit to an older one.
+  # deploys it. Commits of docs-regen.yml have no CI run and do not count as newer (#1345): still_newest in
+  # scripts/ci_gate.py knows them by what they change and by their [skip ci] subject. The tested commit itself is
+  # published and deployed, not the docs commits after it. Only runs that pass reach the job-level groups below, so a
+  # run queued there can be replaced only by a newer commit's. deploy-ci.ps1 applies the same rule after that wait
+  # and refuses a non-fast-forward, so the tower never goes from a newer commit to an older one.
   guard:
     name: guard
     if: >-
@@ -45,7 +47,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
           sparse-checkout: scripts/ci_gate.py
           sparse-checkout-cone-mode: false
-      - name: Tested, and still main's tip
+      - name: Tested, and still main's newest commit
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,9 +81,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      # The guard's tip check can go stale while this job waits for its group. Rechecked here, inside the group: a
+      # The guard's answer can go stale while this job waits for its group. Asked again here, inside the group: a
       # newer commit that already published was pushed before this job started, so the stable tags never go back.
-      - name: Still main's tip, inside the publish group
+      - name: Still main's newest commit, inside the publish group
         id: fresh
         env:
           GH_TOKEN: ${{ github.token }}

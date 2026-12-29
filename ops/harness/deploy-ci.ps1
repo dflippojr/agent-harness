@@ -4,10 +4,12 @@ Deploys one tested main-branch commit from GitHub Actions to the tower.
 
 .DESCRIPTION
 This is intentionally fail-closed. It only updates a clean `main` checkout, requires the requested commit to be
-the current origin/main, pulls immutable SHA-tagged sandbox images, and resolves dependencies in a side-by-side
-virtual environment before downtime. It then stops the daemon, swaps the virtual environment, fast-forwards,
-retags the images, and starts and health-checks the daemon. A failure after stop restores the old checkout and
-untouched virtual environment before restarting the old daemon. It never runs for pull requests.
+the newest on origin/main apart from docs regeneration commits, which have no CI run (#1345), pulls immutable
+SHA-tagged sandbox images, and resolves dependencies in a side-by-side virtual environment before downtime. It
+deploys the requested commit itself, never the docs commits after it. It then stops the daemon, swaps the
+virtual environment, fast-forwards, retags the images, and starts and health-checks the daemon. A failure after
+stop restores the old checkout and untouched virtual environment before restarting the old daemon. It never runs
+for pull requests.
 
 Stables, the browser client, ships from dflippojr/stables (#334). The workflow checks out the tag pinned in
 tools/stables/pin.json; this script verifies that checkout is the pinned commit, copies its public/ side by side
@@ -126,6 +128,22 @@ function Read-DeploymentPointer([string]$Pointer) {
     return ([string](Get-Content -Raw -LiteralPath $Pointer)).Trim()
 }
 
+function Test-NewestCommit([string]$Tip) {
+    # Whether only docs regeneration commits follow $Commit on origin/main (#1345): the rule of the workflow's `guard`
+    # (still_newest) from the release's own scripts/ci_gate.py, run with the live environment's Python; it needs only
+    # the standard library. It reads the live checkout's git objects and changes nothing there.
+    $activeVenv = Read-DeploymentPointer (Join-Path $deploy '.venv-path')
+    if (-not $activeVenv) { $activeVenv = if ($onLinux) { Join-Path $InstallDir 'venv' } else { Join-Path $deploy '.venv' } }
+    $rulePython = Join-Path $activeVenv $venvPython
+    if (-not (Test-Path -LiteralPath $rulePython -PathType Leaf)) { throw "deployment Python is missing: $rulePython" }
+    $rule = [System.IO.Path]::Combine($release, 'scripts', 'ci_gate.py')
+    & $rulePython -I $rule still-newest --checkout $deploy --commit $Commit --tip $Tip | Out-Host
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 0) { return $true }
+    if ($exitCode -eq 3) { return $false }
+    throw "could not judge the commits after $Commit on origin/main ($rule exit code $exitCode); refusing deployment"
+}
+
 function Test-DaemonHealth {
     try { return [bool](Invoke-RestMethod http://127.0.0.1:8100/health -TimeoutSec 3).ok } catch { return $false }
 }
@@ -228,7 +246,7 @@ if (-not $DryRun) {
     $remoteCommit = Get-GitOutput -FailureMessage 'could not resolve origin/main' `
         -GitArguments @('-C', $deploy, 'rev-parse', 'origin/main')
     if (-not $remoteCommit) { throw 'could not resolve origin/main: git returned no commit' }
-    if ($remoteCommit -ne $Commit) {
+    if ($remoteCommit -ne $Commit -and -not (Test-NewestCommit $remoteCommit)) {
         Write-Host "origin/main has moved to $remoteCommit; skipping obsolete deployment for $Commit"
         exit 0
     }

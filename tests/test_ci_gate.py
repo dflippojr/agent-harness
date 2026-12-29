@@ -265,6 +265,35 @@ def test_deploy_refuses_an_untested_commit_under_a_docs_commit(conclusion, tip_o
     assert ci_gate.deploy_decision("o/r", "1", tested, _github(conclusion, tip_origin.id(tips.DOCS)))[0] is False
 
 
+@pytest.mark.parametrize("tip", ["", "main", "--upload-pack=x"])
+def test_deploy_refuses_a_tip_that_is_not_a_commit_id(tip):
+    def no_fetch(command):
+        assert command[0] == "gh"
+        return _gh("success", tip)(command)
+    allowed, reason = ci_gate.deploy_decision("o/r", "1", "a" * 40, no_fetch)
+    assert allowed is False and "superseded" in reason
+
+
+def test_generated_regions_are_the_ones_docs_regen_writes():
+    from scripts.docs import build
+    written = {name: target.file for name, target in build.TARGETS.items()}
+    written.update({name: target.file for name, target in build.code_tables.CODE_REGIONS.items()})
+    assert {name: path for path, names in ci_gate.GENERATED_REGIONS.items() for name in names} == written
+    assert ci_gate.MAX_DOCS_COMMITS == tips.LIMIT
+    # The regions exist as the rule reads them; otherwise it would refuse every docs regeneration.
+    for path in ci_gate.GENERATED_REGIONS:
+        content = (ROOT / path).read_bytes()
+        assert len(ci_gate._outside_regions(path, content)) < len(content)
+
+
+@pytest.mark.parametrize(("tip", "code", "said"), [
+    (tips.DOCS, 0, "only docs regeneration commits"), (tips.NEXT, 3, "its subject has no [skip ci]")])
+def test_still_newest_command_answers_with_its_exit_code(tip, code, said, tip_origin, capsys):
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tip)]
+    assert ci_gate.main(["still-newest", *arguments]) == code
+    assert said in capsys.readouterr().out
+
+
 def test_deploy_command_writes_the_output(monkeypatch, tmp_path):
     output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))

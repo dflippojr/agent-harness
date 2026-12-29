@@ -47,11 +47,12 @@ after that workflow succeeds for the exact commit pushed to `main`:
    `SyntaxWarning` as an error. It has no coverage. `gate` needs it, so a failure fails the CI run, and `guard` deploys
    only from a successful run.
 2. **guard** checks the `CI` run first: it continues only when that run's `test` job ran and passed (a docs-only
-   push skips it) and the commit is still `main`'s tip. Main runs can finish out of order, so this stops an older
-   commit from publishing images or deploying after a newer one; the newer commit's own run deploys. `guard` runs
-   outside any concurrency group, so an older run cannot replace a newer commit's queued deployment; only
+   push skips it) and the commit is still `main`'s newest. Main runs can finish out of order, so this stops an older
+   commit from publishing images or deploying after a newer one; the newer commit's own run deploys. A docs
+   regeneration commit has no CI run and does not count as newer
+   ([A docs commit after a tested one](#a-docs-commit-after-a-tested-one)). `guard` runs outside any concurrency group, so an older run cannot replace a newer commit's queued deployment; only
    `publish-images` (`agent-harness-main-publish`) and `deploy-tower` (`agent-harness-main-deployment`) serialize.
-   `publish-images` repeats the tip check as its first step, inside its group, because the guard's answer can go
+   `publish-images` repeats that check as its first step, inside its group, because the guard's answer can go
    stale while the job waits there; a stale run publishes nothing, and its `deploy-tower` skips.
    **publish-images** is triggered by `workflow_run` only after `CI` completes successfully for a push to `main`.
    It checks out `github.event.workflow_run.head_sha`, never a branch name, and GitHub-hosted Linux builders publish
@@ -102,6 +103,36 @@ The GHCR packages are public (this repository is public), so the tower pulls the
 anonymously and does not sign in. The first production deployment showed why: `docker login ghcr.io` with the job's
 `GITHUB_TOKEN` was rejected (`denied: denied`) on the tower, which failed the deployment before anything was changed.
 
+### A docs commit after a tested one
+
+A docs regeneration commit can land while CI still tests the commit before it. It has no CI run, so if it counted as
+newer, nothing would deploy until the next merge (#1345). `still_newest` in `scripts/ci_gate.py` is the one rule for
+this. `guard` and `publish-images` apply it, and after the queue wait `deploy-ci.ps1` runs the release's own copy of it.
+The rule walks back from `main`'s tip to the tested commit. Every commit on the way must
+
+- have one parent, and `[skip ci]` in its subject,
+- change nothing but files that `docs-regen.yml` writes (`GENERATED_REGIONS`), without adding, deleting or renaming one,
+- change those files only between their `generated:begin` and `generated:end` markers.
+
+Otherwise the tested commit counts as superseded and is not deployed. That covers any other change (even one that a
+later commit reverts), a merge, a force push that drops the tested commit, more than 20 docs commits, and a commit that
+git cannot read. The author does not count, because anybody can set it.
+
+- **What is deployed** is the tested commit itself, not the tip. Its CI run on `main` passed and the images carry its
+  id; the docs commits have no such run. The live checkout stays behind `main` by those commits until the next commit
+  deploys, which fast-forwards over them.
+- **Order.** An edit of a region without `[skip ci]` has a CI run of its own. If it did not count as newer, two commits
+  could deploy, in either order. With `[skip ci]` required, at most one commit with a CI run passes for any tip, and as
+  `main` grows that commit only moves forward. So rerunning the run of a superseded commit deploys nothing, and two runs
+  that end together cannot cross.
+- **What gets past it.** The text inside a region is not compared with what the generator writes. Text put there by
+  hand, in a commit with a `[skip ci]` subject, counts as a docs regeneration. That is acceptable: all it does is let
+  the tested commit before it deploy, and the text is not deployed with it. The ruleset for `main` also asks for a pull
+  request with a passing `gate`, and its `test` job compares the regions with the generator.
+
+A docs-only push of another kind (only files on `CI_SKIP_UNREAD_PATHS`) still supersedes the commit before it, although
+its own run does not deploy. Both go live with the next commit that deploys.
+
 ## Docs regeneration on main
 
 `.github/workflows/docs-regen.yml` regenerates regions after changes to fragments, generator code or Server code
@@ -122,8 +153,8 @@ through a PR from `bot/docs-regen`, never a direct push to `main` (#738).
    After the waits it refreshes the App token (installation tokens expire after one hour), then squash-merges with
    `--match-head-commit` and subject `Docs: regenerate fragment regions [skip ci] (#<PR>)`.
 
-The squash commit's `[skip ci]` prevents push CI and therefore deployment; the regeneration job also guards against
-that marker. PR CI never deploys because deployment requires a successful CI run for a push to `main`.
+The squash commit's `[skip ci]` prevents push CI, so that commit is not deployed by itself; it goes live with the next
+commit that deploys. The regeneration job also guards against that marker. PR CI never deploys because deployment requires a successful CI run for a push to `main`.
 No ruleset bypass or Actions PR-creation setting is needed: the normal PR CI makes the required `gate` eligible.
 A ruleset requiring approval still waits for an owner review; the workflow never approves PRs.
 
@@ -1347,8 +1378,8 @@ to the slot), and dispatch again.
 ## Failure behavior
 
 - CI failure, cancellation, pull-request run, or non-`main` run: no images and no deployment.
-- A docs-only push (`test` skipped) or a commit that is no longer `main`'s tip: `guard` stops it, so no images and
-  no deployment.
+- A docs-only push (`test` skipped) or a commit that is no longer `main`'s newest: `guard` stops it, so no images
+  and no deployment. Docs regeneration commits do not count as newer.
 - Image build/push failure: no deployment. Actions cache export failure is ignored because the cache is optional.
 - Docker unavailable, live checkout dirty, wrong branch, non-fast-forward history, or dependency resolution failure:
   deployment fails visibly before the daemon is stopped or the live checkout and virtual environment are changed.

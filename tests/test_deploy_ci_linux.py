@@ -1011,8 +1011,10 @@ def tip_origin(tmp_path_factory: pytest.TempPathFactory) -> tips.Origin:
 
 def tip_layout(tmp_path: Path, deploy_venv: Path, history: tips.Origin) -> dict[str, object]:
     """The layout with real repositories: the live checkout is at LIVE, and `release_of` sets its origin's main."""
+    # A deployment only runs the installer's environment, so a link to the shared one does.
     venv = tmp_path / "install" / "venv"
-    shutil.copytree(deploy_venv, venv, symlinks=True)
+    venv.parent.mkdir()
+    venv.symlink_to(deploy_venv, target_is_directory=True)
     layout = _layout(tmp_path, python=venv / "bin" / "python")
     layout["env"]["REAL_GIT"] = shutil.which("git")
     _executable(tmp_path / "fake-bin" / "git", REAL_GIT)
