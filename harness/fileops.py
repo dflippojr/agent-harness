@@ -37,7 +37,7 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # opening a FIFO for reading must not wait for a writer
 _LINK_ERRNOS = {errno.ELOOP, errno.EMLINK}  # O_NOFOLLOW met a symlink (EMLINK on FreeBSD)
-_DIR_FD = {os.open, os.stat, os.rename, os.unlink} <= os.supports_dir_fd
+_DIR_FD = {os.open, os.stat, os.mkdir, os.rename, os.unlink} <= os.supports_dir_fd
 _KEEP_MODE = os.name == "posix"  # Windows has only a read-only flag, which a replace can't go through anyway
 
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
@@ -403,12 +403,21 @@ def resolve_path(p: Path) -> Path:
     return Path(text[4:]) if text.startswith("\\\\?\\") else resolved
 
 
+def refuse_nul(path: str, shown: str | None = None) -> None:
+    """ToolError for a path with a NUL character: no system has a file of such a name, and Python's own calls raise
+    ValueError for it. `shown` is the path as the tool knows it, when that is another one."""
+    if "\0" in path:
+        raise ToolError(f"the path {ascii(path if shown is None else shown)[:300]} has a NUL character, which no file name can have")
+
+
 _CANT_RESOLVE_FILENAME = 1921  # Windows' own number for links in a circle, which Python gives the errno EINVAL
 
 
 def _resolved(p: Path, shown: str) -> Path:
-    """resolve_path; ToolError, with the path as the tool knows it, for links that lead in a circle. `Path.resolve` raises
-    RuntimeError for them up to Python 3.12 and gives the path back later, with a link still in it."""
+    """resolve_path; ToolError, with the path as the tool knows it, for a NUL character and for links that lead in a
+    circle. `Path.resolve` raises RuntimeError for those up to Python 3.12 and gives the path back later, with a link
+    still in it."""
+    refuse_nul(str(p), shown)
     try:
         found = resolve_path(p)
     except RuntimeError:
@@ -550,14 +559,58 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view):]
 
 
-def _open_dir(path: Path, refusal: str) -> int:
+def _open_dir(path: Path, refusal: str, access: int = os.O_RDONLY) -> int:
     """A descriptor for the directory at `path`; a symlink there raises ToolError(`refusal`)."""
     try:
-        return os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        return os.open(path, access | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError as e:
         if e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR:
             raise ToolError(refusal) from None
         raise
+
+
+def _is_link_at(name: str, dfd: int) -> bool:
+    """Whether `name` in the directory open on `dfd`, which could not be opened as a directory without following a
+    link, was a link. When it is gone or a directory by now, it was one that another writer took away."""
+    try:
+        mode = os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return True
+    return stat.S_ISLNK(mode) or stat.S_ISDIR(mode)
+
+
+def _open_folders(root: Path, names: tuple[str, ...], refusal: str) -> tuple[int, list[os.stat_result]]:
+    """A descriptor for the last of the folders `names`, the first of them in the resolved `root` and each other one in
+    the one before it, and the stat of each folder opened on the way, root's first (for _same_dirs). With no names it is
+    root's own.
+
+    Each is opened, and made if it is missing, through the descriptor of the one above it and never through a link, so
+    what is made lands in a folder reached from `root`, whatever its path leads to by then. One that another writer makes
+    at the same moment is used. A link raises ToolError(`refusal`), a file NotADirectoryError. `root` itself is not
+    made: FileNotFoundError. Needs _DIR_FD."""
+    access = _O_PATH or os.O_RDONLY     # O_PATH: a folder may be passed that can be entered but not listed
+    fd = _open_dir(root, refusal, access)
+    try:
+        opened = [os.fstat(fd)]
+        for name in names:
+            try:
+                try:
+                    below = os.open(name, access | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(name, dir_fd=fd)
+                    below = os.open(name, access | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd)
+            except OSError as e:
+                if (e.errno in _LINK_ERRNOS or e.errno == errno.ENOTDIR) and _is_link_at(name, fd):
+                    raise ToolError(refusal) from None
+                raise
+            fd, above = below, fd
+            os.close(above)
+            opened.append(os.fstat(fd))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, opened
 
 
 def _mode_to_keep(name, at: dict) -> int | None:
@@ -589,16 +642,22 @@ def _replace_within(root: Path, dest: Path, data: bytes, refusal: str) -> None:
 
 
 def _replace_within_unlocked(root: Path, dest: Path, data: bytes, refusal: str) -> None:
-    """Replace the file at the resolved path `dest` (inside the resolved `root`) with `data`.
+    """Replace the file at the resolved path `dest` (inside the resolved `root`) with `data`, making its missing
+    folders.
 
     The bytes go to a new O_EXCL file beside `dest` that is then renamed over it, so a link at `dest` is replaced
     rather than written through and a failed write leaves the old file whole. Before any bytes go in, the new
-    file's own descriptor must be inside `root`, which checks the directory it landed in. Where the platform
-    allows, that directory is opened once (refusing a symlink) and the new file and the rename both go through
-    that descriptor. An existing file keeps its permission bits. Raises ToolError(`refusal`) when the check fails.
+    file's own descriptor must be inside `root`, which checks the directory it landed in. That directory is opened
+    once, from `root` down and without following a link (_open_folders), and the new file and the rename both go
+    through its descriptor. Windows has no dir_fd: there the folders are made, and the file written, by their paths.
+    An existing file keeps its permission bits. Raises ToolError(`refusal`) when the check fails.
     """
     tmp = f".{dest.name[:32]}.{os.getpid()}-{os.urandom(4).hex()}.tmp"  # dest's own name may be at the length limit
-    dfd = _open_dir(dest.parent, refusal) if _DIR_FD else None
+    dfd = None
+    if _DIR_FD:
+        dfd, _ = _open_folders(root, dest.relative_to(root).parts[:-1], refusal)
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
     at = {} if dfd is None else {"dir_fd": dfd}
     new, old = (dest.parent / tmp, dest) if dfd is None else (tmp, dest.name)
     try:
@@ -625,19 +684,22 @@ def _replace_within_unlocked(root: Path, dest: Path, data: bytes, refusal: str) 
 
 def write_text_within(root: Path, target: Path, text: str, *, preserve_newlines: bool = False) -> Path:
     """Replace the file `target` inside `root` with `text` (UTF-8, platform line endings) and return the resolved
-    path written. Set preserve_newlines for an edit already mapped onto the file's original text.
+    path written. Set preserve_newlines for an edit already mapped onto the file's original text. Missing folders below
+    `root` are made; `root` itself must be there.
 
     `target` is resolved first and must land inside the resolved `root`, so neither `..` nor a symlink can move
     the write elsewhere. The text goes to a new file beside the target that then replaces it, so a hard link at
     the target is broken rather than written through, and a failed write leaves the old file whole.
     """
+    refuse_nul(str(target))
     root_r = resolve_path(root)
     dest = _resolved(target, target.name)
     refusal = f"{target} is outside {root}"
     if dest == root_r or not dest.is_relative_to(root_r):
         raise ToolError(refusal)
     data = (text if preserve_newlines else text.replace("\n", os.linesep)).encode("utf-8")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not root_r.is_dir():
+        raise ToolError(f"{target} was not written: its folder {root} is gone")
     _replace_within(root_r, dest, data, refusal)
     return dest
 
@@ -970,15 +1032,16 @@ def _same_dirs(root: Path, names: tuple[str, ...], opened: list[os.stat_result])
 
     An open directory stays open when it is moved, so its descriptor alone can't say where it is now. A directory on
     the path moved (out of `root` or within it), replaced, or swapped for a link fails this walk."""
+    access = _O_PATH or os.O_RDONLY     # as _open_folders opens them
     try:
-        fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        fd = os.open(root, access | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError:
         return False
     try:
         if not os.path.samestat(os.fstat(fd), opened[0]):
             return False
         for i, name in enumerate(names, 1):
-            fd, above = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd), fd
+            fd, above = os.open(name, access | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=fd), fd
             os.close(above)
             if not os.path.samestat(os.fstat(fd), opened[i]):
                 return False
@@ -1203,6 +1266,7 @@ class FileOps:
     def direct(self, path: str | None, why: str) -> Path:
         """The file or folder `path` names with no link on the way, so its name says where it is. `..` is taken one
         name at a time: a link before it is found too, not collapsed away. ToolError, with `why`, for a link."""
+        refuse_nul(str(path))
         p = self.root
         for part in normalize_path(path, self.prefixes).split("/"):
             if part == "..":
@@ -1257,16 +1321,20 @@ class FileOps:
         return text.replace("\r\n", "\n") if normalize_newlines else text
 
     def write_replacing(self, p: Path, shown: str, data: bytes) -> None:
-        """Replace the file at the resolved path `p` with `data`, creating its parent directories."""
+        """Replace the file at the resolved path `p` with `data`, making its missing folders (_replace_within)."""
         if p == self.root:
             raise ToolError(f"not a file: {shown}")
+        gone = f"{shown} was not written: the workspace is gone"
         if not self.root.is_dir():      # its session was removed meanwhile: don't make it again
-            raise ToolError(f"{shown} was not written: the workspace is gone")
+            raise ToolError(gone)
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
+            _replace_within(self.root, p, data, f"path escapes the workspace: {shown}")
         except (FileExistsError, NotADirectoryError):
             raise ToolError(f"{shown} was not written: a file is where one of its folders should be") from None
-        _replace_within(self.root, p, data, f"path escapes the workspace: {shown}")
+        except FileNotFoundError:
+            if self.root.is_dir():
+                raise
+            raise ToolError(gone) from None
 
     def _inside(self, p: Path) -> bool:
         """For entries found while walking: a symlink pointing out of the workspace, or in a circle, is skipped."""
@@ -1562,15 +1630,9 @@ class FileOps:
         shown = self.rel(p)
         moved = f"{shown} changed in the meantime: a folder on the way is gone, or is a link or a file now"
         parts = p.relative_to(self.root).parts
-        dfd = _open_dir(self.root, moved)
+        dfd = None
         try:
-            opened = [os.fstat(dfd)]
-            for part in parts[:-1]:
-                with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, dir_fd=dfd)
-                dfd, above = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dfd), dfd
-                os.close(above)
-                opened.append(os.fstat(dfd))
+            dfd, opened = _open_folders(self.root, parts[:-1], moved)
             if not _same_dirs(self.root, parts[:-1], opened):
                 raise ToolError(moved)
             os.rename(source, parts[-1], dst_dir_fd=dfd)   # replaces an empty folder, never a link or a full one
@@ -1581,7 +1643,8 @@ class FileOps:
                 raise ToolError(moved) from None
             raise ToolError(f"could not move the finished folder to {shown}: {e.strerror}") from e
         finally:
-            os.close(dfd)
+            if dfd is not None:
+                os.close(dfd)
 
     def read_state(self, p: Path, shown: str) -> tuple[bytes | None, dict]:
         """One read of the file at `p` (from target) for an approval card: its bytes (None when missing) and its
