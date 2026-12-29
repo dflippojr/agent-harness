@@ -290,6 +290,155 @@ def test_a_repeated_content_length_or_forwarded_header_is_refused(chain):
     assert upstream.requests == []
 
 
+def open_client(port):
+    return socket.create_connection((str(GATEWAY), port), timeout=scaled(10), source_address=(MEMBER, 0))
+
+
+def read_to_end(client) -> bytes:
+    return b"".join(iter(lambda: client.recv(65536), b""))
+
+
+def send_rest(client, *parts: bytes) -> None:
+    """Send more of a body. A connection that closed too early answers the first part with a reset: the next part fails,
+    or the socket holds the error."""
+    for part in parts:
+        client.sendall(part)
+    assert client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+
+
+@pytest.mark.parametrize("line,headers,status", [
+    ("POST /keys", "Content-Length: 3", 404),
+    ("OPTIONS /api/v1/sessions", "Content-Length: 3", 405),
+    ("PROPFIND /api/v1/sessions", "Content-Length: 3", 501),
+    ("POST /api/v1/sessions", "Content-Length: 3\r\nContent-Length: 3", 400),
+    ("POST /api/v1/sessions", "Content-Length: 0\r\nContent-Length: 3", 400),
+    ("POST /api/v1/sessions", "Content-Length: x", 400),
+    ("POST /api/v1/sessions", "Content-Length: 3\r\nAccept: a/b\r\nAccept: c/d", 400),
+    ("POST /api/v1/sessions", "Transfer-Encoding: chunked", 411),
+    ("POST /api/v1/sessions", f"Content-Length: {proxy.MAX_BODY + 1}", 413),
+    ("POST /api/v1/sessions", f"X-Long: {'x' * 65536}\r\nContent-Length: 3", 431),
+], ids=["path", "method", "unknown-method", "length-twice", "length-0-and-3", "length-x", "header-twice", "chunked",
+        "too-big", "long-header"])
+def test_a_refused_request_can_still_send_its_body(chain, monkeypatch, line, headers, status):
+    """#1334: the client has the whole answer, and only then sends the body it announced. No reset comes back: with
+    one, a client that is still sending can lose the answer."""
+    upstream, port = chain
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 3600.0)
+    with open_client(port) as client:
+        client.sendall(f"{line} HTTP/1.1\r\n{headers}\r\n\r\n".encode())
+        assert read_to_end(client).startswith(f"HTTP/1.0 {status} ".encode())
+        send_rest(client, b"{", b"1", b"}")
+    assert upstream.requests == []
+
+
+def test_a_body_that_is_there_before_the_refusal_costs_no_answer(chain, monkeypatch):
+    """#1334: a first part of the body waits in the socket, unread, as the proxy refuses. A close would send a reset."""
+    upstream, port = chain
+    checking, sent = threading.Event(), threading.Event()
+
+    def refuse(_target):
+        checking.set()
+        assert sent.wait(scaled(10))
+        return False
+
+    monkeypatch.setattr(proxy, "path_allowed", refuse)
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 3600.0)
+    with open_client(port) as client:
+        client.sendall(b"POST /api/v1/sessions HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+        assert checking.wait(scaled(10))
+        client.sendall(b"{")
+        sent.set()
+        assert read_to_end(client).startswith(b"HTTP/1.0 404 ")
+        send_rest(client, b"}")
+    assert upstream.requests == []
+
+
+@pytest.fixture
+def refusing(monkeypatch):
+    """A proxy without a daemon behind it, and its free slots: one is taken while a connection's thread runs. The time
+    limit of a client's request, which the proxy takes as it starts, ends no thread here."""
+    monkeypatch.setattr(proxy, "CLIENT_TIMEOUT", 3600.0)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead = probe.getsockname()[1]
+    server = start_proxy(dead)
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+REFUSED = b"POST /keys HTTP/1.1\r\nContent-Length: 5000\r\n\r\n"
+
+
+def test_no_more_of_a_refused_body_is_read_than_its_limit(refusing, monkeypatch):
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 3600.0)
+    monkeypatch.setattr(proxy, "REFUSED_BODY_BYTES", 1000)
+    with open_client(refusing.server_address[1]) as client:
+        client.sendall(REFUSED)
+        assert read_to_end(client).startswith(b"HTTP/1.0 404 ")
+        client.sendall(b"x" * 999)
+        assert refusing.slots._value == proxy.MAX_CONNECTIONS - 1  # noqa: SLF001 - still reading
+        client.sendall(b"xx")
+        assert free_slots(refusing, proxy.MAX_CONNECTIONS) == proxy.MAX_CONNECTIONS
+
+
+def test_a_refused_body_that_comes_slowly_is_read_only_for_a_time(refusing, monkeypatch):
+    """Each byte comes well within the limit, and the limit holds for all of them together."""
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 0.5)
+    with open_client(refusing.server_address[1]) as client:
+        client.sendall(REFUSED)
+        assert read_to_end(client).startswith(b"HTTP/1.0 404 ")
+        deadline = time.monotonic() + scaled(10)
+        while refusing.slots._value < proxy.MAX_CONNECTIONS:  # noqa: SLF001
+            assert time.monotonic() < deadline, "still reading, long after the limit"
+            try:
+                client.sendall(b"x")
+            except OSError:
+                break  # closed
+            time.sleep(0.02)
+        assert free_slots(refusing, proxy.MAX_CONNECTIONS) == proxy.MAX_CONNECTIONS
+
+
+def test_a_refused_body_that_never_comes_is_waited_for_only_for_a_time(refusing, monkeypatch):
+    """The client keeps its side open and sends nothing more."""
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 0.5)
+    with open_client(refusing.server_address[1]) as client:
+        client.sendall(REFUSED)
+        assert read_to_end(client).startswith(b"HTTP/1.0 404 ")
+        assert free_slots(refusing, proxy.MAX_CONNECTIONS) == proxy.MAX_CONNECTIONS
+
+
+def test_a_client_that_closes_after_a_refusal_is_not_waited_for(refusing, monkeypatch):
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 3600.0)
+    with open_client(refusing.server_address[1]) as client:
+        client.sendall(REFUSED)
+        assert read_to_end(client).startswith(b"HTTP/1.0 404 ")
+    assert free_slots(refusing, proxy.MAX_CONNECTIONS) == proxy.MAX_CONNECTIONS
+
+
+@pytest.mark.parametrize("request_,status", [
+    (b"GET /keys HTTP/1.1\r\n\r\n", 404),
+    (b"POST /keys HTTP/1.1\r\nContent-Length: 0\r\n\r\n", 404),
+    (b"PROPFIND /api/v1 HTTP/1.1\r\n\r\n", 501),
+    (b"POST /api/v1/sessions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", 502),  # read before the daemon was tried
+], ids=["no-length", "length-0", "unknown-method", "body-already-read"])
+def test_a_refusal_with_no_body_to_come_closes_at_once(refusing, monkeypatch, request_, status):
+    """The client keeps its side open, and the proxy doesn't wait for it."""
+    monkeypatch.setattr(proxy, "REFUSED_BODY_SECONDS", 3600.0)
+    with open_client(refusing.server_address[1]) as client:
+        client.sendall(request_)
+        assert read_to_end(client).startswith(f"HTTP/1.0 {status} ".encode())
+        assert free_slots(refusing, proxy.MAX_CONNECTIONS) == proxy.MAX_CONNECTIONS
+
+
+def free_slots(server, expected: int) -> int:
+    """The proxy's free slots, once they are `expected` or the wait is over."""
+    deadline = time.monotonic() + scaled(10)
+    while server.slots._value != expected and time.monotonic() < deadline:  # noqa: SLF001 - the slot count
+        time.sleep(0.01)
+    return server.slots._value  # noqa: SLF001
+
+
 def test_handler_slots_are_released_after_every_kind_of_request(monkeypatch):
     """With one slot, a held connection turns the next one away. Once it closes, and after each forwarded, refused,
     malformed or failed request, the slot is free again."""
@@ -298,30 +447,24 @@ def test_handler_slots_are_released_after_every_kind_of_request(monkeypatch):
     server = start_proxy(upstream.port)
     port = server.server_address[1]
 
-    def free_slots(expected):
-        deadline = time.monotonic() + scaled(10)
-        while server.slots._value != expected and time.monotonic() < deadline:  # noqa: SLF001 - the slot count
-            time.sleep(0.01)
-        return server.slots._value  # noqa: SLF001
-
     try:
         held = socket.create_connection((str(GATEWAY), port), timeout=scaled(10), source_address=(MEMBER, 0))
         held.sendall(b"GET /api/v1 HTTP/1.0\r\n")  # the handler waits for the rest of the request in its slot
-        assert free_slots(0) == 0
+        assert free_slots(server, 0) == 0
         with pytest.raises((http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError,
                             BrokenPipeError)):
             request(port, "GET", "/api/v1")
         held.close()
-        assert free_slots(1) == 1
+        assert free_slots(server, 1) == 1
         for method, target, headers, expected in (
                 ("GET", "/api/v1", {}, 200), ("GET", "/api/v1/backends", {}, 200), ("GET", "/keys", {}, 404),
                 ("OPTIONS", "/api/v1", {}, 405), ("POST", "/api/v1/sessions", {"Content-Length": "x"}, 400),
                 ("POST", "/api/v1/pair/requests", {}, 404)):
             assert request(port, method, target, headers=headers)[0] == expected, (method, target)
-            assert free_slots(1) == 1, (method, target)
+            assert free_slots(server, 1) == 1, (method, target)
         upstream.close()  # the daemon goes away: a 502 frees its slot too
         assert request(port, "GET", "/api/v1")[0] == 502
-        assert free_slots(1) == 1
+        assert free_slots(server, 1) == 1
         # The held request line goes upstream once its client closes (end of headers); refusals never do.
         assert [r["path"] for r in upstream.requests] == ["/api/v1", "/api/v1", "/api/v1/backends"]
     finally:

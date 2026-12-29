@@ -53,17 +53,23 @@ def ticket_url(server, sid: str) -> str:
 
 
 class Watcher:
-    """A stream that is read until it ends, beside the test."""
+    """A stream that is read until it ends, beside the test. Once made, it has sent every stored event."""
 
     def __init__(self, server, sid: str, url: str, headers: dict):
         self.client, self.url, self.headers, self.answer = server.client, url, headers, None
         self.thread = threading.Thread(target=self._read, daemon=True)
-        before = len(server.m.bus._subs.get(sid, ()))
+        before = set(server.m.bus._subs.get(sid, ()))
         self.thread.start()
-        wait_for(lambda: len(server.m.bus._subs.get(sid, ())) > before)
+        [self.sub] = wait_for(lambda: set(server.m.bus._subs.get(sid, ())) - before)
+        self.sent_all()
 
     def _read(self) -> None:
         self.answer = self.client.get(self.url, headers=self.headers)
+
+    def sent_all(self) -> None:
+        """Wait until the stream has sent the stored events and those of its queue. A delete ends it at once, so what
+        it has not sent by then is never sent. It asks its queue for the next event only when all others are out."""
+        wait_for(lambda: self.sub.queue._getters)
 
     def ended(self) -> str:
         self.thread.join(scaled(5))
@@ -121,6 +127,7 @@ def test_a_delete_that_fails_ends_no_stream(server, monkeypatch):
         with pytest.raises(OSError, match="made up"):
             server.client.portal.call(server.m._erase_session, sid)
     server.client.portal.call(server.m.bus.aemit, sid, "error", {"message": "still here"})
+    stream.sent_all()
     server.client.portal.call(server.m._erase_session, sid)
     assert "still here" in stream.ended()
 
