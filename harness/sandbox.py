@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import hashlib
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import subprocess
 import threading
 import time
@@ -65,12 +67,23 @@ else:
     _CancelIoEx = None
 
 
-def _spawn(args: list[str], has_input: bool, env: dict | None) -> subprocess.Popen:
+def _spawn(args: list[str], has_input: bool, env: dict | None, group: bool = False) -> subprocess.Popen:
     return subprocess.Popen(
         args, stdin=subprocess.PIPE if has_input else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env={**os.environ, **env} if env else None,
+        start_new_session=group and os.name == "posix",
     )
+
+
+def _kill(proc: subprocess.Popen, group: bool) -> None:
+    """Kill `proc`; with `group`, all that it started, too (`_spawn` made it the first of a process group)."""
+    if group and os.name == "posix":
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):   # it has just ended
+                os.killpg(proc.pid, signal.SIGKILL)
+    else:
+        proc.kill()
 
 
 def _pump_stream(stream, cap: CappedStream) -> None:
@@ -153,7 +166,7 @@ def _wake_pumps(pumps: list[threading.Thread], wake_write, handles: list[int | N
 
 
 def _run_blocking(args: list[str], input_: str | None, timeout: float, env: dict | None,
-                  started: list, cancelled: threading.Event) -> tuple[int, str, str]:
+                  started: list, cancelled: threading.Event, group: bool = False) -> tuple[int, str, str]:
     """Spawn, wait and kill in one worker thread. The process is published in `started` the moment it exists, and
     `cancelled` is checked right after: a cancel that lands while Popen is still running cannot be stopped in that
     thread, so this side kills the child instead (the awaiting side kills whatever is already published).
@@ -162,10 +175,10 @@ def _run_blocking(args: list[str], input_: str | None, timeout: float, env: dict
     daemon memory. Timeout is exit 124, matching the previous communicate() path.
     """
     with _wake_pipe() as (wake_read, wake_write):
-        proc = _spawn(args, input_ is not None, env)
+        proc = _spawn(args, input_ is not None, env, group)
         started.append(proc)
         if cancelled.is_set():
-            proc.kill()
+            _kill(proc, group)
         out_cap, err_cap = CappedStream(), CappedStream()
         handles = [_read_handle(proc.stdout), _read_handle(proc.stderr)]
         out_read = proc.stdout if wake_read is None else _WakeableRead(proc.stdout, wake_read)
@@ -189,7 +202,7 @@ def _run_blocking(args: list[str], input_: str | None, timeout: float, env: dict
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
+            _kill(proc, group)
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -212,22 +225,25 @@ def _run_blocking(args: list[str], input_: str | None, timeout: float, env: dict
 
 async def run_cmd(args: list[str], timeout: float = 60, input_: str | None = None,
                   env: dict | None = None, drain: float = 0,
-                  finished: asyncio.Event | None = None, late: bool = False) -> tuple[int, str, str]:
+                  finished: asyncio.Event | None = None, late: bool = False,
+                  group: bool = False) -> tuple[int, str, str]:
     """subprocess.run that can be cancelled: cancelling the awaiting task kills the process, including one that is
     still being spawned. With `drain`, the cancelled task also waits (up to that many seconds) until the process is
     gone, so a client still starting up cannot act after the cancel, and `finished` is set once it really is gone
-    (with `late`, also later, if it outlives the drain). `env` is merged over the daemon's environment. Deliberately thread-based
+    (with `late`, also later, if it outlives the drain). `env` is merged over the daemon's environment. With
+    `group`, a cancel and the timeout also end what the process started (not on Windows). Deliberately thread-based
     rather than asyncio subprocesses: on Python 3.12 the asyncio subprocess machinery left a cancelled call hanging
     when the loop shut down (#207)."""
     started: list = []
     cancelled = threading.Event()
-    work = asyncio.ensure_future(asyncio.to_thread(_run_blocking, args, input_, timeout, env, started, cancelled))
+    work = asyncio.ensure_future(asyncio.to_thread(_run_blocking, args, input_, timeout, env, started, cancelled,
+                                                    group))
     try:
         return await (asyncio.shield(work) if drain else work)
     except asyncio.CancelledError:
         cancelled.set()
         for proc in started.copy():
-            proc.kill()
+            _kill(proc, group)
         if drain:
             await asyncio.wait({work}, timeout=drain)
             if work.done():

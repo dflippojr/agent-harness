@@ -311,7 +311,7 @@ def test_the_clone_tool_copies_what_its_source_borrows(tmp_path):
     borrowing_source(repos)
     ws = tmp_path / "ws"
     ws.mkdir()
-    kit = Workspace(ws, cast(Any, None), repos, 65536)       # a local clone runs on the host
+    kit = Workspace(ws, cast(Any, None), repos, 65536, local_sources=lambda: True)   # a local clone runs on the host
     assert asyncio.run(kit.git_clone("local:source")) == "cloned local:source into source"
     assert not alternates(ws / "source").exists()
     assert projects.git(ws / "source", "show", "HEAD:f", read_only=True).out == "1\n"
