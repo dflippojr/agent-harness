@@ -208,9 +208,10 @@ def test_drafts_with_the_same_time_keep_the_order_in_which_they_were_added(tmp_p
     with client:
         sid, url = _with_drafts(client, m)
         texts = ["first remark", "second remark", "third remark"]
+        now = session_store.time.time()
         falling = count(10 ** 6, -1)  # each id sorts before the one made earlier
         with monkeypatch.context() as patch:
-            patch.setattr(session_store.time, "time", lambda now=session_store.time.time(): now)  # stands still
+            patch.setattr(session_store.time, "time", lambda: now)  # stands still
             patch.setattr(session_store.secrets, "token_hex", lambda _n=None: f"{next(falling):010d}")
             for text in texts:
                 m.add_review_comment(sid, {"repo": ".", "path": "a.txt", "side": "new", "start_line": 1,
