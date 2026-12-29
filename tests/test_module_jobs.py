@@ -3,8 +3,9 @@ import asyncio
 import itertools
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -342,3 +343,121 @@ def test_tick_skips_a_job_without_catch_up_after_a_stall(tmp_path):
     job = store.get_job("j")
     db.close()
     assert started == [] and "missed" in job["last_skip"]
+
+
+# A job that is due when it is saved: the slot has passed and the scheduler has not looked yet. No scheduler looks by
+# itself here (`poll_seconds` is an hour); each test does it with `tick`.
+def _due_job(client, m, **fields) -> dict:
+    body = {"name": "Report", "prompt": "check", "cron": "0 8 * * *", **fields}
+    made = client.post("/jobs", json=body)
+    assert made.status_code == 201, made.text
+    JobStore(m.db).update_job(made.json()["id"], next_run_at=time.time() - 5)
+    return {"id": made.json()["id"], "body": body}
+
+
+def _tick(client, m) -> int:
+    return len(client.portal.call(m.jobs.tick, time.time()))
+
+
+@pytest.fixture
+def quiet_jobs(tmp_path):
+    m = jobs_manager(tmp_path)
+    m.cfg.jobs.poll_seconds = 3600
+    m.jobs.poll_seconds = 3600
+    with TestClient(create_app(m)) as client:
+        yield client, m
+
+
+@pytest.mark.parametrize("cron, again", [("0 8 * * *", "0 8 * * *"), ("@daily", "0  0 * * *"), ("0 8 * * 1", "0 8 * * mon")])
+def test_a_due_job_that_is_saved_still_runs_once(quiet_jobs, cron, again):
+    client, m = quiet_jobs
+    job = _due_job(client, m, cron=cron)
+    saved = client.put(f"/jobs/{job['id']}", json={**job["body"], "prompt": "check more", "cron": again}).json()
+    assert saved["next_run_at"] <= time.time() and saved["last_skip"] == ""
+    assert _tick(client, m) == 1
+    # Saved again while that run goes on or after it: it doesn't start a second time.
+    saved = client.put(f"/jobs/{job['id']}", json={**job["body"], "cron": again}).json()
+    assert saved["next_run_at"] > time.time()
+    assert _tick(client, m) == 0
+    [run] = client.get(f"/jobs/{job['id']}").json()["recent"]
+    assert "check more" in m.original_prompt(run["id"])
+
+
+def test_a_due_run_that_a_changed_schedule_drops_is_noted(quiet_jobs):
+    client, m = quiet_jobs
+    job = _due_job(client, m)
+    saved = client.put(f"/jobs/{job['id']}", json={**job["body"], "cron": "0 9 * * *"}).json()
+    assert saved["next_run_at"] > time.time()
+    assert "the schedule was changed before the due run started" in saved["last_skip"]
+    assert _tick(client, m) == 0
+    # Nothing is due now, so another change drops nothing and leaves no note.
+    JobStore(m.db).update_job(job["id"], last_skip="")
+    assert client.put(f"/jobs/{job['id']}", json=job["body"]).json()["last_skip"] == ""
+
+
+def test_a_job_switched_off_when_due_does_not_run_when_it_is_switched_on_again(quiet_jobs):
+    client, m = quiet_jobs
+    job = _due_job(client, m)
+    off = client.put(f"/jobs/{job['id']}", json={**job["body"], "enabled": False}).json()
+    assert off["last_skip"] == "" and off["next_run_at"] > time.time() and _tick(client, m) == 0
+    JobStore(m.db).update_job(job["id"], next_run_at=time.time() - 5)  # its next slot passes while it is off
+    on = client.put(f"/jobs/{job['id']}", json=job["body"]).json()
+    assert on["next_run_at"] > time.time() and on["last_skip"] == ""
+    assert _tick(client, m) == 0
+
+
+def test_a_save_puts_right_a_plan_from_a_clock_that_stood_ahead(quiet_jobs):
+    client, m = quiet_jobs
+    body = {"name": "Report", "prompt": "check", "cron": "0 8 * * *"}
+    jid = client.post("/jobs", json=body).json()["id"]
+    client.portal.call(m.jobs.tick, time.time() + 4 * 365 * 86400)  # one look: the slot is long missed, the next is planned
+    assert client.get(f"/jobs/{jid}").json()["next_run_at"] > time.time() + 1000 * 86400
+    saved = client.put(f"/jobs/{jid}", json=body).json()
+    assert time.time() < saved["next_run_at"] < time.time() + 2 * 86400
+
+
+def _job(cron: str, next_run_at: float, last_run_at: float | None = None, created_at: float = 1.0) -> dict:
+    return {"enabled": 1, "cron": cron, "next_run_at": next_run_at, "last_run_at": last_run_at, "created_at": created_at}
+
+
+def _saved(old: dict, now: float) -> float:
+    plan = service.plan_saved(old, {"enabled": True, "cron": old["cron"]}, now)
+    assert set(plan) == {"next_run_at"}
+    return plan["next_run_at"]
+
+
+def test_a_save_after_the_clock_went_back_does_not_plan_a_slot_that_has_run_again():
+    daily = service.Cron("0 8 * * *")
+    slot = daily.next_after(1_800_000_000.0)
+    tomorrow = daily.next_after(slot)
+    assert _saved(_job("0 8 * * *", tomorrow, last_run_at=slot + 10), slot - 60) == tomorrow
+    # The same plan without that run is from a clock that stood a day ahead: today's slot is still to come.
+    assert _saved(_job("0 8 * * *", tomorrow, last_run_at=slot - 86400), slot - 60) == slot
+    assert _saved(_job("0 8 * * *", tomorrow), slot - 60) == slot
+
+
+def test_a_save_puts_right_a_plan_from_another_time_zone(monkeypatch):
+    now = 1_800_000_000.0
+    monkeypatch.setattr(service, "LOCAL", service.ZoneClock(ZoneInfo("Asia/Tokyo")))
+    planned = service.Cron("0 8 * * *").next_after(now)
+    monkeypatch.setattr(service, "LOCAL", service.ZoneClock(ZoneInfo("America/New_York")))
+    assert datetime.fromtimestamp(planned, ZoneInfo("America/New_York")).hour != 8
+    saved = _saved(_job("0 8 * * *", planned), now)
+    assert datetime.fromtimestamp(saved, ZoneInfo("America/New_York")).hour == 8
+    assert _saved(_job("0 8 * * *", planned), planned + 5) == planned  # due by now: it still runs
+    # Earlier than the next time and yet none of this schedule: planned in London, 08:00 there is 03:00 here.
+    london = datetime.fromtimestamp(saved, ZoneInfo("America/New_York")).replace(hour=3).timestamp()
+    assert _saved(_job("0 8 * * *", london), london - 60) == saved
+
+
+@pytest.mark.parametrize("cron", ["30 1 * * *", "30 2 * * *", "*/30 * * * *", "0 3 * * *"])
+@pytest.mark.parametrize("change", [datetime(2027, 3, 14, 7, tzinfo=timezone.utc), datetime(2027, 11, 7, 6, tzinfo=timezone.utc)])
+def test_a_save_around_a_clock_change_leaves_the_plan_alone(monkeypatch, cron, change):
+    """Whenever the job was made (before the change or in the repeated hour), planned and saved."""
+    monkeypatch.setattr(service, "LOCAL", service.ZoneClock(ZoneInfo("America/New_York")))
+    times = [change.timestamp() + minutes * 60 for minutes in range(-150, 151, 25)]
+    for i, created in enumerate(times):
+        for j, planned_at in enumerate(times[i:], i):
+            plan = service.Cron(cron).next_slot(planned_at, created)
+            for now in times[j:]:
+                assert _saved(_job(cron, plan, created_at=created), now) == plan

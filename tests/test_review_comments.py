@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 from harness import review_comments as rc
 from harness.llm import Completion
+from harness.manager import HarnessError
 
 from test_api import make_client, wait_for
 from test_daemon import call
@@ -111,6 +114,91 @@ def test_draft_survives_restart_and_sends_one_followup(tmp_path):
         assert client.get(url).json() == []
         assert client.post(url + "/send").status_code == 400
         assert client.delete(f"{url}/rc-nope").status_code == 404
+
+
+def _with_drafts(client, m, *comments: str) -> tuple[str, str]:
+    """A finished session with one draft for each of `comments`: its id and the address of its drafts."""
+    sid = client.post("/sessions", json={"prompt": "make a file"}).json()["id"]
+    wait_for(lambda: m.db.sessions.get_session(sid)["status"] == "done" and sid not in m.tasks)
+    for text in comments:
+        m.add_review_comment(sid, {"repo": ".", "path": "a.txt", "side": "new", "start_line": 1, "end_line": 1,
+                                   "quoted": ["one"], "comment": text})
+    return sid, f"/sessions/{sid}/review-comments"
+
+
+def _sent(m, sid: str) -> list[str]:
+    return [e["data"]["content"] for e in m.db.sessions.events(sid) if e["type"] == "user_message"][1:]
+
+
+def test_drafts_sent_from_two_devices_at_once_reach_the_agent_once(tmp_path):
+    client, m, _ = make_client(tmp_path, [Completion(content="ok")])
+    with client:
+        sid, url = _with_drafts(client, m, "greet better")
+        changes, waiting, both = m.changes, [], asyncio.Event()
+
+        async def held(ref):  # each request has read the drafts and goes on only when the other has too
+            waiting.append(ref)
+            if len(waiting) == 2:
+                both.set()
+            await both.wait()
+            return await changes(ref)
+        m.changes = held
+        with ThreadPoolExecutor(2) as pool:
+            answers = list(pool.map(lambda _: client.post(url + "/send"), range(2)))
+        assert len(_sent(m, sid)) == 1
+        assert sorted(a.status_code for a in answers) == [200, 400]
+        [refused] = [a for a in answers if a.status_code == 400]
+        assert refused.json()["detail"] == "no draft comments to send"
+        assert client.get(url).json() == []
+
+
+def test_the_drafts_go_in_the_commit_that_sends_them(tmp_path):
+    """So there is no moment between the two at which a crash could send them again or lose them."""
+    client, m, _ = make_client(tmp_path, [Completion(content="ok")])
+    with client:
+        sid, url = _with_drafts(client, m, "greet better")
+        spawn, at_commit = m._spawn, []
+
+        def spawned(ref, recovered=False):  # the first thing after the commit
+            at_commit.append((len(_sent(m, ref)), len(m.db.sessions.list_review_comments(ref))))
+            spawn(ref, recovered)
+        m._spawn = spawned
+        assert client.post(url + "/send").status_code == 200
+        assert at_commit == [(1, 0)]
+
+
+def test_drafts_stay_when_the_send_fails(tmp_path, monkeypatch):
+    client, m, _ = make_client(tmp_path, [Completion(content="ok")])
+    with client:
+        sid, url = _with_drafts(client, m, "greet better")
+
+        def full(_session):  # one of the last checks of the write
+            raise HarnessError(429, "the queue is full")
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "_enforce_queue_caps", full)
+            assert client.post(url + "/send").status_code == 429
+        assert [c["comment"] for c in client.get(url).json()] == ["greet better"] and _sent(m, sid) == []
+        assert client.post(url + "/send").status_code == 200
+        assert len(_sent(m, sid)) == 1 and client.get(url).json() == []
+
+
+def test_a_draft_that_is_deleted_or_added_during_the_send_is_not_in_the_message(tmp_path):
+    client, m, _ = make_client(tmp_path, [Completion(content="ok")])
+    with client:
+        sid, url = _with_drafts(client, m, "greet better", "not this one")
+        dropped = client.get(url).json()[1]["id"]
+        changes = m.changes
+
+        async def meanwhile(ref):
+            m.delete_review_comment(ref, dropped)
+            m.add_review_comment(ref, {"repo": ".", "path": "a.txt", "side": "new", "start_line": 1, "end_line": 1,
+                                       "quoted": ["one"], "comment": "came later"})
+            return await changes(ref)
+        m.changes = meanwhile
+        assert client.post(url + "/send").status_code == 200
+        [message] = _sent(m, sid)
+        assert "greet better" in message and "not this one" not in message and "came later" not in message
+        assert [c["comment"] for c in client.get(url).json()] == ["came later"]
 
 
 # --- The automated review's summary line (review-v3), read back for readiness tools. ---

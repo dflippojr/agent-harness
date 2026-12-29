@@ -53,7 +53,7 @@ in private stores help offline inspection. The machine owner remains trusted: th
 Live erasure removes the detailed trail from live stores. Old backups retain earlier rows until backup rotation;
 restoring an older backup rolls the trail back too, with no independent surviving journal. Hosted providers may
 retain their own copies under their policies; local erasure and CLI-history removal do not promise deletion of
-provider-controlled copies. Session-create idempotency tombstones (#462) are separate.
+provider-controlled copies. Idempotency tombstones of sessions and messages (#462) are separate.
 
 An **Agent Harness App** is a third-party integration that starts agent sessions, gives them context, lends them
 tools, and follows their progress. Base path: `/api/v1`, on Agent Harness Server's address
@@ -661,37 +661,47 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
 
 #### Retrying a create safely (`Idempotency-Key`)
 
-A create whose response never arrives (a timeout, a dropped connection, a crash on your side) may still have started
-a session. Retrying it blindly starts a second run, workspace and provider spend. Send an `Idempotency-Key` header
-instead, and send the same one on the retry:
+A create or a message whose response never arrives (a timeout, a dropped connection, a crash on your side) may still
+have been taken. Retrying it blindly starts a second run, workspace and provider spend, or says the same thing twice.
+Send an `Idempotency-Key` header instead, and send the same one on the retry:
 
-- **Opt in, App tokens only.** The key is 1-128 ASCII letters, digits, `-` or `_`; anything else is `400
-  invalid_idempotency_key`. Choose one per logical request (an order id, a UUID) and keep it with the request until you
-  have the session id. Owner, device and member tokens get `400 idempotency_unsupported`. Without the header a create
-  behaves as before; neither the daemon nor the SDK ever retries a create for you.
-- **Replay.** The first successful create returns `201`. A retry with the same key and the same body returns `200`
-  with the session as it is now (its status may have moved on) and the header `Idempotency-Replayed: true`. Nothing new
-  starts: no second session, `session_created` event, run or workspace. A retry while the first request is still in
-  flight gets the same session once that request commits.
+- **Where.** `POST /api/v1/sessions` and `POST /api/v1/sessions/{id}/messages` take it from every token with the
+  `sessions` scope: Apps, devices, members and the owner. So do `POST /sessions`, `/sessions/{id}/messages`, `/chats`
+  and `/chats/{id}/messages`, which Stables uses, also under `/api/admin/v1`. No other route does: `/context`, a
+  rerun, a fork, a comparison and a session from a GitHub item ignore the header. Discovery reports
+  `features.idempotent_create` and, since 1.26, `features.idempotent_messages`; an older daemon ignores the header on a
+  message.
+- **Opt in.** The key is 1-128 ASCII letters, digits, `-` or `_`; anything else is `400 invalid_idempotency_key`.
+  Choose one per logical request (an order id, a UUID) and keep it with the request until you have the response.
+  Without the header a request behaves as before; neither the daemon nor the SDK ever retries one for you.
+- **Replay.** The first successful create returns `201`, the first message `200`. A retry with the same key and the
+  same body returns `200` with the session as it is now (its status may have moved on) and the header
+  `Idempotency-Replayed: true`. Nothing new starts: no second session, message, event, run or workspace. A retry while
+  the first request is still in flight gets the same session once that request commits. A retried message is
+  recognized also when the session could no longer take a new one, for example after its workspace was cleaned up.
   Approved browser Apps can include `Idempotency-Key` in CORS preflight; `Idempotency-Replayed` is exposed to JavaScript.
-- **Same request only.** The key is bound to every body field (`prompt`, `end_user`, `tools`, `context`, `metadata`,
-  `retention_days`, ...; key order in JSON doesn't matter). Another body under that key is `409
-  idempotency_conflict`, which names neither request's contents nor the session.
-- **Your App's keys alone.** Keys are scoped to the calling App: the same key from another App is unrelated and
-  creates that App's own session. Authentication, origin checks and revocation apply first, so a revoked token gets
-  `401` on a retry like on anything else.
-- **Failures don't use the key.** A request refused before the session exists (`400`, `403`, `409
+- **Same request only.** The key is bound to what the request does, to the session a message goes to, and to every body
+  field (`prompt`, `end_user`, `tools`, `context`, `metadata`, `retention_days`, ...; key order in JSON doesn't matter).
+  A new session on `/sessions` and one on `/api/v1/sessions` are different requests, since their defaults differ.
+  Another request under that key is `409 idempotency_conflict`, which names neither request's contents nor the session.
+- **Your keys alone.** Keys are scoped to the sender: an App, a device, a member, or the owner on all their devices
+  and tokens. The same key from another sender is unrelated and creates that sender's own session; nothing tells it
+  that the key was used. Authentication, origin checks and revocation apply first, so a revoked token gets `401` on a
+  retry like on anything else, and a message to a session you can't see is a `404` with any key.
+- **Failures don't use the key.** A request refused before the session or message exists (`400`, `403`, `409
   end_user_login_required`, `413`, `422`, ...) records nothing; fix it and retry with the same key.
-- **24 hours.** A key is protected for 24 hours from the first successful create. After that it is free again: the
-  same key starts a new session.
+- **24 hours.** A key is protected for 24 hours from the first successful request. After that it is free again: the
+  same key starts a new session or sends a new message.
 - **Erased sessions stay erased.** If you `DELETE` the session (or retention erases it) within those 24 hours, a retry
-  with its key is `410 idempotency_session_erased`; the session is never created again from it. After the 24 hours the
-  key is free again.
-- **What is kept.** Your App's store holds one row per key: a SHA-256 hash of your App id and the key, a digest of
-  the request body, the session id, and the times. Never the key itself, the prompt, context, tools or metadata.
-  Erasing the session clears the session id from the row; the rest goes when the key expires (the next keyed create
-  removes expired rows) or when your App's store is erased. The row is written in the same transaction as the
-  session, so a daemon that crashes after creating the session but before answering still replays it after a restart.
+  of the create is `410 idempotency_session_erased`; the session is never created again from it. After the 24 hours the
+  key is free again. A retried message to an erased session is a `404`.
+- **What is kept.** The store that holds the session (your App's, or Stables' for the owner and members) has one row
+  per key: a SHA-256 hash of the sender's id and the key, a digest of the request body, the session id, and the times.
+  Never the key itself, the prompt, message, context, tools or metadata. Except for an App's create, the digest covers
+  the key too, so with a random key a short message can't be guessed from it. Erasing the session clears the session id
+  from its rows; the rest goes when the key expires (the next keyed request removes expired rows) or when your App's
+  store is erased. The row is written in the same transaction as the session or the message, so a daemon that crashes
+  after that but before answering still replays it after a restart.
 
 ```python
 import httpx
@@ -710,7 +720,7 @@ else:
 ```
 
 `h.run(prompt, tools=..., idempotency_key=key)` forwards the key the same way and attaches to the session's current
-run. Pending approvals requested before attachment reach `on_event` before new events are followed. It checks that
+run; `h.send(session_id, content, idempotency_key=key)` does the same for a message. Pending approvals requested before attachment reach `on_event` before new events are followed. It checks that
 replayed tool calls are still pending before serving them, so completed tool calls are not executed again.
 Only one driver should own a session; the key protects session creation, not a tool's external side
 effects before its result reaches the daemon.
@@ -1272,6 +1282,7 @@ fields you don't know. Breaking changes will get `/api/v2`, with v1 kept for a t
 | 1.14 | 2026-10-03 | App-tools-only sessions (`tools_only`), `app_tools_only` discovery, `models:warm` scope for Apps |
 | 1.15 | 2026-10-03 | Per-App stores (#330): an App's sessions are its alone. `sessions:all` adds only the owner's sessions, and owner tokens no longer reach an App's sessions (404); nightly backups hold one file per App |
 | 1.17 | 2026-10-03 | Agent Harness Web's store (#330 decision 4): the owner's and members' sessions live in `<data_dir>/apps/app-web/harness.sqlite3`. An App without `sessions:all` never reads it: `/api/v1/queue` and the live session list no longer include the owner's sessions for it, and its id lookups cover its own sessions only |
+| 1.26 | 2026-12-28 | `Idempotency-Key` from every sender, not only Apps, and on messages too (see [Retrying a create safely](#retrying-a-create-safely-idempotency-key)): `POST /api/v1/sessions` and `POST /api/v1/sessions/{id}/messages`. `features.idempotent_messages` is `true`. The error `idempotency_unsupported` is gone. SDK `send(..., idempotency_key=...)`. Draft review comments are cleared in the commit that sends them, so two sends at once send them once |
 | 1.25 | 2026-10-10 | Idempotent session create (#462): an optional `Idempotency-Key` header on `POST /api/v1/sessions` (App tokens) replays the first request's session with `200` and `Idempotency-Replayed: true` for 24 hours; `409 idempotency_conflict` for another body, `410 idempotency_session_erased` after an erase. `features.idempotent_create` is `true`. SDK `create_session(..., idempotency_key=...)` and `run(..., idempotency_key=...)` |
 | 1.24 | 2026-10-09 | Exclusive Hub claim (#543, see [Hub claim](#hub-claim)): `kind: "hub"` on `POST /api/v1/pair/requests` (no scopes; refused with 409 `hub_claimed` while a Hub is recorded), redeemed to the Hub's owner token with `role: "hub"`. `features.hub_claim` and `features.hub_claimed`. SDK `Harness.request_hub_claim`; `request_pairing` and `claim_pairing` check `features.pairing_requests` first |
 | 1.23 | 2026-10-09 | Zero-touch pairing requests (#519): `POST /api/v1/pair/requests`, `POST /api/v1/pair/requests/{id}/claim` and `POST /api/v1/pair/requests/{id}/token` (PKCE S256; the daemon mints the `ha-` key at redemption and returns it once). `features.pairing_requests` is `true`. SDK `Harness.request_pairing`, `claim_pairing` and `redeem_pairing`. Existing pairing codes and keys are unchanged |

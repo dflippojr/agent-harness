@@ -14,7 +14,8 @@ Runs don't pile up: a job whose previous session is still active skips that slot
 by less than `catch_up_minutes` runs once; older misses are skipped with a `last_skip` note and the next slot is
 planned. The limit applies whenever the miss is noticed (#1102, owner decision): when the daemon starts after
 downtime, and on any tick after the daemon stayed up without ticking (the host suspended, the event loop stalled).
-A tick that lands within two poll intervals of the slot is on time, so `catch_up_minutes: 0` still runs.
+A tick that lands within two poll intervals of the slot is on time, so `catch_up_minutes: 0` still runs. Saving a job
+doesn't drop a due run or repeat one unless the schedule changes or the job is switched off (`plan_saved`).
 
 Daylight-saving changes follow vixie-cron (#932, owner decision): a fixed time in the hour that repeats when clocks
 fall back runs once, at the first pass (or the second, for a job created then); a schedule with `*` in the minute or
@@ -47,6 +48,7 @@ MONTH_NAMES = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "j
                                            "nov", "dec"], 1)}
 CATCH_UP_MAX_MINUTES = 525600  # one year (owner decision on #934)
 MISSED_NOTE = "missed while the tower or daemon was down"  # last_skip of a slot older than catch_up_minutes
+CHANGED_NOTE = "the schedule was changed before the due run started"  # last_skip of a run that a save dropped
 PRESETS = {"@hourly": "0 * * * *", "@daily": "0 0 * * *", "@weekly": "0 0 * * 0", "@monthly": "0 0 1 * *"}
 
 
@@ -245,6 +247,14 @@ class Cron:
             nxt = self.next_after(nxt)
         return nxt
 
+    def gives(self, slot: float, since: float | None) -> bool:
+        """Whether `slot` is a time of this schedule. Looked for from two hours before it: a fixed time that the clocks
+        skip (02:30, run at 03:30) is not found from after the jump."""
+        t = slot - 7200
+        while t < slot:
+            t = self.next_slot(t, since)
+        return t == slot
+
     @staticmethod
     def _second_pass_barred(t: float, since: float | None) -> bool:
         d = LOCAL.local(t)
@@ -258,6 +268,37 @@ class Cron:
 
     def describe(self) -> str:
         return self.expr
+
+
+def _same_schedule(a: str, b: str) -> bool:
+    """Whether two expressions mean the same times (`mon` is `1`, `@daily` is `0 0 * * *`)."""
+    def times(expr: str) -> dict:
+        return {k: v for k, v in vars(Cron(expr)).items() if k != "expr"}
+    try:
+        return times(a) == times(b)
+    except CronError:  # stored before its schedule became invalid
+        return False
+
+
+def _skip_note(now: float, reason: str) -> str:
+    return f"{time.strftime('%b %d %H:%M', time.localtime(now))}: {reason}"
+
+
+def plan_saved(old: dict, job: dict, now: float) -> dict:
+    """The plan of job `old` when it is saved as `job`: planned from now, but a job that stays on with the same schedule
+    keeps its next run while that is due, or while it is the time after the next one and the job has run for the next
+    one already (the clock went back). So a due run still starts, one that has started doesn't again, and a plan from a
+    wrong clock or another time zone is put right. A new schedule that drops a due run leaves a note."""
+    cron, since = Cron(job["cron"]), old.get("created_at")
+    following = cron.next_slot(now, since)
+    planned = old["next_run_at"] if old["enabled"] and job["enabled"] else None
+    if not planned:
+        return {"next_run_at": following}
+    if not _same_schedule(old["cron"], job["cron"]):
+        return {"next_run_at": following, **({"last_skip": _skip_note(now, CHANGED_NOTE)} if planned <= now else {})}
+    has_run = (old.get("last_run_at") or 0) >= following and planned == cron.next_slot(following, since)
+    keep = planned <= now or has_run or (planned < following and cron.gives(planned, since))
+    return {"next_run_at": planned if keep else following}
 
 
 def _check_backend(backend: str, model: str, models: dict, backends: dict | None) -> None:
@@ -388,7 +429,7 @@ class JobScheduler:
     def _reschedule(self, job: dict, now: float, skipped: str = "", error: str = "") -> None:
         fields = {"next_run_at": Cron(job["cron"]).next_slot(now, job.get("created_at"))}
         if skipped:
-            fields["last_skip"] = f"{time.strftime('%b %d %H:%M', time.localtime(now))}: {skipped}"
+            fields["last_skip"] = _skip_note(now, skipped)
         if error:
             fields["last_error"] = error
         self.store.update_job(job["id"], **fields)

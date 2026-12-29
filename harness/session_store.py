@@ -769,7 +769,7 @@ class SessionStore(CoreStore):
         with self.lock:
             self.conn.execute("DELETE FROM end_users WHERE id = ?", (end_user,))
 
-    # idempotent App session creation (#462, harness/idempotency.py): the hash of the key and a digest of the
+    # the senders' idempotency keys (#462, harness/idempotency.py): the hash of the key and a digest of the
     # request, never the request itself
     @_writes
     def insert_idempotency_key(self, row: dict) -> None:

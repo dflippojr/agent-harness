@@ -273,6 +273,12 @@ every `/api/admin/v1` path and learn no admin data from the error.
 
 ## Scheduled jobs
 
+`PUT /jobs/{jid}` plans the job from now, except that a job that stays on with the same schedule keeps a `next_run_at`
+that is due, or that is the time after the next one when the job has run for the next one already (the clock went back).
+So a run that is due but hasn't started yet (the scheduler looks every 30 seconds) still starts, once, and saving puts
+right a plan that was made with a wrong clock or in another time zone. When a changed schedule drops a due run,
+`last_skip` says so. A job that is switched off drops its due run.
+
 `POST /jobs` and `PUT /jobs/{jid}` answer **400** with the reason for a schedule they reject: one that does not
 parse (`0,30, * * * *`) or one that parses but never matches (`0 0 30 2 *`, `0 0 31 4 *`). Nothing is saved.
 `catch_up_minutes` may be at most 525600 (one year); a larger value answers **422** and nothing is saved.
@@ -825,6 +831,7 @@ with `harness apps usage` or `harness apps usage --days 7`.
 
 | Version | Date | Changes |
 | --- | --- | --- |
+| 1.29 | 2026-12-28 | An optional `Idempotency-Key` header on `POST /sessions`, `/sessions/{ref}/messages`, `/chats` and `/chats/{ref}/messages`: the same key and content within 24 hours are done once and answered with `200` and `Idempotency-Replayed: true`; other content is `409 idempotency_conflict` ([App API](app-api.md#retrying-a-create-safely-idempotency-key)). `PUT /jobs/{jid}` keeps a due run of a job that stays on with the same schedule, so it still starts; when a changed schedule drops a due run, `last_skip` says so. |
 | 1.28 | 2026-10-15 | Read-only `GET /api/admin/v1/apps/usage?days=30`: per-App local-calendar today, 7-day and 30-day totals, zero-filled daily series, and billing splits (#686). |
 | 1.27 | 2026-10-12 | Session `totals` adds `read_artifact_calls`, `read_artifact_repeats`, `edit_mismatches` and `elide_only_compactions` (#639), also in each `turn_metrics` row and the `/sessions/{ref}/metrics` aggregate; Prometheus `harness_edit_mismatch_total` and `harness_compaction_elide_only_total` |
 | 1.26 | 2026-10-12 | `GET /api/admin/v1` adds `allowed_logins` (#620): the owner's tailnet logins from `harness.local.yaml`, read-only, for the Hub's tailnet sign-in (dflippojr/agent-harness-hub#8). Shown by `harness capabilities`. |

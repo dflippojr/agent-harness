@@ -12376,8 +12376,28 @@
         "summary": "List Chats"
       },
       "post": {
-        "description": "Starts a chat and returns before its first reply finishes; backend, model and effort are optional.",
+        "description": "Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200).",
         "operationId": "admin_create_chat_chats_post",
+        "parameters": [
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -12389,13 +12409,30 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "A retry with the same Idempotency-Key and body: the session the first request created, as it is now, with `Idempotency-Replayed: true`. Nothing new starts.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "201": {
             "content": {
               "application/json": {
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "A new session."
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
+          },
+          "410": {
+            "description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is not created again until the key expires."
           },
           "413": {
             "content": {
@@ -12743,7 +12780,7 @@
     },
     "/api/admin/v1/chats/{ref}/messages": {
       "post": {
-        "description": "Sends a chat message and returns before the reply finishes; snippets run since the last message are included.",
+        "description": "Sends a chat message and returns before the reply finishes; snippets run since the last message are included. A retried Idempotency-Key sends nothing again.",
         "operationId": "admin_send_chat_message_chats__ref__messages_post",
         "parameters": [
           {
@@ -12753,6 +12790,24 @@
             "schema": {
               "title": "Ref",
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+              "title": "Idempotency-Key"
             }
           }
         ],
@@ -12773,7 +12828,18 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "The session. On a retry with the same Idempotency-Key and content it comes with `Idempotency-Replayed: true`, and nothing is sent again.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
           },
           "413": {
             "content": {
@@ -14275,7 +14341,7 @@
         "summary": "Get Job"
       },
       "put": {
-        "description": "Replace a scheduled job's settings after validation and recompute its next run.",
+        "description": "Replace a scheduled job's settings after validation; its next run is recomputed, but a due run of an unchanged schedule still starts.",
         "operationId": "admin_update_job_jobs__jid__put",
         "parameters": [
           {
@@ -16084,8 +16150,28 @@
         "summary": "List Sessions"
       },
       "post": {
-        "description": "Starts an agent session and returns before its run finishes.",
+        "description": "Starts an agent session and returns before its run finishes; a retried Idempotency-Key returns the first one's session (200).",
         "operationId": "admin_create_session_sessions_post",
+        "parameters": [
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -16097,6 +16183,24 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebSessionResponse"
+                }
+              }
+            },
+            "description": "A retry with the same Idempotency-Key and body: the session the first request created, as it is now, with `Idempotency-Replayed: true`. Nothing new starts.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "201": {
             "content": {
               "application/json": {
@@ -16105,7 +16209,13 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "A new session."
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
+          },
+          "410": {
+            "description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is not created again until the key expires."
           },
           "413": {
             "content": {
@@ -16704,7 +16814,7 @@
     },
     "/api/admin/v1/sessions/{ref}/messages": {
       "post": {
-        "description": "Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call.",
+        "description": "Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call. A retried Idempotency-Key sends nothing again.",
         "operationId": "admin_send_message_sessions__ref__messages_post",
         "parameters": [
           {
@@ -16714,6 +16824,24 @@
             "schema": {
               "title": "Ref",
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+              "title": "Idempotency-Key"
             }
           }
         ],
@@ -16736,7 +16864,18 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "The session. On a retry with the same Idempotency-Key and content it comes with `Idempotency-Replayed: true`, and nothing is sent again.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
           },
           "413": {
             "content": {
@@ -19679,7 +19818,7 @@
         "operationId": "create_session_api_v1_sessions_post",
         "parameters": [
           {
-            "description": "Optional, App tokens only: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -19692,7 +19831,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional, App tokens only: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
               "title": "Idempotency-Key"
             }
           }
@@ -20308,7 +20447,7 @@
     },
     "/api/v1/sessions/{ref}/messages": {
       "post": {
-        "description": "Send a user message; an active session reads it before its next model call, a finished one restarts queued, and a removed workspace gets 409.",
+        "description": "Send a user message; an active session reads it before its next model call, a finished one restarts queued, and a removed workspace gets 409. A retried Idempotency-Key sends nothing again.",
         "operationId": "send_api_v1_sessions__ref__messages_post",
         "parameters": [
           {
@@ -20318,6 +20457,24 @@
             "schema": {
               "title": "Ref",
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+              "title": "Idempotency-Key"
             }
           }
         ],
@@ -20340,7 +20497,18 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "The session. On a retry with the same Idempotency-Key and content it comes with `Idempotency-Replayed: true`, and nothing is sent again.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
           },
           "413": {
             "content": {
@@ -21069,8 +21237,28 @@
         "summary": "List Chats"
       },
       "post": {
-        "description": "Starts a chat and returns before its first reply finishes; backend, model and effort are optional.",
+        "description": "Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200).",
         "operationId": "create_chat_chats_post",
+        "parameters": [
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -21082,13 +21270,30 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "A retry with the same Idempotency-Key and body: the session the first request created, as it is now, with `Idempotency-Replayed: true`. Nothing new starts.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "201": {
             "content": {
               "application/json": {
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "A new session."
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
+          },
+          "410": {
+            "description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is not created again until the key expires."
           },
           "413": {
             "content": {
@@ -21436,7 +21641,7 @@
     },
     "/chats/{ref}/messages": {
       "post": {
-        "description": "Sends a chat message and returns before the reply finishes; snippets run since the last message are included.",
+        "description": "Sends a chat message and returns before the reply finishes; snippets run since the last message are included. A retried Idempotency-Key sends nothing again.",
         "operationId": "send_chat_message_chats__ref__messages_post",
         "parameters": [
           {
@@ -21446,6 +21651,24 @@
             "schema": {
               "title": "Ref",
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+              "title": "Idempotency-Key"
             }
           }
         ],
@@ -21466,7 +21689,18 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "The session. On a retry with the same Idempotency-Key and content it comes with `Idempotency-Replayed: true`, and nothing is sent again.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
           },
           "413": {
             "content": {
@@ -22642,7 +22876,7 @@
         "summary": "Get Job"
       },
       "put": {
-        "description": "Replace a scheduled job's settings after validation and recompute its next run.",
+        "description": "Replace a scheduled job's settings after validation; its next run is recomputed, but a due run of an unchanged schedule still starts.",
         "operationId": "update_job_jobs__jid__put",
         "parameters": [
           {
@@ -23973,8 +24207,28 @@
         "summary": "List Sessions"
       },
       "post": {
-        "description": "Starts an agent session and returns before its run finishes.",
+        "description": "Starts an agent session and returns before its run finishes; a retried Idempotency-Key returns the first one's session (200).",
         "operationId": "create_session_sessions_post",
+        "parameters": [
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and body within 24 hours returns the first request's session (200) instead of starting another.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -23986,6 +24240,24 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebSessionResponse"
+                }
+              }
+            },
+            "description": "A retry with the same Idempotency-Key and body: the session the first request created, as it is now, with `Idempotency-Replayed: true`. Nothing new starts.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "201": {
             "content": {
               "application/json": {
@@ -23994,7 +24266,13 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "A new session."
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
+          },
+          "410": {
+            "description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is not created again until the key expires."
           },
           "413": {
             "content": {
@@ -24593,7 +24871,7 @@
     },
     "/sessions/{ref}/messages": {
       "post": {
-        "description": "Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call.",
+        "description": "Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call. A retried Idempotency-Key sends nothing again.",
         "operationId": "send_message_sessions__ref__messages_post",
         "parameters": [
           {
@@ -24603,6 +24881,24 @@
             "schema": {
               "title": "Ref",
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional: 1-128 letters, digits, '-' or '_'. A retry with the same key and content within 24 hours returns the session and sends nothing again.",
+              "title": "Idempotency-Key"
             }
           }
         ],
@@ -24625,7 +24921,18 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "The session. On a retry with the same Idempotency-Key and content it comes with `Idempotency-Replayed: true`, and nothing is sent again.",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` on a replay",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for a different request in the last 24 hours."
           },
           "413": {
             "content": {

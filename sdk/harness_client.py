@@ -560,7 +560,7 @@ class Harness:
         end_user_login_required. `tool_profile="bash-only"` leaves a hosted Claude Code or split-mode Codex session a
         shell and no file tools; backends that can't restrict their tools refuse with tool_profile_unsupported.
 
-        `idempotency_key` (App tokens, 1-128 letters, digits, '-' or '_') makes the create safe to retry after a lost
+        `idempotency_key` (1-128 letters, digits, '-' or '_') makes the create safe to retry after a lost
         response: the same key and arguments within 24 hours return the first call's session instead of starting
         another. A different request under the key raises HarnessError `idempotency_conflict` (409); a retry after you
         deleted that session raises `idempotency_session_erased` (410). Nothing is retried for you."""
@@ -593,8 +593,12 @@ class Harness:
     def sessions(self, limit: int = 50) -> list[Session]:
         return self._call("GET", "/sessions", params={"limit": limit})
 
-    def send(self, sid: str, content: str) -> dict:
-        return self._call("POST", f"/sessions/{sid}/messages", json={"content": content})
+    def send(self, sid: str, content: str, idempotency_key: str | None = None) -> dict:
+        """`idempotency_key` makes the message safe to send again after a lost response, as in `create_session`: the
+        same key and content within 24 hours send nothing again. A Server without the feature `idempotent_messages`
+        ignores it."""
+        headers = {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+        return self._call("POST", f"/sessions/{sid}/messages", json={"content": content}, headers=headers)
 
     def add_context(self, sid: str, context: dict[str, str]) -> dict:
         return self._call("POST", f"/sessions/{sid}/context",
