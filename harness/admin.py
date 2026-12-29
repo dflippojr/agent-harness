@@ -293,17 +293,25 @@ def _collect_operations(app: FastAPI, mgr, paths: frozenset[str] = ADMIN_PATHS, 
 
 
 async def _apply_account_update(svc, actor: str, user_id: str, body: AccountUpdateRequest) -> dict:
-    row = None
+    from .accounts import DISABLE_INCOMPLETE
+    row, incomplete = None, None
     if body.display_name is not None:
         row = await asyncio.to_thread(svc.rename, actor, user_id, body.display_name)
     if body.login is not None:
         row = await asyncio.to_thread(svc.rebind_login, actor, user_id, body.login)
     if body.enabled is not None:
-        row = await svc.set_enabled(actor, user_id, body.enabled)
+        try:
+            row = await svc.set_enabled(actor, user_id, body.enabled)
+        except HarnessError as e:
+            if e.code != DISABLE_INCOMPLETE:
+                raise
+            incomplete = e      # the account is off: the other fields apply all the same
     if body.disk_quota_bytes is not None:
         row = await asyncio.to_thread(svc.set_quota, actor, user_id, body.disk_quota_bytes)
     if body.max_running is not None or body.max_queued is not None:
         row = await asyncio.to_thread(svc.set_concurrency, actor, user_id, body.max_running, body.max_queued)
+    if incomplete is not None:
+        raise incomplete
     if row is None:
         row = svc.public_account(svc._require(user_id))
     return row
@@ -421,7 +429,7 @@ def register(app: FastAPI, mgr, module_paths: frozenset[str] = frozenset(), cfg=
 
     @app.post(PREFIX + "/apps/{app_id}/restore")
     async def restore_app(app_id: str, request: Request):
-        """Undo an App's revoke within its erasure grace and return a new key; 404 after the grace."""
+        """Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. Sessions that the revoke cancelled stay cancelled."""
         admin_key = require_admin(request, mgr)
         m = mgr(request)
         ctx = _context(request, admin_key)
@@ -437,7 +445,12 @@ def register(app: FastAPI, mgr, module_paths: frozenset[str] = frozenset(), cfg=
             credential_audit.record(m.db, ctx, "app.restore", app_id, "ok", "api_key",
                                     {"key_id": app_id, "app_id": app_id, "kind": row.get("kind")})
             return row, token
-        row, key = await m.db.main.awrite(commit)
+        async with m.access_end.lock(app_id):
+            known = m.db.credentials.get_api_key(app_id)
+            if known and known.get("revoked_at") and await m.access_end.leftovers(app_id=app_id):
+                raise HarnessError(503, "the App stays revoked: some of its earlier work could not be stopped; try again",
+                                   code="work_not_stopped")
+            row, key = await m.db.main.awrite(commit)
         if row is None:
             raise HarnessError(404, "no App with a pending erasure has that id")
         return JSONResponse({**row, "key": key},
@@ -559,7 +572,7 @@ def register(app: FastAPI, mgr, module_paths: frozenset[str] = frozenset(), cfg=
 
     @app.patch(PREFIX + "/accounts/{user_id}", responses=documented(docs.AccountResponse))
     async def update_account(user_id: str, body: AccountUpdateRequest, request: Request):
-        """Update the fields sent for a household member; raising `max_running` can start a waiting session now."""
+        """Update the fields sent for a household member; raising `max_running` can start a waiting session now. `enabled: false` cancels the member's work, and answers 503 `disable_incomplete` when a later step failed: send it again to finish."""
         key = require_admin(request, mgr)
         svc = _accounts(request)
         row = await _apply_account_update(svc, _context(request, key), user_id, body)

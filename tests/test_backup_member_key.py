@@ -45,6 +45,9 @@ def snapshot(tmp_path, caplog):
     cfg.backup = BackupConfig(dir=str(tmp_path / "backups"))
     cfg.data_dir.mkdir(parents=True)
     db = Database(cfg.db_path)
+    db.accounts.insert_account({"user_id": "u-synthetic", "role": "member", "login": "made-up", "display_name": "made-up",
+                                "enabled": 1, "disk_quota_bytes": 0, "max_running": 1, "max_queued": 1,
+                                "created_at": 1, "updated_at": 1, "last_activity_at": 0})
     keys = MemberKeys(cfg, db, probe=lambda *_: (True, ""))
     keys.set("u-synthetic", "codex", CANARY)
     result = asyncio.run(BackupService(cfg, db).backup())

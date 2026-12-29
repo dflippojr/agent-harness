@@ -357,10 +357,14 @@ def test_a_member_s_project_that_could_not_be_cloned(tmp_path, monkeypatch, capl
     m = Manager(make_cfg(tmp_path), chat=Script([]))
     monkeypatch.setattr(clone, "clone_public", failing(f"could not clone: Cloning into '{FOLDER}'...\nfatal: "
                                                        "repository 'https://github.com/a/b' not found"))
+    m.db.accounts.insert_account({"user_id": "u1", "role": "member", "login": "made-up", "display_name": "made-up",
+                                "enabled": 1, "disk_quota_bytes": 0, "max_running": 1, "max_queued": 1,
+                                "created_at": 1, "updated_at": 1, "last_activity_at": 0})
     monkeypatch.setattr(m, "_account_disk_used", lambda *_a, **_k: 0)
     try:
         with pytest.raises(HarnessError) as e:
-            m._clone_member_repo("u1", "b", {"disk_quota_bytes": 10**9}, "https://github.com/a/b")
+            m._clone_member_repo("u1", "b", {"disk_quota_bytes": 10**9}, "https://github.com/a/b",
+                                 m.member_clones.generation("u1"))
         assert "not found" in own_words(str(e.value), tmp_path) and FOLDER in caplog.text
     finally:
         m.db.close()

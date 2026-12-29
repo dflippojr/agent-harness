@@ -201,9 +201,10 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   retention, which the owner sets. Idle means since its last event, or since it was created. Without either it is
   kept until you delete it. The daemon's maintenance sweep (every `cleanup.interval_minutes`, hourly by default)
   does this whether or not your App is online.
-- **Revoking an App.** The owner's revoke kills your token at once and schedules the erasure of your whole store and
-  folder 7 days later. During those 7 days the owner can undo the revoke: your store and files are kept, and the
-  owner gives you a new token (the old one stays dead). After them the sweep erases the store and folder; only a
+- **Revoking an App.** The owner's revoke kills your token at once, cancels your sessions that run, queue or wait
+  (status `cancelled`), and schedules the erasure of your whole store and folder 7 days later. The same holds for a
+  device. During those 7 days the owner can undo the revoke: your store and files are kept, and the
+  owner gives you a new token (the old one stays dead). Cancelled sessions stay cancelled; send a message to go on. After them the sweep erases the store and folder; only a
   tombstone (your App's id, name and dates, no scopes) stays in the registry, with your settings, provider
   credentials and error counts gone. An undo doesn't bring back your App's own settings (`/api/v1/config`): set them
   again.
