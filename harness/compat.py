@@ -31,7 +31,7 @@ CLIENT_HEADER = "X-Agent-Harness-Client"
 # Host names that mean this machine, for the CLI and the server alike (harness/origins.py). Kept here because the Mac
 # bundle ships this file beside the CLI.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_HEADER_RE = re.compile(r"^(web|cli|runner)/(\d+)$")
+_HEADER_RE = re.compile(r"^(web|cli|runner)/([0-9]{1,9})$")
 
 
 def metadata(capabilities: dict) -> dict:

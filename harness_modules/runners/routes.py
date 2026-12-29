@@ -1,27 +1,59 @@
 """Runner transport, pairing and Mac client downloads at their original URLs."""
 import logging
+import unicodedata
 
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from harness.modules import (BodyList, HarnessError, RouteTable, documented, response_docs, manager as mgr, runtime,
                              require_admin, log_safe, compat, API_VERSION, credential_audit,
-                             refuse_hub_owner_key, repo_file, body_limit, JSON_BODY_BYTES, UNAUTHENTICATED_BODY_BYTES)
+                             refuse_hub_owner_key, repo_file, body_limit, unusable, JSON_BODY_BYTES,
+                             UNAUTHENTICATED_BODY_BYTES)
 
 from .store import RunnerPairingStore
 
 log = logging.getLogger("harness.runners")
 RUNNER_BODY_LIMIT = compat.RUNNER_RESULT_BYTES
 PAIRING_TTL_SECONDS = 10 * 60
+INFO_LEVELS = 32              # a runner sends two: `info` itself and its last update
+WORKSPACES_CHARS = 1024       # macOS's longest path
+# Control characters, line and paragraph separators, and half surrogate pairs.
+NOT_IN_A_LINE = {"Cc", "Zl", "Zp", "Cs"}
 owner_routes = RouteTable()
 public_routes = RouteTable()
 
 
+def _folder(value: object) -> bool:
+    """Whether a runner's workspace folder can go into a session's prompt: one line, no longer than a path. Any other
+    character is kept, also one that isn't seen or that turns the direction of text: the files are in the folder of
+    exactly that name."""
+    return (isinstance(value, str) and 0 < len(value) <= WORKSPACES_CHARS
+            and not any(unicodedata.category(character) in NOT_IN_A_LINE for character in value))
+
+
+# The fields of `info` the server itself uses, with what it can use; all others are only shown.
+INFO_FIELDS = {
+    "free_gb": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+    "workspaces": _folder,
+    "last_update": lambda value: value is None or isinstance(value, dict),
+}
+
+
 class RunnerPoll(BaseModel):
-    instance: str
+    instance: str = Field(max_length=200)
     inflight: BodyList[str] = []
     info: dict = {}
+
+    @field_validator("info")
+    @classmethod
+    def _info_the_pages_can_show(cls, value: dict) -> dict:
+        """What a runner says about itself is checked here once, for every page and session that uses it. A field the
+        server can't use is left out rather than refused: a runner that can't poll can't be updated either."""
+        problem = unusable(value, INFO_LEVELS)
+        if problem:
+            raise ValueError(f"info {problem}")
+        return {key: item for key, item in value.items() if key not in INFO_FIELDS or INFO_FIELDS[key](item)}
 
 
 class RunnerResult(BaseModel):

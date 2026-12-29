@@ -26,9 +26,9 @@ import uuid
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .api import RouteTable, mgr
+from .api import RouteTable, mgr, resume_after
 from .api_models import ApprovalResponse, SessionResponse
 from . import response_docs as docs
 from .response_docs import documented
@@ -39,6 +39,7 @@ from .origins import check_key_origin, daemon_origins, normalize_origin
 from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
+from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, Position, nests_deeper
 from .request_body import UNAUTHENTICATED_BODY_BYTES, json_body
 from . import audit_context, catalog_ids, compat, credential_audit, idempotency, namespace_audit
 
@@ -124,7 +125,9 @@ class CreateAppSession(BaseModel):
     title: str | None = None
     context: BodyList[ContextBlock] = []
     tools: list[AppTool] = Field(default=[], max_length=MAX_TOOLS_VALIDATED)
-    metadata: dict = {}
+    metadata: dict = Field(default={}, description=(
+        f"The App's own data, returned with the session. Objects and lists may nest at most {METADATA_LEVELS} levels "
+        "deep, the metadata object included."))
     tools_only: bool = Field(default=False, description=(
         "Start an App-tools-only session: only the tools sent here, no workspace, project, built-in or CLI tools. "
         "Needs an App token, at least one tool and no project; backends without support refuse with "
@@ -140,6 +143,13 @@ class CreateAppSession(BaseModel):
     tool_profile: str = Field(default="default", description=(
         "`default`, or `bash-only` to leave a hosted Claude Code or split-mode Codex session a shell and no file "
         "tools. Backends that can't restrict their tools refuse it with tool_profile_unsupported."))
+
+    @field_validator("metadata")
+    @classmethod
+    def _metadata_an_answer_can_hold(cls, value: dict) -> dict:
+        if nests_deeper(value, METADATA_LEVELS):
+            raise ValueError(METADATA_TOO_DEEP)
+        return value
 
 
 class AppSessionUpdate(BaseModel):
@@ -514,7 +524,7 @@ def own_session(request: Request, key: dict, ref: str) -> dict:
 def view(m, s: dict) -> dict:
     out = m.summary(s)
     out["app_tools"] = [t["name"] for t in (s.get("app_tools") or [])]
-    out["metadata"] = s.get("app_metadata") or {}
+    out["metadata"] = out.get("app_metadata") or {}
     if s.get("end_user"):
         out["end_user"] = s["end_user"]
     out["answer"] = s["answer"]
@@ -1176,7 +1186,7 @@ async def delete_session(ref: str, request: Request):
 
 
 @route_table.get("/api/v1/audit")
-async def scoped_audit(request: Request, limit: int = 200, before_id: int | None = None,
+async def scoped_audit(request: Request, limit: int = 200, before_id: Position | None = None,
                        target_id: str | None = None, actor_id: str | None = None, key_id: str | None = None,
                        action: str | None = None, outcome: str | None = None,
                        since: float | None = None, until: float | None = None):
@@ -1196,7 +1206,7 @@ async def scoped_audit(request: Request, limit: int = 200, before_id: int | None
 
 
 @route_table.get("/api/v1/sessions", response_model=list[SessionResponse], response_model_exclude_unset=True)
-async def list_sessions(request: Request, limit: int = 50):
+async def list_sessions(request: Request, limit: Position = 50):
     """Recent sessions, newest first; limit caps the count (default 50)."""
     m = mgr(request)
     key = auth(request, "sessions")
@@ -1396,7 +1406,7 @@ async def _session_events_stream(request: Request, m, sid: str, owner: str, afte
 
 
 @route_table.get("/api/v1/sessions/{ref}/events")
-async def events(ref: str, request: Request, after: int = 0, follow: bool = True):
+async def events(ref: str, request: Request, after: Position = 0, follow: bool = True):
     """Replays events after sequence `after` (or Last-Event-ID), then streams live unless follow is false; a stream ticket can replace the bearer token."""
     m = mgr(request)
     ticket = request.query_params.get("ticket", "")
@@ -1404,8 +1414,7 @@ async def events(ref: str, request: Request, after: int = 0, follow: bool = True
     s = visible_session(request, key, ref)
     sid = s["id"]
     owner = s.get("owner_id") or "owner"
-    if request.headers.get("last-event-id", "").isdigit():
-        after = max(after, int(request.headers["last-event-id"]))
+    after = resume_after(request, after)
 
     return StreamingResponse(_session_events_stream(request, m, sid, owner, after, follow, key),
                              media_type="text/event-stream",

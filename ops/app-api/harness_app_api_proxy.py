@@ -131,10 +131,11 @@ def handler_for(upstream_port: int):
                 if values:
                     outgoing.append((name, values[0]))
             lengths = self.headers.get_all("Content-Length") or []
-            if len(lengths) > 1 or (lengths and not lengths[0].strip().isdigit()):
+            declared = lengths[0].strip() if lengths else "0"
+            if len(lengths) > 1 or not (declared.isascii() and declared.isdigit()):
                 self._refuse(400)
                 return
-            length = int(lengths[0]) if lengths else 0
+            length = int(declared) if len(declared) <= 18 else MAX_BODY + 1  # a longer number is over any limit
             if length > MAX_BODY:
                 self._refuse(413)
                 return

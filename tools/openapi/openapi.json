@@ -3419,6 +3419,7 @@
           "metadata": {
             "additionalProperties": true,
             "default": {},
+            "description": "The App's own data, returned with the session. Objects and lists may nest at most 255 levels deep, the metadata object included.",
             "title": "Metadata",
             "type": "object"
           },
@@ -7834,6 +7835,7 @@
             "type": "object"
           },
           "instance": {
+            "maxLength": 200,
             "title": "Instance",
             "type": "string"
           }
@@ -12049,6 +12051,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
                   "type": "integer"
                 },
                 {
@@ -12695,6 +12699,8 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "After",
               "type": "integer"
             }
@@ -16654,6 +16660,8 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "After",
               "type": "integer"
             }
@@ -18094,6 +18102,8 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 9007199254740991,
+                  "minimum": -9007199254740991,
                   "type": "integer"
                 },
                 {
@@ -19629,6 +19639,8 @@
             "required": false,
             "schema": {
               "default": 50,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "Limit",
               "type": "integer"
             }
@@ -20212,6 +20224,8 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "After",
               "type": "integer"
             }
@@ -21378,6 +21392,8 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "After",
               "type": "integer"
             }
@@ -24533,6 +24549,8 @@
             "required": false,
             "schema": {
               "default": 0,
+              "maximum": 9007199254740991,
+              "minimum": -9007199254740991,
               "title": "After",
               "type": "integer"
             }
