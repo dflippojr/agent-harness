@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from itertools import count
 
 from harness import review_comments as rc
+from harness import session_store
 from harness.llm import Completion
 from harness.manager import HarnessError
 
@@ -186,7 +188,7 @@ def test_a_draft_that_is_deleted_or_added_during_the_send_is_not_in_the_message(
     client, m, _ = make_client(tmp_path, [Completion(content="ok")])
     with client:
         sid, url = _with_drafts(client, m, "greet better", "not this one")
-        dropped = client.get(url).json()[1]["id"]
+        [dropped] = [c["id"] for c in client.get(url).json() if c["comment"] == "not this one"]
         changes = m.changes
 
         async def meanwhile(ref):
@@ -199,6 +201,27 @@ def test_a_draft_that_is_deleted_or_added_during_the_send_is_not_in_the_message(
         [message] = _sent(m, sid)
         assert "greet better" in message and "not this one" not in message and "came later" not in message
         assert [c["comment"] for c in client.get(url).json()] == ["came later"]
+
+
+def test_drafts_with_the_same_time_keep_the_order_in_which_they_were_added(tmp_path, monkeypatch):
+    client, m, _ = make_client(tmp_path, [Completion(content="ok")])
+    with client:
+        sid, url = _with_drafts(client, m)
+        texts = ["first remark", "second remark", "third remark"]
+        now = session_store.time.time()
+        falling = count(10 ** 6, -1)  # each id sorts before the one made earlier
+        with monkeypatch.context() as patch:
+            patch.setattr(session_store.time, "time", lambda: now)  # stands still
+            patch.setattr(session_store.secrets, "token_hex", lambda _n=None: f"{next(falling):010d}")
+            for text in texts:
+                m.add_review_comment(sid, {"repo": ".", "path": "a.txt", "side": "new", "start_line": 1,
+                                           "end_line": 1, "quoted": ["one"], "comment": text})
+        drafts = client.get(url).json()
+        assert len({c["created_at"] for c in drafts}) == 1
+        assert [c["comment"] for c in drafts] == texts
+        assert client.post(url + "/send").status_code == 200
+        [message] = _sent(m, sid)
+        assert sorted(texts, key=message.index) == texts
 
 
 # --- The automated review's summary line (review-v3), read back for readiness tools. ---
