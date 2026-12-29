@@ -47,11 +47,11 @@ from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ON
                      ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
 from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
-from .disk_watch import AccountLimit, DiskLimits
+from .disk_watch import SIZE_RETRY_SECONDS, AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
-from .fileops import CAPTURE_CAPPED_NOTE, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
+from .fileops import CAPTURE_CAPPED_NOTE, SizeUnknown, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
 from .tools import ToolError, Workspace, artifact_footer, bound_shell_text, truncate_middle, utf8_text, validate_args
 from .verify import ToolOutput, bound_rendered, render_verify
 from .local_inference import EXPECTED_WAKE_SECONDS, SLEEPING, UNLOADED, WAKING, NoWarmer
@@ -1912,10 +1912,21 @@ class Runner(HostedRuns):
         if last < 0.8 * quota and now - self._quota_checked.get(sid, 0) < QUOTA_CHECK_SECONDS:
             return False
         self._quota_checked[sid] = now
-        try:
-            mb = round(await self.workspace(s).size_bytes() / 2**20)
-        except (ToolError, RunnerError):
-            return False
+        for again in (True, False):
+            try:
+                mb = round(await self.workspace(s).size_bytes() / 2**20)
+                break
+            except (ToolError, RunnerError) as e:
+                if not isinstance(e, SizeUnknown) and getattr(e, "kind", "") != "size_unknown":
+                    return False
+                said = str(e)
+            if again:   # what passes on its own ends no run
+                await asyncio.sleep(SIZE_RETRY_SECONDS)
+        else:
+            log.warning("session %s stopped: %s", sid, said)    # it could be over: no quota would stop it
+            await self.bus.aemit(sid, "error", {"message": f"The run was stopped: {said}."})
+            await self.aset_status(sid, "failed", stop_reason="workspace_size_unknown")
+            return True
         self.db.sessions.patch_run(sid, workspace_mb=mb)  # the row as it is after the await, not the copy read before it
         user_id = session_user_id(s)
         if user_id != OWNER_USER_ID:
@@ -2000,6 +2011,8 @@ class Runner(HostedRuns):
             uid = session_user_id(s)
             root = storage.workspaces_dir(self.cfg, uid)
             await self._github_refresh(s, project)
+            # What a stopped Server left of this clone would count against the member's room.
+            await asyncio.to_thread(projects.drop_unfinished_clones, ws, s["id"])
             budget = await asyncio.to_thread(self._member_clone_budget, uid, settled=True)
             try:
                 return await asyncio.to_thread(clone.isolated_prepare, ws, project.repo, s["id"], root, budget)
@@ -2024,6 +2037,9 @@ class Runner(HostedRuns):
                                    "repository was not cloned; retry when Docker answers", 503) from None
         if found:
             self.sandbox(s).mark_left_running()
+            # With files there, sending the message again would only lead to this other refusal.
+            with contextlib.suppress(OSError):  # it can't be listed: the clone says so, once the container is gone
+                await asyncio.to_thread(projects.refuse_a_full_workspace, Path(s["workspace"]))
             raise projects.Refusal("a container of this session is still running, so its repository was not cloned; "
                                    "it is removed as this run ends, so send the message again", 409)
 
@@ -2048,11 +2064,13 @@ class Runner(HostedRuns):
             return projects.tell(f"origin of {s['id']} on {s['target']}", failed, project.repo)
         if member:
             from . import clone, storage
-            from .fileops import dir_size
             uid = session_user_id(s)
             await self._github_refresh(s, project)
             remaining = await asyncio.to_thread(self._member_clone_budget, uid, settled=True)
-            cap = None if remaining is None else remaining + dir_size(ws)
+            try:
+                cap = None if remaining is None else remaining + dir_size(ws)
+            except SizeUnknown as e:
+                return str(e)
             return await asyncio.to_thread(
                 clone.isolated_refresh_origin, ws, project.repo, storage.user_root(self.cfg, uid), cap)
         return await self._with_own_git_dir(s, projects.refresh_origin, project, ws, base, s["branch"])

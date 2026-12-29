@@ -85,6 +85,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import unquote
 from weakref import WeakMethod, WeakValueDictionary
 
+from .fileops import remove_tree
+
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
     from .config import Project
 
@@ -3899,7 +3901,7 @@ def _is_bare(repo: Path) -> bool:
 
 
 def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, base_only: bool = False) -> dict:
-    """Clone the project into the (empty) workspace and create the session branch. `shared` (local sources only)
+    """Clone the project into the empty workspace and create the session branch. `shared` (local sources only)
     borrows the source's objects through git alternates instead of copying them. `base_only` clones just the base
     branch through the git transport, so the workspace holds neither other branches nor their objects.
 
@@ -3911,12 +3913,98 @@ def prepare(project: Project, workspace: Path, sid: str, shared: bool = False, b
         raise GitError(f"project {project.name}: repository {src} doesn't exist", 400,
                        f"project {project.name}: its repository doesn't exist. Ask the person who runs the server to "
                        "correct the project's address")
-    workspace.mkdir(parents=True, exist_ok=True)
-    if any(workspace.iterdir()):
-        raise GitError(f"workspace {workspace} is not empty", shown="the workspace is not empty, so nothing was cloned "
-                       "into it. Start a new session")
-    with session_workspace(workspace, lambda: borrowed(src, shared, base_only)):
-        return _prepare(project, workspace, sid, shared, base_only)
+    with _no_folder_named(workspace):
+        workspace.mkdir(parents=True, exist_ok=True)    # it stays, empty, when the clone fails
+    with cloned_beside(workspace, sid) as tree, session_workspace(tree, lambda: borrowed(src, shared, base_only)):
+        return _prepare(project, tree, sid, shared, base_only)
+
+
+@contextmanager
+def _no_folder_named(workspace: Path) -> Iterator[None]:
+    """An OSError before a clone to `workspace` becomes a GitError that shows no path of the host."""
+    try:
+        yield
+    except OSError as e:
+        raise GitError(f"could not get ready for a clone to {workspace}: {e}", shown="a folder for the project's "
+                       "repository could not be read or made, so nothing was cloned. Ask the person who runs the server "
+                       "whether its disk is full") from e
+
+
+def refuse_a_full_workspace(workspace: Path) -> None:
+    """Refuse a first clone into a workspace that has files: they are the session's. One that can't be listed raises
+    OSError."""
+    if workspace.exists() and any(workspace.iterdir()):
+        raise _workspace_not_empty(workspace)
+
+
+def _workspace_not_empty(workspace: Path) -> GitError:
+    return GitError(f"workspace {workspace} is not empty", shown="the workspace is not empty, so the project's "
+                    "repository was not cloned into it. Its files stay as they are. To work with the repository, start "
+                    "a new session")
+
+
+def _clone_prefix(sid: str) -> str:
+    return f".clone-{sid}-"
+
+
+def unfinished_clones(workspace: Path, sid: str) -> list[Path]:
+    """What a stopped Server or runner left of session `sid`'s first clone (`cloned_beside`).
+
+    Only of this session's, also where another's id goes on after this one with a "-": what `mkdtemp` puts after the
+    prefix never has a "-" in it. (The ids the Server makes have none either.)"""
+    if not workspace.parent.is_dir():
+        return []
+    prefix = _clone_prefix(sid)
+    return [folder for folder in sorted(workspace.parent.iterdir())
+            if folder.name.startswith(prefix) and "-" not in folder.name[len(prefix):] and not folder.is_symlink()]
+
+
+def erase_unfinished_clones(workspace: Path, sid: str) -> None:
+    """Remove `unfinished_clones` with their session. OSError when one stays, so that nobody takes it for erased."""
+    for folder in unfinished_clones(workspace, sid):
+        remove_tree(folder)
+
+
+def drop_unfinished_clones(workspace: Path, sid: str) -> None:
+    """Remove `unfinished_clones` before a new clone, which one that stays doesn't stop."""
+    with _no_folder_named(workspace):
+        left = unfinished_clones(workspace, sid)
+    for folder in left:
+        _remove_clone(folder)
+
+
+def _remove_clone(folder: Path) -> None:
+    try:
+        remove_tree(folder)
+    except Exception as e:  # noqa: BLE001 - whatever it is, it must not replace how the clone ended
+        log.warning("part of a clone stays in %s: %s: %s", folder, type(e).__name__, e)
+
+
+@contextmanager
+def cloned_beside(workspace: Path, sid: str) -> Iterator[Path]:
+    """Gives the path of a folder, not made yet, for session `sid`'s first clone, and moves it to `workspace` when the
+    block ends without an error.
+
+    The folder is beside the workspace, where only the harness writes. So a clone that fails is removed without a look
+    at the workspace. The move is one rename, which replaces an empty folder and never one that has files, a link or a
+    file: what appears in the workspace while the clone runs stays, and the clone is refused. A folder that can't be
+    removed is named in the log and goes with the session's next clone, or with the Server's cleanup."""
+    with _no_folder_named(workspace):
+        refuse_a_full_workspace(workspace)
+        drop_unfinished_clones(workspace, sid)
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        outside = Path(tempfile.mkdtemp(prefix=_clone_prefix(sid), dir=workspace.parent))
+    try:
+        yield outside / "tree"
+        try:
+            os.rename(outside / "tree", workspace)
+        except OSError as e:
+            if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                raise _workspace_not_empty(workspace) from None
+            raise GitError(f"could not move the clone to {workspace}: {e}", shown="the repository was cloned, but could "
+                           "not be moved into the workspace. Start a new session") from e
+    finally:
+        _remove_clone(outside)
 
 
 def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_only: bool) -> dict:
@@ -3933,8 +4021,6 @@ def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_onl
         _inject_config(env, [(f"url.{src}.insteadOf", saved)])
     result = git(None, *args, "--", saved, str(workspace), check=False, env=env)
     if result.code != 0:
-        for child in workspace.iterdir():  # so a retry starts from an empty workspace
-            shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
         if project.base_branch and "Remote branch" in result.text and "not found" in result.text:
             raise Refusal(f"base branch {project.base_branch} was deleted or is inaccessible")
         name = without_login(src, src)

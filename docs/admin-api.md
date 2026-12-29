@@ -74,7 +74,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/accounts` | owner | Create a household member account; needs an explicit owner allowlist, and a login can hold only one role. | `harness/admin.py` `create_account` |
 | GET | `/api/admin/v1/accounts/audit` | owner | List recent account audit rows, newest first; `limit` is clamped to 1 through 500. | `harness/admin.py` `account_audit` |
 | GET | `/api/admin/v1/accounts/{user_id}` | owner | Return one household member's account with disk usage and Google sign-in state; 404 for other ids. | `harness/admin.py` `get_account` |
-| PATCH | `/api/admin/v1/accounts/{user_id}` | owner | Update the fields sent for a household member; raising `max_running` can start a waiting session now. | `harness/admin.py` `update_account` |
+| PATCH | `/api/admin/v1/accounts/{user_id}` | owner | Update the fields sent for a household member; raising `max_running` can start a waiting session now. `enabled: false` cancels the member's work, and answers 503 `disable_incomplete` when a later step failed: send it again to finish. | `harness/admin.py` `update_account` |
 | POST | `/api/admin/v1/accounts/{user_id}/github-connection/reset` | owner | Erase a member's GitHub credential and stop their Git work, leaving them disconnected; `confirm` must be true. | `harness/admin.py` `reset_member_github` |
 | DELETE | `/api/admin/v1/accounts/{user_id}/google` | owner | Unlink a member's Google account, cancel any pending link code, and end their Web sessions; `confirm` must be true. | `harness/google_signin_api.py` `google_unlink` |
 | DELETE | `/api/admin/v1/accounts/{user_id}/google/invitation` | owner | Cancel a member's pending link code; the call succeeds even when none is pending. | `harness/google_signin_api.py` `google_invite_cancel` |
@@ -84,7 +84,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | GET | `/api/admin/v1/apps/usage` | owner | Per-App today, 7-day and 30-day calendar totals and daily usage, also split by billing. | `harness/admin.py` `apps_usage` |
 | GET | `/api/admin/v1/apps/{app_id}/limits` | owner | An App's session caps: what the owner set, what applies, and its sessions that count against them. | `harness/admin.py` `get_app_limits` |
 | PUT | `/api/admin/v1/apps/{app_id}/limits` | owner | Set how many sessions an App may have running and queued (#524); a field left out keeps its value and null restores the default. Only the owner can; an App cannot. | `harness/admin.py` `set_app_limits` |
-| POST | `/api/admin/v1/apps/{app_id}/restore` | owner | Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. | `harness/admin.py` `restore_app` |
+| POST | `/api/admin/v1/apps/{app_id}/restore` | owner | Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. Sessions that the revoke cancelled stay cancelled. | `harness/admin.py` `restore_app` |
 | PUT | `/api/admin/v1/apps/{app_id}/retention` | owner | Set an App's default session retention in days, or null to keep sessions until deleted; 404 for an unknown id. | `harness/admin.py` `set_app_retention` |
 | GET | `/api/admin/v1/audit` | owner | Owner-only review of every retained audit row, newest first, with a cursor (#467). | `harness/admin.py` `audit_review` |
 | GET | `/api/admin/v1/backends` | owner (`admin` scope) | Local and hosted backends with their model and sign-in state; `auth=skip` skips the sign-in checks. | `harness/api.py` `backends` |
@@ -142,7 +142,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/jobs/{jid}/run` | owner (`admin` scope) | Run a job now, outside its schedule (the next scheduled run is unchanged). | `harness_modules/jobs/routes.py` `run_job` |
 | GET | `/api/admin/v1/keys` | owner (`admin` scope) | Key metadata only; a key's secret is returned once, by the create response. | `harness/api.py` `list_keys` |
 | POST | `/api/admin/v1/keys` | owner (`admin` scope) | Mints an API key and returns its secret only in this response; a Hub's owner-kind request gets 403. | `harness/api.py` `create_key` |
-| DELETE | `/api/admin/v1/keys/{kid}` | owner (`admin` scope) | Revokes one key; an unknown or already revoked id returns 404, and the Hub's own key returns 409. | `harness/api.py` `revoke_key` |
+| DELETE | `/api/admin/v1/keys/{kid}` | owner (`admin` scope) | Revokes one key and cancels the App's or device's work; an unknown or already revoked id returns 404, and the Hub's own key returns 409. 503 `revoke_incomplete`: the key is revoked but a later step failed; send it again to finish. | `harness/api.py` `revoke_key` |
 | GET | `/api/admin/v1/maintenance` | owner (`admin` scope) | Disk usage of session workspaces and checkpoints, and of the data volume. | `harness/api.py` `maintenance` |
 | POST | `/api/admin/v1/maintenance/backup` | owner (`admin` scope) | Write a dated backup of the database, transcripts, and config, wait for it, then prune old backups. | `harness_modules/backup/routes.py` `maintenance_backup` |
 | POST | `/api/admin/v1/maintenance/cleanup` | owner (`admin` scope) | Runs a cleanup pass now, after any pass in progress, and returns what it removed. | `harness/api.py` `maintenance_cleanup` |

@@ -226,6 +226,90 @@ def test_a_name_swapped_for_a_link_after_it_was_pinned_is_not_followed(tmp_path,
     assert_untouched(outside)
 
 
+@pytest.mark.parametrize("before", ["open_dir", "unlink"])
+def test_a_name_swapped_for_a_link_during_the_removal_is_not_followed(tmp_path, monkeypatch, tree_ops, before):
+    """Between being looked at and being entered, or being removed, an entry becomes a link."""
+    outside = make_outside(tmp_path)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    if before == "open_dir":
+        (tree / "sub").mkdir()
+    else:
+        (tree / "sub").write_text("x", encoding="utf-8")
+    real, swapped = getattr(tree_ops, before), []
+
+    def swap_first(name, parent):
+        if name == "sub" and not swapped:
+            swapped.append(name)
+            (tree / "sub").rmdir() if before == "open_dir" else (tree / "sub").unlink()
+            link_to_dir(tree / "sub", outside)
+        return real(name, parent)
+    monkeypatch.setattr(tree_ops, before, swap_first)
+
+    if before == "open_dir":
+        with pytest.raises(OSError):
+            fileops.remove_tree(tree)
+    else:
+        fileops.remove_tree(tree)       # the link itself goes
+        assert not tree.exists()
+
+    assert swapped
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_only_a_directory_is_removed_as_a_tree(tmp_path, tree_ops, kind):
+    outside = make_outside(tmp_path)
+    top = tmp_path / "top"
+    if kind == "link":
+        link_to_dir(top, outside)
+    else:
+        top.write_text("x", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        fileops.remove_tree(top)
+
+    assert os.path.lexists(top)
+    assert_untouched(outside)
+
+
+@pytest.mark.parametrize("step", ["open_dir", "unlink", "rmdir"])
+def test_what_refuses_the_removal_raises_that_same_error(tmp_path, monkeypatch, tree_ops, step):
+    """The cleanup hands a tree back to the Server's user on a PermissionError, and on no other."""
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub" / "file").write_text("x", encoding="utf-8")
+    real = getattr(tree_ops, step)
+
+    def refuse(name, parent):
+        if name in ("sub", "file"):
+            raise PermissionError(errno.EACCES, "denied", name)
+        return real(name, parent)
+    monkeypatch.setattr(tree_ops, step, refuse)
+
+    with pytest.raises(PermissionError):
+        fileops.remove_tree(tree)
+
+    assert (tree / "sub").is_dir()
+
+
+def test_an_entry_that_somebody_else_removes_meanwhile_does_not_stop_the_removal(tmp_path, monkeypatch, tree_ops):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    for name in ("a", "b"):
+        (tree / name).write_text("x", encoding="utf-8")
+    real = tree_ops.unlink
+
+    def twice(name, parent):
+        real(name, parent)
+        real(name, parent)
+    monkeypatch.setattr(tree_ops, "unlink", twice)
+
+    fileops.remove_tree(tree)
+
+    assert not tree.exists()
+
+
 def test_a_tree_whose_parent_is_missing_is_left_alone(tmp_path, tree_ops):
     grant_tree_owner_access(tmp_path / "missing" / "tree")
 
