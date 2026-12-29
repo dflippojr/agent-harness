@@ -194,8 +194,6 @@ def test_gate_command_exit_code(monkeypatch, capsys):
 
 def _gh(test_conclusion: str | None, tip: str):
     def run(command):
-        if command[:2] == ["git", "fetch"]:
-            raise subprocess.CalledProcessError(128, command)  # there is no repository behind these answers
         assert command[:2] == ["gh", "api"]
         if command[2].endswith("/jobs?per_page=100"):
             jobs = [{"name": "changes", "conclusion": "success"}, {"name": "gate", "conclusion": "success"}]
@@ -217,8 +215,10 @@ def test_deploy_refuses_a_run_whose_test_job_did_not_pass(conclusion):
     assert allowed is False and "docs-only" in reason
 
 
-def test_deploy_refuses_an_older_commit_finishing_after_a_newer_one():
-    allowed, reason = ci_gate.deploy_decision("o/r", "1", "a" * 40, _gh("success", "b" * 40))
+def test_deploy_refuses_an_older_commit_finishing_after_a_newer_one(tip_origin, tmp_path, monkeypatch):
+    older, newer = tip_origin.id(tips.TESTED), tip_origin.id(tips.NEXT)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, older, sparse=True))
+    allowed, reason = ci_gate.deploy_decision("o/r", "1", older, _github("success", newer))
     assert allowed is False and "superseded" in reason
 
 
@@ -265,13 +265,44 @@ def test_deploy_refuses_an_untested_commit_under_a_docs_commit(conclusion, tip_o
     assert ci_gate.deploy_decision("o/r", "1", tested, _github(conclusion, tip_origin.id(tips.DOCS)))[0] is False
 
 
+@pytest.mark.parametrize("sparse", [True, False], ids=["guard", "publish-images"])
+@pytest.mark.parametrize("broken", ["origin", "tip", "read"])
+def test_deploy_job_fails_when_git_fails(broken, sparse, tip_origin, tmp_path, monkeypatch, capsys):
+    """Red, not a quiet skip: nobody would see that a tested commit was left undeployed."""
+    tested, tip = tip_origin.id(tips.TESTED), tips.MISSING if broken == "tip" else tip_origin.id(tips.DOCS)
+    checkout, output = tmp_path / "checkout", tmp_path / "github_output"
+    checkout.mkdir()
+    monkeypatch.chdir(_checkout(tip_origin, checkout, tested, sparse=sparse))
+    github = _github("success", tip)
+
+    def lose_origin():
+        tips.git(checkout, "remote", "set-url", "origin", (tmp_path / "gone").as_uri())
+
+    def run(command):
+        # A checkout without file contents fetches them when the rule reads them; the other one misses the commits.
+        if broken == "read" and command[0] == "git":
+            answer = github(command) if sparse else ""
+            lose_origin()
+            return answer
+        return github(command)
+
+    if broken == "origin":
+        lose_origin()
+    monkeypatch.setattr(ci_gate, "_run", run)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", "--head-sha", tested]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    printed = capsys.readouterr().out
+    assert "::error::" in printed and "fatal: " in printed  # with what git said
+
+
 @pytest.mark.parametrize("tip", ["", "main", "--upload-pack=x"])
-def test_deploy_refuses_a_tip_that_is_not_a_commit_id(tip):
+def test_deploy_job_fails_when_the_tip_is_not_a_commit_id(tip):
     def no_fetch(command):
         assert command[0] == "gh"
         return _gh("success", tip)(command)
-    allowed, reason = ci_gate.deploy_decision("o/r", "1", "a" * 40, no_fetch)
-    assert allowed is False and "superseded" in reason
+    with pytest.raises(ValueError, match="not a commit id"):
+        ci_gate.deploy_decision("o/r", "1", "a" * 40, no_fetch)
 
 
 def test_generated_regions_are_the_ones_docs_regen_writes():
@@ -292,6 +323,12 @@ def test_still_newest_command_answers_with_its_exit_code(tip, code, said, tip_or
     arguments = ["--checkout", str(tip_origin.path), "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tip)]
     assert ci_gate.main(["still-newest", *arguments]) == code
     assert said in capsys.readouterr().out
+
+
+def test_still_newest_command_fails_when_git_fails(tip_origin, capsys):
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tip_origin.id(tips.TESTED), "--tip", tips.MISSING]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    assert "::error::" in capsys.readouterr().out
 
 
 def test_deploy_command_writes_the_output(monkeypatch, tmp_path):

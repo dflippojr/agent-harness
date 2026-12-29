@@ -15,7 +15,7 @@ from typing import Mapping, Union
 # The most docs regeneration commits that may follow the tested one (ci_gate.MAX_DOCS_COMMITS).
 LIMIT = 20
 DOCS_SUBJECT = "Docs: regenerate fragment regions [skip ci] (#2)"
-MISSING = "f" * 40
+MISSING = "f" * 40  # a commit that no repository has
 
 Change = Union[bytes, None, tuple[str, bytes]]  # new content, a deletion, or (mode, content)
 
@@ -37,7 +37,7 @@ def admin(rows: str = "| old |\n", *, before: str = "Before \u2192\n", after: st
 class Case:
     name: str
     deploys: bool
-    tip: int | None  # the fast-import mark of main's tip; None for a tip that no repository has
+    tip: int  # the fast-import mark of main's tip
 
 
 class History:
@@ -127,8 +127,12 @@ def _cases() -> list[Case]:
         Case("main-went-back", False, LIVE),
         Case("main-went-elsewhere", False, h.docs({"docs/admin-api.md": new}, LIVE)),
         Case("history-without-a-common-commit", False, h.docs({"docs/admin-api.md": new})),
-        Case("tip-cannot-be-read", False, None),
     ]
+    # The fetch of `guard` ends at the first of these, without its parent: the limit comes before reading that one.
+    tip = LIVE
+    for number in range(LIMIT + 1):
+        tip = h.docs({"docs/admin-api.md": admin(f"| {number} |\n")}, tip)
+    cases.append(Case("main-went-elsewhere-over-the-limit", False, tip))
     tip = TESTED
     for number in range(LIMIT + 1):
         tip = h.docs({"docs/admin-api.md": admin(f"| {number} |\n")}, tip)
@@ -153,8 +157,8 @@ class Origin:
     path: Path
     ids: Mapping[int, str]
 
-    def id(self, mark: int | None) -> str:
-        return MISSING if mark is None else self.ids[mark]
+    def id(self, mark: int) -> str:
+        return self.ids[mark]
 
 
 def write_origin(folder: Path) -> Origin:

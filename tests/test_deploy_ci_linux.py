@@ -1,7 +1,8 @@
 """The tower deployment script's Linux path (#812): pwsh 7, systemd, and the installer's supervisor.
 
 tests/test_deploy_ci.py covers the Windows path with Windows PowerShell; these run the same script under pwsh on
-Linux with fake git, docker and systemctl commands on PATH. The daemon is a systemd user unit, so a fake sudo on
+Linux with fake docker and systemctl commands on PATH, and a fake git or, for what follows a tested commit on main
+(#1345), the real one with made-up repositories. The daemon is a systemd user unit, so a fake sudo on
 PATH only records calls, and every run asserts there were none.
 """
 
@@ -1000,6 +1001,7 @@ def test_linux_rerun_of_the_deployed_commit_is_a_verified_no_op(tmp_path, deploy
 # Git is the real one in the tests below; only the Stables checkout's commit is made up.
 REAL_GIT = r"""#!/usr/bin/env bash
 if [[ $2 == "$FAKE_STABLES" && $3 == rev-parse ]]; then echo "$FAKE_STABLES_COMMIT"; exit 0; fi
+if [[ $3 == "$FAKE_GIT_FAILS" ]]; then echo "fatal: made-up $3 failure" >&2; exit 128; fi
 exec "$REAL_GIT" "$@"
 """
 
@@ -1050,7 +1052,7 @@ def assert_live(layout: dict[str, object], commit: str) -> None:
         assert layout["state"][image].read_text(encoding="utf-8").strip().endswith(f"agent-harness-{image}:sha-{commit}")
 
 
-@pytest.mark.parametrize("case", [case for case in tips.CASES if case.tip is not None], ids=lambda case: case.name)
+@pytest.mark.parametrize("case", tips.CASES, ids=lambda case: case.name)
 def test_linux_deploy_judges_what_follows_the_tested_commit_as_guard_does(tmp_path, deploy_venv, tip_origin, case):
     layout = tip_layout(tmp_path, deploy_venv, tip_origin)
     tested = tip_origin.id(tips.TESTED)
@@ -1069,17 +1071,22 @@ def test_linux_deploy_judges_what_follows_the_tested_commit_as_guard_does(tmp_pa
 
 
 @pytest.mark.parametrize(("broken", "message"), [
-    ("rule", "could not judge the commits after"), ("python", "deployment Python is missing")])
+    ("rule", "could not judge the commits after"), ("python", "deployment Python is missing"),
+    ("fetch", "git failed with exit code 128"), ("cat-file", "could not judge the commits after"),
+    ("diff-tree", "could not judge the commits after")])
 def test_linux_deploy_changes_nothing_when_it_cannot_judge_a_docs_commit(tmp_path, deploy_venv, tip_origin, broken, message):
     layout = tip_layout(tmp_path, deploy_venv, tip_origin)
     release_of(layout, tip_origin.id(tips.TESTED), tip_origin.id(tips.DOCS))
     if broken == "rule":
         (layout["release"] / "scripts" / "ci_gate.py").write_text("raise RuntimeError\n", encoding="utf-8")
-    else:
+    elif broken == "python":
         (layout["deploy"] / ".venv-path").write_text(str(tmp_path / "gone"), encoding="utf-8")
+    else:
+        layout["env"]["FAKE_GIT_FAILS"] = broken
     result, status = invoke(tmp_path, layout)
     assert result.returncode != 0
     assert message in status["error"]
+    assert "skipping obsolete" not in output(result)
     assert status["systemctl"] == []
     assert tips.git(layout["deploy"], "rev-parse", "HEAD") == tip_origin.id(tips.LIVE)
     assert layout["state"]["sandbox"].read_text(encoding="utf-8") == "sha256:old-sandbox"
