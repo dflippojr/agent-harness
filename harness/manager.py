@@ -76,7 +76,7 @@ class CreateOptions:
     taint: list | None = None  # untrusted sources the session starts with (taint.py)
     retention_days: float | None = None  # an App session's own retention (#330); else the App's default
     end_user: str = ""  # the App's end user whose own subscription login the session runs on (#365)
-    idempotency: dict | None = None  # the App's Idempotency-Key row, written with the session (#462)
+    idempotency: dict | None = None  # the sender's Idempotency-Key row, written with the session (#462)
     tool_profile: str = tool_profiles.DEFAULT  # `bash-only` leaves a hosted CLI only a shell (#638)
 REMOTE_WORKSPACE_ROOT = "~/.agent-harness/workspaces"  # where runners keep session workspaces (display only)
 TOOLS_ONLY_PROMPT = ("You answer questions for the user of the App '{app}'. You have no files, shell, web access or "
@@ -813,6 +813,7 @@ class Manager:
 
     def _insert_created(self, session: dict, app: dict | None, tools: list, job_id: str, prompt: str,
                         *, context=None, idempotency: dict | None = None) -> None:
+        from .idempotency import claim
         sid = session["id"]
         store = self.db.for_app(session["app_id"])
 
@@ -821,7 +822,7 @@ class Manager:
             self._enforce_queue_caps(session)
             self.db.sessions.insert_session(session)
             if idempotency:  # same commit as the session: a crash before the response still finds it on retry
-                store.sessions.insert_idempotency_key({**idempotency, "session_id": sid})
+                claim(store, {**idempotency, "session_id": sid})
             self.bus.emit(sid, "session_created", {**{k: session[k] for k in
                                                        ("project", "target", "model", "backend", "title")},
                                                    **({"app": app["name"], "app_tools": [t["name"] for t in tools]}
@@ -1091,7 +1092,9 @@ class Manager:
         return self.modules.get("skills").add_skills(system, project, skills, session_meta, missing)
 
     @namespace_audit.failures("session.message")
-    async def send(self, ref: str, content: str, kind: str = "user_message", *, context=None) -> dict:
+    async def send(self, ref: str, content: str, kind: str = "user_message", *, context=None, first=None) -> dict:
+        """Give the session a message. `first()` runs at the start of the write that does it, so what it writes is
+        committed or undone with the message; when it returns False, nothing is sent."""
         sid = self.resolve_id(ref)
         if not content.strip():
             raise HarnessError(400, "message is empty")
@@ -1101,7 +1104,7 @@ class Manager:
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
             await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
-            s = self.db.sessions.get_session(sid)
+            s = self._still_there(sid)
         self._refuse_during_operation(sid)
         self._refuse_unsettled(s)
         # A device's hosted session from before `create` refused it would only fail when it runs: say so now (#786).
@@ -1117,6 +1120,9 @@ class Manager:
         model_content = self.snippets.context_for(sid) + content if s.get("kind") == "chat" else content
 
         def deliver() -> None:
+            self._still_there(sid)
+            if first is not None and not first():
+                return
             self._refuse_during_operation(sid)      # in the write: a rewind claims the session in one too
             # The session as it is now, not as the request first read it: another message may have restarted it
             # meanwhile (this one then joins that run), or its run ended (this one restarts it).
@@ -1163,6 +1169,13 @@ class Manager:
                 if ending is not None:
                     await asyncio.gather(ending, return_exceptions=True)
         return self.db.sessions.get_session(sid)
+
+    def _still_there(self, sid: str) -> dict:
+        """The session, or 404 when it was deleted since the request found it."""
+        s = self.db.sessions.get_session(sid)
+        if s is None:
+            raise HarnessError(404, "no session matches that id")
+        return s
 
     def original_prompt(self, sid: str) -> str:
         for e in self.db.sessions.events(sid):
@@ -2040,16 +2053,30 @@ class Manager:
             raise HarnessError(404, "no draft comment matches that id")
 
     async def send_review_comments(self, ref: str) -> dict:
-        """Turn the draft into one follow-up on the same session through the ordinary send path."""
+        """Turn the draft into one follow-up on the same session through the ordinary send path. The drafts go in the
+        commit that sends them: of two requests at once one sends them, and after a crash they are either still drafts
+        or in the message, never both or neither."""
         sid = self.resolve_id(ref)
         drafts = self.db.sessions.list_review_comments(sid)
-        if not drafts:
-            raise HarnessError(400, "no draft comments to send")
-        data = await self.changes(sid)
-        content = review_comments.format_message(drafts, data.get("repos", []))
-        result = await self.send(sid, content)
-        self.db.sessions.delete_review_comments(sid, [d["id"] for d in drafts])
-        return result
+        data = await self.changes(sid) if drafts else {}
+        taken = False
+
+        def unsent() -> list[dict]:  # the ones of `drafts` that are still there: others may be sent or deleted meanwhile
+            left = {d["id"] for d in self.db.sessions.list_review_comments(sid)}
+            return [d for d in drafts if d["id"] in left]
+
+        def take() -> bool:
+            nonlocal taken
+            taken = unsent() == drafts
+            if taken:
+                self.db.sessions.delete_review_comments(sid, [d["id"] for d in drafts])
+            return taken
+        while drafts:
+            result = await self.send(sid, review_comments.format_message(drafts, data.get("repos", [])), first=take)
+            if taken:
+                return result
+            drafts = unsent()
+        raise HarnessError(400, "no draft comments to send")
 
     # review of a git project's session branch
     async def review(self, ref: str, action: str, *, context=None) -> dict:

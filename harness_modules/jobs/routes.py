@@ -158,9 +158,9 @@ async def get_job(jid: str, request: Request):
 
 @owner_routes.put("/jobs/{jid}", response_model=JobResponse)
 async def update_job(jid: str, body: Job, request: Request):
-    """Replace a scheduled job's settings after validation and recompute its next run."""
+    """Replace a scheduled job's settings after validation; its next run is recomputed, but a due run of an unchanged schedule still starts."""
     import time as _time
-    from .service import Cron, validate
+    from .service import plan_saved, validate
     m = jobs_on(request)
     old = JobStore(m.db).get_job(jid)
     if old is None:
@@ -169,7 +169,8 @@ async def update_job(jid: str, body: Job, request: Request):
         job = validate(body.model_dump(), m.cfg.projects, m.cfg.models, m.cfg.backends)
     except ValueError as e:
         raise HarnessError(400, str(e)) from e
-    job["next_run_at"] = Cron(job["cron"]).next_slot(_time.time(), old.get("created_at"))
+    # The scheduler's look and this function are each one step of the event loop, so neither runs inside the other.
+    job.update(plan_saved(old, job, _time.time()))
     context = operation_audit.request_context(request, m)
     def save():
         JobStore(m.db).update_job(jid, **job)

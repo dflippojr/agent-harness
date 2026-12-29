@@ -40,7 +40,7 @@ from .origins import check_key_origin, daemon_origins, normalize_origin_or_403 a
 
 log = logging.getLogger("harness.admin")
 
-API_VERSION = "1.28"
+API_VERSION = "1.29"
 ADMIN_SCOPE = "admin"
 OWNER_KIND = "owner"
 ADMIN_SCOPE_HELP = "owner-only Server administration under /api/admin/v1 (Stables, the Hub and the CLI)"

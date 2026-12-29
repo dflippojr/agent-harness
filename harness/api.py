@@ -797,14 +797,17 @@ async def list_sessions(request: Request, response: Response, limit: int = 50, b
     return await m.list_summaries(rows)
 
 
-@api_router.post("/sessions", status_code=201, response_model=WebSessionResponse, response_model_exclude_unset=True)
-async def create_session(body: CreateSession, request: Request):
-    """Starts an agent session and returns before its run finishes."""
+@api_router.post("/sessions", status_code=201, response_model=WebSessionResponse, response_model_exclude_unset=True,
+                 responses=idempotency.create_responses(WebSessionResponse))
+async def create_session(body: CreateSession, request: Request, response: Response,
+                         idempotency_key: idempotency.CreateKey = None):
+    """Starts an agent session and returns before its run finishes; a retried Idempotency-Key returns the first one's session (200)."""
     m = mgr(request)
-    s = m.create(body.prompt, project=body.project, target=body.target, backend=body.backend,
-                 model=body.model, title=body.title, owner_id=owner_id(request), skills=body.skills,
-                 tool_profile=body.tool_profile, context=operation_audit.request_context(request, m))
-    return m.summary(s)
+    s = idempotency.create(m, owner_id(request), idempotency_key, "session", body, lambda record: m.create(
+        body.prompt, project=body.project, target=body.target, backend=body.backend,
+        model=body.model, title=body.title, owner_id=owner_id(request), skills=body.skills,
+        tool_profile=body.tool_profile, context=operation_audit.request_context(request, m), idempotency=record))
+    return m.summary(idempotency.answer(response, *s))
 
 
 def _github_project(request: Request, project: str):
@@ -896,11 +899,14 @@ async def patch_session(ref: str, body: SessionUpdate, request: Request):
     return m.summary(m.rename(sid, body.title, context=operation_audit.request_context(request, m)))
 
 
-@api_router.post("/sessions/{ref}/messages", responses=documented(WebSessionResponse))
-async def send_message(ref: str, body: SendMessage, request: Request):
-    """Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call."""
+@api_router.post("/sessions/{ref}/messages", responses=idempotency.send_responses(WebSessionResponse))
+async def send_message(ref: str, body: SendMessage, request: Request, response: Response,
+                       idempotency_key: idempotency.SendKey = None):
+    """Sends a follow-up and returns before the reply finishes; a running session reads it before its next model call. A retried Idempotency-Key sends nothing again."""
     m, sid, _ = owned_session(request, ref)
-    return m.summary(await m.send(sid, body.content, context=operation_audit.request_context(request, m)))
+    s = await idempotency.send(m, sid, body.content, owner_id(request), idempotency_key,
+                               context=operation_audit.request_context(request, m))
+    return m.summary(idempotency.answer(response, *s))
 
 
 @api_router.post("/sessions/{ref}/rerun", status_code=201, responses=documented(WebSessionResponse, 201))
@@ -1087,13 +1093,15 @@ async def list_chats(request: Request, limit: int = 50):
     return [m.summary(r) for r in rows]
 
 
-@api_router.post("/chats", status_code=201)
-async def create_chat(body: CreateChat, request: Request):
-    """Starts a chat and returns before its first reply finishes; backend, model and effort are optional."""
+@api_router.post("/chats", status_code=201, responses=idempotency.create_responses())
+async def create_chat(body: CreateChat, request: Request, response: Response,
+                      idempotency_key: idempotency.CreateKey = None):
+    """Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200)."""
     m = require_owner(request)
-    s = m.create(body.prompt, backend=body.backend or None, model=body.model or None,
-                 effort=body.effort or None, owner_id=owner_id(request), kind="chat")
-    return m.summary(s)
+    s = idempotency.create(m, owner_id(request), idempotency_key, "chat", body, lambda record: m.create(
+        body.prompt, backend=body.backend or None, model=body.model or None,
+        effort=body.effort or None, owner_id=owner_id(request), kind="chat", idempotency=record))
+    return m.summary(idempotency.answer(response, *s))
 
 
 @api_router.get("/chats/{ref}")
@@ -1119,11 +1127,13 @@ async def delete_chat(ref: str, request: Request):
     return {"deleted": sid}
 
 
-@api_router.post("/chats/{ref}/messages")
-async def send_chat_message(ref: str, body: SendMessage, request: Request):
-    """Sends a chat message and returns before the reply finishes; snippets run since the last message are included."""
+@api_router.post("/chats/{ref}/messages", responses=idempotency.send_responses())
+async def send_chat_message(ref: str, body: SendMessage, request: Request, response: Response,
+                            idempotency_key: idempotency.SendKey = None):
+    """Sends a chat message and returns before the reply finishes; snippets run since the last message are included. A retried Idempotency-Key sends nothing again."""
     m, sid, _ = owned_chat(request, ref)
-    return m.summary(await m.send(sid, body.content))
+    s = await idempotency.send(m, sid, body.content, owner_id(request), idempotency_key)
+    return m.summary(idempotency.answer(response, *s))
 
 
 @api_router.post("/chats/{ref}/snippets", status_code=202)

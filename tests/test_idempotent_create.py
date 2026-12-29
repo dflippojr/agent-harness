@@ -177,10 +177,11 @@ def test_failed_requests_leave_the_key_free_and_unkeyed_creates_are_unchanged(tm
         for bad in ("", "x" * 129, "has space", "naïve".encode("latin-1"), "a/b"):
             r = _post(client, auth, bad)
             assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_idempotency_key"
-        # v1 is for App tokens: the owner's own token is told so rather than silently ignored.
+        # The owner's own token can send a key too (tests/test_sender_key.py): this one is another key than the App's.
         _, owner = _key(client, "control-center", "admin", "sessions", kind="owner")
-        r = _post(client, owner, "k")
-        assert r.status_code == 400 and r.json()["error"]["code"] == "idempotency_unsupported"
+        assert _post(client, owner, "k").status_code == 201
+        assert _post(client, owner, "k").headers[idempotency.REPLAYED_HEADER] == "true"
+        assert len(m.db.app_session_ids(app_id)) == 3
 
 
 def test_a_revoked_token_fails_on_replay(tmp_path):

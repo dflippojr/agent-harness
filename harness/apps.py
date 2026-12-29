@@ -24,7 +24,7 @@ import re
 import time
 import uuid
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -36,6 +36,7 @@ from .fileops import ToolError
 from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
+from .principal import OWNER_USER_ID
 from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
@@ -47,7 +48,7 @@ NO_SUCH_SESSION = "no session matches that id"
 
 log = logging.getLogger("harness.apps")
 
-API_VERSION = "1.25"
+API_VERSION = "1.26"
 SESSIONS_ALL = "sessions:all"
 MODELS_WARM = "models:warm"
 SCOPES = {
@@ -642,6 +643,7 @@ async def api_root(request: Request):
                 **m.modules.features(),
                 "inference": module_effective(m.cfg, "endpoint"), "web": module_effective(m.cfg, "web"),
                 "browser_pairing": True, "pairing_requests": True, "idempotent_create": True,
+                "idempotent_messages": True,
                 "hub_claim": True, "hub_claimed": m.db.main.credentials.hub_claim() is not None,
                 "stream_tickets": True, "scoped_projects": True, "household_accounts": True},
             **await m.modules.app_root()}
@@ -1032,50 +1034,34 @@ async def api_review(ref: str, action: str, request: Request):
     return m.summary(await m.review(s["id"], action, context=audit_context.owner_context(key, "app_api") if owner_key(key) else None))
 
 
+def _sender(key: dict) -> str:
+    """Whose `Idempotency-Key` a request carries: an App's or device's own, a member's or the owner's."""
+    return calling_app(key) or (key["user_id"] if key.get("kind") == "member" else OWNER_USER_ID)
+
+
 def _idempotency_record(key: dict, body: CreateAppSession, idempotency_key: str | None) -> dict | None:
-    """The row an App's `Idempotency-Key` would record (#462), or None for an unkeyed request."""
+    """The row this request's `Idempotency-Key` would record (#462), or None for an unkeyed request."""
     if idempotency_key is None:
         return None
-    if key.get("kind") != "app":
-        raise HarnessError(400, f"only an App token can send {idempotency.HEADER}", "idempotency_unsupported")
+    idempotency.check_key(idempotency_key)
+    if key.get("kind") != "app":  # not the op of `/sessions`: the same body there fills in other defaults
+        return idempotency.new_record(_sender(key), idempotency_key,
+                                      body.model_dump(mode="json", exclude_defaults=True), "session /api/v1")
     # A field added after #462 stays out of the digest at its default, so a retry across an upgrade still replays.
     later = {"tool_profile"} if body.tool_profile == "default" else set()
-    return idempotency.new_record(key["id"], idempotency.check_key(idempotency_key),
-                                  body.model_dump(mode="json", exclude=later))
+    return idempotency.new_record(key["id"], idempotency_key, body.model_dump(mode="json", exclude=later))
 
 
 def _replay(m, key: dict, record: dict | None) -> JSONResponse | None:
     """The session an earlier request with this key created, as a 200 replay; None when the key is free."""
-    if record is None:
-        return None
-    sid = idempotency.replayed_session(m.db.for_app(key["id"]), record)
-    if sid is None:
-        return None
-    session = m.db.sessions.get_session(sid)
-    if session is None:
-        raise HarnessError(410, f"the session this {idempotency.HEADER} created was erased; it is not created again",
-                           idempotency.ERASED)
-    return JSONResponse(view(m, session), headers={idempotency.REPLAYED_HEADER: "true"})
+    session = record and idempotency.replayed_view(m, calling_app(key), record)
+    return JSONResponse(view(m, session), headers={idempotency.REPLAYED_HEADER: "true"}) if session else None
 
 
-_CREATE_RESPONSES = {
-    200: {"model": SessionResponse, "description": "A retry with the same Idempotency-Key and body: the session the "
-          "first request created, as it is now, with `Idempotency-Replayed: true`. Nothing new starts.",
-          "headers": {idempotency.REPLAYED_HEADER: {"description": "`true` on a replay", "schema": {"type": "string"}}}},
-    201: {"description": "A new session."},
-    409: {"description": "A conflict, named by `error.code`. `idempotency_conflict`: the Idempotency-Key was used for "
-          "a different request in the last 24 hours."},
-    410: {"description": "`idempotency_session_erased`: the session this Idempotency-Key created was erased; it is "
-          "not created again until the key expires."},
-}
-
-
-@route_table.post("/api/v1/sessions", status_code=201, response_model=SessionResponse, response_model_exclude_unset=True, responses=_CREATE_RESPONSES)
+@route_table.post("/api/v1/sessions", status_code=201, response_model=SessionResponse, response_model_exclude_unset=True,
+                  responses=idempotency.create_responses(SessionResponse))
 async def create_session(body: CreateAppSession, request: Request,
-                         idempotency_key: str | None = Header(default=None, alias=idempotency.HEADER, description=(
-                             "Optional, App tokens only: 1-128 letters, digits, '-' or '_'. A retry with the same "
-                             "key and body within 24 hours returns the first request's session (200) instead of "
-                             "starting another."))):
+                         idempotency_key: idempotency.CreateKey = None):
     """Queue a session and return it before it runs; a retried Idempotency-Key replays the first (200), and a different request with that key gets 409."""
     m = mgr(request)
     key = auth(request, "sessions")
@@ -1248,13 +1234,17 @@ async def rerun_session(ref: str, request: Request):
     return view(m, m.rerun(s["id"], context=namespace_audit.key_context(key)))
 
 
-@route_table.post("/api/v1/sessions/{ref}/messages", response_model=SessionResponse, response_model_exclude_unset=True)
-async def send(ref: str, body: AppMessage, request: Request):
-    """Send a user message; an active session reads it before its next model call, a finished one restarts queued, and a removed workspace gets 409."""
+@route_table.post("/api/v1/sessions/{ref}/messages", response_model=SessionResponse, response_model_exclude_unset=True,
+                  responses=idempotency.send_responses(SessionResponse))
+async def send(ref: str, body: AppMessage, request: Request, response: Response,
+               idempotency_key: idempotency.SendKey = None):
+    """Send a user message; an active session reads it before its next model call, a finished one restarts queued, and a removed workspace gets 409. A retried Idempotency-Key sends nothing again."""
     m = mgr(request)
     key = auth(request, "sessions")
     s = own_session(request, key, ref)
-    return view(m, await m.send(s["id"], body.content, context=namespace_audit.key_context(key)))
+    sent = await idempotency.send(m, s["id"], body.content, _sender(key), idempotency_key,
+                                  context=namespace_audit.key_context(key))
+    return view(m, idempotency.answer(response, *sent))
 
 
 @route_table.post("/api/v1/sessions/{ref}/context", response_model=SessionResponse, response_model_exclude_unset=True)
