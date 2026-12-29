@@ -336,6 +336,28 @@ def test_a_stored_session_is_shown_whole_as_far_as_the_system_can_answer(app_cli
         assert metadata_answers(client, sid, auth) == [shown, shown], (levels, inside)
 
 
+@pytest.mark.parametrize("kind", [dict, list])
+@pytest.mark.parametrize("system", [WINDOWS_ANSWER_LEVELS, ANSWER_LEVELS], ids=["windows", "this-system"])
+def test_each_top_level_value_of_stored_metadata_is_shown_whole_or_replaced_whole(app_client, monkeypatch, system, kind):
+    """Values one level too deep beside values exactly at the limit, with objects and with lists. The metadata object
+    is a level itself, and so is a number inside the innermost object or list."""
+    client, m, app_id, auth = app_client
+    monkeypatch.setattr(input_values, "ANSWER_LEVELS", system)
+
+    def with_a_number_inside(levels: int):
+        value = {"n": 1} if kind is dict else [1]
+        for _ in range(levels - 1):
+            value = {"a": value} if kind is dict else [value]
+        return value
+    fits = {"ticket": 991, "empty": nested(system - 1, kind), "number": with_a_number_inside(system - 2)}
+    too_deep = {"empty too deep": nested(system, kind), "number too deep": with_a_number_inside(system - 1),
+                "partly too deep": {"x": 1, "deep": nested(system - 1, kind)}}
+    sid = create(client, auth, {}).json()["id"]
+    m.db.for_app(app_id).sessions.update_session(sid, app_metadata={**too_deep, **fits}, status="done")
+    shown = {**dict.fromkeys(too_deep, METADATA_NOT_SHOWN), **fits}
+    assert metadata_answers(client, sid, auth) == [shown, shown]
+
+
 def test_new_metadata_leaves_room_for_what_a_server_on_windows_can_answer(app_client, monkeypatch):
     """The deepest new metadata, with a value inside and with all that an answer puts around it, in as many levels as
     Windows has: the levels that this system has more are filled up. Fails everywhere if METADATA_LEVELS is too high."""
