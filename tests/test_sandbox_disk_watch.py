@@ -13,7 +13,7 @@ from sandbox_engine import FakeEngine, install
 
 from harness import disk_watch, sandbox
 from harness.config import SandboxConfig
-from harness.fileops import ToolError
+from harness.fileops import SizeUnknown, ToolError
 
 MB = 2**20
 TOTAL = 1000 * MB   # the simulated data drive
@@ -335,6 +335,43 @@ def test_watchdog_error_stops_the_command_in_the_container(monkeypatch, tmp_path
     with pytest.raises(disk_watch.DiskLimitExceeded, match=r"disk watchdog failed \(OSError: drive gone\)"):
         asyncio.run(box.exec("make huge"))
     assert "rm" in fake.verbs() and fake.written < 20 and events[0][1]["stopped"]
+
+
+@pytest.mark.parametrize("look", [1, 2, 3])
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_size_that_is_unknown_for_a_moment_stops_no_command(monkeypatch, tmp_path, look, passes):
+    """At the start, while the command runs, and in the last look after it has ended."""
+    monkeypatch.setattr(disk_watch, "SIZE_RETRY_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(disk_watch, "MIN_SCAN_SECONDS", 0)
+    box, fake, _ = make(monkeypatch, tmp_path, disk_watch.DiskLimits(500 * MB, 100 * MB), chunks=0)
+    real, looks, began, ended = disk_watch.dir_size, [], [], []
+
+    async def command(*_args, **_kwargs):
+        began.append(len(looks))
+        while len(looks) == began[0] and look == 2:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        ended.append(True)
+        return 0, "built", ""
+
+    def size(root):
+        looks.append(root)
+        at = 3 if ended else 2 if began else 1
+        if at == look and not (passes and failed):
+            failed.append(at)
+            raise SizeUnknown
+        return real(root)
+    failed: list[int] = []
+    monkeypatch.setattr(disk_watch, "dir_size", size)
+    monkeypatch.setattr(box, "_client", command)
+    if passes:
+        assert asyncio.run(box.exec("make"))[:2] == (0, "built")
+        assert "rm" not in fake.verbs()
+    else:
+        with pytest.raises(ToolError, match="could not be measured"):
+            asyncio.run(box.exec("make"))
+        assert len(failed) >= 2
+    assert failed
 
 
 def test_failed_removal_falls_back_to_kill(monkeypatch, tmp_path):

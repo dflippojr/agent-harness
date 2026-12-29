@@ -19,7 +19,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from .fileops import ToolError, dir_size, resolve_path
+from .fileops import SizeUnknown, ToolError, dir_size, resolve_path
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -36,12 +36,12 @@ class ContainmentError(ValueError):
 
 
 class AccountUsageError(ToolError):
-    """An account's folder can't be looked at, so nobody knows how much of its disk quota is used. The text goes to
+    """An account's folder can't be looked at or counted, so nobody knows how much of its disk quota is used. The text goes to
     the account's own person, so it names no path."""
 
     def __init__(self) -> None:
-        super().__init__("this account's disk use can't be measured, because the server can't open the account's "
-                         "folder. Ask the owner of the server to check it")
+        super().__init__("this account's disk use can't be measured, because the server can't open or count "
+                         "the account's folder. Ask the owner of the server to check it")
 
 
 def user_root(cfg, user_id: str) -> Path:
@@ -208,7 +208,8 @@ def require_contained(path: Path, root: Path, *, allow_missing: bool = True) -> 
     """Resolve `path` and raise if it is not inside `root`.
 
     Symlinks and Windows junctions that resolve outside `root` are refused. Cloud/volume reparse
-    points (for example OneDrive) that still resolve inside `root` are allowed.
+    points (for example OneDrive) that still resolve inside `root` are allowed. When it can't be looked at, the
+    ContainmentError's cause is that OSError.
     """
     try:
         root_r = resolve_path(root)
@@ -220,6 +221,15 @@ def require_contained(path: Path, root: Path, *, allow_missing: bool = True) -> 
     if not contained(candidate, root_r, allow_missing=allow_missing):
         raise ContainmentError("path escapes the account root")
     return candidate
+
+
+def names_a_path_inside(path: Path, root: Path) -> bool:
+    """Whether `path` lies in `root` by its name, links followed as far as they can be read: also for one that
+    `require_contained` could not look at."""
+    try:
+        return _is_within(resolve_path(path), resolve_path(root))
+    except (OSError, RuntimeError):
+        return _is_within(path.absolute(), root.absolute())
 
 
 def _escapes_via_link(path: Path, root: Path) -> bool:
@@ -236,8 +246,8 @@ def _escapes_via_link(path: Path, root: Path) -> bool:
             return False
         target = resolve_path(path)
         return not (target == root or target.is_relative_to(root))
-    except (OSError, RuntimeError, ValueError):
-        return True
+    except (OSError, RuntimeError, ValueError) as e:
+        raise ContainmentError(f"path is not usable: {e}") from e
 
 
 def session_dirs(cfg, s: dict) -> dict[str, Path]:
@@ -298,7 +308,10 @@ def _is_open(path: Path) -> bool:
 def _tree_bytes(path: Path) -> int:
     """Size of the folder `path` that the server keeps for an account. A folder inside it that can't be read is left
     out: the account's own programs can make one."""
-    return dir_size(path) if _is_open(path) else 0
+    try:
+        return dir_size(path) if _is_open(path) else 0
+    except SizeUnknown as e:
+        raise AccountUsageError() from e
 
 
 def account_usage_bytes(cfg, user_id: str) -> int:
@@ -318,7 +331,7 @@ def account_usage_bytes(cfg, user_id: str) -> int:
     for path in (workspaces_dir(cfg, user_id), transcripts_dir(cfg, user_id), artifacts_dir(cfg, user_id),
                  repos_dir(cfg, user_id), checkpoints_dir(cfg, user_id)):
         _is_open(path)
-    return dir_size(root)
+    return _tree_bytes(root)
 
 
 def settled_usage_bytes(cfg, user_id: str) -> int:

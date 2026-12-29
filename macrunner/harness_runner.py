@@ -46,7 +46,7 @@ from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, publ
                              workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION, RUNNER_RESULT_BYTES  # noqa: E402
 from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
-                             dir_size, remove_tree, resolve_path)
+                             SizeUnknown, dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, owed_handoff, schedule_launchd_handoff, update_status  # noqa: E402
 
 VERSION = MAC_CLIENT_VERSION
@@ -305,7 +305,10 @@ class Executor:
 
     def op_size(self, p: dict):
         ws = self.workspace(p["session"])
-        return dir_size(ws) if ws.exists() else 0
+        try:
+            return dir_size(ws) if ws.exists() else 0
+        except SizeUnknown as e:
+            raise OpError(str(e), "size_unknown") from e
 
     def op_put_file(self, p: dict):
         raw = p.get("content_b64") or ""
@@ -571,7 +574,9 @@ class Executor:
         self.op_kill_session(p)
         project = self.project(p)
         projects.discard(project, p["branch"])
-        remove_tree(self.workspace(p["session"]))
+        ws = self.workspace(p["session"])
+        remove_tree(ws)
+        projects.erase_unfinished_clones(ws, p["session"])
         self.drop_tmpdir(p["session"])
         return {"head": ""}
 
@@ -587,6 +592,7 @@ class Executor:
                 return {"removed": False, "reason": reason}
         if ws.exists():
             remove_tree(ws)
+        projects.erase_unfinished_clones(ws, sid)
         self.drop_tmpdir(sid)
         return {"removed": True}
 

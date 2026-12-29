@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .fileops import ToolError, dir_size
+from .fileops import SizeUnknown, ToolError, dir_size
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,7 @@ class DiskLimitExceeded(ToolError):
 
 
 FREE_POLL_SECONDS = 0.25         # free space is one cheap syscall, so it is polled often
+SIZE_RETRY_SECONDS = 0.5         # before a workspace whose size could not be counted is measured once more
 MIN_SCAN_SECONDS = 1.0           # a full workspace scan runs at least this far apart...
 SCAN_DUTY = 4                    # ...and at least this many times its own duration apart, so big trees cost little
 FREE_SLACK_BYTES = 256 * 2**20   # a command that starts under the free-space floor may still use this much (or half)
@@ -62,7 +63,15 @@ class DiskWatch:
         return shutil.disk_usage(self.root).free
 
     def _scan(self) -> tuple[int, int]:
-        """Measure the workspace (and the account): (size, account usage). Blocking: run it in a thread."""
+        """Measure the workspace (and the account): (size, account usage). A size that is unknown is measured once more:
+        what passes on its own stops no command. Blocking: run it in a thread."""
+        try:
+            return self._measure()
+        except SizeUnknown:
+            time.sleep(SIZE_RETRY_SECONDS)
+            return self._measure()
+
+    def _measure(self) -> tuple[int, int]:
         began = time.monotonic()
         free = self._free()     # before the walk, so what is written during it counts as space lost since the scan
         size = dir_size(self.root)
