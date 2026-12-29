@@ -321,12 +321,17 @@ class Reading:
         self.context.run(self.reads.__exit__, None, None, None)
 
 
+def added(ws: Path, number: int) -> Path:
+    """The file that `with_objects` puts into a folder. One of git's own may be there too: a name begins with any number."""
+    return ws / ".git" / "objects" / f"{number:02x}" / f"{0:038x}"
+
+
 def with_objects(root: Path, count: int, size: int) -> Path:
     """A workspace with `count` files of `size` bytes among its objects, that are holes only when `size` is large."""
     ws = repository(root, {"f": "1\n"})
     for number in range(count):
-        [name] = many_names(ws / ".git" / "objects", 1, 0 if size >= GB else size, folder=f"{number:02x}")
-        os.truncate(ws / ".git" / "objects" / f"{number:02x}" / name, size)
+        many_names(ws / ".git" / "objects", 1, 0 if size >= GB else size, folder=f"{number:02x}")
+        os.truncate(added(ws, number), size)
     return ws
 
 
@@ -418,8 +423,7 @@ def test_a_file_that_others_leave_no_handle_for_can_be_tried_again(tmp_path, mon
     if not projects._BY_HANDLE:
         pytest.skip("Linux only")
     ws = with_objects(tmp_path / "ws", 1, 2 << 20)
-    [large] = [f for f in (ws / ".git" / "objects" / "00").iterdir()]
-    large.write_bytes(os.urandom(2 << 20))
+    added(ws, 0).write_bytes(os.urandom(2 << 20))
     without_links(monkeypatch)
     monkeypatch.setattr(projects, "_COPIED", 1 << 20)
     assert projects.git(ws, "rev-parse", "HEAD", read_only=True).code == 0

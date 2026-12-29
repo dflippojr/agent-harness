@@ -12,9 +12,11 @@ or sdk/ fails it until the new site has an entry here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import secrets
+import socket
 import threading
 import time
 
@@ -22,6 +24,7 @@ import outbound_stub
 import pytest
 from outbound_registry import REGISTRY, Ctx, Outbound, Outcome
 from outbound_scan import scan
+from waits import LOOKS_NO_MORE, scaled
 
 HOST_MARGIN_SECONDS = 20  # what a loaded host may add on top of the stub's own waits before a call counts as hung
 
@@ -42,9 +45,10 @@ def stub():
 def hang_bound(entry) -> float:
     """How long a call may run without returning before it counts as hung (#1217).
 
-    The stub never holds a connection longer than HOLD, and a client waits at most CONNECT_CAP to connect, so one
-    attempt waits at most HOLD + CONNECT_CAP. A call may make `entry.attempts` attempts. HOST_MARGIN_SECONDS is what a
-    loaded host may add on top. A call still running past this is not waiting on the stub.
+    The stub never holds a connection longer than HOLD once it has the request, and a client waits at most CONNECT_CAP
+    to connect, so one attempt waits at most HOLD + CONNECT_CAP. A call may make `entry.attempts` attempts.
+    HOST_MARGIN_SECONDS is what a loaded host may add on top, also between a connection and its request (the stub's
+    REQUEST_WAIT). A call still running past this is not waiting on the stub.
     """
     return entry.attempts * (outbound_stub.HOLD + outbound_stub.CONNECT_CAP) + HOST_MARGIN_SECONDS
 
@@ -134,6 +138,43 @@ def test_a_call_that_never_returns_fails_its_case(tmp_path, monkeypatch):
             _run(entry, _stand_in_ctx(tmp_path, monkeypatch), hang_seconds=0.5)
     finally:
         release.set()
+
+
+HEAD = b"POST /v1/x HTTP/1.1\r\nHost: stub\r\nContent-Length: 11\r\n"
+
+
+@pytest.mark.parametrize("first, late", [
+    (b"", HEAD + b"Authorization: late-secret\r\n\r\nhello world"),
+    (HEAD, b"Authorization: late-secret\r\n\r\nhello world"),
+    (HEAD + b"\r\n", b"late-secret"),
+], ids=["the request", "the rest of its head", "its body"])
+def test_the_stub_waits_for_a_request_that_comes_late(stub, first, late):
+    """On a busy computer a client can take longer than 0.3 s from its connection to its request (#1161)."""
+    # An answer that came too early closes the connection. What counts is what the stub has read.
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", stub.port), scaled(10)) as client:
+        client.sendall(first)
+        time.sleep(0.5)
+        client.sendall(late)
+        client.recv(4096)
+    assert stub.received("late-secret")
+
+
+def test_the_stub_soon_answers_a_client_that_sends_no_http(stub, monkeypatch):
+    monkeypatch.setattr(outbound_stub, "REQUEST_WAIT", LOOKS_NO_MORE)
+    with socket.create_connection(("127.0.0.1", stub.port), scaled(10)) as client:
+        client.sendall(b"a-nonce\tand more\n")
+        assert client.recv(4096)
+    assert stub.received("a-nonce")
+
+
+def test_the_stub_counts_a_connection_before_its_request(stub, monkeypatch):
+    """So a call that connects more often than it may is found, also when it sends nothing."""
+    monkeypatch.setattr(outbound_stub, "REQUEST_WAIT", LOOKS_NO_MORE)
+    with socket.create_connection(("127.0.0.1", stub.port), scaled(10)):
+        end = time.monotonic() + scaled(10)
+        while not stub.hits and time.monotonic() < end:
+            time.sleep(0.01)
+        assert stub.hits == 1
 
 
 def test_every_outbound_call_site_is_registered():
