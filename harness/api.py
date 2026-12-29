@@ -31,6 +31,7 @@ from . import efficiency
 from . import google_signin
 from . import idempotency
 from . import local_owner
+from . import log_redaction
 from . import stables_shell
 from .body_fields import BodyList, ClosedBody
 from .request_body import json_body
@@ -44,6 +45,7 @@ from . import response_docs as docs
 from .response_docs import documented
 from .modules import principal_capabilities
 from .origins import LOOPBACK_HOSTS, daemon_origins, normalize_origin
+from .principal import credential_principal
 from .validation_errors import bounded_errors
 from .webgzip import WebGzipMiddleware
 
@@ -391,6 +393,9 @@ async def _access_guard(request: Request, call_next):
     # Issue #64: a linked Google session can select a member only on an admitted Serve login (precedence table in
     # docs/google-signin.md). With Google sign-in off this is exactly `resolve_access`.
     ident = m.google_signin.resolve(request, login)
+    admitted_by = getattr(request.state, "admitted_by", "")
+    if admitted_by:
+        ident = credential_principal(ident, admitted_by)
     web = request.state.web_auth
     request.state.access = ident
     if ident.kind in ("owner", "member") and ident.allowed and ident.user_id != "owner":
@@ -1267,22 +1272,27 @@ async def _conversation_events(request: Request, m: Manager, sid: str, after: in
     scope = owner_id(request)
     epoch = m.stream_epoch.get(scope, 0)
     key = _stream_key(request, m)
+
+    def live() -> bool:
+        return not sub.ended and _stream_live(m, scope, epoch, key)
     try:
+        if m.db.sessions.get_session(sid) is None:  # deleted since the route found it, before `sub` could hear of it
+            return
         yield ": connected\n\n"
         for e in m.db.sessions.events(sid, after):
-            if not _stream_live(m, scope, epoch, key):
+            if not live():
                 return
             last = e["seq"]
             yield sse(e)
-        while follow and _stream_live(m, scope, epoch, key):
+        while follow and live():
             if sub.overflowed:
                 for e in _resync_after_overflow(m, sub, sid, last):
-                    if not _stream_live(m, scope, epoch, key):
+                    if not live():
                         return
                     last = e["seq"]
                     yield sse(e)
             e, gone = await _next_bus_event(sub, request)
-            if gone or not _stream_live(m, scope, epoch, key):
+            if gone or not live():
                 return
             if e is None:
                 yield KEEPALIVE
@@ -1463,6 +1473,7 @@ def create_app(manager: Manager | None = None) -> FastAPI:
     # root. This catch-all mount is last so daemon/API routes always win.
     if shell is not None:
         app.mount("/", StaticFiles(directory=shell), name="web-root")
+    log_redaction.install()
     # Registered last so Host admission precedes even aliases/module middleware that return early.
     app.middleware("http")(guard)
     return app

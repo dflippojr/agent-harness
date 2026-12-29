@@ -783,8 +783,9 @@ so it must say who it is:
   only by the daemon's account. `python -m harness.cli` reads it automatically when it talks to `127.0.0.1` or `localhost`; other
   scripts can read the file or take it from `HARNESS_LOCAL_TOKEN`. Delete the file and restart the daemon to rotate it.
 - An App, device or owner API token (`Authorization: Bearer …`) on `/api/v1` and `/api/admin/v1`, an owner admin
-  token anywhere, an inference key on `/v1`, a runner token on the runner routes, or a stream ticket still works; its
-  route checks it as before.
+  token anywhere, an inference key on `/v1`, a runner token on the runner routes, or a stream ticket on the event
+  stream (`GET /api/v1/sessions/{ref}/events`, no other address or method) still works; its route checks it as before.
+  Only an owner admin token makes the caller the owner. The others count for what their route grants them.
 - `/health` and `/metrics` answer without a credential, so Prometheus and the restart scripts keep working. So does
   the App discovery document, `GET /api/v1` (exact path), which holds no credentials and lists no projects: an App
   reads it before it sends its token (#909).

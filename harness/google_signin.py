@@ -872,7 +872,7 @@ class GoogleSignin:
         return user_id
 
 
-# --- cookies and logging ---------------------------------------------------------------------------------------
+# --- cookies ---------------------------------------------------------------------------------------------------
 
 def set_session_cookie(response, token: str) -> None:
     response.set_cookie(SESSION_COOKIE, token, max_age=ABSOLUTE_SECONDS, path="/", secure=True, httponly=True,
@@ -890,28 +890,3 @@ def set_attempt_cookie(response, browser: str) -> None:
 
 def clear_attempt_cookie(response) -> None:
     response.delete_cookie(ATTEMPT_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
-
-
-class RedactCallbackQuery(logging.Filter):
-    """uvicorn's access log prints the request line; drop the callback's query (code, state, error)."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple):
-            record.args = tuple(_redact(a) for a in args)
-        if isinstance(record.msg, str) and CALLBACK_PATH + "?" in record.msg:
-            record.msg = _redact(record.msg)
-        return True
-
-
-def _redact(value):
-    if isinstance(value, str) and CALLBACK_PATH in value and "?" in value:
-        return re.sub(re.escape(CALLBACK_PATH) + r"\?\S*", CALLBACK_PATH + "?[redacted]", value)
-    return value
-
-
-def install_log_redaction() -> None:
-    for name in ("uvicorn.access", "uvicorn.error", "uvicorn"):
-        logger = logging.getLogger(name)
-        if not any(isinstance(f, RedactCallbackQuery) for f in logger.filters):
-            logger.addFilter(RedactCallbackQuery())
