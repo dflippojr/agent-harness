@@ -36,6 +36,7 @@ from .db import finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
 from .policy import ALLOW, ASK, DENY, TOOLS_ONLY, Decision, canonical_args, mcp_harness_tool, reusable_decision
 from .policy_paths import unshown_change
+from .principal import OWNER_USER_ID, session_user_id
 from .tools import truncate_middle
 
 if TYPE_CHECKING:
@@ -120,6 +121,15 @@ class _HeldSlot:
                 self.held = True
 
 
+class _CliStop:
+    """The stop of a session's CLI, until the CLI has ended. It goes by the container names, which the session's next CLI
+    gets too. `trying` is the latest try; once `taken` is set by that next run (`_take_over_stops`), no other follows."""
+
+    def __init__(self, cli: Transport | LeftOverCli, trying: asyncio.Task):
+        self.cli, self.trying, self.taken = cli, trying, asyncio.Event()
+        self.later: asyncio.Task | None = None      # `_stop_cli_later`, when no lock on a login has it
+
+
 class HostedRuns:
     """The hosted CLI half of `Runner` (harness/runner.py)."""
 
@@ -149,6 +159,7 @@ class HostedRuns:
         _read_clis: dict[str, Any]
         _cli_sessions: dict[str, Transport]
         _left_over_clis: dict[str, LeftOverCli]
+        _cli_stops: dict[str, list[_CliStop]]
         _unswept_runs: set[str]
         _backend_slots: dict[str, asyncio.Semaphore]
         _held_slots: dict[str, _HeldSlot]
@@ -360,6 +371,7 @@ class HostedRuns:
                       app_id=s.get("app_id") or "", **({"end_user": end_user} if end_user else {}), **extra)
         self._cli_sessions[sid] = cli
         self._unswept_runs.discard(sid)     # it removes what an earlier process left before it starts, or as it stops
+        await self._take_over_stops(sid)
         await cli.start()
         prompt = ("The harness restarted; continue the task." if recovered else
                   next((m["content"] for m in reversed(s["context"][1:])
@@ -976,29 +988,80 @@ class HostedRuns:
     async def _stop_cli(self, sid: str) -> None:
         """End the run's CLI, within CLI_STOP_SECONDS. This never fails the run's end: a CLI that may still be there by
         then is logged, and its login stays locked until it has ended (`_stop_cli_later`). The run's slot and its
-        other shares don't wait for that."""
+        other shares don't wait for that. Without a lock on its login, the session's next run removes it before its own
+        CLI starts; if an earlier process left it, or the session isn't the owner's own, it is tried again until then."""
         self.mcp_tokens.revoke(sid)
         self._mcp_grants.pop(sid, None)
         left_over = self._left_over_clis.pop(sid, None)
         cli = self._cli_sessions.pop(sid, None) or left_over
         if cli is None:
             return
-        stopping = asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}")
-        if await self._cli_ended(sid, stopping):
+        stop = _CliStop(cli, asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}"))
+        self._cli_stops.setdefault(sid, []).append(stop)
+        if await self._cli_ended(sid, stop.trying):
+            self._stop_over(sid, stop)
             return
         # From here to `keep` nothing may fail or wait: the login would be free with the CLI still there.
         held = self._held_slots.get(sid)
         login, name = (held.login, held.backend) if held is not None else ("", "")
-        if isinstance(cli, LeftOverCli):    # no slot is held for it, and nothing else tries again
-            login, name = cli.login or cli.container, cli.backend
+        if isinstance(cli, LeftOverCli):    # no slot is held for it
+            login, name = cli.login, cli.backend
         if login:
-            self._locks.keep(login, self._stop_cli_later(sid, cli, stopping), credential_sources.CredentialRefused(
+            self._locks.keep(login, self._stop_cli_later(sid, stop), credential_sources.CredentialRefused(
                 "provider_unavailable",
                 f"{name.title()} of session {sid} could not be stopped yet, so this sign-in is still in use and the session did "
                 "not start. The server keeps trying to stop it, and the sign-in is free once that worked; try again "
                 "in a few minutes."))
-        elif not stopping.done():   # nothing holds back this session's next run, and that uses the same container names
-            await self._cut_short(stopping)
+        elif stop.taken.is_set():   # the next run waits for this try, and removes what it leaves
+            return
+        elif left_over is not None or self._access_can_end(sid):
+            stop.later = asyncio.create_task(self._stop_cli_later(sid, stop), name=f"stop-cli-later-{sid}")
+        else:       # the session's next run removes it, under the same container names
+            if not stop.trying.done():
+                await self._cut_short(stop.trying)
+            self._stop_over(sid, stop)
+
+    def _access_can_end(self, sid: str) -> bool:
+        """Is the session a member's or an App's? Their access may end while its CLI is still there, and then no next run
+        removes that. Not knowing it must not fail the end of the run."""
+        try:
+            s = self.db.sessions.get_session(sid)
+            return s is not None and (bool(s.get("app_id")) or session_user_id(s) != OWNER_USER_ID)
+        except Exception:  # noqa: BLE001 - one try more does no harm
+            log.exception("session %s: could not look whose it is", sid)
+            return True
+
+    def _stop_over(self, sid: str, stop: _CliStop) -> None:
+        stops = self._cli_stops.get(sid, [])
+        if stop in stops:
+            stops.remove(stop)
+        if not stops:
+            self._cli_stops.pop(sid, None)
+
+    def clis_not_ended(self) -> set[str]:
+        """The sessions with a CLI that works, or whose stop has not succeeded yet."""
+        return {*self._cli_sessions, *self._left_over_clis, *self._cli_stops}
+
+    async def _take_over_stops(self, sid: str) -> None:
+        """Before the session's next CLI starts, which gets the container names of the one before: no new try to remove
+        that one begins, and one under way comes to its end first (each Docker call has a time limit). What it leaves is
+        removed as the new CLI starts, or else as this run ends."""
+        stops = list(self._cli_stops.get(sid, []))
+        if not stops:
+            return
+        # Before the wait: if this run is cancelled meanwhile, its end goes on with the tries.
+        self._left_over_clis[sid] = LeftOverCli(sid, self._live(sid)["backend"], "")
+        for stop in stops:
+            stop.taken.set()
+            stop.trying.add_done_callback(lambda _task, stop=stop: self._stop_over(sid, stop))
+        ended = True
+        for stop in stops:
+            if not await self._cli_ended(sid, stop.trying):
+                ended = False
+                if not stop.trying.done():
+                    await self._cut_short(stop.trying)
+        if ended:
+            self._left_over_clis.pop(sid, None)
 
     async def _stop_cli_first(self, sid: str) -> None:
         """`_stop_cli`, to its end even if the run is cancelled (again) meanwhile."""
@@ -1025,20 +1088,31 @@ class HostedRuns:
         stopping.cancel()
         await asyncio.wait({stopping})
 
-    async def _stop_cli_later(self, sid: str, cli: Transport | LeftOverCli, stopping: asyncio.Task) -> None:
-        """Try to end `cli` until it has ended: here, or by hand (`docker rm -f` of its container). Whatever goes wrong
-        in one try, the next one follows: the login is free only once this returns."""
+    async def _stop_cli_later(self, sid: str, stop: _CliStop) -> None:
+        """Try to end the CLI until it has ended: here, or by hand (`docker rm -f` of its container). Whatever goes wrong
+        in one try, the next one follows: the login is free only once this returns. The session's next run may take
+        it over; one with a lock on its login doesn't come that far."""
         while True:
             try:
-                if not stopping.done():     # it had its time in `_stop_cli`, or a try below, and gets as much again
-                    if await self._cli_ended(sid, stopping):
+                if not stop.trying.done():  # it had its time in `_stop_cli`, or a try below, and gets as much again
+                    if await self._cli_ended(sid, stop.trying):
                         break
-                    await self._cut_short(stopping)
-                await asyncio.sleep(CLI_STOP_RETRY_SECONDS)
-                stopping = asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}")
-                if await self._cli_ended(sid, stopping):
+                    await self._cut_short(stop.trying)
+                if await self._taken_within(stop, CLI_STOP_RETRY_SECONDS):
+                    return
+                stop.trying = asyncio.create_task(stop.cli.stop(), name=f"stop-cli-{sid}")
+                if await self._cli_ended(sid, stop.trying):
                     break
             except Exception:
                 log.exception("session %s: a try to stop its CLI failed", sid)
-                await asyncio.sleep(CLI_STOP_RETRY_SECONDS)
+                if await self._taken_within(stop, CLI_STOP_RETRY_SECONDS):
+                    return
+        self._stop_over(sid, stop)
         log.info("session %s: its CLI has ended and its login is free", sid)
+
+    @staticmethod
+    async def _taken_within(stop: _CliStop, seconds: float) -> bool:
+        """Wait that long. True, and at once, when the session's next run has taken `stop` over."""
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop.taken.wait(), seconds)
+        return stop.taken.is_set()

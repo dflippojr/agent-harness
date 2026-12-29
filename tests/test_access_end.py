@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import access_end, cli_backends, cli_domains, end_users, storage
+from harness import access_end, cli_backends, cli_domains, end_users, hosted_runs, storage
 from harness import clone as clone_mod
 from harness.admin import PREFIX
 from harness.api import create_app
@@ -24,7 +24,7 @@ from harness.github_auth import MemberOps
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
 from harness.principal import OWNER_USER_ID
-from harness.runner import ACTIVE, access_ended
+from harness.runner import ACTIVE, END_PENDING, access_ended
 from host_git import needs_host_git
 from test_app_stores import BALANCE
 from test_daemon import call, make_cfg
@@ -408,6 +408,8 @@ def test_giving_access_back_cancels_what_was_left(tmp_path, kind):
         who.mark()
         assert who.give_back().status_code == 200
         assert all_cancelled(who, work.values()) and not who.marked()
+        if kind == "member":        # a row for each; for an App the log has the revoke and the restore
+            assert [row["outcome"] for row in audit(m, "cancel", who.id)] == ["ok"] * len(work)
 
 
 def test_a_restore_that_is_refused_cancels_nothing(tmp_path):
@@ -552,6 +554,38 @@ def test_a_command_that_a_runner_kept_over_a_restart_is_stopped(tmp_path, back):
         commands.op_kill_session({"session": sid})
 
 
+@pytest.mark.parametrize("command", ["run_shell", "verify", "git_clone"])
+def test_a_resumed_run_stops_the_command_that_a_runner_kept(tmp_path, command):
+    """Each of these runs a command on the runner; the test only changes which of them the run says it was in."""
+    cfg = mac_cfg(tmp_path)
+    client, m = server(tmp_path, cfg=cfg)
+    commands = executor(tmp_path, [tmp_path])
+    with client:
+        who = Someone(client, m, "app")
+        runner = LastingRunner(m.hub, commands)
+        client.portal.call(runner.start)
+        wait_for(lambda: m.hub.online("macbook"))
+        sid = who.start("shell", project="mac-scratch")
+        wait_for(lambda: commands.procs)
+        old = list(commands.procs.values())
+        client.portal.call(runner.stop)
+    try:
+        client, again = server(tmp_path, cfg=cfg)
+        executing = again.db.sessions.get_session(sid)["run"]["executing"]
+        again.db.for_session(sid).write(
+            lambda: again.db.sessions.patch_run(sid, executing={**executing, "name": command}))
+        with client:
+            who.client, who.m = client, again
+            runner = LastingRunner(again.hub, commands)
+            client.portal.call(runner.start)
+            wait_for(lambda: all(proc.poll() is not None for proc in old))
+            assert who.end().status_code == 204
+            assert who.status(sid) == "cancelled"
+            client.portal.call(runner.stop)
+    finally:
+        commands.op_kill_session({"session": sid})
+
+
 @pytest.mark.parametrize("backend, target", [("local", "macbook"), ("claude", "tower")])
 @pytest.mark.parametrize("way", ["its run ends at once", "it is cancelled already", "no run works on it",
                                  "its end was interrupted"])
@@ -606,6 +640,223 @@ def test_a_left_over_container_that_does_not_go_is_tried_again(tmp_path, monkeyp
         assert who.status(sid) == "cancelled" and not removed
         broken[0] = False
         wait_for(lambda: f"harness-{sid}-claude" in removed)
+
+
+class Containers:
+    """A container engine for the hosted CLIs, and the CLIs. `log` says in order what happened to their containers: each
+    start, and each removal with what it found."""
+
+    def __init__(self, monkeypatch, runner):
+        self.log: list[str] = []
+        self.running: set[str] = set()
+        self.fails = False          # Docker removes nothing
+        self.works_from_next_start = False
+        self.held: threading.Event | None = None        # the next removal waits for this inside `docker rm`
+        self.holding = threading.Event()
+        monkeypatch.setattr(cli_backends, "run_cmd", self.run_cmd)
+        runner.cli_factory = self.cli
+        runner._cli_credentials = lambda *_args: (
+            {"policy": "subscription", "source": "made up", "assignment_id": ""}, False, "")
+
+    async def run_cmd(self, cmd, **_kwargs):
+        name = cmd[-1]
+        cli = cmd[1] == "rm" and name.endswith("-claude")
+        if cli and self.held is not None:
+            held, self.held = self.held, None
+            self.holding.set()
+            await asyncio.to_thread(held.wait, scaled(20))
+        if self.fails:
+            return 1, "", "made to fail"
+        if cli:
+            self.log.append("removed" if name in self.running else "nothing there")
+            self.running.discard(name)
+        return 0, "", ""
+
+    def cli(self, session_id, **_kwargs):
+        engine, name = self, f"harness-{session_id}-claude"
+
+        class Cli:
+            backend_session_id, container = "made-up", name
+
+            async def start(self):
+                if engine.works_from_next_start:
+                    engine.fails = False
+                await cli_backends.clear_container(name)
+                assert name not in engine.running, "the name is taken"
+                engine.running.add(name)
+                engine.log.append("started")
+
+            async def initialize(self, _prompt):
+                await asyncio.Event().wait()
+
+            async def stop(self):
+                await cli_backends.end_container(name)
+        return Cli()
+
+
+def stopped_at_the_end(tmp_path, monkeypatch, kind: str):
+    """The server stopped before a hosted session's end was over, and is made anew while Docker removes nothing. Its CLI
+    is still there. `kind` says whose the session is: the owner's, an App's that was revoked, or an end user's."""
+    monkeypatch.setattr(hosted_runs, "CLI_STOP_RETRY_SECONDS", 0.05)
+    cfg = make_cfg(tmp_path)
+    cfg.backends["claude"] = BackendConfig(enabled=True)
+    client, m = server(tmp_path, cfg=cfg)
+    with client:
+        who = Someone(client, m, "app")
+        if kind == "the owner":
+            who.headers = H(OWNER)
+        sid = who.start("say ok")
+        wait_for(lambda: who.status(sid) == "done" and sid not in m.tasks)
+
+        def ending() -> None:
+            m.db.sessions.update_session(sid, backend="claude", model="claude-opus-5",
+                                         status="running" if kind == "a revoked App" else "done",
+                                         end_user="dana" if kind == "an end user" else "")
+            m.db.sessions.patch_run(sid, **{END_PENDING: True})
+        m.db.for_session(sid).write(ending)
+        if kind == "a revoked App":
+            who.mark()
+    client, m = server(tmp_path, cfg=cfg)
+    who.client, who.m = client, m
+    engine = Containers(monkeypatch, m.runner)
+    engine.fails, engine.running = True, {f"harness-{sid}-claude"}
+    return client, m, who, sid, engine
+
+
+def say(who: Someone, sid: str, content: str = "go on") -> None:
+    answer = who.client.post(f"/api/v1/sessions/{sid}/messages", headers=who.headers, json={"content": content})
+    assert answer.status_code == 200, answer.text
+
+
+def given_back(who: Someone, kind: str) -> None:
+    if kind == "a revoked App":
+        answer = who.give_back()
+        assert answer.status_code == 200, answer.text
+        who.headers = {"Authorization": f"Bearer {answer.json()['key']}"}
+
+
+WHOSE = pytest.mark.parametrize("kind", ["the owner", "a revoked App"])
+
+
+@WHOSE
+def test_the_next_run_keeps_its_cli_when_an_earlier_one_is_still_being_removed(tmp_path, monkeypatch, kind):
+    """Docker works again from the start of the next run on. Each earlier try failed, and the next would be due soon."""
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, kind)
+    engine.works_from_next_start = True
+    with client:
+        wait_for(lambda: sid not in m.tasks and who.status(sid) not in ACTIVE)
+        given_back(who, kind)
+        say(who, sid)
+        wait_for(lambda: "started" in engine.log)
+        time.sleep(0.5)      # ten times the time between two tries
+        assert engine.log == ["removed", "started"] and engine.running
+        assert client.post(f"/api/v1/sessions/{sid}/cancel", headers=who.headers).status_code == 200
+        assert engine.log == ["removed", "started", "removed"] and not engine.running
+
+
+@WHOSE
+def test_the_next_cli_starts_after_a_removal_that_is_under_way(tmp_path, monkeypatch, kind):
+    """The message comes while a later try is inside `docker rm` of the name that the next CLI gets."""
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, kind)
+    with client:
+        wait_for(lambda: sid not in m.tasks and who.status(sid) not in ACTIVE)
+        given_back(who, kind)
+        go_on = engine.held = threading.Event()
+        try:
+            assert engine.holding.wait(scaled(20))
+            engine.fails = False
+            say(who, sid)
+            wait_for(lambda: sid in m.runner._cli_sessions)
+            time.sleep(0.3)
+            before = list(engine.log)
+        finally:
+            go_on.set()
+        wait_for(lambda: len(engine.log) >= 3)
+        time.sleep(0.3)
+        assert engine.log == ["removed", "nothing there", "started"] and engine.running
+        assert before == []
+
+
+def test_a_run_that_is_cancelled_before_its_cli_starts_leaves_the_earlier_one_to_a_later_try(tmp_path, monkeypatch):
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, "the owner")
+    with client:
+        wait_for(lambda: sid not in m.tasks and who.status(sid) not in ACTIVE)
+        go_on = engine.held = threading.Event()
+        try:
+            assert engine.holding.wait(scaled(20))
+            say(who, sid)
+            wait_for(lambda: sid in m.runner._cli_sessions)
+            assert client.post(f"/api/v1/sessions/{sid}/cancel", headers=who.headers).status_code == 200
+        finally:
+            go_on.set()
+        assert engine.running and "started" not in engine.log
+        engine.fails = False
+        wait_for(lambda: not engine.running)
+        wait_for(lambda: not m.runner.clis_not_ended())
+
+
+def test_an_end_users_next_run_is_refused_until_the_earlier_cli_has_ended(tmp_path, monkeypatch):
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, "an end user")
+    with client:
+        wait_for(lambda: sid not in m.tasks)
+        say(who, sid)
+        wait_for(lambda: who.status(sid) == "failed" and sid not in m.tasks)
+        assert m.db.sessions.get_session(sid)["run"]["failure"]["code"] == "provider_unavailable" and engine.log == []
+        engine.fails = False
+        wait_for(lambda: not m.runner._locks._kept)
+        say(who, sid)
+        wait_for(lambda: "started" in engine.log)
+        time.sleep(0.3)
+        assert engine.log == ["removed", "nothing there", "started"]
+
+
+@pytest.mark.parametrize("left_by", ["a run that is cancelled", "a run that was over before", "an earlier process"])
+def test_a_revoke_names_a_cli_that_does_not_end_until_it_has(tmp_path, monkeypatch, left_by):
+    client, m, who, sid, engine = stopped_at_the_end(tmp_path, monkeypatch, "an App")
+    with client:
+        wait_for(lambda: sid not in m.tasks)
+        if left_by != "an earlier process":
+            engine.fails = False
+            wait_for(lambda: not m.runner.clis_not_ended())     # nothing of the earlier process is left
+            say(who, sid)
+            wait_for(lambda: "started" in engine.log and who.status(sid) == "running")
+            engine.fails = True
+        if left_by == "a run that was over before":
+            assert client.post(f"/api/v1/sessions/{sid}/cancel", headers=who.headers).status_code == 200
+            wait_for(lambda: sid not in m.tasks)
+        for _ in range(2):
+            answer = who.end()
+            assert answer.status_code == 503, answer.text
+            assert answer.json()["error"]["details"] == {"failed": ["stopping their work"]}
+        assert who.status(sid) in ("done", "cancelled") and sid not in m.tasks
+        engine.fails = False
+        wait_for(lambda: not engine.running and not m.runner.clis_not_ended())
+        assert who.end().status_code == 204
+        assert who.end().status_code == 404
+
+
+@pytest.mark.parametrize("kind", ["member", "app"])
+def test_a_sandbox_that_does_not_stop_is_named_and_tried_again(tmp_path, kind):
+    client, m = server(tmp_path)
+
+    class Stuck:
+        stop_failed, goes, tries = True, False, 0
+
+        async def remove(self):
+            self.tries += 1
+            self.stop_failed = not self.goes
+    with client:
+        who = Someone(client, m, kind)
+        sid, others = who.start("say ok"), client.post("/sessions", headers=H(OWNER), json={"prompt": "say ok"}).json()["id"]
+        wait_for(lambda: not m.tasks)
+        box = m.runner._sandboxes[sid] = Stuck()
+        owners = m.runner._sandboxes[others] = Stuck()
+        answer = who.end()
+        assert answer.status_code == 503, answer.text
+        assert answer.json()["error"]["details"] == {"failed": ["stopping their work"]}
+        box.goes = True
+        assert who.end().status_code == (200 if kind == "member" else 204)
+        assert box.tries == 2 and owners.tries == 0
 
 
 def test_a_clone_from_a_public_address_is_stopped(tmp_path, monkeypatch):
@@ -698,7 +949,28 @@ def test_a_sign_in_whose_container_stays_is_tried_again(tmp_path, monkeypatch, t
         assert who.end().status_code == 404 and removed == ["second", "first"]
 
 
+@pytest.mark.parametrize("state, ended", [("removing", True), ("exited", True), ("running", False)])
+def test_a_sign_in_whose_container_docker_is_removing_already_has_ended(tmp_path, monkeypatch, state, ended):
+    """What `docker rm -f` answers when the program ended by itself and `--rm` came first."""
+    client, m = server(tmp_path)
+
+    def docker(cmd, **_kwargs):
+        if cmd[1] == "container":
+            return subprocess.CompletedProcess(cmd, 0, f"{state}\n".encode(), b"")
+        said = b"Error response from daemon: removal of container first is already in progress\n"
+        return subprocess.CompletedProcess(cmd, 1, b"", said)
+    with client:
+        who = Someone(client, m, "app")
+        monkeypatch.setattr(end_users.subprocess, "run", docker)
+        m.end_user_logins._attempts["first"] = Attempt("first", who.id, "alice", "claude", time.time() + 600,
+                                                       container="first", state="waiting")
+        assert who.end().status_code == (204 if ended else 503)
+        assert who.end().status_code == (404 if ended else 503)
+
+
 def test_an_erase_goes_on_when_a_sign_in_container_stays(tmp_path, monkeypatch):
+    """A sign-in that could not be ended doesn't end the erase by itself: it goes on to the login volumes. Their removal
+    is a stand-in that works. Docker refuses it while a container uses one of them; the next test is about that."""
     client, m = server(tmp_path)
 
     def docker(cmd, **_kwargs):
@@ -717,3 +989,21 @@ def test_an_erase_goes_on_when_a_sign_in_container_stays(tmp_path, monkeypatch):
         assert m.db.for_app(who.id).sessions.end_users() == ["alice"]
         client.portal.call(lambda: m.erase_app(who.id))
         assert m.db.main.credentials.get_api_key(who.id)["erased_at"] is not None
+
+
+def test_an_erase_that_docker_refuses_a_login_volume_stays_open(tmp_path, monkeypatch):
+    """Docker's answer while a container uses the volume, running or not."""
+    client, m = server(tmp_path)
+
+    async def docker(cmd, **_kwargs):
+        assert cmd[1:3] == ["volume", "rm"], cmd
+        return 1, "", f"Error response from daemon: remove {cmd[-1]}: volume is in use - [made up]"
+    monkeypatch.setattr(cli_domains, "run_cmd", docker)
+    with client:
+        who = Someone(client, m, "app")
+        m.db.for_app(who.id).sessions.register_end_user("alice")
+        assert who.end().status_code == 204
+        with pytest.raises(RuntimeError, match="volume is in use"):
+            client.portal.call(lambda: m.erase_app(who.id))
+        assert m.db.main.credentials.get_api_key(who.id)["erased_at"] is None
+        assert m.db.for_app(who.id).sessions.end_users() == ["alice"]

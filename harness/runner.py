@@ -348,6 +348,7 @@ class Runner(HostedRuns):
         # Of those, the ones for which nothing has stopped yet what an earlier process left (`_stop_earlier_run`).
         self._unswept_runs: set[str] = set()
         self._left_over_clis: dict[str, LeftOverCli] = {}   # for `_stop_cli`, by session
+        self._cli_stops: dict[str, list] = {}       # the stops of hosted CLIs that aren't over (`_CliStop`), by session
         self._cli_sessions: dict[str, ClaudeSession | CodexSession | CursorSession | PrintModeSession] = {}
         self._backend_slots = {name: asyncio.Semaphore(max(1, backend.max_sessions))
                                for name, backend in cfg.backends.items()}
@@ -1366,7 +1367,7 @@ class Runner(HostedRuns):
     async def _run_local(self, sid: str, s: dict, recovered: bool) -> None:
         if recovered:
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
-            if (s["run"].get("executing") or {}).get("name") in ("run_shell", "git_clone"):
+            if (s["run"].get("executing") or {}).get("name") in compaction.COMMAND_TOOLS:
                 await self.sandbox(s).restart()  # kill the orphaned command
             self._unswept_runs.discard(sid)
         with telemetry.span("run_setup"):
@@ -3081,6 +3082,20 @@ class Runner(HostedRuns):
             self.admitted.pop(sid, None)
             self.user_cancelled.discard(sid)
             self._unended.discard(sid)
+
+    async def not_ended(self, theirs: Callable[[dict], bool]) -> list[str]:
+        """Of the sessions for which `theirs` is true, those whose hosted CLI may still run, or whose sandbox could not
+        be stopped and can't be removed now either. For sessions whose access has ended: no run needs the sandbox."""
+        def mine(sid: str) -> bool:
+            s = self.db.sessions.get_session(sid)
+            return s is not None and theirs(s)
+        left = {sid for sid in self.clis_not_ended() if mine(sid)}
+        for sid, sandbox in list(self._sandboxes.items()):
+            if getattr(sandbox, "stop_failed", False) and mine(sid):
+                await sandbox.remove()
+                if sandbox.stop_failed:
+                    left.add(sid)
+        return sorted(left)
 
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""

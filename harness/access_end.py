@@ -46,6 +46,7 @@ class AccessEnd:
         await self._step(failed, "stopping their GitHub access", asyncio.to_thread, m.github_auth.member_disabled, user_id)
         await self._step(failed, "removing their stored keys", asyncio.to_thread, m.member_keys.purge, user_id)
         await self._ended(failed, user_id=user_id)
+        await self._containers_ended(failed, user_id=user_id)
         await self._step(failed, "the audit record", asyncio.to_thread, self._record_stopped, actor_id, user_id)
         if WORK_STEP not in failed:     # it waits for their hosted runs, which may never end then
             await self._step(failed, "removing their CLI state", m.drop_owed_member_state, user_id)
@@ -72,14 +73,18 @@ class AccessEnd:
         await self._step(failed, "ending the sign-ins of its users", asyncio.to_thread,
                          self.m.end_user_logins.cancel_app, app_id)
         await self._ended(failed, app_id=app_id)
+        await self._containers_ended(failed, app_id=app_id)
         retried = app_id in self._unfinished
         (self._unfinished.add if failed else self._unfinished.discard)(app_id)
         return len(work) or int(retried), failed
 
     async def leftovers(self, *, user_id: str = "", app_id: str = "") -> list[str]:
-        """Before access is given back: cancel what is still active, so that it doesn't go on."""
+        """Before access is given back: cancel what is still active, so that it doesn't go on. A container that is still
+        to be removed doesn't hold it up: the session's next run waits for that (`HostedRuns._take_over_stops`)."""
         failed: list[str] = []
-        await self._cancel(user_id=user_id, app_id=app_id)
+        work = await self._cancel(user_id=user_id, app_id=app_id)
+        if user_id:
+            self._unrecorded.setdefault(user_id, set()).update(work)
         await self._ended(failed, user_id=user_id, app_id=app_id)
         if user_id:
             await self._step([], "the audit record", asyncio.to_thread, self._record_stopped, OWNER_USER_ID, user_id)
@@ -135,9 +140,22 @@ class AccessEnd:
         live = []
         for sid, task in list(self.m.tasks.items()):
             s = self.m.db.sessions.get_session(sid)
-            if s is not None and (session_user_id(s) == user_id if user_id else s.get("app_id") == app_id):
+            if s is not None and _theirs(s, user_id, app_id):
                 live.append(task)
         return live
+
+    async def _containers_ended(self, failed: list[str], *, user_id: str = "", app_id: str = "") -> None:
+        """A session is `cancelled` before the container of its hosted CLI or its sandbox has gone. Names the work as not
+        stopped while one may still run. The server goes on trying to remove a CLI's; a sandbox's is tried here."""
+        try:
+            left = await self.m.runner.not_ended(lambda s: _theirs(s, user_id, app_id))
+        except Exception:  # noqa: BLE001 - not known to be stopped
+            log.exception("ending an access: could not look at the containers")
+            left = ["unknown"]
+        if left:
+            log.error("ending an access: a container of %d sessions may still run", len(left))
+            if WORK_STEP not in failed:
+                failed.append(WORK_STEP)
 
     def _cancel_one(self, sid: str) -> None:
         m = self.m
@@ -167,6 +185,10 @@ class AccessEnd:
                     self._cancel_one(sid)
         log.error("ending an access: %d sessions are still active", len(work))
         failed.append(WORK_STEP)
+
+
+def _theirs(s: dict, user_id: str, app_id: str) -> bool:
+    return session_user_id(s) == user_id if user_id else s.get("app_id") == app_id
 
 
 def _nothing() -> None:

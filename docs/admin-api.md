@@ -309,7 +309,10 @@ queue or wait, and only then closes their live streams and web sign-ins, stops t
 deletes their stored API keys with the state of the hosted CLIs that used them. Their data stays. The record alone is enough: from
 then on nothing of theirs starts or resumes, also after a restart. When a later step fails, the others are still done
 and the answer is a `503` with code `disable_incomplete`; `error.details.failed` names the steps. The member is off
-all the same. Send the same request again to finish, or restart the server, which finishes it too. Enabling a member
+all the same. Send the same request again to finish, or restart the server, which finishes it too. `stopping their work`
+is also named while the container of a hosted CLI or a sandbox of theirs could not be stopped: the server tries to
+remove a CLI's again every 15 seconds, and a sandbox's with the next request. A restart doesn't
+finish that: the server no longer knows of the container then. Enabling a member
 brings back no cancelled work; if some of it could not be stopped, the answer is a `503` with code `work_not_stopped`
 and the member stays off.
 
@@ -487,7 +490,7 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
 - **Revoke.** `DELETE /keys/{kid}` on an App or device key kills its token at once, cancels all its sessions that run,
   queue or wait, on the server and on a runner, and ends the sign-ins its users have open. A restart doesn't resume
   them. A picture that the App asked for and an inference answer under way go on to their end. If a step fails, the answer is a `503` with code `revoke_incomplete`, and `error.details.failed` names it: the
-  key is revoked all the same, and the same request again finishes it. A revoke that has nothing left to do is a `404`.
+  key is revoked all the same, and the same request again finishes it. The names mean the same as for a member. A revoke that has nothing left to do is a `404`.
   It also schedules the erasure of the App's whole store and folder 7 days later: `GET /keys` shows `revoked_at` and `erase_after` (Unix seconds), and the Apps
   card lists it under "Revoked: data to be erased" with the date. Owner keys have no erasure.
 - **Stables** (`app-web`) is the owner's own App (#330 decision 4): its store holds the owner's and members'

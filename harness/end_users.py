@@ -271,13 +271,10 @@ class EndUserLogins:
         except OSError:
             pass
         if self._docker:  # `docker run` was killed; its container may outlive the client
-            done = subprocess.run(["docker", "rm", "-f", attempt.container], capture_output=True, timeout=30,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
-            said = (done.stderr or b"").decode("utf-8", "replace")
-            if done.returncode != 0 and not sandbox.container_not_found(said, attempt.container):
-                log.warning("could not remove sign-in container %s: %s", attempt.container, said.strip()[-300:])
-                return
-        attempt.left = False
+            from . import cli_backends  # it imports this module
+            attempt.left = not cli_backends.end_container_here(attempt.container)
+        else:
+            attempt.left = False
 
     def _end_all(self, attempts: list[Attempt]) -> bool:
         """End each of `attempts`, whatever goes wrong with another. Whether nothing of them is left."""

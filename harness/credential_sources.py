@@ -72,21 +72,27 @@ class KeyedLocks:
 
     def __init__(self) -> None:
         self._locks: dict[str, list] = {}  # key -> [lock, holders and waiters]
-        self._kept: dict[str, tuple[asyncio.Task, CredentialRefused]] = {}
+        self._kept: dict[str, list[asyncio.Task]] = {}
+        self._refusals: dict[asyncio.Task, CredentialRefused] = {}
 
     def keep(self, key: str, freed: Coroutine, refusal: CredentialRefused) -> None:
         """Until `freed` has returned, `hold(key)` raises `refusal`, also for those that wait already: they learn why
-        they can't go on instead of waiting without an end. If `freed` raises (logged) or is cancelled, the key stays
-        kept and nothing tries again, so `freed` has to get over its own errors."""
+        they can't go on instead of waiting without an end. A key kept more than once is free after the last. If
+        `freed` raises (logged) or is cancelled, the key stays kept and nothing tries again, so `freed` has to get over
+        its own errors."""
         def ended(task: asyncio.Task) -> None:
             if task.cancelled():
                 return
             if (error := task.exception()) is not None:
                 log.error("a kept credential stays in use: %s: %s", type(error).__name__, error, exc_info=error)
-            elif key in self._kept and self._kept[key][0] is task:
+                return
+            del self._refusals[task]
+            self._kept[key].remove(task)
+            if not self._kept[key]:
                 del self._kept[key]
         task = asyncio.create_task(freed, name="credential-kept")
-        self._kept[key] = (task, refusal)
+        self._kept.setdefault(key, []).append(task)
+        self._refusals[task] = refusal
         task.add_done_callback(ended)
 
     @contextlib.asynccontextmanager
@@ -96,7 +102,7 @@ class KeyedLocks:
         try:
             async with entry[0]:
                 if key in self._kept:
-                    kept = self._kept[key][1]
+                    kept = self._refusals[self._kept[key][-1]]
                     raise CredentialRefused(kept.code, str(kept))
                 yield
         finally:
