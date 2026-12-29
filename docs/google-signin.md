@@ -153,7 +153,8 @@ or UserInfo call.
 3. The member's session is created, and any earlier session in that browser is revoked. The browser is redirected
    with a generic result. Failures never reveal whether a Google account, code, `sub`, email, or member exists.
 
-The uvicorn access log redacts the callback's query string.
+The uvicorn access log redacts the callback's query string, the value of an event stream's `ticket` on any address, and
+the token of a one-tap approval link (`harness/log_redaction.py`).
 
 ## Web sessions
 

@@ -318,7 +318,8 @@ def test_git_clone_tool_refuses_host_clones(refuse, tmp_path, monkeypatch, mode)
     root, repos = tmp_path / "ws", tmp_path / "repos"
     root.mkdir()
     (repos / "demo").mkdir(parents=True)
-    workspace = tools.Workspace(root, None, repos, 8000, public_clone_only=mode == "member")
+    workspace = tools.Workspace(root, None, repos, 8000, public_clone_only=mode == "member",
+                                local_sources=lambda: True)
     url = "local:demo" if mode == "local" else "https://github.com/o/r"
     _no_processes(monkeypatch)
 

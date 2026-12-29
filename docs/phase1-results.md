@@ -27,7 +27,8 @@ Built and tested 2026-09-14 against the always-on Qwen3.6-35B-A3B server (64K co
   gateway, no container-to-container traffic). `run_shell` with `network: true` asks for approval, then
   attaches `harness-egress` only for that command. While attached, the host and LAN are reachable too.
 - **`git_clone`** accepts `https://` URLs (cloned inside the sandbox with network; github/gitlab/codeberg are
-  allowed without asking) or `local:<name>` for repos under `D:/Agents/repos` (cloned host-side, no network).
+  allowed without asking) or `local:<name>` for repos under `D:/Agents/repos` (cloned host-side, no network;
+  only in the owner's own sessions).
   Private GitHub repos need credentials, which sandboxes don't have: that's Phase 3 (project registry).
 - **Restart semantics.** A tool call that was executing when the daemon died is reported to the model as
   "effects unknown, check before retrying", and the container is restarted to kill the orphaned command. A

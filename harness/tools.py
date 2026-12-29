@@ -38,9 +38,10 @@ def _fn(name: str, description: str, properties: dict, required: list[str] | Non
 def tool_schemas(read_lines: int, target: str = "tower", *, search_matches: int = 100,
                  read_file_lines_max: int = 2000, search_matches_max: int = 500,
                  run_shell_chars: int = 20000, run_shell_chars_max: int = 100000,
-                 include_verify: bool = True) -> list[dict]:
+                 include_verify: bool = True, local_sources: bool = True) -> list[dict]:
     clone = ("Clone a git repository into the workspace. url is an https URL, or local:<name> for a repository "
-             "hosted on this machine." if target == "tower" else "Clone a git repository (https URL) into the workspace.")
+             "hosted on this machine." if target == "tower" and local_sources
+             else "Clone a git repository (https URL) into the workspace.")
     schemas = [
         _fn("list_files", "List files and directories under a workspace path.", {
             "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'"},
@@ -202,9 +203,11 @@ class Workspace:
 
     def __init__(self, root: Path, sandbox: Sandbox, repos_dir: Path, context_tokens: int, host_toolkits=(),
                  public_clone_only: bool = False, clone_max_bytes: int | None = None,
-                 tool_output: ToolOutputConfig | None = None, verify_checks: list | None = None):
+                 tool_output: ToolOutputConfig | None = None, verify_checks: list | None = None,
+                 local_sources: Callable[[], bool] = lambda: False):
         self.tool_output = tool_output or ToolOutputConfig()
         self.verify_checks = list(verify_checks or [])
+        self.local_sources = local_sources   # whether git_clone may read `repos_dir`; no, unless the caller says so
         self.files = FileOps(root, context_tokens, read_lines=self.tool_output.read_file_lines,
                              read_lines_max=self.tool_output.read_file_lines_max,
                              search_matches=self.tool_output.search_matches,
@@ -250,6 +253,10 @@ class Workspace:
             except CloneRefused as e:
                 raise ToolError(str(e)) from e
             return url, None, clone_dest(url)
+        if re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?/[^\s'\"`$\\]+", url):
+            return url, None, clone_dest(url)
+        if not self.local_sources():    # before anything is looked up: the answer is the same for every name
+            raise ToolError("url must be https://...; repositories on this machine are only for the owner's own sessions")
         if url.startswith("local:"):
             name = url[len("local:"):]
             if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
@@ -259,8 +266,6 @@ class Workspace:
                 available = sorted(p.name for p in self.repos_dir.iterdir()) if self.repos_dir.is_dir() else []
                 raise ToolError(f"no local repository {name!r}; available: {', '.join(available) or 'none'}")
             return url, source, clone_dest(url)
-        if re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?/[^\s'\"`$\\]+", url):
-            return url, None, clone_dest(url)
         raise ToolError("url must be https://... or local:<name>")
 
     async def _clone_outside(self, target: Path, clone: Callable[[Path], Awaitable[None]]) -> None:
@@ -281,12 +286,13 @@ class Workspace:
                 await finish_then_cancel(asyncio.to_thread(remove_tree, outside))
 
     async def _clone_local(self, source: Path, tree: Path, branch_args: list[str]) -> None:
-        """`--dissociate`: of a repository that borrows objects itself, those are copied too."""
+        """`--no-local`: git copies what a branch, a tag or HEAD reaches, not the repository's files as they are. What it
+        borrows from another repository is copied too."""
         from .projects import NO_LAZY_FETCH, GitResult, git_could_not, workspace_args
         code, out, err = await run_cmd(
-            ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-hardlinks", "--dissociate",
-                                     *branch_args, "--", str(source), str(tree)])],
-            timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN)
+            ["git", *workspace_args(["-c", "core.autocrlf=false", "clone", "--no-local", *branch_args, "--",
+                                     str(source), str(tree)])],
+            timeout=600, env=NO_LAZY_FETCH, drain=CLIENT_DRAIN, group=True)
         if code != 0:
             raise _host_clone_failed(git_could_not("could not clone the project's repository", GitResult(code, out, err)))
 
@@ -351,7 +357,8 @@ class Workspace:
                             read_file_lines_max=limits.read_file_lines_max,
                             search_matches_max=limits.search_matches_max,
                             run_shell_chars=limits.run_shell_chars,
-                            run_shell_chars_max=limits.run_shell_chars_max) + extra
+                            run_shell_chars_max=limits.run_shell_chars_max,
+                            local_sources=self.local_sources()) + extra
 
     async def verify(self) -> ToolOutput:
         async def exec_cmd(command: str, timeout: int):

@@ -99,6 +99,9 @@ FILE_SPLIT_HINTS = {
 # that run's end from where it stopped (Manager.start).
 END_PENDING = "end_pending"
 RUN_FINISHED = "run_finished"
+# Set on `run` with the first clone of an App's session, whose base branch is the project's own since then. Messages and
+# forks carry it. A session without it was cloned by an earlier version, or is a fork of such a one.
+BASE_IS_THE_PROJECTS = "base_is_the_projects"
 INTERRUPTED = ("Error: the daemon restarted while this tool call was running, so its effects are unknown. "
                "Check the workspace state before retrying.")
 # The user-role messages the loop adds itself when a reply has no tool calls (fake_model.py skips them, #588).
@@ -129,7 +132,7 @@ def new_run(carry: dict | None = None) -> dict:
            "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time(),
            "run_id": uuid.uuid4().hex}  # the run its approvals belong to (approval_for_exact_call)
     for key in ("notes", "summary", "summary_notes", "chars_per_token", "backend_session_id", "rate_limits",
-                "state", "trace", "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
+                "state", "trace", BASE_IS_THE_PROJECTS, "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
         if carry and key in carry:
             run[key] = carry[key]
     return run
@@ -251,10 +254,33 @@ def _without_unstored_artifact(output: str, digest: str) -> str:
     return output.replace(digest, "")
 
 
+def pull_request_branch(s: dict) -> str:
+    """The branch that the Server's route for pull requests names for a session of the owner's own to start from, or ''."""
+    if s.get("app_id") != "" or s.get("owner_id") != OWNER_USER_ID:
+        return ""
+    return _named_branch(s)
+
+
+def _named_branch(s: dict) -> str:
+    branch = (s.get("app_metadata") or {}).get("github_base_branch")
+    return branch if isinstance(branch, str) else ""
+
+
 def _app_base_only(s: dict, project) -> bool:
-    """An App session on a local source sees only the base branch, not the agent/* branches other sessions published
-    there. URL sources keep the full clone, which push and cleanup's origin/<branch> check rely on."""
-    return bool(s.get("app_id")) and project is not None and not projects.is_url(project.repo)
+    """An App session on a local source, `file://` too, sees only the base branch, not the agent/* branches other
+    sessions published there. Other URL sources keep the full clone, which push and cleanup's origin/<branch> check rely
+    on."""
+    return bool(s.get("app_id")) and project is not None and (
+        not projects.is_url(project.repo) or project.repo.lower().startswith("file://"))
+
+
+def base_unconfirmed(s: dict, project) -> bool:
+    """Whether nothing tells that the base branch of an App's session is the project's own: an earlier version cloned it
+    (`BASE_IS_THE_PROJECTS`), and the metadata names that branch, while the project doesn't. Such a session keeps the copy
+    it has, and isn't merged."""
+    base = s.get("base_branch") or ""
+    return (_app_base_only(s, project) and not s["run"].get(BASE_IS_THE_PROJECTS)
+            and base != "" and base == _named_branch(s) and base != project.base_branch)
 
 
 def _borrows_nothing(db, s: dict, project) -> bool:
@@ -436,6 +462,12 @@ class Runner(HostedRuns):
         from . import catalog
         return catalog.get_project(self.cfg, self.db, session_user_id(s), s.get("project") or "")
 
+    def reads_local_sources(self, sid: str) -> bool:
+        """Whether session `sid` may clone the repositories on this machine (`local:<name>`): only the owner's own.
+        An App's session (a device's counts as one) and a member's may not, nor one whose row doesn't tell."""
+        s = self.db.for_app("").sessions.get_session(sid)       # the owner's store: Apps' sessions are in others
+        return s is not None and s.get("app_id") == "" and s.get("owner_id") == OWNER_USER_ID
+
     def workspace(self, s: dict) -> Workspace | RemoteWorkspace:
         model = self.cfg.models[s["model"]]
         project = self.project_for(s)
@@ -454,6 +486,7 @@ class Runner(HostedRuns):
         budget = self._member_clone_budget(user_id) if member else None
         return Workspace(Path(s["workspace"]), self.sandbox(s), repos, model.context_tokens, host_toolkits=kits,
                          public_clone_only=member, clone_max_bytes=budget,
+                         local_sources=lambda: self.reads_local_sources(s["id"]),   # asked at each call
                          tool_output=limits, verify_checks=checks)
 
     def daemon_toolkits(self, s: dict) -> list:
@@ -1927,6 +1960,8 @@ class Runner(HostedRuns):
 
             def workspace_ready() -> None:
                 self.db.sessions.update_session(s["id"], context=context, **info)
+                if s.get("app_id"):
+                    self.db.sessions.patch_run(s["id"], **{BASE_IS_THE_PROJECTS: True})
                 self.bus.emit(s["id"], "workspace_ready",
                               {"repo": projects.without_login(project.repo, project.repo), **info})
             await self.db.for_session(s["id"]).awrite(workspace_ready)
@@ -1937,7 +1972,7 @@ class Runner(HostedRuns):
             self.db.sessions.patch_run(s["id"], origin_refreshed=True)
 
     async def _first_prepare(self, s: dict, project, ws: Path, remote: bool, member: bool) -> dict:
-        github_branch = (s.get("app_metadata") or {}).get("github_base_branch") or ""
+        github_branch = pull_request_branch(s)
         if github_branch:
             from dataclasses import replace
             project = replace(project, base_branch=github_branch)
@@ -1986,6 +2021,13 @@ class Runner(HostedRuns):
 
     async def _refresh_origin(self, s: dict, project, ws: Path, remote: bool, member: bool):
         base = (s.get("base_branch") or "") if _app_base_only(s, project) else ""
+        if base_unconfirmed(s, project):
+            if projects.is_url(project.repo):   # its own branch alone, for what clean-up reads from its record
+                await self._fetch_origin(s, project, ws, remote, member, s["branch"])
+            return "this session keeps the copy it started with; start a new session for a newer one"
+        return await self._fetch_origin(s, project, ws, remote, member, base)
+
+    async def _fetch_origin(self, s: dict, project, ws: Path, remote: bool, member: bool, base: str):
         if remote:
             params = {"session": s["id"], **remote_source(self.db, s, project), "base_branch": base}
             answer = await self.hub.call(s["target"], "refresh_origin", {**params, "shown": True}, timeout=400)
@@ -2007,7 +2049,7 @@ class Runner(HostedRuns):
                 return str(e)
             return await asyncio.to_thread(
                 clone.isolated_refresh_origin, ws, project.repo, storage.user_root(self.cfg, uid), cap)
-        return await self._with_own_git_dir(s, projects.refresh_origin, project, ws, base)
+        return await self._with_own_git_dir(s, projects.refresh_origin, project, ws, base, s["branch"])
 
     async def _with_own_git_dir(self, s: dict, work, *args):
         """`work(*args)` in a thread. The sandbox runs as root, so a submodule that the agent added belongs to root, and

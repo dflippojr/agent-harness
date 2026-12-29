@@ -78,7 +78,7 @@ def register(app: FastAPI, mgr) -> list[dict]:
             "google": {"available": bool(offer), "explanation": gs.EXPLANATION if offer else ""},
             "admitted": web.admitted,
             "signed_in": bool(web.session),
-            "role": ident.role if ident.allowed else None,
+            "role": ident.role if ident.allowed and ident.is_human else None,
             # Returned only to the session it belongs to; Web keeps it in memory, never in storage or URLs.
             "csrf": gs.csrf_for(web.token) if web.token else None,
         }
@@ -207,7 +207,6 @@ def register(app: FastAPI, mgr) -> list[dict]:
         svc.unlink(_actor(request), user_id)
         return svc.owner_member_view(user_id)
 
-    gs.install_log_redaction()
     return [
         {"method": "GET", "path": PREFIX + "/google-signin"},
         {"method": "POST", "path": PREFIX + "/accounts/{user_id}/google/invitation"},

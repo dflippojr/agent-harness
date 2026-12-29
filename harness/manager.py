@@ -31,6 +31,7 @@ from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
+                     base_unconfirmed, pull_request_branch,
                      MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
                      remote_source)
 from .scheduler import GpuScheduler
@@ -521,6 +522,7 @@ class Manager:
         with self._held(s["id"], "delete"):  # refused while a cleanup (or other operation) holds the chat
             self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
             self.db.sessions.delete_session(s["id"])
+            self.bus.end(s["id"])
 
     @contextlib.contextmanager
     def _held(self, sid: str, op: str):
@@ -1482,6 +1484,9 @@ class Manager:
             self._refuse_override(s)
         if s.get("kind") == TOOLS_ONLY:  # its tools live in the App, which has to send them again
             raise HarnessError(409, "an App-tools-only session can't be rerun; start a new one with its tools")
+        app = self.db.credentials.get_api_key(s["app_id"]) if s.get("app_id") else None
+        if s.get("app_id") and app is None:     # a rerun belongs to the same App
+            raise HarnessError(409, "the App that started this session is gone; it can't be rerun")
         before = s.get("backend", "local")
         if backend and backend != before:
             model = model or None                       # the new backend's default model
@@ -1495,7 +1500,7 @@ class Manager:
                            model=model, backend=backend, title=s["title"], owner_id=s.get("owner_id", "owner"),
                            skills=[item["slug"] for item in (s.get("skills") or []) if item.get("slug")],
                            skill_missing="skip", context=context,
-                           app=self.db.credentials.get_api_key(s["app_id"]) if s.get("app_id") else None,
+                           app=app,
                            app_tools=[AppTool.model_validate(tool) for tool in (s.get("app_tools") or [])],
                            app_context="", app_metadata=s.get("app_metadata"),
                            retention_days=s.get("retention_days"),
@@ -2038,6 +2043,10 @@ class Manager:
             raise HarnessError(409, "the session's workspace is gone")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
+        if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
+            raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
+                                    "whether its base branch is the project's own. Its work is in the project's "
+                                    f"repository: merge {s['branch']} there yourself")
         if s["target"] != "tower":
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
@@ -2340,7 +2349,11 @@ class Manager:
         await self._erase_cli_history(s)
         await self._erase_remote_app_branch(s)
         await self._settled_thread(self._erase_files, s)
-        await self._settled_thread(self.db.sessions.delete_session, sid)
+        try:
+            await self._settled_thread(self.db.sessions.delete_session, sid)
+        finally:
+            if self.db.sessions.get_session(sid) is None:  # so also when this erase was cancelled meanwhile
+                self.bus.end(sid)
         log.info("session erasure completed")
         return True
 
@@ -2569,7 +2582,7 @@ class Manager:
     def _pull_request_url(s: dict, project, github: dict | None) -> str:
         """Issue #665: after a push to GitHub, GitHub's compare page that opens a PR for the session branch. It needs no
         token and carries only the session title and, for issue sessions, `Closes #N`, never agent text. A PR session
-        pushes its own branch, not the PR's head, so its compare page targets that head branch (`github_base_branch`)."""
+        pushes its own branch, not the PR's head, so its compare page targets that head branch (`pull_request_branch`)."""
         from urllib.parse import quote, urlencode
         from . import github_tasks
         if s.get("review") != "pushed" or not s.get("branch") or project is None:
@@ -2585,8 +2598,7 @@ class Manager:
         if (not isinstance(item, dict) or str(item.get("repo") or "").lower() != repo.lower()
                 or not isinstance(item.get("number"), int)):
             item = {}
-        override = meta.get("github_base_branch")
-        base = (override if isinstance(override, str) else "") or s.get("base_branch") or ""
+        base = pull_request_branch(s) or s.get("base_branch") or ""
         if not base:
             return ""
         query = {"expand": "1", "title": str(s.get("title") or "")[:200]}

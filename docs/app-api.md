@@ -337,9 +337,14 @@ const events = new EventSource(`${daemon}${stream.events_url}`);
 ```
 
 The ticket is valid for 60 seconds to establish or briefly reconnect the stream, and is bound to the app, session,
-and origin. It contains no bearer/provider credential, is stored only as a hash, and stops working immediately if the
-app is revoked. Track the latest event `seq`. After a long iOS suspension, close the old `EventSource`, mint a fresh
-ticket, and reconnect with `&after=<last-seq>`; normal short reconnects also resume via `Last-Event-ID`.
+and origin. It opens no other address or method. It contains no bearer/provider credential, is stored only as a hash,
+and stops working immediately if the app is revoked. Track the latest event `seq`. After a long iOS suspension, close
+the old `EventSource`, mint a fresh ticket, and reconnect with `&after=<last-seq>`; normal short reconnects also resume
+via `Last-Event-ID`.
+
+An open stream ends, without a last event, once its session is deleted or its retention time is over. A native
+`EventSource` then reconnects once, gets `404` (or `401` if the ticket has expired) and stays closed. A client with a
+reconnect loop of its own must stop at a `404`.
 
 ## Zero-touch pairing
 
@@ -597,6 +602,14 @@ for a retry under the same [`Idempotency-Key`](#retrying-a-create-safely-idempot
   A tool field the API doesn't know (a typo, or Anthropic's `input_schema`) is a `422` at session create naming the
   field, with a hint to use `parameters`; the tool is never registered as a no-argument tool.
 - `project` must exist in the harness's `projects.yaml` (`GET /api/v1` lists them). Omitted, it is `scratch`.
+- A session that an App or a device token started starts from the project's own base branch. When the project's
+  repository is on the server's or a runner's own disk (a path or a `file://` address), its workspace holds that branch
+  alone, and the session's own once it was pushed.
+- `metadata` is yours: the API stores it and gives it back as you sent it.
+- The session's `git_clone` tool takes `https://` addresses only. `local:<name>`, the repositories on the server's own
+  disk, is for the owner's own sessions: a session that an App or a device token started gets a tool error, the same
+  one whether or not a repository of that name exists. That holds for the session's whole life, after further messages,
+  a rerun, a fork or an approval too.
 - `tools_only: true` starts an [App-tools-only session](#app-tools-only-sessions) instead of an agent session.
 - `retention_days` (optional, a positive number of days, fractions allowed) erases the session once it has been idle
   that long, as `DELETE` does; without it your App's default retention applies (see
@@ -1049,6 +1062,10 @@ name and confirms it is gone, and only then erases again; the other deletes in t
 with the owner as metadata. Older nightly backups keep the session until they rotate out (see Backups above). A
 session that ran on a runner (the Mac) has its branch and working directory there removed too when the runner is
 awake; otherwise they stay until that runner's own cleanup.
+
+In a local project's repository the erase deletes the session's branch, not the commits and files it held. They can stay
+in that repository until git cleans it up (`git gc` drops what nothing refers to once it is old enough, two weeks by
+default). The erase doesn't start that cleanup.
 
 ### `GET /api/v1/sessions/{id}/approvals`, `POST /api/v1/sessions/{id}/approvals/{approval_id}`  (scope `approvals` to decide)
 `{"decision": "approve" | "deny", "note": "..."}`. The note is recorded with your app's name. The owner's Web doesn't

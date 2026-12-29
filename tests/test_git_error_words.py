@@ -372,7 +372,8 @@ def test_the_clone_tool_names_no_folder_of_the_host(tmp_path, monkeypatch, publi
     source, root = make_repo(tmp_path / "repos" / "demo"), tmp_path / "workspaces" / "s1"
     root.mkdir(parents=True)
     monkeypatch.setattr(clone, "public_https_url", lambda _url: str(source))
-    tools = Workspace(root, None, tmp_path / "repos", 8000, public_clone_only=public)
+    tools = Workspace(root, None, tmp_path / "repos", 8000, public_clone_only=public,
+                      local_sources=lambda: True)
     with pytest.raises(ToolError) as e:
         asyncio.run(tools.git_clone("https://github.com/a/demo" if public else "local:demo", branch="gone"))
     assert "no such branch" in own_words(str(e.value), tmp_path)

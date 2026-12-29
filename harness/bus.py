@@ -12,6 +12,8 @@ class Subscription:
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
         # Set when a persisted event didn't fit; the reader re-reads from the DB by seq.
         self.overflowed = False
+        # Set when the session was deleted: the reader stops, and sends nothing of what still waits in the queue.
+        self.ended = False
 
 
 class EventBus:
@@ -61,6 +63,13 @@ class EventBus:
         sub = Subscription()
         self._subs.setdefault(sid, set()).add(sub)
         return sub
+
+    def end(self, sid: str) -> None:
+        """Session `sid` was deleted: end the streams that follow it. Call it on the event loop, which they run on."""
+        for sub in self._subs.pop(sid, ()):
+            sub.ended = True
+            if sub.queue.empty():  # a reader waits only for an empty queue
+                sub.queue.put_nowait(None)
 
     def unsubscribe(self, sid: str, sub: Subscription) -> None:
         self._subs.get(sid, set()).discard(sub)

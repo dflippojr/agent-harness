@@ -1360,26 +1360,31 @@ async def _session_events_stream(request: Request, m, sid: str, owner: str, afte
     sub = m.bus.subscribe(sid)
     last = after
     epoch = m.stream_epoch.get(owner, 0)
+
+    def live() -> bool:
+        return not sub.ended and _stream_active(m, key, owner, epoch)
     try:
+        if m.db.sessions.get_session(sid) is None:  # deleted since the route found it, before `sub` could hear of it
+            return
         yield ": connected\n\n"
         for e in m.db.sessions.events(sid, after):
-            if not _stream_active(m, key, owner, epoch):
+            if not live():
                 return
             last = e["seq"]
             yield sse(e)
         if not follow:
             return
         while True:
-            if not _stream_active(m, key, owner, epoch):
+            if not live():
                 return
             try:
                 e = await asyncio.wait_for(sub.queue.get(), timeout=15)
             except asyncio.TimeoutError:
-                if not _stream_active(m, key, owner, epoch) or await request.is_disconnected():
+                if not live() or await request.is_disconnected():
                     return
                 yield ": keepalive\n\n"
                 continue
-            if not _stream_active(m, key, owner, epoch):
+            if not live():
                 return
             if e["seq"] is not None:
                 if e["seq"] <= last:
