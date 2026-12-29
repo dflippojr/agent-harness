@@ -1223,7 +1223,9 @@ NOT_IN_A_WORKSPACE = {
 }
 # The functions of `harness.projects` that work on the owner's source repository, where git runs as given.
 ON_THE_SOURCE = {"_is_bare", "head", "_delete_branch", "_merge_saved", "_saved_tip", "_squash_commit", "git", "borrowed",
-                 "_source_objects"}
+                 "_source_objects", "hold_repository", "_refuse_unless_ready", "_squashed_tree", "_land", "_own_merge",
+                 "_delete_merged", "_lacks", "_names", "_changes_again", "_taken_out",
+                 "merge"}
 
 
 def _callee(node: ast.Call) -> str:

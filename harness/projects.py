@@ -153,6 +153,51 @@ def _git_state_lock(metadata: Path):
         return lock
 
 
+# One lock for each project's own repository. It is taken before any lock of a workspace (`_git_state_lock`), never inside.
+REPOSITORY_WAIT = 60.0      # seconds that a merge or a save waits for it; the Server waits 300 for a runner's save
+_REPOSITORY_LOCKS: WeakValueDictionary = WeakValueDictionary()
+_REPOSITORY_LOCKS_GUARD = threading.Lock()
+_WAITS_FOR_REPOSITORY: ContextVar[bool] = ContextVar("harness_waits_for_repository", default=True)
+
+
+@contextmanager
+def hold_repository(repo: Path, wait: float | None = None) -> Iterator[None]:
+    """Let nothing else that this process does with a project's own repository change it meanwhile. The lock belongs to
+    the git folder, so every path to it and every linked worktree shares it, and a thread can take it again. Refusal
+    after `wait` seconds (at once inside `without_waiting`); None waits until it is free. Other programs, a person's git
+    too, know nothing of it."""
+    found = git(repo, "rev-parse", "--git-common-dir", check=False, trusted=True) if repo.is_dir() else None
+    try:
+        at = os.stat(repo / found.out.removesuffix("\n")) if found and found.code == 0 else None
+    except OSError:
+        at = None
+    if at is None:          # no repository: git says so itself
+        yield
+        return
+    with _REPOSITORY_LOCKS_GUARD:
+        lock = _REPOSITORY_LOCKS.get((at.st_dev, at.st_ino))
+        if lock is None:
+            lock = _REPOSITORY_LOCKS[at.st_dev, at.st_ino] = threading.RLock()
+    if not _WAITS_FOR_REPOSITORY.get():
+        wait = 0
+    if not lock.acquire(timeout=-1 if wait is None else wait):
+        raise RepositoryBusy("another call is working in the project's repository. Try again in a minute")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def without_waiting(step, /, *args, **kwargs):
+    """`step`, but with `RepositoryBusy` where it would wait for a repository. The Server waits outside its threads
+    (`runner.when_repository_is_free`), since all that it does needs them."""
+    before = _WAITS_FOR_REPOSITORY.set(False)
+    try:
+        return step(*args, **kwargs)
+    finally:
+        _WAITS_FOR_REPOSITORY.reset(before)
+
+
 class GitError(Exception):
     """`shown` is what a session, an answer of the API or a tool result may say of it: the harness's own words, which
     name no folder of the host. An error that is given none counts as git's: its text is for the log, and `shown` is a
@@ -172,6 +217,10 @@ class Refusal(GitError):
     def __init__(self, message: str, status: int = 409):
         message = clean(message)
         super().__init__(message, status, message)
+
+
+class RepositoryBusy(Refusal):
+    """Something else in this process holds the project's repository (`hold_repository`)."""
 
 
 _SHOWN_MOST = 2500      # characters of an error's text
@@ -4668,6 +4717,10 @@ def _submodule_repositories(metadata: Path) -> set[Path]:
     return found
 
 
+def _anybody() -> None:
+    """The `may` of a step that nobody's access decides."""
+
+
 def saved_head(events: list[dict]) -> str:
     """The start (12 characters) of the commit that a session's branch was last saved at, by a run's end or a review
     (one that failed after it, too), from the Server's record of the session. '' when it holds none."""
@@ -4689,14 +4742,14 @@ def _saved_tip(src: Path, ref: str) -> str:
 
 
 def publish_local(project: Project, workspace: Path, branch: str, source_ref: str | None = None, *,
-                  last_saved: str = "", ahead_stays: bool = False) -> str:
+                  last_saved: str = "", ahead_stays: bool = False, may: Callable[[], None] = _anybody) -> str:
     """Copy the session branch into a local source repository and return the commit that it is at there. No-op for URL
     projects ('').
 
     A branch saved there before is replaced only by one that contains it, or by one that was rewritten (a rewind, an
     amended commit) and shares a commit with it, when the saved one is still at `last_saved`: the start of the commit
     that the session saved last, from the Server's own record. Otherwise somebody added to it there: GitError. With
-    `ahead_stays`, a saved branch that contains this one stays as it is.
+    `ahead_stays`, a saved branch that contains this one stays as it is. `may` is as for `merge`.
 
     Push from the isolated workspace into the trusted source so receive-pack (and its hooks) run in the source,
     not upload-pack inside the agent-writable clone.
@@ -4704,6 +4757,13 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
     src = source_path(project)
     if src is None:
         return ""
+    with hold_repository(src, REPOSITORY_WAIT):
+        may()
+        return _publish_local(src, workspace, branch, source_ref, last_saved, ahead_stays)
+
+
+def _publish_local(src: Path, workspace: Path, branch: str, source_ref: str | None, last_saved: str,
+                   ahead_stays: bool) -> str:
     if not (workspace / ".git").exists():
         if source_ref is not None:  # the scanned commit is what must be published, and it can't be
             raise Refusal("the workspace is not a git repository; nothing to publish")
@@ -4756,12 +4816,20 @@ def _delete_branch(src: Path, branch: str) -> None:
 
 
 def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch: str, title: str,
-          source_ref: str | None = None, last_saved: str = "") -> dict:
+          source_ref: str | None = None, last_saved: str = "", *, start: str = "",
+          may: Callable[[], None] = _anybody) -> dict:
     """Squash-merge the session branch into the base branch of a local source repository.
 
-    A checked-out source is merged in place, which needs it to be on the base branch with nothing staged
-    (unrelated unstaged edits are fine; git refuses if the merge would touch them). A bare source is merged in a
-    temporary worktree.
+    The commit is made beside the repository's checkout and its index, and the base then goes forward to it in one step
+    (`_land`). A checked-out source needs to be on the base branch with nothing staged; unrelated unstaged edits are fine,
+    and git refuses if the merge would touch them. "Merged" is said, and the session branch deleted, only once git says
+    that the base has the commit, so both hold without `hold_repository` too. The branch stays as well while the base
+    lacks some of what the session did since its `start`, the commit that it began at, or when that isn't known.
+
+    `may` raises when the merge is no longer allowed. It is asked once the repository is free, so after any wait for it.
+
+    The repository's `post-commit` hook runs last, once the lock is free: it holds up no other merge, and the base may
+    have gone on by then.
     """
     src = source_path(project)
     if src is None:
@@ -4769,72 +4837,294 @@ def merge(project: Project, workspace: Path, sid: str, branch: str, base_branch:
     # A runner has already snapshotted and checked its scanned head; publish that immutable commit.
     if source_ref is None:
         snapshot(workspace, f"Work in progress from session {sid}")
-    saved = publish_local(project, workspace, branch, source_ref, last_saved=last_saved)
-    try:
-        return _merge_saved(src, sid, branch, base_branch, title)
-    except GitError as e:
-        e.saved = saved
-        raise
-
-
-def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str) -> dict:
-    """`merge` once the session branch is in the source repository."""
-    listed = git(src, "log", "--reverse", "--format=- %s", f"{base_branch}..{branch}", check=False, trusted=True)
-    if listed.code != 0:        # git's text names a path of the host, and whoever asked for the merge reads the error
-        log.warning("could not compare %s with its base: %r", branch, ending(listed.text, most=500))
-        raise Refusal(f"git could not compare {branch} with {base_branch} in the project's repository")
-    subjects = listed.out.strip()
-    if not subjects:
-        _delete_branch(src, branch)
-        return {"merged": False, "message": "nothing to merge: the branch has no commits beyond the base"}
-    message = f"{title}\n\nSquash-merged from {branch} (agent-harness session {sid}).\n\n{subjects}\n"
-
-    if _is_bare(src):
-        tmp = Path(tempfile.mkdtemp(prefix="harness-merge-", dir=_temp_dir()))
-        worktree = tmp / "wt"
+    with hold_repository(src, REPOSITORY_WAIT):
+        may()
+        saved = publish_local(project, workspace, branch, source_ref, last_saved=last_saved)
         try:
-            git(src, "worktree", "add", "-q", str(worktree), base_branch, trusted=True)
-            _squash_commit(worktree, branch, message)
-            commit = head(worktree, trusted=True)
-        finally:
-            git(src, "worktree", "remove", "--force", str(worktree), check=False, trusted=True)
-            git(src, "worktree", "prune", check=False, trusted=True)
-            shutil.rmtree(tmp, ignore_errors=True)
-    else:
-        current = git(src, "rev-parse", "--abbrev-ref", "HEAD", trusted=True).out.strip()
-        if current != base_branch:
-            raise GitError(f"{src} is on branch {current}, not {base_branch}; switch it back to merge",
-                           shown=f"the project's repository is on branch {named(current)}, not {base_branch}; switch it back "
-                                 "to merge")
-        if git(src, "diff", "--cached", "--quiet", check=False, trusted=True).code != 0:
-            raise GitError(f"{src} has staged changes; commit or unstage them first",
-                           shown="the project's repository has staged changes; commit or unstage them there first")
-        _squash_commit(src, branch, message)
-        commit = head(src, trusted=True)
-    _delete_branch(src, branch)
-    return {"merged": True, "commit": commit, "message": f"squash-merged into {base_branch} as {commit[:10]}"}
+            answer, made = _merge_saved(src, sid, branch, base_branch, title, saved, start)
+        except GitError as e:
+            e.saved = saved
+            raise
+    if made:
+        try:
+            git(src, "hook", "run", "--ignore-missing", "post-commit", check=False, trusted=True)   # as `git commit` does
+        except subprocess.TimeoutExpired:
+            log.warning("a post-commit hook took too long; %s is merged", branch)
+    return answer
 
 
-def _squash_commit(repo: Path, branch: str, message: str) -> None:
-    result = git(repo, "merge", "--squash", branch, check=False, trusted=True)
+_MERGE_TRIES = 3    # when the base gets another commit while the merge is made
+
+
+def _merge_saved(src: Path, sid: str, branch: str, base_branch: str, title: str, tip: str,
+                 start: str) -> tuple[dict, bool]:
+    """`merge` once the session branch is in the source repository, at commit `tip`: the answer, and whether it made a
+    commit. The session branch is deleted only when the base has just got its work, contains `tip`, or has an earlier merge
+    of exactly this work to which this one adds nothing. In each case the base also has to have what the session did
+    before that (`_lacks`)."""
+    if not tip:
+        raise Refusal("the commit that the session's branch was saved at is not known, so nothing was merged")
+    base_ref = _base_ref(src, base_branch)
+    for _ in range(_MERGE_TRIES):
+        base = git(src, "rev-parse", "--verify", "-q", f"{base_ref}^{{commit}}", check=False, trusted=True).out.strip()
+        listed = git(src, "log", "--reverse", "--format=- %s", f"{base}..{tip}", check=False, trusted=True)
+        if not base or listed.code != 0:    # git's text names a path of the host, and whoever asked for the merge reads the error
+            log.warning("could not compare %s with its base: %r", branch, ending(listed.text, most=500))
+            raise Refusal(f"git could not compare {branch} with {base_branch} in the project's repository")
+        subjects = listed.out.strip()
+        if not subjects:
+            return {"merged": False, "message": "nothing to merge: the branch has no commits beyond the base"
+                                                + _delete_merged(src, sid, branch, tip, base_branch, base, start)}, False
+        message = f"{title}\n\nSquash-merged from {branch} (agent-harness session {sid}).\n\n{subjects}\n"
+        bare = _is_bare(src)
+        if not bare:
+            _refuse_unless_ready(src, base_ref)
+        tree, conflicted = _squashed_tree(src, base, tip, _short(base_ref) if bare else "")
+        if not tree:
+            own = _own_merge(src, sid, base, tip)       # git can't tell whether that work is still on the base
+            raise Refusal("merge conflicts" + (f" in {several([named(path) for path in conflicted])}" if conflicted else "")
+                          + ". Ask the agent to merge origin/<base> into its branch and resolve them, then retry."
+                          + (f" This work was merged before as {own[:10]}, and {base_branch} has changed since" if own else ""))
+        if tree == git(src, "rev-parse", f"{base}^{{tree}}", trusted=True).out.strip():
+            own = _own_merge(src, sid, base, tip)
+            if own and _is_all_there(src, sid, base, tip, start):
+                return {"merged": True, "commit": own, "message": (
+                    f"nothing new to merge: already squash-merged into {base_branch} as {own[:10]}")
+                    + _delete_merged(src, sid, branch, tip, base_branch, base, start)}, False
+            return {"merged": False, "message": (
+                f"nothing was added to {base_branch}, and the branch {branch} stays: merging it changes nothing there. "
+                f"What the session took back after a merge, or what was reverted on {base_branch}, is not carried over")}, False
+        commit = _squash_commit(src, base, tree, message)
+        result = _land(src, base_ref, base, commit, bare)
+        if git(src, "merge-base", "--is-ancestor", commit, base_ref, check=False, trusted=True).code == 0:
+            return {"merged": True, "commit": commit, "message": f"squash-merged into {base_branch} as {commit[:10]}"
+                                    + _delete_merged(src, sid, branch, tip, base_branch, commit, start)}, True
+        if git(src, "rev-parse", "--verify", "-q", base_ref, check=False, trusted=True).out.strip() == base:
+            break
     if result.code != 0:
-        listed = git(repo, "diff", "--name-only", "-z", "--diff-filter=U", check=False, trusted=True).out
+        in_the_way = [named(path) for path in _in_the_way(result.err)]
+        raise GitError(f"merge refused: {ending(result.text)}", shown=(
+            f"files in the project's repository that are not committed are in the way: {several(in_the_way)}. Commit them "
+            "there or move them away, then try again" if in_the_way else
+            _known_failure(result) if bare else
+            f"{_known_failure(result).removesuffix('.')}. If git stopped half way, files of this session can be left in the "
+            "folder of the project's repository; `git status` there shows them"))
+    raise Refusal(f"{base_branch} did not take the changes, so nothing was merged and the session's branch stays. Look at "
+                  "the project's repository, then try again")
+
+
+_WAY_HEADING = re.compile(r"error: .*(files would be (overwritten|removed) by|directories would lose untracked files)")
+
+
+_WAY_END = ("Please ", "Aborting", "error: ", "fatal: ", "warning: ", "hint: ")     # what git writes after such a list
+
+
+def _in_the_way(said: str) -> list[str]:
+    """The files that a merge would have changed: git lists them below a line of its own, before it changes anything.
+    What a hook or a filter writes is no list of git's. A name can hold line breaks, which git writes as they are."""
+    paths, listing = [], False
+    for line in said.split("\n"):
+        if listing and line.startswith("\t"):
+            paths.append(line[1:])
+        elif listing and paths and not line.startswith(_WAY_END):
+            paths[-1] += f"\n{line}"
+        else:
+            listing = _WAY_HEADING.match(line) is not None
+    return [path.rstrip("\n") for path in paths]
+
+
+def _base_ref(src: Path, base_branch: str) -> str:
+    """The full name of the base branch. A session has it as git shortened it, which is `heads/main` when there is a tag
+    `main`, or as it was before there was one."""
+    if base_branch == "HEAD":       # the source was detached
+        return base_branch
+    for ref in (f"refs/heads/{base_branch}", f"refs/{base_branch}"):
+        if ref.startswith("refs/heads/") and _saved_tip(src, ref):
+            return ref
+    return f"refs/heads/{base_branch}"
+
+
+def _short(ref: str) -> str:
+    return ref.removeprefix("refs/heads/")
+
+
+def _refuse_unless_ready(src: Path, base_ref: str) -> None:
+    ref = git(src, "symbolic-ref", "-q", "HEAD", check=False, trusted=True).out.strip() or "HEAD"
+    current, base_branch = _short(ref), _short(base_ref)
+    if ref != base_ref:
+        raise GitError(f"{src} is on branch {current}, not {base_branch}; switch it back to merge",
+                       shown=f"the project's repository is on branch {named(current)}, not {base_branch}; switch it back "
+                             "to merge")
+    if git(src, "diff", "--cached", "--quiet", "--ignore-submodules=none", check=False, trusted=True).code != 0:
+        # Not only a person's: git leaves a file out, or keeps its old content there, when two programs moved files at once.
+        raise GitError(f"{src} has staged changes; commit or unstage them first",
+                       shown="the project's repository has staged changes; commit or unstage them there first. "
+                             "`git diff --cached` shows what a commit would change. For a file that nobody meant to change, "
+                             "`git reset -- <file>` unstages it and leaves the one in the folder as it is")
+
+
+def _squashed_tree(src: Path, base: str, tip: str, bare_branch: str) -> tuple[str, list[str]]:
+    """The tree of `base` with the changes of `tip` merged in, or '' and the paths that conflict, none when git names
+    none. Nothing in the checkout or its index changes.
+
+    A bare source (`bare_branch` is its base branch) is merged in a temporary worktree, since only files that are checked
+    out give a merge its `.gitattributes`; so is any other with a git before 2.38."""
+    if not bare_branch:
+        result = git(src, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", base, tip, check=False,
+                     trusted=True)
+        if result.code in (0, 1):
+            tree, *paths = result.out.rstrip("\0").split("\0")
+            return ("" if result.code else tree), paths
+        if result.code != 129:      # git's answer to an option it doesn't know
+            raise GitError(f"merge refused: {ending(result.text)}", shown=_known_failure(result))
+    tmp = Path(tempfile.mkdtemp(prefix="harness-merge-", dir=_temp_dir()))
+    worktree = tmp / "wt"
+    try:
+        # On the branch, git refuses when it is checked out elsewhere. A checkout has it, so there it is the commit.
+        git(src, "worktree", "add", "-q", *([str(worktree), bare_branch] if bare_branch else
+                                            ["--detach", str(worktree), base]), trusted=True)
+        if head(worktree, trusted=True) != base:
+            raise Refusal(f"{bare_branch} got another commit during the merge, so nothing was merged. Try again")
+        result = git(worktree, "merge", "--squash", tip, check=False, trusted=True)
+        listed = git(worktree, "diff", "--name-only", "-z", "--diff-filter=U", check=False, trusted=True).out
         conflicted = [path for path in listed.split("\0") if path]
-        if conflicted:
-            git(repo, "reset", "--merge", check=False, trusted=True)
-            raise Refusal(f"merge conflicts in {several([named(path) for path in conflicted])}"
-                          ". Ask the agent to merge origin/<base> into its branch and resolve them, then retry.")
-        raise GitError(f"merge refused: {ending(result.text)}", shown=_known_failure(result))
-    if git(repo, "diff", "--cached", "--quiet", check=False, trusted=True).code == 0:
-        return  # the changes are already on the base branch
-    result = git(repo, "commit", "-q", "--no-verify", "-F", "-", check=False, input_=message, trusted=True)
+        if result.code != 0 and not conflicted:
+            raise GitError(f"merge refused: {ending(result.text)}", shown=_known_failure(result))
+        return "" if conflicted else git(worktree, "write-tree", trusted=True).out.strip(), conflicted
+    finally:
+        git(src, "worktree", "remove", "--force", str(worktree), check=False, trusted=True)
+        git(src, "worktree", "prune", check=False, trusted=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _squash_commit(src: Path, parent: str, tree: str, message: str) -> str:
+    """A commit that is on no branch yet, signed when the repository's commits are."""
+    signed = git(src, "config", "--type=bool", "commit.gpgsign", check=False, trusted=True).out.strip() == "true"
+    text = git(src, "stripspace", input_=message, trusted=True).out
+    result = git(src, "commit-tree", *(["-S"] if signed else []), "-p", parent, tree, check=False, input_=text, trusted=True)
     if result.code != 0:
-        git(repo, "reset", "--merge", check=False, trusted=True)
         raise GitError(f"commit failed: {ending(result.text)}", shown=_known_failure(result))
+    return result.out.strip()
 
 
-def discard(project: Project, branch: str) -> None:
-    """Delete the session branch from a local source. The workspace is removed by the caller."""
+def _land(src: Path, base_ref: str, base: str, commit: str, bare: bool) -> GitResult:
+    """Move the base branch from `base` to `commit`. In a checkout git moves the files with it, keeps what else is staged
+    or edited there, and refuses when a changed or ignored file is in the way or the branch has gone on."""
+    if bare:
+        return git(src, "update-ref", "-m", "merge: squash", base_ref, commit, base, check=False, trusted=True)
+    result = git(src, "merge", "--ff-only", "--no-squash", "--no-overwrite-ignore", "--no-autostash", "-q", commit,
+                 check=False, trusted=True)
+    if result.code != 0 and git(src, "diff", "--cached", "--quiet", "--ignore-submodules=none", base, check=False,
+                                trusted=True).code != 0:
+        # Git moves the files and the index before the branch. When it could do only the first, take back these files and
+        # no others: to what the branch has now, since another program may have moved it, or else to what it had. Git does
+        # neither when a file it would change is not as the merge left it.
+        for now in (head(src, trusted=True), base):
+            if git(src, "read-tree", "-m", "-u", commit, now, check=False, trusted=True).code == 0:
+                break
+    return result
+
+
+def _own_merge(src: Path, sid: str, base: str, tip: str) -> str:
+    """The commit on the base that an earlier merge of exactly this work made, or ''."""
+    listed = git(src, "log", "--fixed-strings", f"--grep=(agent-harness session {sid}).", "--format=%H", f"{tip}..{base}",
+                 check=False, trusted=True).out.split()
+    for commit in listed:
+        made = git(src, "rev-parse", f"{commit}^{{tree}}", trusted=True).out.strip()
+        again = git(src, "merge-tree", "--write-tree", "--no-messages", f"{commit}^", tip, check=False, trusted=True)
+        if again.code == 0 and again.out.strip() == made:
+            return commit
+    return ""
+
+
+def _names(src: Path, *args: str) -> set[str] | None:
+    """The paths that a `git diff` or `git log` of the project's repository names, None when git can't say."""
+    said = git(src, *args, "--name-only", "--no-renames", "--ignore-submodules=none", "-z", check=False, trusted=True)
+    return set(said.out.split("\0")) - {""} if said.code == 0 else None
+
+
+def _is_all_there(src: Path, sid: str, base: str, tip: str, start: str) -> bool:
+    """Whether the base has every path that the session changed since its `start` as `tip` has it: also one that it took
+    back after a merge, and one of a merge that was reverted."""
+    if not start:
+        return False
+    changed = _names(src, "log", "--no-show-signature", "--format=", "-c", tip, f"^{start}", f"^{base}")
+    merged = _names(src, "log", "--no-show-signature", "--format=", "-c", "--fixed-strings",
+                    f"--grep=(agent-harness session {sid}).", base, f"^{start}")
+    differs = _names(src, "diff", base, tip)
+    if changed is None or merged is None or differs is None:
+        return False
+    return differs.isdisjoint(changed | merged)
+
+
+def _lacks(src: Path, base: str, tip: str, start: str) -> list[str] | None:
+    """The paths where the commit `base` lacks something of what the branch did from `start` to `tip`, None when git can't
+    say. A merge adds only what came after the last commit that both have, so what was reverted on the base after the
+    session took it in isn't there. What others changed beside it doesn't count."""
+    first = git(src, "rev-parse", "--verify", "-q", f"{start}^{{commit}}", check=False, trusted=True).out.strip()
+    if not start or not first:
+        return None
+    if git(src, "merge-base", "--all", base, tip, check=False, trusted=True).out.split() == [first]:
+        return []
+    # Merged once more as if both had parted at the start: that changes nothing when all of it is there.
+    ours, theirs = (git(src, "commit-tree", "-p", first, "-m", "compare", f"{commit}^{{tree}}", trusted=True).out.strip()
+                    for commit in (base, tip))
+    tree, conflicted = _squashed_tree(src, ours, theirs, "")
+    if not tree:
+        return conflicted or None
+    names = _names(src, "diff", base, tree)
+    return None if names is None else sorted(names)
+
+
+def _changes_again(src: Path, commit: str, onto: str) -> set[str]:
+    """The paths of the squash commit `commit` that change in `onto` when it is merged there once more: where its work
+    isn't as it was. Empty with a git before 2.38, and when git can't say."""
+    parted = git(src, "commit-tree", "-p", f"{commit}^", "-m", "compare", f"{onto}^{{tree}}", trusted=True).out.strip()
+    again = git(src, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", parted, commit, check=False,
+                trusted=True)
+    if again.code not in (0, 1):
+        return set()
+    tree, *conflicted = again.out.rstrip("\0").split("\0")      # with a conflict there is a tree too, of all the rest
+    its = _names(src, "diff", f"{commit}^", commit) or set()        # git can take another file for a renamed one
+    return its & {*conflicted, *(_names(src, "diff", onto, tree) or ())}
+
+
+def _taken_out(src: Path, sid: str, base: str, tip: str) -> set[str]:
+    """The paths where the base lost what an earlier merge of the session did there, and `tip` has it still. `_lacks`
+    doesn't see it when that merge had put something back to how it was at the session's start."""
+    earlier = git(src, "log", "--no-show-signature", "--no-merges", "--fixed-strings", "--format=%H",
+                  f"--grep=(agent-harness session {sid}).", base, check=False, trusted=True).out.split()
+    return {path for commit in earlier for path in _changes_again(src, commit, base) - _changes_again(src, commit, tip)}
+
+
+def _delete_merged(src: Path, sid: str, branch: str, tip: str, base_branch: str, base: str, start: str) -> str:
+    """Delete a session branch whose work is on the base, at its commit `base`, unless some of the work since `start` isn't
+    there, or the branch isn't at `tip` any more or is checked out somewhere. Returns what to add to the answer when it
+    stays: the merge itself is done."""
+    ref = f"refs/heads/{branch}"
+    try:
+        lacks = _lacks(src, base, tip, start)
+        if lacks is not None:
+            lacks = sorted({*lacks, *_taken_out(src, sid, base, tip)})
+    except (GitError, subprocess.TimeoutExpired, OSError):
+        log.warning("could not compare %s with its base after the merge", branch, exc_info=True)
+        lacks = None
+    if lacks != []:
+        return (f". The branch {branch} stays: git can't tell whether {base_branch} has all that is in it"
+                + (f"; look at {several([named(path) for path in lacks])}" if lacks else ""))
+    used = git(src, "for-each-ref", "--format=%(worktreepath)", ref, check=False, trusted=True)
+    if used.code == 0 and not used.out.strip() and \
+            git(src, "update-ref", "-d", ref, tip, check=False, trusted=True).code == 0:
+        return ""
+    if git(src, "show-ref", "--verify", "-q", ref, check=False, trusted=True).code == 1:
+        return ""       # somebody else deleted it
+    return f". The branch {branch} was not deleted: it has changed or is in use"
+
+
+def discard(project: Project, branch: str, *, may: Callable[[], None] = _anybody) -> None:
+    """Delete the session branch from a local source. The workspace is removed by the caller. `may` is as for `merge`."""
     src = source_path(project)
     if src is not None and src.is_dir():
-        _delete_branch(src, branch)
+        with hold_repository(src):      # an erase must not give up: nothing would delete the branch later
+            may()
+            _delete_branch(src, branch)

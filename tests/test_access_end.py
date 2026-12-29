@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from harness import access_end, cli_backends, cli_domains, end_users, hosted_runs, sandbox, storage
 from harness import clone as clone_mod
+from harness import projects
 from harness.admin import PREFIX
 from harness.api import create_app
 from harness.config import BackendConfig, Project
@@ -466,6 +467,55 @@ def test_a_merge_under_way_publishes_nothing_after(tmp_path):
             client.portal.call(lambda: m.review(sid, "merge"))
         assert refused.value.status == 401
         assert sh(src, "for-each-ref") == before and not m.db.sessions.get_session(sid)["review"]
+
+
+@needs_host_git
+@PEOPLE
+@pytest.mark.parametrize("action", ["merge", "discard"])
+def test_a_review_that_waits_for_the_repository_ends_with_the_access(tmp_path, kind, action):
+    src = make_repo(tmp_path / "src")
+    cfg = make_cfg(tmp_path)
+    cfg.projects["proj"] = Project(name="proj", repo=str(src))
+    client, m = server(tmp_path, cfg=cfg)
+    with client:
+        who = Someone(client, m, "app" if kind == "member" else kind)
+        sid = who.start("write it", project="proj")
+        wait_for(lambda: who.status(sid) == "done" and sid not in m.tasks)
+        if kind == "member":        # a member has no local project, so the session is made theirs
+            who = Someone(client, m, kind)
+            m.project_for_session = lambda _s: cfg.projects["proj"]
+            m.db.sessions.update_session(sid, owner_id=who.id, app_id="")
+        before, tries, real = sh(src, "for-each-ref"), [], projects.without_waiting
+
+        def tried(step, *args, **kwargs):
+            tries.append(step.__name__)
+            return real(step, *args, **kwargs)
+        projects.without_waiting, answer = tried, []
+
+        def review() -> None:
+            try:
+                client.portal.call(lambda: m.review(sid, action))
+            except HarnessError as e:
+                answer.append(e)
+        thread = threading.Thread(target=review)
+        try:
+            with projects.hold_repository(src):
+                thread.start()
+                wait_for(lambda: action in tries)
+                who.mark()
+            thread.join(scaled(30))
+        finally:
+            projects.without_waiting = real
+        with pytest.raises(HarnessError) as later:
+            m._refuse_ended(m.db.sessions.get_session(sid))
+        assert [(e.status, str(e)) for e in answer] == [(later.value.status, str(later.value))]
+        assert sh(src, "for-each-ref") == before and not m.db.sessions.get_session(sid)["review"]
+        assert Path(m.db.sessions.get_session(sid)["workspace"]).is_dir()
+        with projects.hold_repository(src, 0):      # it is free
+            pass
+        if action == "discard":     # what an ended access left can be discarded
+            client.portal.call(lambda: m.review(sid, action))
+            assert m.db.sessions.get_session(sid)["review"] == "discarded"
 
 
 def test_a_process_that_is_registered_after_the_kill_is_stopped():

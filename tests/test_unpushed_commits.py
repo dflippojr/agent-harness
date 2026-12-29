@@ -276,7 +276,8 @@ def test_a_merge_with_nothing_beyond_the_base_removes_the_branch(tmp_path):
     source, ws = make_source(tmp_path / "src"), tmp_path / "ws"
     sh(tmp_path, "clone", "-q", str(source), str(ws))
     sh(ws, "checkout", "-q", "-b", BRANCH)
-    done = projects.merge(Project(name="p", repo=str(source)), ws, SID, BRANCH, "main", "title")
+    done = projects.merge(Project(name="p", repo=str(source)), ws, SID, BRANCH, "main", "title",
+                          start=sh(source, "rev-parse", "main"))
     assert done["merged"] is False and "nothing to merge" in done["message"]
     assert sh(source, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
 

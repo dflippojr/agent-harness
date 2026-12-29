@@ -807,6 +807,30 @@ def test_member_push_that_github_refuses_tells_what_was_saved(tmp_path, fake, mo
 
 
 @needs_host_git
+def test_member_push_that_waits_saves_nothing_once_the_member_is_switched_off(tmp_path, fake):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        from harness import projects
+        from harness.manager import HarnessError
+        s, project, ws, row = _member_session(client, m, fake, ids, "s-off")
+        (ws / "feature.txt").write_text("feature\n", encoding="utf-8")
+        projects.snapshot(ws, "scanned work")
+
+        async def push_while_it_is_held() -> None:
+            with projects.hold_repository(Path(row["repo"])):
+                pushing = asyncio.create_task(m._push_member_github(s, project, ws, row, projects.head(ws)))
+                await asyncio.sleep(0.3)
+                m.db.main.write(lambda: m.db.main.accounts.update_account(s["owner_id"], enabled=0))
+            await pushing
+        with pytest.raises(HarnessError) as e:
+            asyncio.run(push_while_it_is_held())
+        assert e.value.status == 403
+        assert _git(Path(row["repo"]), "for-each-ref", f"refs/heads/{s['branch']}") == ""
+    finally:
+        close(client)
+
+
+@needs_host_git
 def test_member_push_refuses_when_the_workspace_is_not_a_repository(tmp_path, fake):
     import shutil
     client, m, ids = setup(tmp_path, fake)
