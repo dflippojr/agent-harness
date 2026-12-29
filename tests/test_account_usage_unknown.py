@@ -196,7 +196,7 @@ def test_a_clone_whose_account_cannot_be_measured_afterwards_is_removed(tmp_path
         uid = create_member(client, ALICE, "Alice")["user_id"]
         root = ensure_user_dirs(m.cfg, uid)
 
-        def clone(_url, dest, _root, max_bytes=None):
+        def clone(_url, dest, _root, max_bytes=None, on_start=None):
             dest.mkdir(parents=True)
             _refuse_look(monkeypatch, root)
         monkeypatch.setattr("harness.clone.clone_public", clone)
@@ -258,7 +258,7 @@ def test_one_failed_measurement_does_not_remove_a_clone(tmp_path, monkeypatch):
         uid = create_member(client, ALICE, "Alice")["user_id"]
         ensure_user_dirs(m.cfg, uid)
 
-        def clone(_url, dest, _root, max_bytes=None):
+        def clone(_url, dest, _root, max_bytes=None, on_start=None):
             dest.mkdir(parents=True)
             monkeypatch.setattr(storage, "account_usage_bytes", _fails(1))
         monkeypatch.setattr("harness.clone.clone_public", clone)
@@ -283,7 +283,7 @@ def test_a_new_project_keeps_nobody_waiting(tmp_path, monkeypatch, path):
                 return
             on_the_loop.append(name)
 
-        def clone(_url, dest, _root, max_bytes=None):
+        def clone(_url, dest, _root, max_bytes=None, on_start=None):
             here("clone")
             dest.mkdir(parents=True)
             monkeypatch.setattr(storage, "account_usage_bytes", _fails(1))
@@ -301,7 +301,7 @@ def test_two_requests_for_one_project_do_not_disturb_each_other(tmp_path, monkey
         both = threading.Barrier(2)
         clones = []
 
-        def clone(_url, dest, _root, max_bytes=None):
+        def clone(_url, dest, _root, max_bytes=None, on_start=None):
             clones.append(dest)
             time.sleep(0.2)  # the other request is there by then
             dest.mkdir(parents=True)

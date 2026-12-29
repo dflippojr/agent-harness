@@ -587,6 +587,13 @@ class MemberOps:
         with self._guard:
             self._procs.setdefault(user_id, set()).add(proc)
 
+    def stop_if_late(self, user_id: str, proc, generation: int) -> None:
+        """Stop a registered process of an operation that began at `generation`, if a `kill` came since: it may have
+        come before the process was registered."""
+        from .clone import _stop_clone
+        if self.generation(user_id) != generation:
+            _stop_clone(proc)
+
     def unregister(self, user_id: str, proc) -> None:
         with self._guard:
             self._procs.get(user_id, set()).discard(proc)

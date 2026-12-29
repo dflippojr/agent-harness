@@ -121,11 +121,12 @@ def isolated_clone_env() -> dict[str, str]:
     return env
 
 
-def clone_public(url: str, dest: Path, root: Path, max_bytes: int | None = None) -> GitResult:
+def clone_public(url: str, dest: Path, root: Path, max_bytes: int | None = None, on_start=None) -> GitResult:
     """Clone `url` into `dest`, which must be contained in `root`. Destination must not exist.
 
     `max_bytes`, when set, is the most the destination tree may occupy. The clone is killed and
-    deleted if it grows past that, so a public repo cannot fill the owner's disk.
+    deleted if it grows past that, so a public repo cannot fill the owner's disk. `on_start(proc)` is told the
+    process, so that somebody else can stop it.
     """
     canonical = public_https_url(url)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +140,7 @@ def clone_public(url: str, dest: Path, root: Path, max_bytes: int | None = None)
         "git", "-c", "core.quotepath=off", *_NO_HELPERS,
         "-c", "http.extraHeader=", "clone", "--config", "core.autocrlf=false", "--", canonical, str(dest),
     ]
-    result = _run_clone(cmd, dest, max_bytes=max_bytes)
+    result = _run_clone(cmd, dest, max_bytes=max_bytes, on_start=on_start)
     try:
         require_contained(dest, root)
     except ContainmentError as exc:

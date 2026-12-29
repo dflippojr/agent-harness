@@ -34,6 +34,7 @@ from . import local_owner
 from . import log_redaction
 from . import stables_shell
 from .body_fields import BodyList, ClosedBody
+from .db import finish_then_cancel
 from .request_body import json_body
 from . import tailscale_peer
 from . import taint
@@ -1387,7 +1388,7 @@ async def create_key(request: Request):
 
 @api_router.delete("/keys/{kid}", status_code=204)
 async def revoke_key(kid: str, request: Request):
-    """Revokes one key; an unknown or already revoked id returns 404, and the Hub's own key returns 409."""
+    """Revokes one key and cancels the App's or device's work; an unknown or already revoked id returns 404, and the Hub's own key returns 409. 503 `revoke_incomplete`: the key is revoked but a later step failed; send it again to finish."""
     m = mgr(request)
     ctx = credential_audit.request_context(request, m)
 
@@ -1403,11 +1404,29 @@ async def revoke_key(kid: str, request: Request):
             return True
         # Unknown (or never-revocable) id: nothing the caller supplied is stored. A known, already-revoked key is.
         known = before is not None and before.get("kind") != "web"
+        if known and before is not None and before.get("revoked_at") is not None and before.get("erased_at") is None:
+            return False        # `revoke` writes the row, once it knows whether there was something to finish
         credential_audit.record(m.db, ctx, "key.revoke", kid if known else "", "noop", "api_key",
                                 {"reason": "already_revoked" if known else "not_found",
                                  **({"key_id": kid, "kind": before["kind"]} if known else {})})
         return False
-    revoked = await m.db.main.awrite(commit)
+    async def revoke() -> tuple[bool | None, list[str]]:
+        async with m.access_end.lock(kid):
+            revoked = await m.db.main.awrite(commit)
+            key = m.db.main.credentials.get_api_key(kid)
+            if revoked is None or key is None or key.get("revoked_at") is None or key.get("erased_at") is not None:
+                return revoked, []
+            stopped, failed = await m.access_end.app(kid)
+            if not revoked:
+                await m.db.main.awrite(lambda: credential_audit.record(
+                    m.db, ctx, "key.revoke", kid, "failure" if failed else "ok" if stopped else "noop", "api_key",
+                    {"reason": "already_revoked", "key_id": kid, "kind": key["kind"]}))
+            return revoked or stopped > 0, failed       # a second revoke that found something to finish did its work
+    # One unit: a request that is cancelled after the key is revoked still ends the work.
+    revoked, failed = await finish_then_cancel(revoke())
+    if failed:
+        raise HarnessError(503, f"the key is revoked, but this failed: {', '.join(failed)}. Revoke it again to finish",
+                           code="revoke_incomplete", details={"failed": failed})
     if revoked is None:
         from .hub_claim import RELEASE_COMMAND
         raise HarnessError(409, f"this is the Hub's key; release the Hub on the daemon host with `{RELEASE_COMMAND}`",

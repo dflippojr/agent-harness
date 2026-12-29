@@ -30,7 +30,7 @@ from .backends.cursor import CursorSession
 from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session,
                               ToolResult, obj, result_of)
 from .backends.print_mode import PrintModeSession
-from .cli_backends import CliBackendError, forwarder_url
+from .cli_backends import CliBackendError, LeftOverCli, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
 from .db import finish_then_cancel
 from .mcp_server import MCP_BACKENDS, SPLIT_TOOLS
@@ -148,6 +148,8 @@ class HostedRuns:
         _recovery_unanswered: dict[str, set[str]]
         _read_clis: dict[str, Any]
         _cli_sessions: dict[str, Transport]
+        _left_over_clis: dict[str, LeftOverCli]
+        _unswept_runs: set[str]
         _backend_slots: dict[str, asyncio.Semaphore]
         _held_slots: dict[str, _HeldSlot]
         _cli_turns: dict
@@ -357,6 +359,7 @@ class HostedRuns:
                       model=s["model"], backend_session_id=backend_session_id, api_key=api_key,
                       app_id=s.get("app_id") or "", **({"end_user": end_user} if end_user else {}), **extra)
         self._cli_sessions[sid] = cli
+        self._unswept_runs.discard(sid)     # it removes what an earlier process left before it starts, or as it stops
         await cli.start()
         prompt = ("The harness restarted; continue the task." if recovered else
                   next((m["content"] for m in reversed(s["context"][1:])
@@ -976,7 +979,8 @@ class HostedRuns:
         other shares don't wait for that."""
         self.mcp_tokens.revoke(sid)
         self._mcp_grants.pop(sid, None)
-        cli = self._cli_sessions.pop(sid, None)
+        left_over = self._left_over_clis.pop(sid, None)
+        cli = self._cli_sessions.pop(sid, None) or left_over
         if cli is None:
             return
         stopping = asyncio.create_task(cli.stop(), name=f"stop-cli-{sid}")
@@ -984,10 +988,13 @@ class HostedRuns:
             return
         # From here to `keep` nothing may fail or wait: the login would be free with the CLI still there.
         held = self._held_slots.get(sid)
-        if held is not None and held.login:
-            self._locks.keep(held.login, self._stop_cli_later(sid, cli, stopping), credential_sources.CredentialRefused(
+        login, name = (held.login, held.backend) if held is not None else ("", "")
+        if isinstance(cli, LeftOverCli):    # no slot is held for it, and nothing else tries again
+            login, name = cli.login or cli.container, cli.backend
+        if login:
+            self._locks.keep(login, self._stop_cli_later(sid, cli, stopping), credential_sources.CredentialRefused(
                 "provider_unavailable",
-                f"{held.backend.title()} of session {sid} could not be stopped yet, so this sign-in is still in use and the session did "
+                f"{name.title()} of session {sid} could not be stopped yet, so this sign-in is still in use and the session did "
                 "not start. The server keeps trying to stop it, and the sign-in is free once that worked; try again "
                 "in a few minutes."))
         elif not stopping.done():   # nothing holds back this session's next run, and that uses the same container names
@@ -1018,7 +1025,7 @@ class HostedRuns:
         stopping.cancel()
         await asyncio.wait({stopping})
 
-    async def _stop_cli_later(self, sid: str, cli: Transport, stopping: asyncio.Task) -> None:
+    async def _stop_cli_later(self, sid: str, cli: Transport | LeftOverCli, stopping: asyncio.Task) -> None:
         """Try to end `cli` until it has ended: here, or by hand (`docker rm -f` of its container). Whatever goes wrong
         in one try, the next one follows: the login is free only once this returns."""
         while True:

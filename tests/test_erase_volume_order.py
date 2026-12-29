@@ -130,7 +130,7 @@ def _member_session(setup, monkeypatch):
 def _removals(m, app_id, user_id):
     return {"unlink": lambda: m.end_user_unlink(app_id, "alice", "claude"),
             "key_delete": lambda: m.member_key_delete(user_id, "claude"),
-            "purge": lambda: m.purge_member_keys(user_id)}
+            "purge": lambda: m.drop_owed_member_state(user_id)}
 
 
 @pytest.mark.parametrize("removal", ["unlink", "key_delete", "purge"])
@@ -141,7 +141,7 @@ def test_a_volume_removal_waits_for_an_erase_in_progress_and_no_volume_is_left(s
     else:
         m, user_id, sid, volume, docker = _member_session(setup, monkeypatch)
         app_id = ""
-        monkeypatch.setattr(m.member_keys, "purge", lambda _uid: True)  # the member had keys
+        m.db.main.write(lambda: m.db.main.set_meta(member_keys._STATE_OWED + user_id, "1"))  # their keys were purged
     docker.hold(_inspect)  # the erase has checked the volume and not yet run its eraser
 
     async def scenario():
@@ -171,7 +171,7 @@ def test_an_erase_that_starts_during_a_volume_removal_finds_the_volume_gone_and_
     else:
         m, user_id, sid, volume, docker = _member_session(setup, monkeypatch)
         app_id = ""
-        monkeypatch.setattr(m.member_keys, "purge", lambda _uid: True)
+        m.db.main.write(lambda: m.db.main.set_meta(member_keys._STATE_OWED + user_id, "1"))  # their keys were purged
     docker.hold(_rm)  # the removal is under way: its sessions are stopped, the volume not yet removed
 
     async def scenario():

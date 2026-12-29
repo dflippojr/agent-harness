@@ -152,6 +152,22 @@ async def clear_container(container: str) -> None:
         await end_container(container)
 
 
+class LeftOverCli:
+    """What an earlier process of this server may have left of session `session_id`'s CLI: its container and the one of
+    its MCP relay, known by their names alone."""
+
+    def __init__(self, session_id: str, backend: str, login: str):
+        self.backend, self.login = backend, login       # `login`: the lock on what it signs in with, or ""
+        self.container, self.relay = f"harness-{session_id}-{backend}", f"harness-{session_id}-mcp"
+
+    async def stop(self) -> None:
+        """Returns once the CLI has ended; otherwise raises, and can be called again (`JsonlProcess.stop`)."""
+        problem, _ = await asyncio.gather(end_container(self.container), end_container(self.relay),
+                                          return_exceptions=True)
+        if problem is not None:
+            raise problem
+
+
 async def end_process(proc: subprocess.Popen | None, terminate: bool = True) -> bool:
     """End a CLI's process: 2 seconds to end by itself (told to with `terminate`), then a kill. Whether it has ended."""
     if proc is None or proc.poll() is not None:

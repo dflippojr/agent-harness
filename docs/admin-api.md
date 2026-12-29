@@ -302,8 +302,16 @@ is outside the member privacy guarantee.
 `POST /api/admin/v1/accounts` with `login` (exact Tailscale login), `display_name`, and optional `disk_quota_bytes`,
 `max_running`, and `max_queued` creates a member immediately with an opaque `user_id`. First login does not create
 identity. `PATCH /api/admin/v1/accounts/{user_id}` can rename, rebind the login (same `user_id`, old login invalid
-immediately), disable/re-enable, or change quota and concurrency. Disable cancels that member's running and queued
-work and revokes their live streams; data stays. There is no Delete in v1.
+immediately), disable/re-enable, or change quota and concurrency. There is no Delete in v1.
+
+Disabling a member (`{"enabled": false}`) first records that they are off, then cancels all their sessions that run,
+queue or wait, and only then closes their live streams and web sign-ins, stops their clones and GitHub access and
+deletes their stored API keys with the state of the hosted CLIs that used them. Their data stays. The record alone is enough: from
+then on nothing of theirs starts or resumes, also after a restart. When a later step fails, the others are still done
+and the answer is a `503` with code `disable_incomplete`; `error.details.failed` names the steps. The member is off
+all the same. Send the same request again to finish, or restart the server, which finishes it too. Enabling a member
+brings back no cancelled work; if some of it could not be stopped, the answer is a `503` with code `work_not_stopped`
+and the member stays off.
 
 Session admission (#524). A member's sessions parked on an approval, the Mac, an App tool reply or a provider limit
 count toward both `max_queued` (new sessions past it get `429`) and `max_running` (a queued session waits for the GPU
@@ -476,8 +484,11 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
 - **The sweep.** The maintenance cleanup (every `cleanup.interval_minutes`, hourly by default; also
   `POST /maintenance/cleanup`) erases expired sessions exactly as the App's `DELETE` would, whether or not the App
   is online. Its report includes `sessions_expired` and `apps_erased` counts. All cleanup result categories and the saved `last_cleanup` report contain counts rather than session, container or workspace identifiers.
-- **Revoke.** `DELETE /keys/{kid}` on an App or device key kills its token at once and schedules the erasure of its
-  whole store and folder 7 days later: `GET /keys` shows `revoked_at` and `erase_after` (Unix seconds), and the Apps
+- **Revoke.** `DELETE /keys/{kid}` on an App or device key kills its token at once, cancels all its sessions that run,
+  queue or wait, on the server and on a runner, and ends the sign-ins its users have open. A restart doesn't resume
+  them. A picture that the App asked for and an inference answer under way go on to their end. If a step fails, the answer is a `503` with code `revoke_incomplete`, and `error.details.failed` names it: the
+  key is revoked all the same, and the same request again finishes it. A revoke that has nothing left to do is a `404`.
+  It also schedules the erasure of the App's whole store and folder 7 days later: `GET /keys` shows `revoked_at` and `erase_after` (Unix seconds), and the Apps
   card lists it under "Revoked: data to be erased" with the date. Owner keys have no erasure.
 - **Stables** (`app-web`) is the owner's own App (#330 decision 4): its store holds the owner's and members'
   sessions. It has no key, so `GET /keys` doesn't list it and `DELETE /keys/app-web` is a `404`; its retention route
@@ -486,7 +497,9 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   `[{"id", "name", "kind", "revoked_at", "erase_after"}]`.
 - **Undo.** `POST /api/admin/v1/apps/{app_id}/restore` during the grace keeps the App's id, store, folder, scopes,
   origins, retention and its own settings (`/api/v1/config`, kept but unused while it is revoked), and returns the
-  key row with a new token in `key`, shown once (`Cache-Control: no-store`); the revoked token stays dead. `404`
+  key row with a new token in `key`, shown once (`Cache-Control: no-store`); the revoked token stays dead, and the
+  sessions that the revoke cancelled stay cancelled. `503` `work_not_stopped` when some work could not be stopped: the
+  App stays revoked. `404`
   when nothing is pending for that id (never revoked, already restored, or erased). The Apps card's **Undo** button
   does this.
 - **After the grace.** The sweep stops the App's running sessions, then erases its store and folder. The registry

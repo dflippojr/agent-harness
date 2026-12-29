@@ -14,6 +14,7 @@ import shutil
 import time
 
 from . import audit_context
+from .db import finish_then_cancel
 from .manager import HarnessError
 from .principal import (AUDIT_RETENTION_DAYS, DEFAULT_DISK_QUOTA_BYTES, DEFAULT_MAX_QUEUED,
                         DEFAULT_MAX_RUNNING, OWNER_USER_ID)
@@ -23,6 +24,7 @@ LOGIN_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
 NAME_MAX = 80
 HINT_LEN = 8
 log = logging.getLogger(__name__)
+DISABLE_INCOMPLETE = "disable_incomplete"
 ONE_ROLE_ONLY = "a login cannot occupy more than one role"
 
 
@@ -172,17 +174,29 @@ class AccountService:
         return self.public_account(self._db().accounts.account_by_id(user_id))
 
     async def set_enabled(self, actor_id: str, user_id: str, enabled: bool) -> dict:
-        account = self._require(user_id)
-        was = bool(account.get("enabled", 1))
-        if was == enabled:
-            return self.public_account(account)
+        """Switch the account on or off. Off cancels the member's work and ends their access, and does what is left of
+        that when the account is off already. On first cancels what is still active, so no work from before goes on."""
+        self._require(user_id)
+        # One unit: a request that is cancelled after the record is written still ends the work.
+        return await finish_then_cancel(self._set_enabled(actor_id, user_id, enabled))
+
+    async def _set_enabled(self, actor_id: str, user_id: str, enabled: bool) -> dict:
         def commit() -> None:
             self._db().accounts.update_account(user_id, enabled=int(enabled))
             self._audit(actor_id, user_id, "enable" if enabled else "disable", "ok",
                         metadata={"fields": ["enabled"], "old_enabled": not enabled, "new_enabled": enabled})
-        await self._db().awrite(commit)
-        if not enabled:
-            await self.m.disable_member(user_id, actor_id=audit_context.coerce(actor_id).actor_id)
+        async with self.m.access_end.lock(user_id):
+            was = bool(self._require(user_id).get("enabled", 1))
+            if enabled and not was and await self.m.access_end.leftovers(user_id=user_id):
+                raise HarnessError(503, "the account stays off: some of the member's earlier work could not be stopped; "
+                                        "try again", code="work_not_stopped")
+            if was != enabled:
+                await self._db().awrite(commit)
+            if not enabled:
+                failed = await self.m.disable_member(user_id, actor_id=audit_context.coerce(actor_id).actor_id)
+                if failed:
+                    raise HarnessError(503, f"the account is off, but this failed: {', '.join(failed)}. Switch it off "
+                                            "again to finish", code=DISABLE_INCOMPLETE, details={"failed": failed})
         return self.public_account(self._db().accounts.account_by_id(user_id))
 
     def set_quota(self, actor_id: str, user_id: str, disk_quota_bytes: int) -> dict:

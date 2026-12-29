@@ -86,6 +86,7 @@ class Attempt:
     lock: threading.Lock = field(default_factory=threading.Lock)
     on_finish: Callable | None = None
     audit_incomplete: str = ""
+    left: bool = False               # it has ended, and its process or container may still be there
 
     @property
     def live(self) -> bool:
@@ -248,12 +249,21 @@ class EndUserLogins:
                 attempt.on_finish(attempt)
 
     def _end(self, attempt: Attempt, state: str) -> None:
-        with attempt.lock:
-            if not attempt.live:
-                return
-            attempt.state = state
-            if attempt.on_finish:
-                attempt.on_finish(attempt)
+        """End a sign-in in progress, or remove what an earlier end left of one (`left`)."""
+        try:
+            with attempt.lock:
+                if not attempt.live and not attempt.left:
+                    return
+                attempt.left = True
+                if attempt.live:
+                    attempt.state = state
+                    if attempt.on_finish:
+                        attempt.on_finish(attempt)
+        finally:
+            if attempt.left:
+                self._remove(attempt)
+
+    def _remove(self, attempt: Attempt) -> None:
         proc = attempt.process
         try:
             if proc is not None and proc.poll() is None:
@@ -261,15 +271,32 @@ class EndUserLogins:
         except OSError:
             pass
         if self._docker:  # `docker run` was killed; its container may outlive the client
-            subprocess.run(["docker", "rm", "-f", attempt.container], capture_output=True, timeout=30,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+            done = subprocess.run(["docker", "rm", "-f", attempt.container], capture_output=True, timeout=30,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+            said = (done.stderr or b"").decode("utf-8", "replace")
+            if done.returncode != 0 and not sandbox.container_not_found(said, attempt.container):
+                log.warning("could not remove sign-in container %s: %s", attempt.container, said.strip()[-300:])
+                return
+        attempt.left = False
+
+    def _end_all(self, attempts: list[Attempt]) -> bool:
+        """End each of `attempts`, whatever goes wrong with another. Whether nothing of them is left."""
+        ended = True
+        for attempt in attempts:
+            try:
+                self._end(attempt, "cancelled")
+            except Exception:  # noqa: BLE001 - the others end all the same
+                log.exception("a sign-in could not be ended")
+                ended = False
+            ended = ended and not attempt.left
+        return ended
 
     def _expire(self) -> None:
         now = time.time()
         for attempt in list(self._attempts.values()):
             if attempt.live and attempt.deadline < now:
                 self._end(attempt, "expired")
-            if not attempt.live and attempt.deadline + ATTEMPT_SECONDS < now:
+            if not attempt.live and not attempt.left and attempt.deadline + ATTEMPT_SECONDS < now:
                 self._attempts.pop(attempt.attempt_id, None)
 
     # --- the code ----------------------------------------------------------------------------------------------
@@ -382,13 +409,12 @@ class EndUserLogins:
             raise LoginError(503, "end_user_unavailable", f"could not remove the end user's {backend} volume") from e
 
     def cancel_app(self, app_id: str) -> None:
-        """End every sign-in in progress for App `app_id` (App erase)."""
+        """End every sign-in in progress for App `app_id` (its revoke and erase), and what an earlier end left of one.
+        Raises RuntimeError when something is left; the next call tries that again."""
         with self._guard:
-            for attempt in list(self._attempts.values()):
-                if attempt.app_id == app_id:
-                    self._end(attempt, "cancelled")
+            if not self._end_all([a for a in self._attempts.values() if a.app_id == app_id]):
+                raise RuntimeError("a sign-in could not be ended completely")
 
     def close(self) -> None:
         with self._guard:
-            for attempt in list(self._attempts.values()):
-                self._end(attempt, "cancelled")
+            self._end_all([a for a in self._attempts.values() if a.live])
