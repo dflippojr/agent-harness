@@ -815,7 +815,12 @@ class _Way:
         if len(self.levels) > self.ops.keeps + 1:
             far = self.levels[-self.ops.keeps - 2]
             if far.handle is not None:      # it is closed already when the walk only went back up a little
-                far.identity = self.ops.identity(far.handle)
+                try:
+                    far.identity = self.ops.identity(far.handle)
+                except OSError as e:
+                    if self.start:      # a walk that measures takes an OSError for one folder that it may leave out
+                        raise SizeUnknown from e
+                    raise
                 self.ops.close(far.handle)
                 far.handle = None
 
