@@ -1480,6 +1480,9 @@ class Manager:
             self._refuse_override(s)
         if s.get("kind") == TOOLS_ONLY:  # its tools live in the App, which has to send them again
             raise HarnessError(409, "an App-tools-only session can't be rerun; start a new one with its tools")
+        app = self.db.credentials.get_api_key(s["app_id"]) if s.get("app_id") else None
+        if s.get("app_id") and app is None:     # a rerun belongs to the same App
+            raise HarnessError(409, "the App that started this session is gone; it can't be rerun")
         before = s.get("backend", "local")
         if backend and backend != before:
             model = model or None                       # the new backend's default model
@@ -1493,7 +1496,7 @@ class Manager:
                            model=model, backend=backend, title=s["title"], owner_id=s.get("owner_id", "owner"),
                            skills=[item["slug"] for item in (s.get("skills") or []) if item.get("slug")],
                            skill_missing="skip", context=context,
-                           app=self.db.credentials.get_api_key(s["app_id"]) if s.get("app_id") else None,
+                           app=app,
                            app_tools=[AppTool.model_validate(tool) for tool in (s.get("app_tools") or [])],
                            app_context="", app_metadata=s.get("app_metadata"),
                            retention_days=s.get("retention_days"),

@@ -12,10 +12,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import psutil
 import pytest
 from host_git import needs_host_git
 
-from harness import clone, projects, sandbox
+from harness import clone, projects, sandbox, tools
 from harness.config import Project
 from harness.llm import Completion
 from harness.manager import Manager
@@ -68,7 +69,7 @@ def tool(request, tmp_path, source, monkeypatch):
         monkeypatch.setattr(clone, "public_https_url", lambda url: str(source))
         monkeypatch.setattr(clone, "PUBLIC_CLONE_HOSTS", frozenset({"github.com"}))
         return Workspace(root, None, tmp_path / "repos", 8000, public_clone_only=True), URL
-    return Workspace(root, None, tmp_path / "repos", 8000), "local:demo"
+    return Workspace(root, None, tmp_path / "repos", 8000, local_sources=lambda: True), "local:demo"
 
 
 def beside(ws: Workspace) -> list[str]:
@@ -120,10 +121,12 @@ def test_what_is_written_into_the_target_takes_no_part_in_the_clone(tool, tmp_pa
     assert (ws.root / "r" / "f7").read_text(encoding="utf-8") == "7\n"
 
 
-def tree(root: Path) -> dict[str, tuple[int, bytes]]:
-    """Mode and content of every file, except what differs between any two clones."""
+def tree(root: Path, packs: bool = True) -> dict[str, tuple[int, bytes]]:
+    """Mode and content of every file, except what differs between any two clones. Without `packs`, not the files that
+    hold the objects: git may pack the same objects in another way each time."""
     return {p.relative_to(root).as_posix(): (p.stat().st_mode, p.read_bytes() if p.is_file() else b"")
-            for p in root.rglob("*") if p.name != "index" and "logs" not in p.parts}
+            for p in root.rglob("*") if p.name != "index" and "logs" not in p.parts
+            and (packs or "objects" not in p.parts)}
 
 
 @needs_host_git
@@ -136,9 +139,11 @@ def test_the_clone_is_the_one_git_makes(tool, tmp_path, source, dest):
     made = asyncio.run(ws.git_clone(url, dest=dest))
     assert made == f"cloned {str(source) if url == URL else url} into {dest.replace('link', 'real')}"
     plain = tmp_path / "plain"
-    options = ["--config", "core.autocrlf=false"] if url == URL else ["--no-hardlinks"]
+    options = ["--config", "core.autocrlf=false"] if url == URL else ["--no-local"]
     sh(tmp_path, "clone", "-q", *options, "--", str(source), str(plain))
-    assert tree(ws.root / dest) == tree(plain)
+    assert tree(ws.root / dest, url == URL) == tree(plain, url == URL)
+    objects = "cat-file", "--batch-all-objects", "--batch-check"
+    assert sh(ws.root / dest, *objects) == sh(plain, *objects)
     assert (ws.root / dest).stat().st_mode == plain.stat().st_mode
     assert sh(ws.root / dest, "status", "--porcelain") == ""
     assert beside(ws) == []
@@ -327,3 +332,38 @@ def test_a_first_clone_waits_until_no_container_of_the_session_runs(tmp_path, so
         assert (ws / "f7").exists() and answers == []
     finally:
         m.db.close()
+
+
+@needs_host_git
+@pytest.mark.parametrize("ends", ["cancel", "timeout"])
+def test_what_git_started_ends_with_it(tmp_path, source, monkeypatch, ends):
+    """A local clone has helpers of its own. One that went on would make its folder again after that was removed."""
+    said, folder = tmp_path / "helper", tmp_path / "bin"
+    folder.mkdir()
+    (folder / "git").write_text(f'#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\necho $! > "{said}.new"\n'
+                                f'mv "{said}.new" "{said}"\nwait\n', encoding="utf-8")
+    (folder / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(folder), prepend=os.pathsep)
+    real = tools.run_cmd
+    if ends == "timeout":
+        monkeypatch.setattr(tools, "run_cmd", lambda *args, **options: real(*args, **{**options, "timeout": 2}))
+    (tmp_path / "workspaces" / "s1").mkdir(parents=True)
+    ws = Workspace(tmp_path / "workspaces" / "s1", None, tmp_path / "repos", 8000, local_sources=lambda: True)
+
+    async def body() -> None:
+        task = asyncio.create_task(ws.git_clone("local:demo"))
+        while not said.exists():
+            await asyncio.sleep(0.01)
+        if ends == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if ends == "cancel" else ToolError):
+            await task
+    asyncio.run(body())
+    helper = psutil.Process(int(said.read_text())) if psutil.pid_exists(int(said.read_text())) else None
+    if helper is not None:
+        try:
+            helper.wait(5)
+        except psutil.TimeoutExpired:
+            helper.kill()
+            pytest.fail("the helper went on")
+    assert beside(ws) == []

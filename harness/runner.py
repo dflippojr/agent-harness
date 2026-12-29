@@ -436,6 +436,12 @@ class Runner(HostedRuns):
         from . import catalog
         return catalog.get_project(self.cfg, self.db, session_user_id(s), s.get("project") or "")
 
+    def reads_local_sources(self, sid: str) -> bool:
+        """Whether session `sid` may clone the repositories on this machine (`local:<name>`): only the owner's own.
+        An App's session (a device's counts as one) and a member's may not, nor one whose row doesn't tell."""
+        s = self.db.for_app("").sessions.get_session(sid)       # the owner's store: Apps' sessions are in others
+        return s is not None and s.get("app_id") == "" and s.get("owner_id") == OWNER_USER_ID
+
     def workspace(self, s: dict) -> Workspace | RemoteWorkspace:
         model = self.cfg.models[s["model"]]
         project = self.project_for(s)
@@ -454,6 +460,7 @@ class Runner(HostedRuns):
         budget = self._member_clone_budget(user_id) if member else None
         return Workspace(Path(s["workspace"]), self.sandbox(s), repos, model.context_tokens, host_toolkits=kits,
                          public_clone_only=member, clone_max_bytes=budget,
+                         local_sources=lambda: self.reads_local_sources(s["id"]),   # asked at each call
                          tool_output=limits, verify_checks=checks)
 
     def daemon_toolkits(self, s: dict) -> list:
