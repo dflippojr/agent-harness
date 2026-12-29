@@ -6,17 +6,22 @@ request in the process at it, whatever host the code under test names, so nothin
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
 
 import httpx
+from waits import scaled
 
 MODES = ("refuse", "timeout", "4xx", "5xx", "malformed", "truncated")
 
 READ_CAP = 0.3   # seconds: every httpx read, write and pool timeout is cut to this in the timeout mode
 HOLD = 1.5       # seconds the timeout mode keeps a connection open without answering, then hangs up
 CONNECT_CAP = 2.0
+REQUEST_WAIT = 5.0   # scaled: how long a request may take to arrive after the connection, on a busy computer
+OTHER_WAIT = 0.3     # how long a client that sends something else than HTTP gets to send more
+HTTP = re.compile(rb"[A-Z]+( |\Z)")   # how a request begins, also when only a part of its method is there
 
 
 def closed_port() -> int:
@@ -85,17 +90,25 @@ class Stub:
             threading.Thread(target=self._answer, args=(conn,), daemon=True).start()
 
     def _read_head(self, conn: socket.socket) -> bytes:
-        """The request head and body; a client that sends no HTTP gets 0.3 s to say what it has."""
-        conn.settimeout(0.3)
-        data = b""
-        try:
-            while len(data) < 65536 and not self._complete(data):
+        """The request head and body, also when they come late (#1161). Nothing shows when a client that sends no HTTP
+        has said all, so it is answered once it has been quiet for OTHER_WAIT."""
+        data, end = b"", time.monotonic() + scaled(REQUEST_WAIT)
+        while len(data) < 65536 and not self._complete(data) and not self._closing.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            conn.settimeout(min(left, 0.1))
+            try:
                 chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                data += chunk
-        except OSError:
-            pass
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            data += chunk
+            if not HTTP.match(data):
+                end = time.monotonic() + OTHER_WAIT
         return data
 
     @staticmethod
@@ -111,9 +124,10 @@ class Stub:
 
     def _answer(self, conn: socket.socket) -> None:
         with conn:
+            with self._lock:
+                self.hits += 1  # before the wait for the request, which a call need not outlast
             head = self._read_head(conn)
             with self._lock:
-                self.hits += 1
                 self.heads.append(head)
                 mode = self.mode
             try:

@@ -476,7 +476,7 @@ def test_member_clone_allows_only_public_https(tmp_path):
             r = client.post("/api/v1/projects", json={"name": "p", "repo": url}, headers=ah)
             assert r.status_code == 400, url
 
-        def fake_clone(url, dest, root, max_bytes=None):
+        def fake_clone(url, dest, root, max_bytes=None, on_start=None):
             dest.mkdir(parents=True)
             (dest / "README.md").write_text("public\n", encoding="utf-8")
             from harness.projects import GitResult
@@ -519,7 +519,7 @@ def test_project_clone_is_removed_when_it_exceeds_quota(tmp_path):
         alice = create_member(client, ALICE, "Alice", disk_quota_bytes=4096)
         ah = H(ALICE)
 
-        def fat_clone(url, dest, root, max_bytes=None):
+        def fat_clone(url, dest, root, max_bytes=None, on_start=None):
             dest.mkdir(parents=True)
             (dest / "blob.bin").write_bytes(b"x" * 20_000)
             from harness.clone import QuotaExceeded as QE

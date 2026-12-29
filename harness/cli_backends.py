@@ -23,7 +23,7 @@ import logging
 import subprocess
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Generator
 from urllib.parse import urlsplit, urlunsplit
 
 from . import claude_token, cli_domains, credential_sources, end_users, member_keys  # noqa: F401 - these register their sources
@@ -127,22 +127,54 @@ STDERR_SECONDS = 2      # how long what a CLI that has ended wrote to stderr is 
 RELAY_STOP_SECONDS = 45  # with the time a process gets to end, less than `hosted_runs.CLI_STOP_SECONDS`
 
 
-async def end_container(container: str) -> None:
-    """Remove the CLI container `container` and everything that runs in it. Returns once it is gone, or no longer runs
-    (`--rm` may be removing it already); otherwise raises CliNotStopped. A removal that fails is logged."""
-    code, out, err = await run_cmd(["docker", "rm", "-f", container], timeout=30)
+def container_end(container: str) -> Generator[tuple[list[str], int], tuple[int, str, str], str]:
+    """How a container that a CLI runs in is removed, with everything in it. Yields each Docker command with its time
+    limit in seconds, and gets its exit code, output and error output. Returns "" once the container is gone, or no
+    longer runs (`--rm` may be removing it already); otherwise why it may still run. A removal that fails is logged."""
+    code, out, err = yield ["docker", "rm", "-f", container], 30
     text = f"{out}\n{err}"
     if code == 0 or docker_sandbox.container_not_found(text, container):
-        return
+        return ""
     problem = text.strip()[-300:] or f"exit code {code}"
-    await run_cmd(["docker", "kill", container], timeout=10)    # what runs in it ends even while it stays
-    code, out, err = await run_cmd(["docker", "container", "inspect", "--format", "{{.State.Status}}", container],
-                                   timeout=10)
+    yield ["docker", "kill", container], 10     # what runs in it ends even while it stays
+    code, out, err = yield ["docker", "container", "inspect", "--format", "{{.State.Status}}", container], 10
     if (code == 0 and out.strip() in ENDED_STATES) or docker_sandbox.container_not_found(f"{out}\n{err}", container):
         log.info("CLI container %s has ended, though its removal failed: %s", container, problem)
-        return
+        return ""
     log.warning("could not remove CLI container %s, which may still run: %s", container, problem)
-    raise CliNotStopped(f"could not remove CLI container {container}: {problem}")
+    return problem
+
+
+async def end_container(container: str) -> None:
+    """`container_end`; raises CliNotStopped if the container may still run."""
+    steps = container_end(container)
+    command, seconds = next(steps)
+    while True:
+        answer = await run_cmd(command, timeout=seconds)
+        try:
+            command, seconds = steps.send(answer)
+        except StopIteration as over:
+            if over.value:
+                raise CliNotStopped(f"could not remove CLI container {container}: {over.value}") from None
+            return
+
+
+def end_container_here(container: str) -> bool:
+    """`container_end` for a caller in a thread, which waits here. Whether the container has ended."""
+    steps = container_end(container)
+    command, seconds = next(steps)
+    while True:
+        try:
+            done = subprocess.run(command, capture_output=True, timeout=seconds, check=False,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            answer = (done.returncode, (done.stdout or b"").decode("utf-8", "replace"),
+                      (done.stderr or b"").decode("utf-8", "replace"))
+        except subprocess.TimeoutExpired:
+            answer = (124, "", f"timed out after {seconds} s")
+        try:
+            command, seconds = steps.send(answer)
+        except StopIteration as over:
+            return not over.value
 
 
 async def clear_container(container: str) -> None:
@@ -150,6 +182,22 @@ async def clear_container(container: str) -> None:
     the new container can't start, because its name is taken."""
     with contextlib.suppress(CliNotStopped):
         await end_container(container)
+
+
+class LeftOverCli:
+    """What an earlier process of this server may have left of session `session_id`'s CLI: its container and the one of
+    its MCP relay, known by their names alone."""
+
+    def __init__(self, session_id: str, backend: str, login: str):
+        self.backend, self.login = backend, login       # `login`: the lock on what it signs in with, or ""
+        self.container, self.relay = f"harness-{session_id}-{backend}", f"harness-{session_id}-mcp"
+
+    async def stop(self) -> None:
+        """Returns once the CLI has ended; otherwise raises, and can be called again (`JsonlProcess.stop`)."""
+        problem, _ = await asyncio.gather(end_container(self.container), end_container(self.relay),
+                                          return_exceptions=True)
+        if problem is not None:
+            raise problem
 
 
 async def end_process(proc: subprocess.Popen | None, terminate: bool = True) -> bool:

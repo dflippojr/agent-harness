@@ -33,7 +33,7 @@ from .backends.print_mode import PrintModeSession
 from .bus import EventBus
 from .checkpointer import Checkpointer
 from .checkpoints import MUTATING_TOOLS
-from .cli_backends import CliBackendError, cli_route_ready
+from .cli_backends import CliBackendError, LeftOverCli, cli_route_ready
 from .config import Config, ModelConfig, resolve_tool_output, clamp_tool_limit, module_effective, sandbox_for_project
 from .hosted_runs import (CliLimitError, HostedRuns, ToolsOnlyUnsupported, _HeldSlot,  # noqa: F401 - the hosted half
                           hosted_refused)  # (#991); CliLimitError and hosted_refused are imported from here elsewhere
@@ -157,6 +157,17 @@ def unresolved_calls(context: list[dict]) -> list[dict]:
 def holds_place(s: dict) -> bool:
     """Does active session `s` hold a place under its running cap (#524)?"""
     return s["status"] == "running" or (s["status"] in ACTIVE and bool((s.get("run") or {}).get(HOLDS_PLACE)))
+
+
+def access_ended(db, s: dict) -> bool:
+    """Whether session `s` belongs to a household member who is switched off, or to an App or device whose key is
+    revoked. Then nothing of it may start or go on; whoever starts, resumes or queues work asks here."""
+    user_id = session_user_id(s)
+    if user_id != OWNER_USER_ID:
+        account = db.accounts.account_by_id(user_id)
+        return account is None or not account.get("enabled", 1)
+    key = db.credentials.get_api_key(s["app_id"]) if s.get("app_id") else None
+    return key is not None and key.get("revoked_at") is not None
 
 
 def capped_app(db, app_id: str) -> bool:
@@ -334,6 +345,10 @@ class Runner(HostedRuns):
         # Runs this process recovered (resumed or ended after a restart) until their end: their sandbox's run-end stop
         # looks for containers an earlier process left (#1118); any other run's makes no Docker call for that (#1122).
         self._recovered_runs: set[str] = set()
+        # Of those, the ones for which nothing has stopped yet what an earlier process left (`_stop_earlier_run`).
+        self._unswept_runs: set[str] = set()
+        self._left_over_clis: dict[str, LeftOverCli] = {}   # for `_stop_cli`, by session
+        self._cli_stops: dict[str, list] = {}       # the stops of hosted CLIs that aren't over (`_CliStop`), by session
         self._cli_sessions: dict[str, ClaudeSession | CodexSession | CursorSession | PrintModeSession] = {}
         self._backend_slots = {name: asyncio.Semaphore(max(1, backend.max_sessions))
                                for name, backend in cfg.backends.items()}
@@ -402,6 +417,7 @@ class Runner(HostedRuns):
     def _note_recovered(self, sid: str) -> None:
         """This process recovered the run of `sid`: its sandbox, built now or later, sweeps at the run end (`sandbox`)."""
         self._recovered_runs.add(sid)
+        self._unswept_runs.add(sid)
         if sid in self._sandboxes:
             self._sandboxes[sid].mark_recovered()
 
@@ -1178,6 +1194,13 @@ class Runner(HostedRuns):
         try:
             # Every run: both deadlines are live settings, so one turned on mid-run applies to it too.
             watch = asyncio.create_task(self._watch_deadlines(sid, asyncio.current_task(), started_at))
+            if s is not None and s["status"] == "cancelled":    # after it was queued and before this run began
+                await self._stop_earlier_run(s)     # a hosted CLI's container goes below, with `_stop_cli`
+                self._recovered_runs.discard(sid)
+                return
+            if s is not None and access_ended(self.db, s):
+                await finish_then_cancel(self._record_cancel_and_end(sid))
+                return
             if s.get("kind") == TOOLS_ONLY and s.get("backend", "local") not in TOOLS_ONLY_BACKENDS:
                 raise ToolsOnlyUnsupported(f"backend {s['backend']!r} can't run App-tools-only sessions")
             if s.get("backend", "local") != "local":
@@ -1344,8 +1367,9 @@ class Runner(HostedRuns):
     async def _run_local(self, sid: str, s: dict, recovered: bool) -> None:
         if recovered:
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
-            if (s["run"].get("executing") or {}).get("name") in ("run_shell", "git_clone"):
+            if (s["run"].get("executing") or {}).get("name") in compaction.COMMAND_TOOLS:
                 await self.sandbox(s).restart()  # kill the orphaned command
+            self._unswept_runs.discard(sid)
         with telemetry.span("run_setup"):
             await self._wait_for_target(sid)
             s = self.db.sessions.get_session(sid)
@@ -3065,10 +3089,46 @@ class Runner(HostedRuns):
         await self._record_cancel(sid)
         await self._end_run(sid)
 
+    async def cancel_idle(self, sid: str) -> None:
+        """Cancel an active session that no run works on, and end it as a run's cancel would."""
+        self._unended.add(sid)
+        self._note_recovered(sid)
+        try:
+            try:
+                await finish_then_cancel(self._record_cancel_and_end(sid))
+            finally:
+                await self._stop_cli_first(sid)     # whatever failed before
+        finally:
+            self.scheduler.release(sid)
+            self.admitted.pop(sid, None)
+            self.user_cancelled.discard(sid)
+            self._unended.discard(sid)
+
+    async def not_ended(self, theirs: Callable[[dict], bool]) -> list[str]:
+        """Of the sessions for which `theirs` is true, those whose hosted CLI may still run, or whose sandbox could not
+        be stopped and can't be removed now either. For sessions whose access has ended: no run needs the sandbox."""
+        def mine(sid: str) -> bool:
+            # An erased session has no row any more, but the stop of its CLI knows whose it was.
+            s = self.db.sessions.get_session(sid) or next((stop.whose for stop in self._cli_stops.get(sid, [])), None)
+            return s is not None and theirs(s)
+
+        def stays(sandbox) -> bool:
+            return bool(getattr(sandbox, "stop_failed", False) or getattr(sandbox, "staying", None))
+        left = {sid for sid in self.clis_not_ended() if mine(sid)}
+        for sid, sandbox in list(self._sandboxes.items()):
+            if stays(sandbox) and mine(sid):
+                await sandbox.remove()
+                if stays(sandbox):
+                    left.add(sid)
+        return sorted(left)
+
     async def end_pending_run(self, sid: str) -> None:
         """At daemon start: end a run whose final status committed but whose _end_run never finished."""
         self._note_recovered(sid)
-        await self._end_run(sid)
+        try:
+            await self._end_run(sid)
+        finally:
+            await self._stop_cli_first(sid)     # whatever failed before
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
         """Give each tool call the run ends without a result one, so the next run's context answers every call."""
@@ -3095,11 +3155,30 @@ class Runner(HostedRuns):
         finally:
             self._recovered_runs.discard(sid)   # a later run in this process is not a recovered one
 
+    async def _stop_earlier_run(self, s: dict) -> None:
+        """A recovered run ends before it came to stop what an earlier process of the server left running: tell the
+        runner to stop the session's commands (it hears it when it is back, too), and have `_stop_cli` remove the
+        containers of a hosted CLI. The end of the run stops a sandbox here itself (`mark_recovered`)."""
+        sid = s["id"]
+        if sid not in self._unswept_runs:
+            return
+        self._unswept_runs.discard(sid)
+        if s["target"] != "tower":
+            try:
+                await self.sandbox(s).restart()
+            except Exception:  # noqa: BLE001 - no such runner any more: the session ends all the same
+                log.warning("session %s: could not stop its commands on %s", sid, s["target"], exc_info=True)
+        backend = s.get("backend", "local")
+        if backend != "local":
+            self._left_over_clis[sid] = LeftOverCli(sid, backend, self._login_key(s))
+
     async def _end_run_inner(self, sid: str) -> None:
         await self._join_checkpoint(sid)
         s = self.db.sessions.get_session(sid)
         if s is None:  # erased: nothing of it may be written again
+            self._unswept_runs.discard(sid)
             return
+        await self._stop_earlier_run(s)
         if s["run"].get(END_PENDING) != RUN_FINISHED:  # else a restart after its run_finished: just the rest
             s = await self._run_finished(sid)
         if s.get("backend", "local") == "local":

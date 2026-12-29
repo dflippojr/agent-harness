@@ -438,6 +438,27 @@ def test_a_kept_login_is_free_only_once_its_own_task_has_returned(caplog, how):
     asyncio.run(body())
 
 
+def test_a_login_that_two_clis_may_still_use_is_free_once_both_have_ended():
+    async def body():
+        locks, first, second = credential_sources.KeyedLocks(), asyncio.Event(), asyncio.Event()
+
+        async def refused() -> str:
+            await asyncio.sleep(0.01)
+            try:
+                async with locks.hold("login"):
+                    return ""
+            except credential_sources.CredentialRefused as e:
+                return str(e)
+        for ended, words in ((first, "first"), (second, "second")):
+            locks.keep("login", ended.wait(), credential_sources.CredentialRefused("provider_unavailable", words))
+        assert await refused() == "second"
+        second.set()
+        assert await refused() == "first"
+        first.set()
+        assert await refused() == "" and not locks._kept
+    asyncio.run(body())
+
+
 def test_a_stop_past_its_limit_is_over_before_the_same_session_runs_again(tmp_path, monkeypatch, short_limits):
     """The owner's sessions share their login without a lock. The next run of one uses the same container name."""
     async def body():

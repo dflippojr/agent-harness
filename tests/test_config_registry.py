@@ -421,14 +421,13 @@ def test_app_capabilities_narrow_toolkits_not_just_prompts(tmp_path):
 
 
 def test_revoked_app_in_flight_session_keeps_narrowed_settings(tmp_path):
-    """Revoking an app deletes app_settings; in-flight sessions must keep the narrowed
-    settings they started with (not stop, and not widen to owner defaults)."""
+    """Revoking an app cancels its in-flight sessions; they must keep the narrowed settings
+    they started with to their end and after it (not widen to owner defaults)."""
     import asyncio
-    import threading
-    import time
 
     from harness.config import Project
     from harness_modules.notifications.service import Notifier
+    from harness.manager import HarnessError
     from harness.runner import ACTIVE
 
     client, manager = _client(tmp_path)
@@ -439,13 +438,10 @@ def test_revoked_app_in_flight_session_keeps_narrowed_settings(tmp_path):
     manager.modules.get("memory_library").service = _Toolkit(("memory_index", "memory_search", "memory_read"))
     manager.modules.get("images").toolkit = _Toolkit(("generate_image",)).itself  # the images module's kit
     manager.modules.get("search").toolkit = _Toolkit(("session_search", "session_read")).itself  # search kit
-    revoked, reply = threading.Event(), manager.runner.chat
 
-    async def reply_after_the_revocation(*args, **kwargs):  # so the session is still running at that moment
-        while not revoked.is_set():
-            await asyncio.sleep(0.01)
-        return await reply(*args, **kwargs)
-    manager.runner.chat = reply_after_the_revocation
+    async def no_reply(*args, **kwargs):  # so the session is still running when the app is revoked
+        await asyncio.Event().wait()
+    manager.runner.chat = no_reply
     with client:
         app = client.post("/keys", json={
             "name": "shop", "kind": "app", "scopes": ["sessions", "images"],
@@ -468,27 +464,25 @@ def test_revoked_app_in_flight_session_keeps_narrowed_settings(tmp_path):
         kit_tools = {name for kit in manager.runner.daemon_toolkits(s) for name in kit.tool_names}
         assert kit_tools == {"session_search", "session_read"}
 
+        assert manager.db.sessions.get_session(sid)["status"] in ACTIVE
         assert client.delete(f"/keys/{app['id']}").status_code == 204
         assert manager.db.credentials.get_api_key(app["id"])["revoked_at"]
         # Kept (unused) until the erasure grace ends, so an undo gets them back (#330 decision 5).
         assert manager.db.apps.get_app_settings(app["id"]) is not None
 
         s = manager.db.sessions.get_session(sid)
-        assert s["status"] in ACTIVE
-        revoked.set()
+        assert s["status"] == "cancelled"
         kit_tools = {name for kit in manager.runner.daemon_toolkits(s) for name in kit.tool_names}
         assert kit_tools == {"session_search", "session_read"}
         ws_tools = {t["function"]["name"] for t in manager.runner.workspace(s).schemas()}
         assert "restart_service" not in ws_tools
         assert "homelab_services" not in ws_tools
 
-        deadline = time.time() + 30
-        while time.time() < deadline and manager.db.sessions.get_session(sid)["status"] in ACTIVE:
-            time.sleep(0.05)
-        assert manager.db.sessions.get_session(sid)["status"] == "done"
-        # The owner can't reach an App's session (#330 decision 3); a run the daemon continues stays narrowed.
+        # The owner can't reach an App's session (#330 decision 3), and nothing else continues it.
         assert client.post(f"/sessions/{sid}/messages", json={"content": "continue"}).status_code == 404
-        client.portal.call(manager.send, sid, "continue")
+        with pytest.raises(HarnessError) as refused:
+            client.portal.call(manager.send, sid, "continue")
+        assert refused.value.status == 401
         assert manager.db.sessions.get_session(sid)["run"]["max_turns"] == 10
 
         note = Notifier(manager.cfg, manager.db).build({

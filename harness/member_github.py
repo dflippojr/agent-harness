@@ -506,11 +506,12 @@ class MemberGitHub:
         if not lock.acquire(timeout=30):
             raise GitHubAuthError("busy", 409)
         try:
+            generation = self.ops.generation(user_id)  # before the check: a disable after it counts
             self._require_ready(user_id)  # revalidate after waiting: a disconnect or disable may have won
         except GitHubAuthError:
             lock.release()
             raise
-        return lock, self.ops.generation(user_id)
+        return lock, generation
 
     def _require_ready(self, user_id: str) -> None:
         blocked = self.availability(user_id)
@@ -547,6 +548,7 @@ class MemberGitHub:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding="utf-8", errors="replace", env=env, **ga._popen_kwargs())
         self.ops.register(user_id, proc)
+        self.ops.stop_if_late(user_id, proc, generation)
         try:
             try:
                 out, err = proc.communicate(timeout=timeout)
@@ -601,6 +603,7 @@ class MemberGitHub:
             def track(proc) -> None:
                 started.append(proc)
                 self.ops.register(user_id, proc)
+                self.ops.stop_if_late(user_id, proc, generation)
 
             try:
                 clone_mod._run_clone(cmd, dest, max_bytes=max_bytes, env=env, on_start=track)

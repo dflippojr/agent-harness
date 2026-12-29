@@ -94,6 +94,7 @@ _PUBLIC = {
     "replace_file_spans": ("harness.fileops", "replace_file_spans"),
     "FileOps": ("harness.fileops", "FileOps"),
     "normalize_path": ("harness.fileops", "normalize_path"),
+    "refuse_nul": ("harness.fileops", "refuse_nul"),
     "with_png_ending": ("harness.fileops", "with_png_ending"),
     "write_text_within": ("harness.fileops", "write_text_within"),
     "write_bound_within": ("harness.fileops", "write_bound_within"),

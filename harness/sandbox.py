@@ -695,6 +695,7 @@ class Sandbox:
         self.name = ""              # the current container's name, never given to another container
         self.container_id = ""      # the current container's full ID; every Docker call after its creation uses it
         self.stop_failed = False    # the last `docker stop` of the current container failed: it may still be running
+        self.staying: set[str] = set()      # full IDs of the containers whose removal failed (`_discard`)
         self._found = False         # this process has looked for containers an earlier one left
         self._sweep = False         # the stop looks for leftovers: this object tried a creation, or the run is recovered
         self._sweep_running = False  # the stop also removes what `running_session_containers` finds (`mark_left_running`)
@@ -714,10 +715,12 @@ class Sandbox:
             return
         code, out, err = await run_cmd(["docker", "rm", "-f", cid], timeout=60)
         if code != 0 and not container_not_found(f"{out}\n{err}", cid):
+            self.staying.add(cid)
             if cid == self.container_id:
                 self._retire = True     # still removed before anything else uses the sandbox
             await run_cmd(["docker", "kill", cid], timeout=30)   # what runs in it ends even while it stays
             raise SandboxUnavailable(f"could not remove sandbox container {cid[:12]}: {(err or out).strip()[:300]}")
+        self.staying.discard(cid)
         if cid == self.container_id:
             self.container_id, self.name, self._retire = "", "", False
             self.stop_failed = False
@@ -1275,6 +1278,7 @@ class Sandbox:
             for cid in ids:
                 await self._discard(cid)
         self.container_id, self.name, self._retire, self._clients = "", "", False, []
+        self.staying.clear()    # one that is no longer listed has gone by other means
         await remove_egress_network(self.cfg, self.session_id, self._owned)
         await self._settle_attempts()   # last: one not settled yet fails the call, after everything else is gone
 

@@ -40,6 +40,7 @@ log = logging.getLogger("harness.member_keys")
 
 PREFIX = cli_domains.MEMBER_PREFIX
 KEY_FILE = "member-keys.key"
+_STATE_OWED = "member_state_owed:"    # a meta key per member: their CLI state has still to be deleted
 REQUIRED = "member_api_key_required"
 BACKENDS = {
     "claude": {"provider": "Anthropic", "env": "ANTHROPIC_API_KEY"},
@@ -179,11 +180,15 @@ class MemberKeys:
         credential_audit.record(self.db, ctx or credential_audit.member_context(user_id), action, user_id, outcome,
                                 "member", metadata)
 
+    def _main(self):
+        return getattr(self.db, "main", self.db)
+
     def _write(self, fn):
-        return getattr(self.db, "main", self.db).write(fn)
+        return self._main().write(fn)
 
     def set(self, user_id: str, backend: str, key: str, ctx=None) -> dict:
         """Store or replace the member's key. Nothing about the key is echoed back but its last four characters."""
+        from .runner import access_ended    # it imports this module's users
         try:
             self._backend(backend)
         except MemberKeyError:
@@ -196,12 +201,17 @@ class MemberKeys:
                                  f"that does not look like an {BACKENDS[backend]['provider']} API key")
         sealed = self._seal(user_id, backend, key)  # encrypted first; the stored change and its audit commit together
 
-        def commit() -> None:
+        def commit() -> bool:
+            if access_ended(self.db, {"owner_id": user_id}):    # switched off since the request was let in
+                self._audit(ctx, user_id, "member_key.set", "denied", {"backend": backend})
+                return False
             replaced = self.db.accounts.member_api_key(user_id, backend) is not None
             self.db.accounts.set_member_api_key(user_id, backend, sealed, key[-4:])
             self._audit(ctx, user_id, "member_key.set", "ok",
                         {"backend": backend, "configured": True, "replaced": replaced})
-        self._write(commit)
+            return True
+        if not self._write(commit):
+            raise MemberKeyError(403, "forbidden", "this household account is disabled")
         return self.status(user_id)
 
     def delete(self, user_id: str, backend: str, ctx=None) -> dict:
@@ -219,8 +229,22 @@ class MemberKeys:
         return self.status(user_id)
 
     def purge(self, user_id: str) -> int:
-        """Delete every key of the member (the account is removed or cut off)."""
-        return self.db.accounts.delete_member_api_keys(user_id)
+        """Delete every key of the member (the account is removed or cut off). The same write records that their CLI
+        state has to go as well (`owes_state`), since a second purge finds no key any more."""
+        def commit() -> int:
+            removed = self.db.accounts.delete_member_api_keys(user_id)
+            if removed:
+                self._main().set_meta(_STATE_OWED + user_id, "1")
+            return removed
+        return self._write(commit)
+
+    def owes_state(self, user_id: str) -> bool:
+        """Whether the CLI state of a member whose keys were purged is still to be deleted."""
+        return bool(self._main().get_meta(_STATE_OWED + user_id))
+
+    def state_removed(self, user_id: str) -> None:
+        if self.owes_state(user_id):
+            self._main().set_meta(_STATE_OWED + user_id, "")
 
     def test(self, user_id: str, backend: str, ctx=None) -> dict:
         """One cheap validation call with the stored key."""

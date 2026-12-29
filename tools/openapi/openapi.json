@@ -11469,7 +11469,7 @@
         "summary": "Get Account"
       },
       "patch": {
-        "description": "Update the fields sent for a household member; raising `max_running` can start a waiting session now.",
+        "description": "Update the fields sent for a household member; raising `max_running` can start a waiting session now. `enabled: false` cancels the member's work, and answers 503 `disable_incomplete` when a later step failed: send it again to finish.",
         "operationId": "update_account_api_admin_v1_accounts__user_id__patch",
         "parameters": [
           {
@@ -11931,7 +11931,7 @@
     },
     "/api/admin/v1/apps/{app_id}/restore": {
       "post": {
-        "description": "Undo an App's revoke within its erasure grace and return a new key; 404 after the grace.",
+        "description": "Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. Sessions that the revoke cancelled stay cancelled.",
         "operationId": "restore_app_api_admin_v1_apps__app_id__restore_post",
         "parameters": [
           {
@@ -14407,7 +14407,7 @@
     },
     "/api/admin/v1/keys/{kid}": {
       "delete": {
-        "description": "Revokes one key; an unknown or already revoked id returns 404, and the Hub's own key returns 409.",
+        "description": "Revokes one key and cancels the App's or device's work; an unknown or already revoked id returns 404, and the Hub's own key returns 409. 503 `revoke_incomplete`: the key is revoked but a later step failed; send it again to finish.",
         "operationId": "admin_revoke_key_keys__kid__delete",
         "parameters": [
           {
@@ -22764,7 +22764,7 @@
     },
     "/keys/{kid}": {
       "delete": {
-        "description": "Revokes one key; an unknown or already revoked id returns 404, and the Hub's own key returns 409.",
+        "description": "Revokes one key and cancels the App's or device's work; an unknown or already revoked id returns 404, and the Hub's own key returns 409. 503 `revoke_incomplete`: the key is revoked but a later step failed; send it again to finish.",
         "operationId": "revoke_key_keys__kid__delete",
         "parameters": [
           {

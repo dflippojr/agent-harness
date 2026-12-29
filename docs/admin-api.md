@@ -74,7 +74,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/accounts` | owner | Create a household member account; needs an explicit owner allowlist, and a login can hold only one role. | `harness/admin.py` `create_account` |
 | GET | `/api/admin/v1/accounts/audit` | owner | List recent account audit rows, newest first; `limit` is clamped to 1 through 500. | `harness/admin.py` `account_audit` |
 | GET | `/api/admin/v1/accounts/{user_id}` | owner | Return one household member's account with disk usage and Google sign-in state; 404 for other ids. | `harness/admin.py` `get_account` |
-| PATCH | `/api/admin/v1/accounts/{user_id}` | owner | Update the fields sent for a household member; raising `max_running` can start a waiting session now. | `harness/admin.py` `update_account` |
+| PATCH | `/api/admin/v1/accounts/{user_id}` | owner | Update the fields sent for a household member; raising `max_running` can start a waiting session now. `enabled: false` cancels the member's work, and answers 503 `disable_incomplete` when a later step failed: send it again to finish. | `harness/admin.py` `update_account` |
 | POST | `/api/admin/v1/accounts/{user_id}/github-connection/reset` | owner | Erase a member's GitHub credential and stop their Git work, leaving them disconnected; `confirm` must be true. | `harness/admin.py` `reset_member_github` |
 | DELETE | `/api/admin/v1/accounts/{user_id}/google` | owner | Unlink a member's Google account, cancel any pending link code, and end their Web sessions; `confirm` must be true. | `harness/google_signin_api.py` `google_unlink` |
 | DELETE | `/api/admin/v1/accounts/{user_id}/google/invitation` | owner | Cancel a member's pending link code; the call succeeds even when none is pending. | `harness/google_signin_api.py` `google_invite_cancel` |
@@ -84,7 +84,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | GET | `/api/admin/v1/apps/usage` | owner | Per-App today, 7-day and 30-day calendar totals and daily usage, also split by billing. | `harness/admin.py` `apps_usage` |
 | GET | `/api/admin/v1/apps/{app_id}/limits` | owner | An App's session caps: what the owner set, what applies, and its sessions that count against them. | `harness/admin.py` `get_app_limits` |
 | PUT | `/api/admin/v1/apps/{app_id}/limits` | owner | Set how many sessions an App may have running and queued (#524); a field left out keeps its value and null restores the default. Only the owner can; an App cannot. | `harness/admin.py` `set_app_limits` |
-| POST | `/api/admin/v1/apps/{app_id}/restore` | owner | Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. | `harness/admin.py` `restore_app` |
+| POST | `/api/admin/v1/apps/{app_id}/restore` | owner | Undo an App's revoke within its erasure grace and return a new key; 404 after the grace. Sessions that the revoke cancelled stay cancelled. | `harness/admin.py` `restore_app` |
 | PUT | `/api/admin/v1/apps/{app_id}/retention` | owner | Set an App's default session retention in days, or null to keep sessions until deleted; 404 for an unknown id. | `harness/admin.py` `set_app_retention` |
 | GET | `/api/admin/v1/audit` | owner | Owner-only review of every retained audit row, newest first, with a cursor (#467). | `harness/admin.py` `audit_review` |
 | GET | `/api/admin/v1/backends` | owner (`admin` scope) | Local and hosted backends with their model and sign-in state; `auth=skip` skips the sign-in checks. | `harness/api.py` `backends` |
@@ -142,7 +142,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/jobs/{jid}/run` | owner (`admin` scope) | Run a job now, outside its schedule (the next scheduled run is unchanged). | `harness_modules/jobs/routes.py` `run_job` |
 | GET | `/api/admin/v1/keys` | owner (`admin` scope) | Key metadata only; a key's secret is returned once, by the create response. | `harness/api.py` `list_keys` |
 | POST | `/api/admin/v1/keys` | owner (`admin` scope) | Mints an API key and returns its secret only in this response; a Hub's owner-kind request gets 403. | `harness/api.py` `create_key` |
-| DELETE | `/api/admin/v1/keys/{kid}` | owner (`admin` scope) | Revokes one key; an unknown or already revoked id returns 404, and the Hub's own key returns 409. | `harness/api.py` `revoke_key` |
+| DELETE | `/api/admin/v1/keys/{kid}` | owner (`admin` scope) | Revokes one key and cancels the App's or device's work; an unknown or already revoked id returns 404, and the Hub's own key returns 409. 503 `revoke_incomplete`: the key is revoked but a later step failed; send it again to finish. | `harness/api.py` `revoke_key` |
 | GET | `/api/admin/v1/maintenance` | owner (`admin` scope) | Disk usage of session workspaces and checkpoints, and of the data volume. | `harness/api.py` `maintenance` |
 | POST | `/api/admin/v1/maintenance/backup` | owner (`admin` scope) | Write a dated backup of the database, transcripts, and config, wait for it, then prune old backups. | `harness_modules/backup/routes.py` `maintenance_backup` |
 | POST | `/api/admin/v1/maintenance/cleanup` | owner (`admin` scope) | Runs a cleanup pass now, after any pass in progress, and returns what it removed. | `harness/api.py` `maintenance_cleanup` |
@@ -302,8 +302,23 @@ is outside the member privacy guarantee.
 `POST /api/admin/v1/accounts` with `login` (exact Tailscale login), `display_name`, and optional `disk_quota_bytes`,
 `max_running`, and `max_queued` creates a member immediately with an opaque `user_id`. First login does not create
 identity. `PATCH /api/admin/v1/accounts/{user_id}` can rename, rebind the login (same `user_id`, old login invalid
-immediately), disable/re-enable, or change quota and concurrency. Disable cancels that member's running and queued
-work and revokes their live streams; data stays. There is no Delete in v1.
+immediately), disable/re-enable, or change quota and concurrency. There is no Delete in v1.
+
+Disabling a member (`{"enabled": false}`) first records that they are off, then cancels all their sessions that run,
+queue or wait, and only then closes their live streams and web sign-ins, stops their clones and GitHub access and
+deletes their stored API keys with the state of the hosted CLIs that used them. Their data stays. The record alone is enough: from
+then on nothing of theirs starts or resumes, also after a restart. When a later step fails, the others are still done
+and the answer is a `503` with code `disable_incomplete`; `error.details.failed` names the steps. The member is off
+all the same. Send the same request again to finish, or restart the server, which finishes it too. `stopping their work`
+is also named while the container of a hosted CLI or a sandbox of theirs could not be stopped: the server tries to
+remove a CLI's again every 15 seconds, and a sandbox's with the next request. A restart doesn't finish that: the server
+no longer knows of the container then. A sandbox that an earlier server process left isn't named if Docker didn't answer
+when that session's run ended.
+
+Enabling a member brings back no cancelled work; if a session of theirs is still active and can't be cancelled, the
+answer is a `503` with code `work_not_stopped` and the member stays off. A container that is still to be removed doesn't
+hold that up. The session's next run waits for a removal of its CLI's container that is under way, and removes what is
+left of it, before its own CLI starts.
 
 Session admission (#524). A member's sessions parked on an approval, the Mac, an App tool reply or a provider limit
 count toward both `max_queued` (new sessions past it get `429`) and `max_running` (a queued session waits for the GPU
@@ -476,8 +491,11 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
 - **The sweep.** The maintenance cleanup (every `cleanup.interval_minutes`, hourly by default; also
   `POST /maintenance/cleanup`) erases expired sessions exactly as the App's `DELETE` would, whether or not the App
   is online. Its report includes `sessions_expired` and `apps_erased` counts. All cleanup result categories and the saved `last_cleanup` report contain counts rather than session, container or workspace identifiers.
-- **Revoke.** `DELETE /keys/{kid}` on an App or device key kills its token at once and schedules the erasure of its
-  whole store and folder 7 days later: `GET /keys` shows `revoked_at` and `erase_after` (Unix seconds), and the Apps
+- **Revoke.** `DELETE /keys/{kid}` on an App or device key kills its token at once, cancels all its sessions that run,
+  queue or wait, on the server and on a runner, and ends the sign-ins its users have open. A restart doesn't resume
+  them. A picture that the App asked for and an inference answer under way go on to their end. If a step fails, the answer is a `503` with code `revoke_incomplete`, and `error.details.failed` names it: the
+  key is revoked all the same, and the same request again finishes it. The names mean the same as for a member. A revoke that has nothing left to do is a `404`.
+  It also schedules the erasure of the App's whole store and folder 7 days later: `GET /keys` shows `revoked_at` and `erase_after` (Unix seconds), and the Apps
   card lists it under "Revoked: data to be erased" with the date. Owner keys have no erasure.
 - **Stables** (`app-web`) is the owner's own App (#330 decision 4): its store holds the owner's and members'
   sessions. It has no key, so `GET /keys` doesn't list it and `DELETE /keys/app-web` is a `404`; its retention route
@@ -486,7 +504,11 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   `[{"id", "name", "kind", "revoked_at", "erase_after"}]`.
 - **Undo.** `POST /api/admin/v1/apps/{app_id}/restore` during the grace keeps the App's id, store, folder, scopes,
   origins, retention and its own settings (`/api/v1/config`, kept but unused while it is revoked), and returns the
-  key row with a new token in `key`, shown once (`Cache-Control: no-store`); the revoked token stays dead. `404`
+  key row with a new token in `key`, shown once (`Cache-Control: no-store`); the revoked token stays dead, and the
+  sessions that the revoke cancelled stay cancelled. `503` `work_not_stopped` when a session is still active and can't
+  be cancelled: the App stays revoked. A container that is still to be removed doesn't hold that up. A session's next
+  run waits for its earlier CLI's container as a member's does; one for an end user is refused until the earlier CLI has
+  ended. `404`
   when nothing is pending for that id (never revoked, already restored, or erased). The Apps card's **Undo** button
   does this.
 - **After the grace.** The sweep stops the App's running sessions, then erases its store and folder. The registry

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from .bus import EventBus
+from .access_end import AccessEnd, access_ended
 from . import claims, cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
 from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
                       workspace_changes)
@@ -34,6 +35,7 @@ from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, ho
                      base_unconfirmed, pull_request_branch,
                      MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
                      remote_source)
+from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
@@ -52,6 +54,7 @@ UNSETTLED_SEND = ("the last rewind of this session failed and its files could no
                   "match the conversation; rewind to a checkpoint (or fork from one) before sending")
 REVIEW_BUSY = "the agent is still working; wait for the run to end or cancel it"
 ACCOUNT_DISABLED = "this household account is disabled"
+APP_TOKEN_REVOKED = "this app token was revoked"
 BACKEND_OVERRIDE_UNSUPPORTED = "backend_override_unsupported"
 DIGEST_PREAMBLE = "You are continuing earlier work from a checkpoint. The workspace is exactly as it was then."
 
@@ -252,6 +255,9 @@ class Manager:
         # by what runs under it: an asyncio lock is not re-entrant. Active context managers/waiters retain their lock;
         # idle erased namespaces retain no cache entry.
         self.erase_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self.access_end = AccessEnd(self)
+        self.member_clones = MemberOps()    # clones from public addresses, stopped as the ones with a GitHub sign-in
+        self._access_leftovers: asyncio.Task | None = None
         # By account, held while it creates a project (`acreate_member_project`).
         self.project_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # By session: the view of its changes that waits to begin, and the lock of the one that is read (`changes`).
@@ -396,6 +402,7 @@ class Manager:
         for s in recovering:
             log.info("resuming session %s (%s)", s["id"], s["status"])
             self._spawn(s["id"], recovered=True)
+        self._access_leftovers = asyncio.create_task(self.access_end.finish_members(), name="access-leftovers")
         if self.canary is not None:
             self.canary.start()
         if getattr(self, "settings", None) is not None:
@@ -439,6 +446,8 @@ class Manager:
             await self.canary.stop()
         await asyncio.gather(*list(self._key_activity_tasks.values()), return_exceptions=True)
         tasks = list(self.tasks.values())
+        if self._access_leftovers is not None:
+            tasks.append(self._access_leftovers)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -630,7 +639,8 @@ class Manager:
             if not remote:
                 remove_tree(workspace)
             raise
-        self._spawn(sid)
+        if sid not in self.tasks:     # else its access ended meanwhile, and that cancels it
+            self._spawn(sid)
         return self.db.sessions.get_session(sid)
 
     @staticmethod
@@ -670,8 +680,15 @@ class Manager:
                 await asyncio.to_thread(self.db.for_app(app_id).sessions.register_end_user, end_user)
                 app = self.db.main.credentials.get_api_key(app_id) or {}
                 store = namespace_audit.LoginStore(self.db, app_id, end_user, app.get("retention_days"), backend)
-                return await self.end_user_logins.start(app_id, end_user, backend,
+                started = await self.end_user_logins.start(app_id, end_user, backend,
                     on_finish=store.finish(context, audit["operation_id"]), attempt_id=attempt_id)
+                if access_ended(self.db, {"app_id": app_id}):   # revoked meanwhile: the revoke may not have seen it
+                    try:
+                        await asyncio.to_thread(self.end_user_logins.cancel_app, app_id)
+                    except RuntimeError as e:       # the next revoke tries it again
+                        log.warning("%s", e)
+                    raise HarnessError(401, APP_TOKEN_REVOKED)
+                return started
         except LoginError as e:
             raise self._login_error(e) from e
 
@@ -768,15 +785,18 @@ class Manager:
                     await self._stop_run(s["id"])
             try:
                 await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
-            except RuntimeError:
+            except (RuntimeError, OSError):     # OSError: there is no docker program
                 log.warning("could not remove a member's CLI state volumes")
                 return False
         return True
 
-    async def purge_member_keys(self, user_id: str) -> None:
-        """The member's keys are deleted and their hosted sessions stop (the account is cut off)."""
-        if self.member_keys.purge(user_id):
-            await self._stop_member_sessions(user_id, tuple(member_keys.BACKENDS))
+    async def drop_owed_member_state(self, user_id: str) -> None:
+        """Delete the CLI state of a member whose keys were purged. That is owed from the purge until it succeeds."""
+        if not self.member_keys.owes_state(user_id):
+            return
+        if not await self._stop_member_sessions(user_id, tuple(member_keys.BACKENDS)):
+            raise HarnessError(503, "a member's CLI state could not be deleted")
+        await asyncio.to_thread(self.member_keys.state_removed, user_id)
 
     def _create_budgets(self, app: dict | None) -> tuple[int, int]:
         if getattr(self, "settings", None):
@@ -789,6 +809,7 @@ class Manager:
         store = self.db.for_app(session["app_id"])
 
         def insert_created() -> None:
+            self._refuse_ended(session)
             self._enforce_queue_caps(session)
             self.db.sessions.insert_session(session)
             if idempotency:  # same commit as the session: a crash before the response still finds it on retry
@@ -1092,6 +1113,7 @@ class Manager:
             # The session as it is now, not as the request first read it: another message may have restarted it
             # meanwhile (this one then joins that run), or its run ended (this one restarts it).
             current = self.db.sessions.get_session(sid)
+            self._refuse_ended(current)
             if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
                 raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
@@ -1333,7 +1355,8 @@ class Manager:
                                            enabled=operation_audit.owner_session(self.db.sessions.get_session(sid))) as audit:
                 new_sid = await self._fork(sid, int(turn), prompt, choice)
                 audit["resulting_session_id"] = new_sid
-                self._spawn(new_sid)
+                if new_sid not in self.tasks:
+                    self._spawn(new_sid)
         return self.db.sessions.get_session(new_sid)
 
     @staticmethod
@@ -2070,6 +2093,7 @@ class Manager:
         scanned = ""
         if action in ("merge", "push"):
             scanned = await self._scanned_head(sid, s, project, ws, action)
+            self._refuse_ended(s)
         if action == "merge":
             result = await self._settled_thread(projects.merge, project, ws, sid, s["branch"], s["base_branch"],
                                              s["title"], source_ref=scanned,
@@ -2178,6 +2202,7 @@ class Manager:
         if action in ("merge", "push"):
             data = await self._remote_scan_input(s, net=action == "merge")
             await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
+            self._refuse_ended(s)
             params |= {"expect_head": data["head"], "saved": projects.saved_head(self.db.sessions.events(sid))}
         saved = {}
         try:
@@ -2485,7 +2510,10 @@ class Manager:
             await cli_domains.drop_app_volumes(self.cfg.backends, app_id)
         end_users = await self._settled_thread(self.db.for_app(app_id).sessions.end_users)
         if end_users:  # every end user's login and CLI state goes with the App (#365)
-            await self._settled_thread(self.end_user_logins.cancel_app, app_id)
+            try:
+                await self._settled_thread(self.end_user_logins.cancel_app, app_id)
+            except RuntimeError as e:   # a container that still uses a login volume keeps it from being removed below
+                log.warning("%s", e)
             await cli_domains.drop_end_user_volumes(app_id, end_users)
         await self._settled_thread(self.db.drop_app, app_id)
         self.db.apps.mark_app_erased(app_id)
@@ -2717,10 +2745,10 @@ class Manager:
         if not s:
             # Image/device/test holders are not household sessions; do not park them forever.
             return True
+        if access_ended(self.db, s):
+            return False
         user_id = s.get("owner_id") or OWNER_USER_ID
         account = self.db.accounts.account_by_id(user_id) if user_id != OWNER_USER_ID else None
-        if user_id != OWNER_USER_ID and (account is None or not account.get("enabled", 1)):
-            return False
         if holds_place(s) or sid in self.runner.admitted:
             return True  # it counts against the cap already, and coming back adds nothing (even over a lowered cap)
         if account is None and not capped_app(self.db, s.get("app_id") or ""):
@@ -2769,6 +2797,13 @@ class Manager:
     def project_for_session(self, s: dict):
         from . import catalog
         return catalog.get_project(self.cfg, self.db, session_user_id(s), s.get("project") or "")
+
+    def _refuse_ended(self, s: dict) -> None:
+        """Refuse work of a member who is switched off or an App that is revoked. In the write that creates or restarts
+        a session, so that a request let in before can't start it after (`AccessEnd._cancel`)."""
+        if access_ended(self.db, s):
+            raise (HarnessError(403, ACCOUNT_DISABLED) if session_user_id(s) != OWNER_USER_ID
+                   else HarnessError(401, APP_TOKEN_REVOKED))
 
     def _require_member_start(self, account: dict | None, action: str, caps: bool = True) -> None:
         if account is None or not account.get("enabled", 1):
@@ -2836,37 +2871,14 @@ class Manager:
         from .storage import account_usage_bytes
         return account_usage_bytes(self.cfg, user_id) >= int(account["disk_quota_bytes"])
 
-    async def disable_member(self, user_id: str, actor_id: str = OWNER_USER_ID) -> None:
-        """Deny requests, revoke streams, cancel queued and running work. Data remains.
+    async def disable_member(self, user_id: str, actor_id: str = OWNER_USER_ID) -> list[str]:
+        """Cancel the work of a member who is switched off, then end what gives them access. Data remains. Returns the
+        steps that failed. One unit: a cancelled request must not leave the rest undone.
 
-        Live tasks are cancelled and awaited before this returns so the GPU slot is not granted to
-        the next waiter while the disabled account's run is still executing.
+        Live tasks are cancelled and awaited (up to `access_end.END_SECONDS`) before this returns so the GPU slot is
+        not granted to the next waiter while the disabled account's run is still executing.
         """
-        self.revoke_member_streams(user_id)
-        await self.purge_member_keys(user_id)  # a cut-off account keeps no credential (#393)
-        self.github_auth.member_disabled(user_id)
-        self.google_signin.member_disabled(user_id)
-        # One unit: a cancelled request must not leave the rest of the account's work running (or a cancelled
-        # status without its release and audit row).
-        await finish_then_cancel(self._cancel_member_work(user_id, actor_id))
-
-    async def _cancel_member_work(self, user_id: str, actor_id: str) -> None:
-        from .runner import ACTIVE
-        waiting = []
-        for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
-            sid = s["id"]
-            task = self.tasks.get(sid)
-            if task is not None:
-                self.runner.user_cancelled.add(sid)
-                task.cancel()
-                waiting.append(task)
-            else:
-                if s["status"] in ACTIVE:
-                    await self.runner.aset_status(sid, "cancelled", stop_reason="account_disabled")
-                self.scheduler.release(sid)
-            self.db.accounts.insert_audit(actor_id, user_id, "cancel", "ok")
-        if waiting:
-            await asyncio.gather(*waiting, return_exceptions=True)
+        return await finish_then_cancel(self.access_end.member(user_id, actor_id))
 
     async def acreate_member_project(self, user_id: str, *args, **kwargs) -> dict:
         """`create_member_project` beside the event loop, since a clone takes long. One at a time for each account: two
@@ -2877,6 +2889,7 @@ class Manager:
     def create_member_project(self, user_id: str, name: str, description: str = "", repo: str = "",
                               github: bool = False) -> dict:
         from . import catalog, storage
+        generation = self.member_clones.generation(user_id)     # before the check: a switch-off after it counts
         account = self.db.accounts.account_by_id(user_id)
         if account is None or not account.get("enabled", 1):
             raise HarnessError(403, ACCOUNT_DISABLED)
@@ -2891,11 +2904,20 @@ class Manager:
         if github:
             managed, source_url = self._clone_member_github(user_id, slug, account, (repo or "").strip())
         else:
-            managed, source_url = self._clone_member_repo(user_id, slug, account, (repo or "").strip())
-        self.db.accounts.insert_member_project({
-            "user_id": user_id, "slug": slug, "description": description,
-            "repo": managed, "source_url": source_url, "source_auth": "github" if github else "",
-        })
+            managed, source_url = self._clone_member_repo(user_id, slug, account, (repo or "").strip(), generation)
+
+        def record() -> None:
+            self._refuse_ended({"owner_id": user_id})
+            self.db.accounts.insert_member_project({
+                "user_id": user_id, "slug": slug, "description": description,
+                "repo": managed, "source_url": source_url, "source_auth": "github" if github else "",
+            })
+        try:
+            self.db.main.write(record)
+        except HarnessError:        # switched off meanwhile
+            if managed:
+                remove_tree(Path(managed))
+            raise
         project = catalog.get_project(self.cfg, self.db, user_id, slug)
         return catalog.public_project(project)
 
@@ -2931,7 +2953,8 @@ class Manager:
         self._keep_clone_within(user_id, dest, limit)
         return str(dest), source_url
 
-    def _clone_member_repo(self, user_id: str, slug: str, account: dict, repo: str) -> tuple[str, str]:
+    def _clone_member_repo(self, user_id: str, slug: str, account: dict, repo: str,
+                           generation: int) -> tuple[str, str]:
         """Clone a household member's public repo within their disk quota; returns (managed path, source URL)."""
         if not repo:
             return "", ""
@@ -2945,14 +2968,24 @@ class Manager:
         used = self._account_disk_used(user_id, "project")
         limit = int(account["disk_quota_bytes"])
         remaining = limit - used
+        started = []
+
+        def track(proc) -> None:
+            started.append(proc)
+            self.member_clones.register(user_id, proc)
+            self.member_clones.stop_if_late(user_id, proc, generation)
         try:
-            clone.clone_public(source_url, dest, root, max_bytes=remaining)
+            clone.clone_public(source_url, dest, root, max_bytes=remaining, on_start=track)
         except clone.QuotaExceeded:
             clone._remove_tree(dest)
             raise HarnessError(507, "cannot start a project: this clone exceeded the account disk quota") from None
         except clone.GitError as e:
+            self._refuse_ended({"owner_id": user_id})       # it was stopped for that
             raise HarnessError(e.status, projects.tell("a member's project was not cloned", e, source_url)) from e
         except clone.CloneRefused as e:
             raise HarnessError(400, str(e)) from e
+        finally:
+            for proc in started:
+                self.member_clones.unregister(user_id, proc)
         self._keep_clone_within(user_id, dest, limit)
         return str(dest), source_url
