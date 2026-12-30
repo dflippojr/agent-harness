@@ -9,7 +9,8 @@
 
 `changes` and `deploy` write their outputs (`tests`, `deploy`) to $GITHUB_OUTPUT when that variable is set;
 `still-newest` answers with its exit code (0, or 3 when the commit is superseded). Each subcommand prints why. When git
-or the API fails, `deploy` and `still-newest` give no answer and exit with another code.
+or the API fails, or an id is not a full commit id, `deploy` and `still-newest` give no answer and exit with another
+code.
 """
 
 from __future__ import annotations
@@ -131,6 +132,16 @@ def gate_failures(needs: Mapping[str, Mapping[str, object]]) -> list[str]:
     return failures
 
 
+class NotCommitId(ValueError):
+    """A value that should be a full commit id is something else."""
+
+
+def _require_commit_id(name: str, value: str) -> None:
+    """Before git sees the value: it would read one that begins with "-" as an option."""
+    if not SHA.fullmatch(value):
+        raise NotCommitId(f"{name} is not a commit id: {value!r}")
+
+
 class NotDocsRegeneration(Exception):
     """Why a commit does not count as a docs regeneration."""
 
@@ -189,9 +200,12 @@ def still_newest(commit: str, tip: str, checkout: str = ".") -> tuple[bool, str]
     region is not compared with what the generator writes. Text put there by hand under a `[skip ci]` subject passes,
     but all it does is let the tested commit deploy; the text itself is not deployed with it. A merge or a
     rewritten history counts as superseded. When git fails, there is no answer: CalledProcessError fails the job, so
-    that somebody sees it and can rerun it. This reads git objects in `checkout` and never fetches a commit itself (a
-    checkout without file contents gets the few it needs from its origin).
+    that somebody sees it and can rerun it. NotCommitId does the same for an id that is not a full one. This reads git
+    objects in `checkout` and never fetches a commit itself (a checkout without file contents gets the few it needs
+    from its origin).
     """
+    _require_commit_id("the tested commit", commit)
+    _require_commit_id("main's tip", tip)
     at, walked = tip, 0
     while at != commit:
         # Before reading: the fetch in deploy_decision ends here, and its last commit can lack its parent.
@@ -223,8 +237,7 @@ def deploy_decision(repository: str, run_id: str, head_sha: str, run: Runner | N
     tip = run(["gh", "api", f"repos/{repository}/git/ref/heads/main", "--jq", ".object.sha"]).strip()
     if tip != head_sha:
         # The job's checkout holds only the tested commit: fetch the commits the rule may walk over, and where it ends.
-        if not SHA.fullmatch(tip):
-            raise ValueError(f"main's tip is not a commit id: {tip!r}")
+        _require_commit_id("main's tip", tip)
         run(["git", "fetch", "--no-tags", f"--depth={MAX_DOCS_COMMITS + 1}", "origin", tip])
     newest, reason = still_newest(head_sha, tip)
     return newest, f"`test` passed; {reason}" if newest else f"{reason}; its run does not publish or deploy"
@@ -268,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
         # No answer is written, so nothing publishes or deploys. The error itself does not carry what git or gh said.
         said = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else error.stderr or ""
         print(f"::error::no deploy decision: {error} {' '.join(said.split())}")
+        return 1
+    except NotCommitId as error:
+        print(f"::error::no deploy decision: {error}")
         return 1
     print(reason)
     _write_output("deploy", "true" if allowed else "false")

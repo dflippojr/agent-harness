@@ -331,6 +331,48 @@ def test_still_newest_command_fails_when_git_fails(tip_origin, capsys):
     assert "::error::" in capsys.readouterr().out
 
 
+# An option for git, 39 characters, and an id with a newline after it.
+NOT_COMMIT_IDS = pytest.mark.parametrize("value", ["-x", "a" * 39, "a" * 40 + "\n"], ids=["option", "short", "newline"])
+
+
+def _no_git(*arguments, **_):
+    raise AssertionError(f"git was called: {arguments}")
+
+
+@NOT_COMMIT_IDS
+@pytest.mark.parametrize(("option", "name"), [("--commit", "the tested commit"), ("--tip", "main's tip")],
+                         ids=["commit", "tip"])
+def test_still_newest_command_fails_when_an_id_is_not_a_commit_id(option, name, value, monkeypatch, capsys):
+    monkeypatch.setattr(ci_gate, "_git_bytes", _no_git)
+    ids = {"--commit": "b" * 40, "--tip": "c" * 40, option: value}
+    # `--tip=-x`: argparse itself refuses `--tip -x`.
+    arguments = ["--checkout", ".", *(f"{key}={commit}" for key, commit in ids.items())]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    assert capsys.readouterr().out == f"::error::no deploy decision: {name} is not a commit id: {value!r}\n"
+
+
+def test_still_newest_command_fails_when_both_ids_are_the_same_option(capsys):
+    """Equal values mean that nothing follows the commit, so git would not even be asked."""
+    assert ci_gate.main(["still-newest", "--checkout", ".", "--commit=-x", "--tip=-x"]) == 1
+    assert "::error::" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("head_sha", "tip", "said"), [
+    ("-x", "b" * 40, "the tested commit is not a commit id: '-x'"),
+    ("a" * 39, "b" * 40, f"the tested commit is not a commit id: '{'a' * 39}'"),
+    ("b" * 40, "-x", "main's tip is not a commit id: '-x'"),
+    ("b" * 40, "a" * 39, f"main's tip is not a commit id: '{'a' * 39}'"),
+], ids=["head-sha-option", "head-sha-short", "tip-option", "tip-short"])
+def test_deploy_job_fails_when_an_id_is_not_a_commit_id(head_sha, tip, said, monkeypatch, tmp_path, capsys):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(ci_gate, "_git_bytes", _no_git)
+    monkeypatch.setattr(ci_gate, "_run", lambda command: _gh("success", tip)(command) if command[0] == "gh" else "")
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", f"--head-sha={head_sha}"]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    assert capsys.readouterr().out == f"::error::no deploy decision: {said}\n"
+
+
 def test_deploy_command_writes_the_output(monkeypatch, tmp_path):
     output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
