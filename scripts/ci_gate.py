@@ -152,9 +152,9 @@ def _git_bytes(checkout: str, *arguments: str) -> bytes:
     try:
         return subprocess.run(["git", *arguments], cwd=checkout, check=True, capture_output=True).stdout
     except OSError as error:
-        # A bad folder and a missing git raise the same errors, and on Windows without a name.
-        usable = os.path.isdir(checkout) and os.access(checkout, os.X_OK)
-        what = "git could not be started" if usable else f"cannot work in the folder {checkout!r}"
+        # The error names what failed, the folder or git. On Windows it has no name, but only a bad folder is this type.
+        bad_folder = error.filename == checkout if error.filename is not None else isinstance(error, NotADirectoryError)
+        what = f"cannot work in the folder {checkout!r}" if bad_folder else "git could not be started"
         raise OSError(f"{what}: {error.strerror}") from error
 
 
