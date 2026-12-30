@@ -998,10 +998,14 @@ def test_linux_rerun_of_the_deployed_commit_is_a_verified_no_op(tmp_path, deploy
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
 
 
-# Git is the real one in the tests below; only the Stables checkout's commit is made up.
+# Git is the real one in the tests below; only the Stables checkout's commit is made up. deploy-ci.ps1 names the folder
+# with -C; ci_gate.py runs git in it, and that must be the live checkout.
 REAL_GIT = r"""#!/usr/bin/env bash
+if [[ $1 == -C ]]; then command=$3; else command=$1
+    if [[ ! . -ef $FAKE_DEPLOY ]]; then echo "fatal: git $command outside the live checkout, in $PWD" >&2; exit 97; fi
+fi
 if [[ $2 == "$FAKE_STABLES" && $3 == rev-parse ]]; then echo "$FAKE_STABLES_COMMIT"; exit 0; fi
-if [[ $3 == "$FAKE_GIT_FAILS" ]]; then echo "fatal: made-up $3 failure" >&2; exit 128; fi
+if [[ $command == "$FAKE_GIT_FAILS" ]]; then echo "fatal: made-up $command failure" >&2; exit 128; fi
 exec "$REAL_GIT" "$@"
 """
 

@@ -331,6 +331,53 @@ def test_still_newest_command_fails_when_git_fails(tip_origin, capsys):
     assert "::error::" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_still_newest_command_names_a_folder_it_cannot_work_in(kind, tip_origin, tmp_path, capsys):
+    checkout = tmp_path / "checkout"
+    if kind == "file":
+        checkout.write_text("", encoding="utf-8")
+    arguments = ["--checkout", str(checkout), "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tips.DOCS)]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    printed = capsys.readouterr().out
+    assert printed.startswith(f"::error::no deploy decision: cannot work in the folder {str(checkout)!r}: ")
+    assert printed.count("\n") == 1
+
+
+def test_still_newest_command_does_not_blame_the_folder_when_git_is_missing(tip_origin, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    tested, tip = tip_origin.id(tips.TESTED), tip_origin.id(tips.DOCS)
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tested, "--tip", tip]
+    assert ci_gate.main(["still-newest", *arguments]) == 1
+    printed = capsys.readouterr().out
+    assert printed.startswith("::error::no deploy decision: git could not be started: ")
+    assert "folder" not in printed and tip_origin.path.name not in printed
+
+
+def test_deploy_job_fails_when_git_is_missing(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(ci_gate, "_run", _github("success", "b" * 40))
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", "--head-sha", "a" * 40]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    assert "::error::no deploy decision: " in capsys.readouterr().out
+
+
+def test_still_newest_command_takes_a_folder_that_looks_like_an_option(tip_origin, tmp_path, monkeypatch, capsys):
+    tips.git(tmp_path, "clone", "-q", "--bare", str(tip_origin.path), "./--version")
+    monkeypatch.chdir(tmp_path)
+    commands, run = [], subprocess.run
+
+    def record(command, **options):
+        commands.append(command)
+        return run(command, **options)
+    monkeypatch.setattr(subprocess, "run", record)
+    arguments = ["--checkout=--version", "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tips.DOCS)]
+    assert ci_gate.main(["still-newest", *arguments]) == 0
+    assert "only docs regeneration commits" in capsys.readouterr().out
+    assert commands and not any("--version" in command for command in commands)  # git never sees the folder's name
+
+
 # An option for git, 39 characters, and an id with a newline after it.
 NOT_COMMIT_IDS = pytest.mark.parametrize("value", ["-x", "a" * 39, "a" * 40 + "\n"], ids=["option", "short", "newline"])
 

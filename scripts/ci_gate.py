@@ -148,7 +148,14 @@ class NotDocsRegeneration(Exception):
 
 def _git_bytes(checkout: str, *arguments: str) -> bytes:
     # Bytes, not text: text mode would hide a changed line end and can fail to decode a doc.
-    return subprocess.run(["git", "-C", checkout, *arguments], check=True, capture_output=True).stdout
+    # `cwd`, not `git -C`: the folder comes from the command line, and this way it is no argument of git.
+    try:
+        return subprocess.run(["git", *arguments], cwd=checkout, check=True, capture_output=True).stdout
+    except OSError as error:
+        # A bad folder and a missing git raise the same errors, and on Windows without a name.
+        usable = os.path.isdir(checkout) and os.access(checkout, os.X_OK)
+        what = "git could not be started" if usable else f"cannot work in the folder {checkout!r}"
+        raise OSError(f"{what}: {error.strerror}") from error
 
 
 def _outside_regions(path: str, content: bytes) -> bytes:
@@ -199,10 +206,10 @@ def still_newest(commit: str, tip: str, checkout: str = ".") -> tuple[bool, str]
     Each commit is judged by itself, so a code commit and its later revert do not cancel out. What stands inside a
     region is not compared with what the generator writes. Text put there by hand under a `[skip ci]` subject passes,
     but all it does is let the tested commit deploy; the text itself is not deployed with it. A merge or a
-    rewritten history counts as superseded. When git fails, there is no answer: CalledProcessError fails the job, so
-    that somebody sees it and can rerun it. NotCommitId does the same for an id that is not a full one. This reads git
-    objects in `checkout` and never fetches a commit itself (a checkout without file contents gets the few it needs
-    from its origin).
+    rewritten history counts as superseded. When git fails, there is no answer: CalledProcessError or OSError fails the
+    job, so that somebody sees it and can rerun it. NotCommitId does the same for an id that is not a full one. This
+    reads git objects in `checkout` and never fetches a commit itself (a checkout without file contents gets the few it
+    needs from its origin).
     """
     _require_commit_id("the tested commit", commit)
     _require_commit_id("main's tip", tip)
@@ -282,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         said = error.stderr.decode("utf-8", "replace") if isinstance(error.stderr, bytes) else error.stderr or ""
         print(f"::error::no deploy decision: {error} {' '.join(said.split())}")
         return 1
-    except NotCommitId as error:
+    except (NotCommitId, OSError) as error:  # OSError: git or gh could not be started
         print(f"::error::no deploy decision: {error}")
         return 1
     print(reason)
