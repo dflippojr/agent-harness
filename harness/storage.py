@@ -12,6 +12,7 @@ that would resolve outside the account root. Quota measurement never follows lin
 
 from __future__ import annotations
 
+import errno
 import functools
 import logging
 import os
@@ -19,7 +20,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from .fileops import SizeUnknown, ToolError, dir_size, resolve_path
+from .fileops import _CANT_RESOLVE_FILENAME, SizeUnknown, ToolError, dir_size, resolve_path
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -223,13 +224,98 @@ def require_contained(path: Path, root: Path, *, allow_missing: bool = True) -> 
     return candidate
 
 
-def names_a_path_inside(path: Path, root: Path) -> bool:
-    """Whether `path` lies in `root` by its name, links followed as far as they can be read: also for one that
-    `require_contained` could not look at."""
+def own_workspace(root: Path, sid: str) -> Path:
+    """The workspace of session `sid` in the workspaces folder `root`, where each one is made. An erase removes no other
+    session's. ContainmentError for an id that isn't the plain name of a folder in there."""
+    if _safe_id(sid) != sid or not sid or Path(sid).name != sid or sid.endswith((".", " ")):
+        raise ContainmentError("a session id that names no folder of its own")
+    return root / sid
+
+
+def is_own_workspace(path: Path, root: Path, sid: str) -> bool:
+    """Whether `path` is `own_workspace(root, sid)` itself, not only a link that leads there."""
     try:
-        return _is_within(resolve_path(path), resolve_path(root))
-    except (OSError, RuntimeError):
-        return _is_within(path.absolute(), root.absolute())
+        return resolve_path(path.parent) / path.name == resolve_path(root) / own_workspace(root, sid).name
+    except (OSError, RuntimeError, ContainmentError):
+        return False
+
+
+def is_there(path: Path) -> bool:
+    """Whether something is at `path`, a link that leads nowhere included. OSError when that can't be told."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def readable(path: str | Path) -> str:
+    """`path` for the log: a name in it can be no text, for example bytes that aren't UTF-8 on Linux."""
+    return str(path).encode("utf-8", "backslashreplace").decode()
+
+
+def link_target(link: Path) -> str:
+    """Where `link` leads, for a person to read."""
+    try:
+        return readable(os.readlink(link))
+    except (OSError, ValueError):       # ValueError: on Windows, for one that is neither a symlink nor a junction
+        return "a place that can't be read"
+
+
+def _in_a_circle(e: OSError) -> bool:
+    return e.errno == errno.ELOOP or getattr(e, "winerror", None) == _CANT_RESOLVE_FILENAME
+
+
+def lost_link(root: Path) -> str:
+    """Where the link `root` leads when nothing is there, or when links lead in a circle: what is in `root` can't be told
+    then, though each name in it looks missing. '' for any other `root`, also a missing one: that is an empty folder.
+    OSError when it can't be looked at."""
+    try:
+        os.stat(root)
+    except FileNotFoundError:
+        return link_target(root) if is_there(root) else ""
+    except OSError as e:
+        if not _in_a_circle(e):
+            raise
+        return link_target(root)
+    return ""
+
+
+def _followed(path: Path) -> Path:
+    """`path` without the links on the way as far as those can be read."""
+    try:
+        return resolve_path(path)
+    except (OSError, RuntimeError):     # links in a circle, up to Python 3.12
+        return path.absolute()
+
+
+def places_inside(path: Path, root: Path) -> list[tuple[Path, str]]:
+    """The places in the folder `root` that `path` names: its own and the one that it leads to, `_followed`. Each with the
+    name of the entry of `root` that it is or is in. None when both are outside, `root` itself or a folder above it."""
+    root_r = _followed(root)
+    places = dict.fromkeys((_followed(path) if path.name == ".." else _followed(path.parent) / path.name, _followed(path)))
+    return [(place, place.relative_to(root_r).parts[0]) for place in places
+            if place != root_r and _is_within(place, root_r)]
+
+
+def holds(path: Path, root: Path) -> bool:
+    """Whether `path` leads to the folder `root` itself or to one above it."""
+    return _is_within(_followed(root), _followed(path))
+
+
+def folder_led_to(link: Path, root: Path) -> str:
+    """The name of the entry of `root` that `link` leads to or into, '' when it leads out of `root`, to `root` itself or
+    nowhere. OSError when that can't be told."""
+    try:
+        os.stat(link)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError as e:
+        if _in_a_circle(e):
+            return ""
+        # Something is there that can't be looked at: its name still says where.
+    root_r, target = resolve_path(root), resolve_path(link)
+    return "" if target == root_r or not _is_within(target, root_r) else target.relative_to(root_r).parts[0]
 
 
 def _escapes_via_link(path: Path, root: Path) -> bool:

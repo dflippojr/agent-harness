@@ -314,7 +314,7 @@ class Maintenance:
             if s is None:  # it moved on since the first read: a message, another operation or a removal
                 return
             try:
-                reason = self.unsaved_work(s)
+                reason = self._another_folder(s) or self.unsaved_work(s)
             except Exception as e:  # noqa: BLE001 - an odd repository keeps its own workspace and no other
                 log.exception("could not check workspace %s", s["id"])
                 reason = f"could not check it: {type(e).__name__}"
@@ -382,6 +382,14 @@ class Maintenance:
         else:
             report["kept"].append({"session": s["id"], "reason": result.get("reason", "kept by the runner")})
 
+    def _another_folder(self, s: dict) -> str:
+        """Why the workspace that the row of session `s` has is not its to save or remove, or ''. For one outside the
+        workspaces folder `remove_workspace` says so."""
+        path, root = Path(s["workspace"]), storage.session_dirs(self.cfg, s)["workspaces"]
+        if storage.is_own_workspace(path, root, s["id"]) or not storage.contained(path, root, allow_missing=True):
+            return ""
+        return "its record names another folder as its workspace"
+
     def unsaved_work(self, s: dict) -> str:
         """Why deleting this workspace would lose work, or ''."""
         from . import catalog
@@ -397,10 +405,11 @@ class Maintenance:
         return next((e["data"]["head"] for e in reversed(self.db.sessions.events(s["id"])) if e["type"] == "review"), "")
 
     def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:
-        """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root, so nothing
-        was deleted. An OSError from the removal propagates, and the session keeps `workspace_removed=0` and its
-        checkpoint rows (#1066). A caller on the event loop passes `hand_back=False`: the hand-back's container can
-        take minutes, and the scheduled cleanup hands the tree back later."""
+        """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root or is another
+        folder than the session's own, so nothing was deleted. An OSError from the removal propagates, and the session
+        keeps `workspace_removed=0` and its checkpoint rows (#1066). A caller on the event loop passes
+        `hand_back=False`: the hand-back's container can take minutes, and the scheduled cleanup hands the tree back
+        later."""
         s = self.db.sessions.get_session(sid)
         path = Path(s["workspace"])
         dirs = storage.session_dirs(self.cfg, s)
@@ -409,6 +418,9 @@ class Maintenance:
             storage.require_contained(path, root)
         except storage.ContainmentError:
             log.warning("refusing to delete workspace for %s: path escapes the account root", sid)
+            return False
+        if not storage.is_own_workspace(path, root, sid):
+            log.warning("refusing to delete workspace for %s: its record names another folder", sid)
             return False
         self._remove_contained(path, root, hand_back=hand_back)
         # Checkpoints are host-side and never mounted into a sandbox, so no sandbox left them root-owned, and their
