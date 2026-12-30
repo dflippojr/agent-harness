@@ -42,6 +42,11 @@ class OneApp:
     def records(self, sid: str, workspace) -> None:
         self.m.db.sessions.update_session(sid, workspace=str(workspace))
 
+    def refused(self, sid: str, other: str) -> None:
+        """The erase of `sid` isn't done, and that stops no later one: `other`, of the same App, can be erased."""
+        assert self.erase(sid) == 503
+        assert self.erase(other) == 204
+
     def erase(self, sid: str) -> int:
         """The answer's status, which must fit what is known of the session afterwards."""
         answer = self.client.delete(f"/api/v1/sessions/{sid}", headers=self.auth)
@@ -71,6 +76,20 @@ def shut(folder: Path, monkeypatch):
 
 def there(path: Path) -> bool:
     return os.path.lexists(path)
+
+
+# A name that is no text, which a folder can have all the same: on Linux a byte that isn't UTF-8.
+NO_TEXT = "un\udcff"
+
+
+def said(caplog) -> str:
+    """What the Server logged."""
+    return "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("harness"))
+
+
+def names_none_of(caplog, *private) -> None:
+    for text in private:
+        assert str(text) not in said(caplog)
 
 
 def lost_link(link: Path, target: Path, circle: bool = False) -> None:
@@ -140,14 +159,16 @@ def test_a_workspaces_folder_that_leads_nowhere_is_not_taken_for_an_empty_one(ap
 
 @pytest.mark.parametrize("first", ["the link", "the other"])
 def test_an_erase_removes_only_the_link_at_the_own_place(app, caplog, first):
+    """What `harness` logs of the files, when the erase is done, names no session and no place."""
+    caplog.set_level("INFO")
     (sid, own), (other, others) = app.session(), app.session()
     fileops.remove_tree(own)
     _dir_link(own, others)
     if first == "the link":
         assert app.erase(sid) == 204
         assert not there(own) and (others / "stuck").exists()
-        (line,) = [r.getMessage() for r in caplog.records if "is a link to" in r.getMessage()]
-        assert str(own) in line and str(others) in line and sid in line
+        assert "Only the link is removed" in said(caplog)
+        names_none_of(caplog, sid, other, own.parent)
         assert app.erase(other) == 204
     else:
         assert app.erase(other) == 204
@@ -169,7 +190,127 @@ def test_an_erase_is_not_done_while_a_link_leads_to_a_folder_of_unknown_owner(ap
     assert (tmp_path / "looked-at" / "stuck").exists()
 
 
+def test_an_erase_is_not_done_while_a_link_leads_to_a_folder_whose_name_is_no_text(app, tmp_path, caplog):
+    (sid, own), (other, _) = app.session(), app.session()
+    unknown = own.parent / NO_TEXT
+    own.rename(unknown)
+    _dir_link(own, unknown)
+    app.refused(sid, other)
+    assert there(own) and (unknown / "stuck").exists()
+    assert "un\\udcff may be its workspace" in said(caplog)      # in a form that any log can hold
+    unknown.rename(tmp_path / "looked-at")
+    assert app.erase(sid) == 204 and not there(own)
+
+
+class _NoText:
+    """`os` for `storage` alone, where the target of the link `link` can't be read: what Windows gives for a reparse
+    point that is neither a symlink nor a junction."""
+    def __init__(self, link: Path):
+        self.link = link
+
+    def __getattr__(self, name: str):
+        return getattr(os, name)
+
+    def readlink(self, path, **kwargs):
+        if Path(path) == self.link:
+            raise ValueError("not a symbolic link")
+        return os.readlink(path, **kwargs)
+
+
+def test_an_erase_is_not_done_while_a_link_of_an_unknown_kind_stays(app, tmp_path, monkeypatch):
+    (sid, own), (other, _) = app.session(), app.session()
+    fileops.remove_tree(own)
+    lost_link(own, tmp_path / "missing")
+    real = os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if Path(path) == own:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "os", _NoText(own))
+        patch.setattr(os, "unlink", unlink)
+        app.refused(sid, other)
+        assert there(own)
+    assert app.erase(sid) == 204 and not there(own)
+
+
+def test_a_workspaces_folder_that_is_a_link_of_an_unknown_kind_stops_no_later_erase(app, tmp_path, monkeypatch, caplog):
+    (sid, own), (other, _) = app.session(), app.session()
+    root, disk = own.parent, tmp_path / "disk"
+    root.rename(disk)
+    lost_link(root, tmp_path / "missing")
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "os", _NoText(root))
+        assert app.erase(sid) == 503
+        assert app.erase(other) == 503      # its files are behind the same link
+    assert "a place that can't be read" in said(caplog)
+    os.unlink(root)
+    _dir_link(root, disk)
+    assert app.erase(other) == 204 and app.erase(sid) == 204
+    assert list(disk.iterdir()) == []
+
+
 # ---------------------------------------------------------------- the row has a place that isn't the session's
+
+@pytest.mark.parametrize("place", ["in the workspaces folder", "outside"])
+def test_a_recorded_place_that_no_file_can_have_holds_up_no_erase(app, tmp_path, place):
+    (sid, own), (other, _) = app.session(), app.session()
+    app.records(sid, (own.parent if place.startswith("in") else tmp_path) / "a\0b" / "c")
+    assert app.erase(sid) == 204 and not there(own)
+    assert app.erase(other) == 204
+
+
+def test_an_erase_is_not_done_while_the_record_leads_to_a_folder_whose_name_is_no_text(app, tmp_path):
+    (sid, own), (other, _) = app.session(), app.session()
+    unknown, link = own.parent / NO_TEXT, tmp_path / "link"
+    own.rename(unknown)
+    _dir_link(link, unknown)
+    app.records(sid, link)
+    app.refused(sid, other)
+    assert there(link) and (unknown / "stuck").exists()
+    unknown.rename(tmp_path / "looked-at")
+    assert app.erase(sid) == 204
+
+
+@pytest.mark.parametrize("whose", ["another session's", "nobody's"])
+def test_the_log_says_that_a_recorded_place_is_a_link_and_where_it_leads(app, tmp_path, caplog, whose):
+    (sid, own), (_, others) = app.session(), app.session()
+    link, target = others if whose.startswith("another") else own.parent / "link", tmp_path / "target"
+    target.mkdir()
+    if there(link):
+        fileops.remove_tree(link)
+    _dir_link(link, target)
+    app.records(sid, link)
+    assert app.erase(sid) == 503
+    assert there(link) and target.is_dir()
+    (line,) = [line for line in said(caplog).splitlines() if "is incomplete" in line]
+    assert f"{link} (a link to " in line and str(target) in line and "only the link is meant" in line
+
+
+def test_an_erase_is_not_done_while_the_recorded_place_is_a_link_of_an_unknown_kind(app, tmp_path, monkeypatch, caplog):
+    (sid, own), (other, _) = app.session(), app.session()
+    link = own.parent / "link"
+    lost_link(link, tmp_path / "missing")
+    app.records(sid, link)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "os", _NoText(link))
+        app.refused(sid, other)
+    assert there(link) and f"{link} (a link to a place that can't be read" in said(caplog)
+    os.unlink(link)
+    assert app.erase(sid) == 204
+
+
+def test_the_log_of_an_erase_that_is_done_does_not_name_an_outside_place(app, tmp_path, caplog):
+    caplog.set_level("INFO")
+    sid, own = app.session()
+    place = tmp_path / "before" / sid
+    place.mkdir(parents=True)
+    app.records(sid, place)
+    assert app.erase(sid) == 204 and place.is_dir()
+    assert "outside the workspaces folder" in said(caplog) and "may belong to another session" in said(caplog)
+    names_none_of(caplog, sid, own.parent, place.parent)
+
 
 def test_an_erase_is_not_done_while_the_recorded_place_is_there(app, caplog):
     (sid, own), (other, others) = app.session(), app.session()
@@ -179,7 +320,7 @@ def test_an_erase_is_not_done_while_the_recorded_place_is_there(app, caplog):
         assert (others / "stuck").exists() and not there(own)
     line = [r.getMessage() for r in caplog.records if "is incomplete" in r.getMessage()][-1]
     assert f"session {sid} is incomplete" in line and f"belongs to session {other}" in line and "erase it first" in line
-    assert "Leave that folder" in line and "remove" not in line.lower() and "out of the" not in line
+    assert "Leave it where it is" in line and "remove" not in line.lower() and "out of the" not in line
     assert app.erase(other) == 204 and not there(others)
     assert app.erase(sid) == 204
 
@@ -202,17 +343,20 @@ def test_an_erase_is_not_done_while_the_recorded_folder_is_of_unknown_owner(app,
     assert app.erase(sid) == 503
     assert (unknown / "stuck").exists()
     assert str(unknown) in caplog.text and "Look at what is in it" in caplog.text
+    assert "no session was found by exactly that name" in caplog.text and "(a link to" not in caplog.text
     unknown.rename(tmp_path / "looked-at")
     assert app.erase(sid) == 204
 
 
 @pytest.mark.parametrize("place", ["the workspaces folder", "the folder above"])
 def test_an_erase_leaves_the_folder_of_all_workspaces(app, caplog, place):
-    (sid, own), (_other, others) = app.session(), app.session()
+    caplog.set_level("INFO")
+    (sid, own), (_, others) = app.session(), app.session()
     recorded = own.parent if place == "the workspaces folder" else own.parent.parent
     app.records(sid, recorded)
     assert app.erase(sid) == 204
-    assert f"names {recorded} as its workspace, which holds the workspaces of all sessions" in caplog.text
+    assert "the folder of all workspaces" in said(caplog)
+    names_none_of(caplog, sid, recorded)
     assert not there(own) and (others / "stuck").exists()
 
 

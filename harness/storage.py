@@ -249,11 +249,16 @@ def is_there(path: Path) -> bool:
     return True
 
 
+def readable(path: str | Path) -> str:
+    """`path` for the log: a name in it can be no text, for example bytes that aren't UTF-8 on Linux."""
+    return str(path).encode("utf-8", "backslashreplace").decode()
+
+
 def link_target(link: Path) -> str:
     """Where `link` leads, for a person to read."""
     try:
-        return os.readlink(link)
-    except OSError:
+        return readable(os.readlink(link))
+    except (OSError, ValueError):       # ValueError: on Windows, for one that is neither a symlink nor a junction
         return "a place that can't be read"
 
 

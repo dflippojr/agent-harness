@@ -2508,9 +2508,10 @@ class Manager:
         """After `_erase_workspace`: the place that the session's row has is only looked at, never removed. The data may
         have been moved since, or it may be somebody else's. When it is another one in `root`, or a link that leads to
         one, and something is there, whose that is can't be told, so the erase isn't done. Any other place holds up
-        nothing, whatever is there."""
+        nothing, whatever is there. What is logged of such a one names neither it nor the session: the erase goes on, and
+        when it is done, neither may be kept."""
         from . import storage
-        if s["target"] != "tower" or not s.get("workspace"):
+        if s["target"] != "tower" or not s.get("workspace") or "\0" in s["workspace"]:     # no file's name has a NUL
             return
         recorded = Path(s["workspace"])
         places = self._erase_path(recorded, lambda path: storage.places_inside(path, root))
@@ -2520,17 +2521,17 @@ class Manager:
         if places:
             return
         if storage.holds(recorded, root):
-            log.warning("the erase of session %s: its record names %s as its workspace, which holds the workspaces of all "
-                        "sessions there. Leave that folder as it is: no other session's files are removed, and nothing else is "
-                        "to do", s["id"], recorded)
+            log.warning("an erase: the session's record names the folder of all workspaces, or one above it, as its "
+                        "workspace. No other session's files are removed, and nothing is to do")
         else:
-            log.warning("the erase of session %s: its record names %s as its workspace, which is outside the workspaces "
-                        "folder %s, so what is there stays. Look at it if those files are to go too", s["id"], recorded, root)
+            log.warning("an erase: the session's record names a place outside the workspaces folder as its workspace. What "
+                        "is there stays; it may belong to another session")
 
     def _remove_own_workspace(self, own: Path, root: Path) -> None:
         """A folder there goes with everything in it. Of a link only the link goes, and what it leads to stays, unless
         that is in `root` and no session's by its name: it may be this one's then, and the link is the only trace of it,
-        so both stay, and the erase isn't done."""
+        so both stay, and the erase isn't done. What is logged of a link that goes names nothing, as in
+        `_refuse_another_place`."""
         from . import storage
         if not storage.is_there(own):
             return
@@ -2538,31 +2539,44 @@ class Manager:
             remove_tree(own)
             return
         name = storage.folder_led_to(own, root)
-        if name and self.db.sessions.get_session(name) is None:
+        if name and not self._is_a_session(name):
             self._erase_unclear(own.name, root / name, name)
-        log.warning("the erase of session %s: its workspace %s is a link to %s. Only the link is removed, and what it leads "
-                    "to stays", own.name, own, storage.link_target(own))
+        log.warning("an erase: the session's workspace is a link. Only the link is removed, and what it leads to stays")
         own.unlink()
+
+    def _is_a_session(self, name: str) -> bool:
+        """Whether a session has exactly the id `name`, which a folder has. A folder's name can be no text, for example
+        bytes that aren't UTF-8 on Linux. No session has such an id, and the database can't be asked for it."""
+        try:
+            return self.db.sessions.get_session(name) is not None
+        except UnicodeEncodeError:
+            return False
 
     @staticmethod
     def _erase_path(path: Path, step: Callable[[Path], Any]) -> Any:
-        from .storage import ContainmentError
+        from .storage import ContainmentError, readable
         try:
             return step(path)
         except (OSError, ContainmentError) as e:
-            log.warning("an erase is incomplete, %s stays: %s: %s", path, type(e).__name__, e)
+            log.warning("an erase is incomplete, %s stays: %s: %s", readable(path), type(e).__name__, readable(str(e)))
             raise EraseIncomplete(_FILES_STAY) from None
 
     def _erase_unclear(self, sid: str, place: Path, name: str) -> NoReturn:
         """`place` is in the entry `name` of the workspaces folder, and may be the workspace of session `sid`."""
-        if name != sid and self.db.sessions.get_session(name) is not None:
+        from . import storage
+        what, look = storage.readable(place), "Look at what is in it. "
+        if storage.is_reparse_point(place):
+            what, look = f"{what} (a link to {storage.link_target(place)}; only the link is meant, not that)", ""
+        if name != sid and self._is_a_session(name):
             log.warning("the erase of session %s is incomplete: its record names %s as its workspace, which belongs to "
-                        "session %s. Leave that folder where it is and look at session %s: when it is to go too, erase it "
-                        "first, then retry. When it is to stay, the record of session %s has to be corrected first",
-                        sid, place, name, name, sid)
+                        "session %s. Leave it where it is and look at session %s: when that is to go too, erase it first, "
+                        "then retry. When it is to stay, the record of session %s has to be corrected first",
+                        sid, what, name, name, sid)
         else:
-            log.warning("the erase of session %s is incomplete: %s may be its workspace or somebody else's, and no session "
-                        "has that name. Look at what is in it. Once it is out of the workspaces folder, retry", sid, place)
+            log.warning("the erase of session %s is incomplete: %s may be its workspace or somebody else's: no session was "
+                        "found by exactly that name. %sWhen a session has that name in other upper or lower case, leave it "
+                        "where it is and look at that session. Otherwise retry once it is out of the workspaces folder",
+                        sid, what, look)
         raise EraseIncomplete("a folder that may be this session's could not be told from others; the session is kept. "
                               "The server's owner finds the folder in the server's log; retry once it is dealt with")
 
