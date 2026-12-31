@@ -203,7 +203,7 @@ class BackupService:
             log.warning(warning)
         if member_key:
             log.warning(WARNING)
-        app_stores = self._backup_app_stores(tmp / "apps")
+        app_stores = self._backup_app_stores(tmp / "apps", warnings)
         transcript_archives = self._archive_transcripts(
             storage.transcripts_dir(self.cfg, OWNER_USER_ID), tmp / "transcripts.zip", warnings, owner=True)
         transcript_archives += self._backup_other_transcripts(tmp / "transcripts", warnings)
@@ -313,9 +313,10 @@ class BackupService:
     def _backup_db(self, db_copy: Path) -> None:
         backup_sqlite(self.cfg.db_path, db_copy)
 
-    def _backup_app_stores(self, dest: Path) -> int:
+    def _backup_app_stores(self, dest: Path, warnings: list[str]) -> int:
         """Every App's store, one file per App: `apps/<app_id>.sqlite3` (#330 decision 6). Returns how many. An App whose
-        folder is being removed is left out, so that no new copy is made of what is to go."""
+        folder is being removed is left out, so that no new copy is made of what is to go. So is a store that was
+        exchanged while the server runs: to read it could write the old one's last writes into it."""
         root, count, erasing = Path(self.cfg.data_dir) / "apps", 0, self.db.apps.apps_erasing()
         for folder in sorted(root.iterdir()) if root.is_dir() else ():
             try:
@@ -326,6 +327,10 @@ class BackupService:
                 log.info("App %s is being erased: its store and transcripts are not backed up", folder.name)
                 continue
             if store.is_file():
+                if (why := self.db.unread(folder.name, again=True)) and why.exchanged:
+                    log.warning("Store of App %s not backed up: it must not be opened before the next start", folder.name)
+                    warnings.append(f"Store of App {folder.name} not backed up: {why}")
+                    continue
                 dest.mkdir(exist_ok=True)
                 backup_sqlite(store, dest / f"{folder.name}.sqlite3")
                 count += 1

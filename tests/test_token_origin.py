@@ -42,7 +42,7 @@ MESSAGES = {
 def _manager(kind: str):
     key = {"id": "k1", "kind": kind, "scopes": "admin" if kind == "owner" else "sessions", "origins": [BOUND]}
     db = SimpleNamespace(credentials=SimpleNamespace(api_key_by_secret=lambda token: dict(key) if token == TOKEN else None))
-    return SimpleNamespace(cfg=SimpleNamespace(public_url=PUBLIC, port=PORT), db=db)
+    return SimpleNamespace(cfg=SimpleNamespace(public_url=PUBLIC, port=PORT), db=db, require_app_store=lambda app_id: None)
 
 
 def _request(m, origin: str | None) -> Request:

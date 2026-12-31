@@ -113,6 +113,8 @@ class AccessEnd:
         db = self.m.db
         if user_id:
             return [s["id"] for s in db.sessions.sessions_with_status(*ACTIVE, user_id=user_id)]
+        if db.unread(app_id):       # nothing can be recorded about them: only a run that is still there can be ended
+            return [sid for sid in db.app_session_ids(app_id) if sid in self.m.tasks]
         return [sid for sid in db.app_session_ids(app_id)
                 if (s := db.sessions.get_session(sid)) is not None and s["status"] in ACTIVE]
 
@@ -122,7 +124,7 @@ class AccessEnd:
         first. Nothing waits between the look and the cancels."""
         db = self.m.db
         try:
-            if not app_id or db.store_path(app_id).is_file():
+            if not app_id or (not db.unread(app_id) and db.store_path(app_id).is_file()):
                 await db.for_app(app_id).awrite(_nothing)
         except Exception:  # noqa: BLE001 - cancel what is known all the same; `_ended` looks again
             log.exception("ending an access: could not wait for the writes before it")
@@ -139,7 +141,7 @@ class AccessEnd:
         """The runs of theirs that are not over: also one that saw the end of the access itself, and is ending."""
         live = []
         for sid, task in list(self.m.tasks.items()):
-            s = self.m.db.sessions.get_session(sid)
+            s = self.m.db.whose(sid)
             if s is not None and _theirs(s, user_id, app_id):
                 live.append(task)
         return live
@@ -148,7 +150,7 @@ class AccessEnd:
         """A session is `cancelled` before the container of its hosted CLI or its sandbox has gone. Names the work as not
         stopped while one may still run. The server goes on trying to remove a CLI's; a sandbox's is tried here."""
         try:
-            left = await self.m.runner.not_ended(lambda s: _theirs(s, user_id, app_id))
+            left = await self.m.runner.not_ended(lambda s: _theirs(s, user_id, app_id), self.m.db.whose)
         except Exception:  # noqa: BLE001 - not known to be stopped
             log.exception("ending an access: could not look at the containers")
             left = ["unknown"]

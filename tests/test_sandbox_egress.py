@@ -683,7 +683,8 @@ def test_cleanup_removes_a_left_over_container_and_proxy_network_by_id(monkeypat
     service = SimpleNamespace(
         cfg=SimpleNamespace(fake_model=None, cleanup=SimpleNamespace(container_idle_hours=24), sandbox=SandboxConfig(),
                             data_dir=Path(".")),
-        db=SimpleNamespace(sessions=SimpleNamespace(get_session=lambda sid: None)), runner=SimpleNamespace(_sandboxes={}))
+        db=SimpleNamespace(sessions=SimpleNamespace(get_session=lambda sid: None), unread_apps=dict, app_of=lambda sid: ""),
+        runner=SimpleNamespace(_sandboxes={}))
     report = {"containers_removed": []}
     asyncio.run(maintenance.Maintenance._containers(service, time.time(), report))
     assert ["docker", "rm", "-f", gone] in docker.calls and ["docker", "rm", "-f", member] in docker.calls
@@ -702,7 +703,8 @@ def sweep(monkeypatch, docker: FakeEngine, sessions: dict) -> dict:
     service = SimpleNamespace(
         cfg=SimpleNamespace(fake_model=None, cleanup=SimpleNamespace(container_idle_hours=24), sandbox=SandboxConfig(),
                             data_dir=Path(".")),
-        db=SimpleNamespace(sessions=SimpleNamespace(get_session=sessions.get)), runner=SimpleNamespace(_sandboxes={}))
+        db=SimpleNamespace(sessions=SimpleNamespace(get_session=sessions.get), unread_apps=dict, app_of=lambda sid: ""),
+        runner=SimpleNamespace(_sandboxes={}))
     report = {"containers_removed": []}
     asyncio.run(maintenance.Maintenance._containers(service, time.time(), report))
     return report

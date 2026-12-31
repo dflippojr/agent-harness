@@ -3122,12 +3122,14 @@ class Runner(HostedRuns):
             self.user_cancelled.discard(sid)
             self._unended.discard(sid)
 
-    async def not_ended(self, theirs: Callable[[dict], bool]) -> list[str]:
+    async def not_ended(self, theirs: Callable[[dict], bool],
+                        row: Callable[[str], dict | None] | None = None) -> list[str]:
         """Of the sessions for which `theirs` is true, those whose hosted CLI may still run, or whose sandbox could not
-        be stopped and can't be removed now either. For sessions whose access has ended: no run needs the sandbox."""
+        be stopped and can't be removed now either. For sessions whose access has ended: no run needs the sandbox. `row`
+        gives a session's row, where the store's own isn't to be asked."""
         def mine(sid: str) -> bool:
             # An erased session has no row any more, but the stop of its CLI knows whose it was.
-            s = self.db.sessions.get_session(sid) or next((stop.whose for stop in self._cli_stops.get(sid, [])), None)
+            s = (row or self.db.sessions.get_session)(sid) or next((stop.whose for stop in self._cli_stops.get(sid, [])), None)
             return s is not None and theirs(s)
 
         def stays(sandbox) -> bool:

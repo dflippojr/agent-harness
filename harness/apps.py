@@ -463,6 +463,8 @@ def auth(request: Request, scope: str) -> dict:
     check_key_origin(request, m, key, noun="app")
     key["scope_set"] = scopes
     request.state.authenticated_key_id = key["id"]
+    if own := calling_app(key):
+        m.require_app_store(own)
     return key
 
 
@@ -481,11 +483,14 @@ def _owned_session(request: Request, key: dict, ref: str) -> dict:
         if e.status in (400, 404):
             raise HarnessError(404, NO_SUCH_SESSION) from e
         raise
+    if s is None:       # only an earlier store of the App had it
+        raise HarnessError(404, NO_SUCH_SESSION)
     kind = s.get("kind") or "agent"
     if (s.get("owner_id", "owner") != user_id or kind not in ("agent", TOOLS_ONLY)
             or (s.get("app_id") or "") not in ("", mine)
             or (kind == TOOLS_ONLY and not (app and s.get("app_id") == key["id"]))):
         raise HarnessError(404, NO_SUCH_SESSION)
+    m.require_resumed(s["id"])
     return s
 
 
@@ -1352,6 +1357,8 @@ def _ticket_key(request: Request, m, ref: str, ticket: str) -> dict:
     if (not owner_key(key) and "sessions" not in key["scope_set"]
             and SESSIONS_ALL not in key["scope_set"]):
         raise HarnessError(403, "this token lacks the 'sessions' scope")
+    if own := calling_app(key):
+        m.require_app_store(own)
     return key
 
 

@@ -112,7 +112,9 @@ sending messages, adding context, cancelling, and answering tool calls still req
 another App's sessions and never household member accounts. Cross-user and cross-App object ids return an
 indistinguishable 404. Errors are `{"detail": "..."}`, with 401
 (bad token), 403 (missing scope), 404 (not found or not yours), 400/409/413 as usual. Harness-generated errors also
-include `error: {code, message, retryable}`; `detail` remains for compatibility. The SDK exposes these as
+include `error: {code, message, retryable}`; `detail` remains for compatibility. A `503 app_store_unavailable` (retryable)
+means that the server can't read your App's sessions at the moment, or can't go on with this one yet: they aren't gone, so try
+again later. The SDK exposes these as
 `HarnessError.code`, `.detail`, and `.retryable`.
 
 A request that fails validation answers 422 with `detail` as a list of `{type, loc, msg, input}` entries. `input`
@@ -187,8 +189,9 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   failed, with the last failure's kind (the stop reason up to its first colon, without its details) and time.
 - **Owner totals.** `/metrics`, the smart-approval stats and Control Center's counts cover the owner's and members'
   sessions only (Web's store); App sessions are counted only in the per-App metadata above.
-- **Backups.** The nightly backup copies every App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
-  one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. A session you
+- **Backups.** The nightly backup copies each App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
+  one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. It leaves out a store
+  that is missing or waits for a restart ([Admin API](admin-api.md)). A session you
   delete, or that retention or a revoke erases, stays in the older backups that hold it until they rotate out
   (`backup.keep_days`, 14 days by default). Transcripts are included: the owner's in `transcripts.zip`, each known
   member's in `transcripts/users/<user_id>.zip`, and each App's in `transcripts/apps/<app_id>.zip`. Member and App

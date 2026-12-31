@@ -534,6 +534,35 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   end isn't known, for example because the server was stopped or killed while it ran, or the container that erases a hosted
   CLI's history isn't confirmed gone
   ([Private operational audit](app-api.md#private-operational-audit-120-471)).
+- **When an App's store can't be read.** The server reads the sessions of each App from its store when it starts. When it
+  can't, because another program has locked the store against readers, the disk fails, or the store is missing or no
+  database, it starts all the same, and that App waits: its requests get `503 app_store_unavailable`. So it is with a
+  store that goes missing while the server runs. The cleanup then takes nothing in the App's folder for left over, and
+  leaves a container alone when its session has a workspace there. `kept` counts the App, `warnings` says how many Apps
+  that concerns, and the log names the App, its store and the reason, once until the reason changes. Each cleanup and each
+  request of the App looks again, without a restart: once the store can be read, sessions that the last stop interrupted
+  go on, and real leftovers are removed again. A session that can't go on then gets the same `503`, and the App's others
+  work. A store that can be read but not opened still ends the start with an error: another program writes to it for more
+  than five seconds, it is damaged in part, or another version of the server wrote it. One that is locked only while the
+  server runs gives the App a `500`, and can hold up other requests for five seconds each time.
+- **When an App's store is lost for good** and no backup has it, revoke the App. The erase waits while the store can't be
+  read, but not when it is missing: then the App's end users aren't known, so the Docker volumes with their sign-ins can
+  stay. So move a damaged store away, and remove a store that is a link to nowhere. To keep the App without its sessions,
+  stop the server, move what you still need and the files `harness.sqlite3-wal` and `-shm` out of the App's folder, and make
+  an empty file in the store's place: the next cleanup then removes the workspaces there that are over an hour old.
+- **To exchange a store**, stop the server first. Move the store that is there away, together with the files that have its
+  name with `-wal` and `-shm` after it: they can hold its last writes, which damage another store. Put the right store
+  there and start the server. When a store is exchanged while the server runs, its App waits until you have done that, and
+  `warnings` and the log say so. A backup leaves that store out, with a warning, and one that is missing without any. Only
+  one that the server had closed, with no `-wal` file there, is read again by itself. The workspaces of sessions that only
+  the earlier one had then stay until the next start. An App can also wait when another program that wrote to its closed
+  store was killed: then only restart the server. The server doesn't notice a store that is copied over the same file
+  while it has that open.
+- **The store of the owner's and members' sessions** is `<data_dir>/apps/app-web/harness.sqlite3`. When it is missing, the
+  server doesn't start, and the error says what to do: with a new store it would take their workspaces for left over. When
+  it is exchanged or goes missing while the server runs, the cleanup takes nothing in their workspaces for left over, and
+  `warnings` and the log say the same as above. Until then the server goes on with the old store, and what it writes isn't
+  in the right one.
 - **Links in an App's folder.** The server makes none itself. The erase fails where the App's folder is a link. It also
   fails where one of these in it is a link that leads to files or nowhere: the store `harness.sqlite3`, `pre-migration`,
   `transcripts`, `checkpoints`, `artifacts`, or an entry right in one of the last three. The log names the link and, if that
@@ -543,7 +572,8 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   it, if there are any, go with it, and need the store's new name before that ending.
 - **A linked `workspaces` folder** of an App. The erase of the App removes the workspaces of its sessions behind the link
   and then the link. Whatever else is there stays, which the log says. When the link leads nowhere and the App has sessions
-  that ran on the server, the erase fails. Once the removal of the App's folder has begun, a link there is treated like the others. The ordinary
+  that ran on the server, the erase fails. Once the removal of the App's folder has begun, or when the App's store
+  is missing or lacks a session that the App had, a link there is treated like the others. The ordinary
   cleanup, too, removes behind such a link, an App's or a member's, only what is a session's. A folder without a session is
   kept there: once it is over an hour old, `kept` counts it and the log names it. In the owner's own workspaces folder,
   whose place the configuration says, it is removed also behind a link.
