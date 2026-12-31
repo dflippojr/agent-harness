@@ -36,6 +36,7 @@ import zipfile
 from collections import OrderedDict
 from pathlib import Path
 
+from .fileops import last_part
 from .projects import named, several
 from .review_comments import HUNK, _path
 
@@ -236,7 +237,7 @@ class Scanner:
                 raise ScannerUnavailable(f"gitleaks did not start ({type(e).__name__})") from None
         if p.returncode != 0:
             # stderr is gitleaks' own log at error level; with --redact it carries no values, but it can name folders.
-            log.warning("gitleaks exited %s: %s", p.returncode, p.stderr.decode("utf-8", "replace").strip()[-300:])
+            log.warning("gitleaks exited %s: %s", p.returncode, last_part(p.stderr.decode("utf-8", "replace").strip(), 300))
             raise ScannerUnavailable(f"gitleaks exited {p.returncode}; what it said is in the log")
         try:
             report = json.loads(p.stdout or b"[]")

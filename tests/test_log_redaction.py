@@ -14,6 +14,7 @@ import pytest
 import uvicorn
 
 from harness import __main__ as daemon_main
+from harness import log_codes
 from harness.local_owner import HEADER
 from harness.manager import Manager
 from test_browser_pairing import ORIGIN
@@ -115,7 +116,7 @@ def test_the_access_log_of_the_daemon_holds_no_ticket(daemon):
     written = lines_after(log, start, len(asked))
     assert ticket not in written and unknown not in written
     lines = re.findall(r'"(\S+) (\S+) HTTP/1\.1" (\d+)', written)
-    assert lines == [(method, shown, str(status)) for method, _, status, shown in asked]
+    assert lines == [(method, shown.replace(sid, log_codes.code(sid)), str(status)) for method, _, status, shown in asked]
 
 
 def test_the_access_log_of_the_daemon_holds_no_sign_in_answer_and_no_approval_link(daemon, monkeypatch):

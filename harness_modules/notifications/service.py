@@ -26,7 +26,7 @@ from typing import Callable
 
 import httpx
 
-from harness.modules import (Config, Database, TOOLS_ONLY, beside_call, frozen_app_defaults, misread,
+from harness.modules import (Config, Database, TOOLS_ONLY, beside_call, first_part, frozen_app_defaults, misread,
                              use_live_app_settings)
 
 log = logging.getLogger("harness.notify")
@@ -486,7 +486,7 @@ class Notifier:
                 resp = await client.post(self.cfg.notify.server, json=payload, headers=headers)
                 if resp.status_code < 300:
                     return
-                log.warning("ntfy answered %s: %s", resp.status_code, resp.text[:200])
+                log.warning("ntfy answered %s: %s", resp.status_code, first_part(resp.text, 200))
                 if resp.status_code < 500:
                     raise DeliveryError(f"ntfy answered {resp.status_code}")
                 reason = f"ntfy answered {resp.status_code} after 3 attempts"

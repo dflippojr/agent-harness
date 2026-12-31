@@ -31,7 +31,7 @@ from . import efficiency
 from . import google_signin
 from . import idempotency
 from . import local_owner
-from . import log_redaction
+from . import log_codes, log_redaction
 from . import stables_shell
 from .body_fields import BodyList, ClosedBody
 from .db import finish_then_cancel
@@ -296,7 +296,7 @@ def _access_refusal(request: Request, m: Manager, ident, login: str | None,
     logged_path = _logged_path(request.url.path)
     if not ident.allowed:
         log.warning("refused %s %s from tailnet login %s (%s)",
-                    request.method, logged_path, login, ident.detail)
+                    request.method, logged_path, login, ident.detail, extra=log_codes.holds(client_text=True))
         detail = ident.detail or "not allowed"
         if ident.kind in ("member", "guest"):
             m.db.accounts.insert_audit(ident.user_id, ident.user_id, "auth", "denied", detail)
@@ -307,11 +307,13 @@ def _access_refusal(request: Request, m: Manager, ident, login: str | None,
                             status_code=403, headers=cors_headers)
     guest_block = access_mod.guest_forbidden(ident, request.method, request.url.path)
     if guest_block:
-        log.warning("refused guest %s %s from %s (%s)", request.method, logged_path, login, guest_block)
+        log.warning("refused guest %s %s from %s (%s)", request.method, logged_path, login, guest_block,
+                    extra=log_codes.holds(client_text=True))
         return JSONResponse({"detail": guest_block}, status_code=403, headers=cors_headers)
     member_block = access_mod.member_forbidden(ident, request.method, request.url.path, m.cfg)
     if member_block:
-        log.warning("refused member %s %s from %s (%s)", request.method, logged_path, login, member_block)
+        log.warning("refused member %s %s from %s (%s)", request.method, logged_path, login, member_block,
+                    extra=log_codes.holds(client_text=True))
         m.db.accounts.insert_audit(ident.user_id, ident.user_id, "cross_user", "denied", member_block)
         return JSONResponse({"detail": member_block}, status_code=403, headers=cors_headers)
     return None
@@ -482,7 +484,7 @@ def _web_session_refusal(request: Request, m: Manager, ident, web, public_path: 
         problem = m.google_signin.csrf_problem(request, web)
         if problem:
             log.warning("refused %s %s for a Google Web session (%s)", request.method,
-                        _logged_path(request.url.path), problem)
+                        _logged_path(request.url.path), problem, extra=log_codes.holds(client_text=True))
             return JSONResponse({"detail": problem}, status_code=403, headers=cors_headers)
     return None
 

@@ -1092,7 +1092,9 @@ awake; otherwise they stay until that runner's own cleanup.
 `503 erase_incomplete` is also the answer when the session's working directory, checkpoint snapshots or transcript could
 not be removed, and when the server can't tell whether something in its workspaces folder is this session's: it removes
 no other session's files. The session is kept then, though some of its files may be gone already, and a retry goes on
-with what is left. When retries don't help, the server's log tells its owner which path to look at. A `204` says that
+with what is left. When retries don't help, the server's log tells its owner which path to look at, with a code in
+place of the session's id, and [From a line to the folder or container](production-signals.md#from-a-line-to-the-folder-or-container)
+has the command that finds it while it is there. A `204` says that
 the working directory is gone from the server's workspaces folder. Files of the session in other places can stay, and
 they may be the only ones: for example on another disk, when the working directory was a link to it, or where the server's
 data was before it was moved.

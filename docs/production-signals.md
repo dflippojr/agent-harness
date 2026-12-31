@@ -103,6 +103,69 @@ grep -nE ' (ERROR|CRITICAL) |^Traceback' ~/.local/share/agent-harness/logs/daemo
 On a Windows boot the log is `D:\Agents\harness\logs\daemon.log`:
 `Select-String -Path D:\Agents\harness\logs\daemon.log -Pattern ' (ERROR|CRITICAL) |^Traceback' | Select-Object -Last 50`.
 
+### Find a session's lines
+
+A line holds a code in place of a session's id: `id~` and 12 letters. To find a session's lines, compute the code from
+the id, which is in the session's address in Stables and in the API's answers. In the folder of the server's checkout:
+
+```bash
+code=$(python3 -m harness.log_codes <session id>) && grep -F "$code" ~/.local/share/agent-harness/logs/daemon.log*
+```
+
+`python3 -m harness.log_codes <session id>` alone prints the code (`harness/log_codes.py`). For a name with an id in it,
+such as `harness-<session id>-claude` or `agent/<session id>`, it prints the name as the log has it. The id then stands in
+the shell's history.
+
+- In PowerShell:
+  `$code = python -m harness.log_codes <session id>; if ($code) { Select-String -SimpleMatch $code -Path D:\Agents\harness\logs\daemon.log* }`.
+- When the server itself runs in Docker, `docker exec agent-harness python -m harness.log_codes <session id>` prints the
+  code, and `docker logs agent-harness 2>&1 | grep -F '<code>'` finds the lines.
+
+What a code is:
+
+- An id has the same code in every line, also after a restart. The code is computed from the id alone and says nothing
+  else about the session.
+- The conversation id of a hosted CLI has a code of its own, which the same command prints.
+- What an id is, its form decides: a run of 10 hex digits, a UUID, or `ses_` with 16 or more letters and digits. So other
+  things of such a form have a code too, and longer runs of hex digits unless their length is a usual one, such as a
+  commit's. In the web server's lines and those about refused requests, every run of 10 or more hex digits has one, for
+  example the id of an image. The command prints the code of these as well.
+- Apart from the log, the server stores no code, and it stores nothing that leads from a code to an id. Whoever has or
+  guesses an id can compute its code, also once the session is erased.
+- In the web server's lines and those about refused requests, a very long line lacks its middle, with "…" in its place.
+- Lines from before the server wrote codes hold the ids themselves. Look for the id to find them. They stay until they are
+  rotated out of `daemon.log` and `daemon.log.prev`.
+
+### From a line to the folder or container
+
+Some lines name a folder or a container that somebody has to look at, for example one that an erase could not remove. A
+session's id in that name is a code, so the name in the line isn't the one on the disk or in Docker. While the thing is
+there, a list of the names that are there now leads to it: `python3 -m harness.log_codes -` reads names and prints each as
+the log has it, and beside it the name itself. Put the code from the line in place of `id~...`, and run this with bash in
+the folder of the server's checkout. For a folder or file of a session:
+
+```bash
+find ~/.local/share/agent-harness/data/{,apps/*/,users/*/}*/ -mindepth 1 -maxdepth 1 | python3 -m harness.log_codes - | grep -F 'id~...'
+```
+
+For a container:
+
+```bash
+docker ps -a --format '{{.Names}}' | python3 -m harness.log_codes - | grep -F 'id~...'
+```
+
+- `~/.local/share/agent-harness/data` is the installer's data folder. With another `data_dir`, put that in its place. The
+  command looks at the owner's, the Apps' and the members' folders, and at the hidden ones too. A line of `find` about
+  `users/*/` or `apps/*/` only says that there are no members or Apps.
+- Any other list of names works as well, for example `docker network ls --format '{{.Name}}'`, or
+  `git -C <project's repository> branch --format '%(refname:short)'`.
+- In PowerShell, for one folder:
+  `Get-ChildItem -Force -Name <folder> | python -m harness.log_codes - | Select-String -SimpleMatch 'id~...'`.
+- When the server itself runs in Docker, its data is in `/var/lib/agent-harness/data`: run the first command there, with
+  `docker exec -it agent-harness bash` and `python` in place of `python3`.
+- Two names that differ only in upper and lower case have the same code. The command shows both.
+- Once the folder or container is gone, it is in no list any more, so no list leads from the code to it.
+
 ## Sweep configuration
 
 `ao signals` (dflippojr/agent-ops, `scripts/signal_sweep.py`) reads the block below from this page on `main`, in place

@@ -85,7 +85,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import unquote
 from weakref import WeakMethod, WeakValueDictionary
 
-from .fileops import remove_tree
+from .fileops import first_part, last_part, remove_tree
 
 if TYPE_CHECKING:  # the MacBook runner imports this module without the daemon's config (or PyYAML)
     from .config import Project
@@ -241,9 +241,10 @@ def _visible(text: str) -> Iterator[str]:
 
 def clean(text: str) -> str:
     """`text` as one line for a person, without a login of an address, no longer than a message may be."""
-    start = without_login(text[:_CUT_MOST], "")[:_SHOWN_MOST + 1]
+    whole = without_login(text[:_CUT_MOST], "")
+    start = first_part(whole, _SHOWN_MOST + 1)
     line = "".join(_visible(" ".join(part.strip() for part in start.splitlines() if part.strip())))
-    return line if len(line) <= _SHOWN_MOST and len(start) <= _SHOWN_MOST else line[:_SHOWN_MOST - 1] + "\u2026"
+    return line if len(line) <= _SHOWN_MOST and len(whole) <= _SHOWN_MOST else first_part(line, _SHOWN_MOST - 1) + "\u2026"
 
 
 def named(name: str) -> str:
@@ -270,7 +271,7 @@ def ending(text: str, repo: str = "", most: int = _LOGGED_MOST) -> str:
     `repo`: the project's address, when it is known."""
     if len(text) > _CUT_MOST:       # begin after what this cut may have split
         text = re.sub(r"^\S*", "", text[-_CUT_MOST:]) or "(a long line)"
-    return without_login(text, repo).strip()[-most:]
+    return last_part(without_login(text, repo).strip(), most)
 
 
 _NO_SUCH_BRANCH = "there is no such branch in the repository. Check the name of the branch"

@@ -29,6 +29,7 @@ from urllib.parse import urlsplit, urlunsplit
 from . import claude_token, cli_domains, credential_sources, end_users, member_keys  # noqa: F401 - these register their sources
 from . import sandbox as docker_sandbox
 from .config import BackendConfig, SandboxConfig
+from .fileops import last_part
 from .mcp_server import McpRelay, McpRelayError
 from .sandbox import run_cmd
 
@@ -135,7 +136,7 @@ def container_end(container: str) -> Generator[tuple[list[str], int], tuple[int,
     text = f"{out}\n{err}"
     if code == 0 or docker_sandbox.container_not_found(text, container):
         return ""
-    problem = text.strip()[-300:] or f"exit code {code}"
+    problem = last_part(text.strip(), 300) or f"exit code {code}"
     yield ["docker", "kill", container], 10     # what runs in it ends even while it stays
     code, out, err = yield ["docker", "container", "inspect", "--format", "{{.State.Status}}", container], 10
     if (code == 0 and out.strip() in ENDED_STATES) or docker_sandbox.container_not_found(f"{out}\n{err}", container):

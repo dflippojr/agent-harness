@@ -335,6 +335,8 @@ Linux/macOS:
 
 Logs are under `%LOCALAPPDATA%\agent-harness\logs` on Windows and
 `~/.local/share/agent-harness/logs` on Unix (`daemon.log`, `llama-server.log`, and supervisor logs).
+`daemon.log` holds a code in place of a session's id:
+[Find a session's lines](production-signals.md#find-a-sessions-lines) has the command for it.
 
 ## Use Stables from your phone
 

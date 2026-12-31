@@ -28,7 +28,7 @@ import httpx
 import uvicorn
 import yaml
 
-from . import fake_model
+from . import fake_model, log_codes
 
 PROJECT = "ui"
 HANDLE = "instance.json"     # in the instance dir: how `stop` finds this instance's process
@@ -215,10 +215,12 @@ async def serve(args, root: Path) -> None:
         state["key_id"] = key["id"]  # the actor key_id of this instance's audit rows
         # A bounded graceful shutdown: Web's open event streams would otherwise hold Ctrl+C (and cleanup) forever.
         servers = [uvicorn.Server(uvicorn.Config(create_app(manager), host="127.0.0.1", port=port,
-                                                 log_level="warning", proxy_headers=False, forwarded_allow_ips="",
+                                                 log_level="warning", log_config=log_codes.uvicorn_config(),
+                                                 proxy_headers=False, forwarded_allow_ips="",
                                                  timeout_graceful_shutdown=SHUTDOWN_SECONDS)),
                    uvicorn.Server(uvicorn.Config(web_app(server, token, state), host="127.0.0.1", port=web_port,
-                                                 log_level="warning", timeout_graceful_shutdown=SHUTDOWN_SECONDS))]
+                                                 log_level="warning", log_config=log_codes.uvicorn_config(),
+                                                 timeout_graceful_shutdown=SHUTDOWN_SECONDS))]
         tasks = [asyncio.create_task(s.serve()) for s in servers]
         try:
             await _started(servers, tasks)
@@ -385,8 +387,7 @@ def start(args, ap) -> int:
     if args.dir is not None:
         args.dir.mkdir(parents=True, exist_ok=True)
     root = (args.dir or Path(tempfile.mkdtemp(prefix="harness-fake-"))).resolve()
-    import logging
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    log_codes.set_up()
     # uvicorn re-raises the signal that stopped it; as KeyboardInterrupt, Ctrl+Break and SIGTERM still reach cleanup.
     for name in ("SIGBREAK", "SIGTERM"):
         if hasattr(signal, name):

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from .digests import sha256_hex
+from .fileops import first_part, last_part
 from .policy import MCP_SERVER
 from .request_body import BODY_PARSE_ERRORS, loads_body
 from .sandbox import container_not_found, run_cmd
@@ -333,7 +334,7 @@ class McpRelay:
 
     def _on_exit(self) -> None:
         if self._ready is not None and not self._ready.done():
-            error = "".join(self._stderr).strip()[:300]
+            error = first_part("".join(self._stderr).strip(), 300)
             self._ready.set_exception(McpRelayError(f"the MCP relay exited: {error}".rstrip(": ")))
 
     async def _serve(self, request: dict) -> None:
@@ -375,4 +376,4 @@ class McpRelay:
             code, out, err = await run_cmd(["docker", "rm", "-f", self.container], timeout=30)
             if code != 0 and not container_not_found(f"{out}\n{err}", self.container):
                 log.warning("could not remove MCP relay container %s: %s", self.container,
-                            (err or out).strip()[-300:] or f"exit code {code}")
+                            last_part((err or out).strip(), 300) or f"exit code {code}")

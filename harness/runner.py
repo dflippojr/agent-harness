@@ -51,7 +51,7 @@ from .disk_watch import SIZE_RETRY_SECONDS, AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
 from .settings import app_allows
-from .fileops import CAPTURE_CAPPED_NOTE, SizeUnknown, UntrustedToolError, card_diff, dir_size  # noqa: F401 - dir_size is re-exported for maintenance
+from .fileops import CAPTURE_CAPPED_NOTE, SizeUnknown, UntrustedToolError, card_diff, dir_size, first_part  # noqa: F401 - dir_size is re-exported for maintenance
 from .tools import ToolError, Workspace, artifact_footer, bound_shell_text, truncate_middle, utf8_text, validate_args
 from .verify import ToolOutput, bound_rendered, render_verify
 from .local_inference import EXPECTED_WAKE_SECONDS, SLEEPING, UNLOADED, WAKING, NoWarmer
@@ -1252,7 +1252,7 @@ class Runner(HostedRuns):
             # The model call failed after its retries (#915): the model's failure, not a daemon bug, so no traceback.
             if await self._take_pending_cancel(sid):
                 return
-            log.warning("session %s model call failed: %s", sid, str(e)[:200])
+            log.warning("session %s model call failed: %s", sid, first_part(str(e), 200))
             await self._fail_run(sid, "model_error", str(e), e.retryable, f"model_error: {e}")
         except Exception as e:  # noqa: BLE001 - a crash must not leave the session looking active
             if await self._take_pending_cancel(sid):

@@ -444,3 +444,10 @@ def test_every_limit_is_an_error_of_git_that_keeps_a_workspace():
         assert isinstance(error, projects.ObjectsLimit) and isinstance(error, Refusal) and isinstance(error, GitError)
         assert tidy(error.shown) == str(error)
     quoted(projects._too_large(NASTY, 1024).shown)
+
+
+@pytest.mark.parametrize("length", range(MOST - 60, MOST + 30))
+def test_a_text_that_was_cut_ends_with_the_mark(length):
+    text = ("a word " * MOST)[:length].strip() + " src/some_longer_name_of_a_file.py and what matters to the person"
+    said = tidy(projects.clean(text))
+    assert said.endswith("\u2026") if len(text) > MOST else said == text
