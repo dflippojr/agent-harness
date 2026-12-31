@@ -273,6 +273,7 @@ def ending(text: str, repo: str = "", most: int = _LOGGED_MOST) -> str:
     return without_login(text, repo).strip()[-most:]
 
 
+_NO_SUCH_BRANCH = "there is no such branch in the repository. Check the name of the branch"
 # What to say of a failure of git, by the end of what it wrote on stderr (`_known_failure`). The first that fits counts.
 # No pattern may look for an end without a limit: that takes time with the square of a line's length.
 _KNOWN_FAILURES = [(re.compile(pattern, re.IGNORECASE), said) for pattern, said in (
@@ -287,8 +288,7 @@ _KNOWN_FAILURES = [(re.compile(pattern, re.IGNORECASE), said) for pattern, said 
      "repository"),
     (r"\[rejected\]|non-fast-forward",
      "the branch there has commits that this one doesn't have. Ask the agent to fetch and merge them, then try again"),
-    (r"remote branch .{0,300} not found|couldn't find remote ref",
-     "there is no such branch in the repository. Check the name of the branch"),
+    (r"remote branch .{0,300} not found|couldn't find remote ref", _NO_SUCH_BRANCH),
     (r"repository .{0,300}not found|does not appear to be a git repository|repository .{0,300}does not exist",
      "the repository was not found at its address, or it can't be read from there. Check the address"),
     (r"could not resolve host|failed to connect|couldn't connect|connection (refused|reset|timed out)"
@@ -500,8 +500,9 @@ _WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
     "merge": ("--ff-only",),    # a merge of two lines of work looks into submodules when it can't be done
     **dict.fromkeys((
         "add", "cat-file", "checkout-index", "commit-tree", "config", "diff-tree", "for-each-ref", "gc",
-        "hash-object", "init", "ls-files", "ls-tree", "merge-base", "mktree", "pack-objects", "pack-refs", "reflog",
-        "remote", "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref", "write-tree"), ()),
+        "hash-object", "init", "ls-files", "ls-remote", "ls-tree", "merge-base", "mktree", "pack-objects",
+        "pack-refs", "reflog", "remote", "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref",
+        "write-tree"), ()),
 }
 _VALUE_OPTIONS = ("-c", "-C", "--git-dir", "--work-tree")   # git's own options whose value is the next argument
 # Options that would undo the above again, whatever stands before them.
@@ -4086,37 +4087,128 @@ def _prepare(project: Project, workspace: Path, sid: str, shared: bool, base_onl
 
 
 def refresh_origin(project: Project, workspace: Path, base_branch: str = "", own_branch: str = "") -> str:
-    """Fetch the source so `origin/<base>` is current when the agent starts a run. Returns an error or ''.
+    """Fetch the source so `origin/<base>` is current when the agent starts a run. Returns the first error or ''.
 
     Fetches from `project.repo`, not the workspace's `origin` URL, which the agent can rewrite and which holds no
     login. With `base_branch`, only that branch is fetched, and from a URL source the session's `own_branch`, which
-    `push` records in the workspace: clean-up takes work that has such a record for saved, so the record goes first and
-    comes back only with a branch that is still there. First takes a login that an earlier version left in the workspace
-    out of it, and raises LoginStays if that fails (`drop_login`).
+    `push` records in the workspace.
+
+    Clean-up takes work that has a record for saved. So then, and always with a `file://` source, all records go first,
+    the base's too, and only a branch that is fetched gets one again: a fetch that fails or never ends leaves no old one.
+    What they named is told to the source, so that it isn't sent again. When a record can't be removed, nothing is
+    fetched, and clean-up doesn't count the records (`_records_stay`). Every branch of another URL source is fetched over
+    the old records: such a source is often out of reach for a while, and they stay as long.
+
+    Takes a login that an earlier version left in the workspace out of it before it fetches, and raises LoginStays if that
+    fails (`drop_login`).
     """
+    if base_branch:
+        renewed = own_branch != "" and is_url(project.repo)
+    else:
+        renewed = project.repo.lower().startswith("file://")
+    unmarked = _doubt_records(workspace, True) if renewed else None
     drop_login(workspace, project.repo)
-    if base_branch and own_branch and is_url(project.repo):
+    had: list[str] = []
+    if base_branch or renewed:
         try:
-            git(workspace, "update-ref", "-d", f"refs/remotes/origin/{own_branch}")
+            if unmarked:
+                raise unmarked
+            had = _drop_records(workspace, base_branch, symbolic_only=not renewed)
+            if renewed and (failed := _doubt_records(workspace, False)):
+                raise failed
         except GitError as e:
             return tell("could not refresh origin", e, project.repo)
-        error = "" if base_branch == own_branch else _fetch_origin(project, workspace, base_branch)
-        return error or _fetch_origin(project, workspace, own_branch, may_be_missing=True)
-    return _fetch_origin(project, workspace, base_branch)
+    if not (base_branch and renewed):
+        return _fetch_origin(project, workspace, base_branch, had=had)
+    errors = []
+    for branch in dict.fromkeys((base_branch, own_branch)):
+        try:
+            errors.append(_fetch_origin(project, workspace, branch, may_be_missing=branch == own_branch, had=had))
+        except subprocess.TimeoutExpired as e:      # the source hangs, and would for the next branch as well
+            errors.append(tell("could not refresh origin", e, project.repo))
+            break
+    return next(filter(None, errors), "")
 
 
-def _fetch_origin(project: Project, workspace: Path, base_branch: str, may_be_missing: bool = False) -> str:
-    """`refresh_origin` for one branch, or for all without one."""
-    refspec = (f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if base_branch
-               else "+refs/heads/*:refs/remotes/origin/*")
+_RECORDS = "refs/remotes/origin/"
+_IN_DOUBT = "harness-old-records"       # the file in a workspace's git dir that says that a refresh didn't remove them
+_TOLD_COMMITS = 200     # of the records that were dropped; together well below the 32,767 characters of a command line
+
+
+def _doubt_records(workspace: Path, doubted: bool) -> GitError | None:
+    """Mark that clean-up mustn't count the workspace's records, before a refresh removes them, or take the mark away once
+    they are gone. So a refresh that is stopped halfway, or by a lock that somebody removes later, leaves no old record
+    that counts. Returns what went wrong: the login has to go out of the workspace all the same."""
     try:
-        result = git(workspace, "fetch", "--quiet", "--prune", "--", project.repo, refspec, timeout=300, check=False)
+        metadata = _resolve_workspace_git(workspace)[1]
+        with _locked_state(metadata), _StateDir.open(metadata) as git_dir:
+            if doubted:
+                git_dir.write_bytes(_IN_DOUBT, b"")
+            else:
+                git_dir.unlink_file(_IN_DOUBT)
+    except GitError as e:
+        return e
+    except OSError as e:
+        return _os_error("could not mark the records of origin", e)
+    return None
+
+
+def _drop_records(workspace: Path, base_branch: str, symbolic_only: bool) -> list[str]:
+    """Remove what the workspace has recorded of its source's branches, or only the symbolic ones: a fetch of one branch
+    by its name writes to where such a one leads, which can be a local branch (git passes them over in a fetch of every
+    branch). `origin/HEAD` stays when it leads to another record, as git makes it: by itself it says nothing. The refs
+    are read as files, since git doesn't list a symbolic one that leads nowhere.
+
+    Returns commits that the removed records named and the workspace has, `_TOLD_COMMITS` at most: the base's, then the
+    newest. What only the others named may be downloaded once more."""
+    with isolated_git_dir(workspace, _isolate_env()) as (flags, env, tmp):
+        gone, named_there = [], {}
+        for ref, value in _RefState.read(tmp).refs.items():
+            leads_to = _symbolic(value)
+            if not ref.startswith(_RECORDS) or not _under_refs(ref) or symbolic_only and leads_to is None:
+                continue
+            if ref != f"{_RECORDS}HEAD" or leads_to is None or not leads_to.startswith(_RECORDS):
+                gone.append(ref)
+                if leads_to is None:
+                    named_there[ref] = value.decode("ascii", "replace")
+        if not gone:
+            return []
+        _run([*flags, "update-ref", "--no-deref", "--stdin"], env=env, lossless=True,
+             input_="".join(f"delete {ref}\n" for ref in sorted(gone)))
+        newest = _run([*flags, "rev-list", "--no-walk=sorted", "--ignore-missing", "--stdin"], env=env, check=False,
+                      input_="".join(f"{commit}\n" for commit in sorted(set(named_there.values())))).out.split()
+        base = named_there.get(f"{_RECORDS}{base_branch}")
+        return sorted(newest, key=lambda commit: commit != base)[:_TOLD_COMMITS]
+
+
+def _fetch_origin(project: Project, workspace: Path, base_branch: str, may_be_missing: bool = False,
+                  had: Sequence[str] = ()) -> str:
+    """`refresh_origin` for one branch, or for all without one. `had`: commits that the workspace has although no ref may
+    name them. Git tells them to the source with those that the refs name, and records nothing of them."""
+    tips = [f"--negotiation-tip={tip}" for tip in (*had, "refs/*")] if had else []
+    refspec = (f"+refs/heads/{base_branch}:{_RECORDS}{base_branch}" if base_branch
+               else f"+refs/heads/*:{_RECORDS}*")
+    try:
+        result = git(workspace, "fetch", "--quiet", "--prune", *tips, "--", project.repo, refspec, timeout=300,
+                     check=False)
+        missing = result.code != 0 and not result.refused and base_branch != "" and _is_missing(
+            project, workspace, base_branch)
     except ObjectsLimit as e:       # the run starts all the same: its agent can run `git gc`
         return tell("could not refresh origin", e, project.repo)
-    if result.code == 0 or may_be_missing and not result.refused and "couldn't find remote ref" in result.text:
+    if result.code == 0 or missing and may_be_missing:
         return ""
-    return tell("could not refresh origin", result.refused or GitError(ending(result.text, project.repo),
-                                                                       shown=_known_failure(result)), project.repo)
+    return tell("could not refresh origin", result.refused or GitError(
+        ending(result.text, project.repo), shown=_NO_SUCH_BRANCH if missing else _known_failure(result)), project.repo)
+
+
+def _is_missing(project: Project, workspace: Path, branch: str) -> bool:
+    """Whether the source answers that it has no such branch. By git's exit code: its words are in the server's
+    language."""
+    try:
+        return git(workspace, "ls-remote", "--exit-code", "--", project.repo, f"refs/heads/{branch}", timeout=60,
+                   check=False, read_only=True).code == 2
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _ignored_submodules(workspace: Path) -> set[str]:
@@ -4244,20 +4336,21 @@ def reason_to_keep(project: Any, workspace: Path, sid: str, branch: str, base_co
             if not merged or not tip.startswith(merged):
                 publish_local(project, workspace, branch, ahead_stays=True)
             known.append(f"refs/heads/{branch}")
-        return _work_only_here(workspace, known)
+        return _work_only_here(workspace, known, project.repo.lower().startswith("file://"))
     except subprocess.TimeoutExpired:
         return "git could not save or check it: it ran into the time limit"
     except GitError as e:
         return f"git could not save or check it: {e}"
 
 
-def _work_only_here(workspace: Path, known: list[str]) -> str:
+def _work_only_here(workspace: Path, known: list[str], renewed: bool = False) -> str:
     """What the workspace, a repository checked out inside it, or a linked worktree of either holds that is nowhere
     else: a commit of HEAD, of a local branch, of a stash or that git keeps for a command (`_parked_commits`) that
     neither `origin` nor `known` has, such a command that isn't finished, or an uncommitted file. '' only when git has
     said for each of them that there is none; GitError when it can't tell. What git ignores isn't looked at, but for
     linked worktrees, and neither are commits that only a tag or a repository's own reflog still names: tags come with
-    the clone, too, and git doesn't record who made one."""
+    the clone, too, and git doesn't record who made one. `renewed`: each refresh drops the workspace's records of `origin`
+    first, so where it can't (`_records_stay`) they don't count."""
     ends, seen, count, base = time.monotonic() + WORK_SECONDS, set(), 0, known[0]
     waiting = [_Checkout(workspace, of_the_workspace=True)]
     while waiting:
@@ -4277,8 +4370,9 @@ def _work_only_here(workspace: Path, known: list[str]) -> str:
                               input_="".join(f"{commit}\n" for commit in parked.named)).split() if parked.named else []
                 # `--all` is HEAD and every ref. Stashes behind the last one are in its reflog, so the last one is
                 # enough.
+                recorded = () if top and renewed and _records_stay(metadata) else ("--remotes=origin",)
                 if _told(repo, within, ends, "rev-list", "--max-count=1", "--exclude=refs/remotes/*",
-                         "--exclude=refs/tags/*", "--all", "--stdin", "--not", "--remotes=origin",
+                         "--exclude=refs/tags/*", "--all", "--stdin", "--not", *recorded,
                          input_="".join(f"{commit}\n" for commit in (*parked.commits, *named,
                                                                      *(f"^{commit}" for commit in known)))):
                     return f"{which} has commits or stashed changes that exist only there"
@@ -4317,6 +4411,18 @@ def _work_only_here(workspace: Path, known: list[str]) -> str:
     if any(_submodule_repositories(folder) - seen for folder in list(seen)):
         return "it has the repository of a submodule that is no longer checked out"
     return ""
+
+
+def _records_stay(metadata: Path) -> bool:
+    """Whether this git dir has records of `origin` that a refresh couldn't remove (`_doubt_records`), or couldn't now:
+    a git that was stopped left a lock, or the folder isn't the harness's to write to."""
+    def fail(e: OSError) -> None:
+        raise _os_error("could not look at the records of origin", e) from e
+
+    return (_is_there(metadata / _IN_DOUBT) or _is_there(metadata / "packed-refs.lock")
+            or not os.access(metadata, os.W_OK)
+            or _is_there(metadata / _RECORDS) and any(name.endswith(".lock") for _, _, names in
+                                                      os.walk(metadata / _RECORDS, onerror=fail) for name in names))
 
 
 def _is_there(path: Path) -> bool:
@@ -4806,7 +4912,7 @@ def push(project: Project, workspace: Path, branch: str, source_ref: str | None 
     if result.code != 0:
         raise GitError(f"push failed: {ending(result.text, project.repo)}", shown=_known_failure(result))
     # A push by URL updates no tracking ref; record it so cleanup and the secret scan see what was published.
-    git(workspace, "update-ref", f"refs/remotes/origin/{branch}", commit)
+    git(workspace, "update-ref", "--no-deref", f"{_RECORDS}{branch}", commit)
     return f"pushed {branch} to {without_login(project.repo, project.repo)}"
 
 
