@@ -1103,8 +1103,10 @@ class SessionStores:
 
     def _same(self, app_id: str, now: tuple[int, ...]) -> bool:
         """Whether App `app_id`'s store is still the file that was looked at. While it is open, the server itself writes to
-        it, and no other file can get its place on the disk."""
-        seen = self._known.get(app_id) or ()
+        it, and no other file can get its place on the disk. False when nothing is known of it."""
+        seen = self._known.get(app_id)
+        if not seen:
+            return False
         return seen[:2] == now[:2] if app_id in self._open else seen == now[:len(seen)]
 
     def _read_store(self, app_id: str) -> tuple[int, int, int, int] | None:

@@ -719,6 +719,19 @@ def test_a_look_at_a_store_that_the_server_is_closing_does_not_take_it_for_anoth
     assert "warnings" not in clean(shop) and ask(shop, shop.sids[0]).status_code == 200
 
 
+@pytest.mark.parametrize("is_open", [False, True])
+def test_a_store_of_which_nothing_is_known_is_not_the_one_that_was_looked_at(shop, is_open):
+    stores, now = shop.m.db, app_stores._file_id(shop.store)
+    stores.close_idle(now=time.monotonic() + 3600)
+    if is_open:
+        stores.for_app(shop.id).sessions.list_sessions()
+    assert (shop.id in stores._open) is is_open and stores._same(shop.id, app_stores._file_id(shop.store))
+    stores._known[shop.id] = None
+    assert stores._same(shop.id, now) is False
+    del stores._known[shop.id]
+    assert stores._same(shop.id, now) is False
+
+
 def several_reads(database: Database) -> None:
     """More at once than read connections are open."""
     def read() -> int:
