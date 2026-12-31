@@ -304,11 +304,15 @@ async def container_gone(name: str) -> bool:
     confirmation."""
     if not ERASER_NAME.fullmatch(name):
         return False
-    code, _out, _err = await run_cmd(["docker", "version"], timeout=60)
-    if code != 0:
+    try:
+        code, _out, _err = await run_cmd(["docker", "version"], timeout=60)
+        if code != 0:
+            return False
+        await run_cmd(["docker", "rm", "-f", name], timeout=60)
+        code, out, err = await run_cmd(["docker", "inspect", "--type", "container", name], timeout=60)
+    except Exception as e:  # noqa: BLE001 - no Docker CLI here, say: no answer
+        log.warning("Docker could not be asked for an eraser container: %s", type(e).__name__)
         return False
-    await run_cmd(["docker", "rm", "-f", name], timeout=60)
-    code, out, err = await run_cmd(["docker", "inspect", "--type", "container", name], timeout=60)
     if code in (0, 124) or out.strip() not in ("", "[]"):
         return False
     gone = re.compile(r"Error(?: response from daemon)?: No such (?:object|container): " + re.escape(name))
@@ -358,13 +362,18 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
     The harness's own removals of the volume wait for the erase (`Manager.erase_locks`); only a removal outside the
     harness between the check and the run can still be undone, empty, by the run's mount."""
     from . import cli_erase
-    volume = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
-    if not await _volume_present(volume):
-        log.info("the %s volume of this session is already gone; nothing to erase", backend)
-        return
-    source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
     name = f"harness-erase-{uuid.uuid4().hex[:16]}"
-    command = erase_command(backend, cfg, app_id, conversation_id, end_user, name)
+    try:
+        volume = end_user_volume(backend, app_id, end_user) if end_user else state_volume(backend, cfg, app_id)
+        if not await _volume_present(volume):
+            log.info("the %s volume of this session is already gone; nothing to erase", backend)
+            return
+        source = Path(cli_erase.__file__).read_text(encoding="utf-8")  # the script goes in on stdin
+        command = erase_command(backend, cfg, app_id, conversation_id, end_user, name)
+    except EraseFailed:
+        raise
+    except Exception as e:  # noqa: BLE001 - whatever it is (no Docker here, an odd conversation id), no eraser has started
+        raise EraseFailed(f"the {backend} eraser could not be started: {type(e).__name__}", stopped=True) from e
     try:
         code, out, err = await run_cmd(command, timeout=120, input_=source, drain=CLIENT_DRAIN)
         if code == 0:
@@ -374,6 +383,8 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
     except asyncio.CancelledError:
         await _end_eraser(name)
         raise EraseInterrupted(name) from None
+    except Exception as e:  # noqa: BLE001 - whatever it is, the eraser may have started: a retry confirms first that it is gone
+        raise EraseFailed(f"the {backend} eraser ended with {type(e).__name__}", stopped=False, name=name) from e
     if stopped and getattr(cfg, "is_cli", False):
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):

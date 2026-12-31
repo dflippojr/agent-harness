@@ -8,7 +8,9 @@ Runs every `cleanup.interval_minutes` and on demand (POST /maintenance/cleanup):
   that exists only there is kept (`projects.reason_to_keep`): commits of HEAD, a local branch or a stash that weren't
   pushed or saved, uncommitted files, the same in a repository inside it, or when that can't be told. Files that git
   ignores don't count. The log names it with the reason; Discard in review removes it;
-- deletes workspace directories that belong to no session;
+- deletes workspace directories that belong to no session. Where the workspaces folder of an App or a member is a link, it
+  keeps and reports them instead: the server makes no such link, so somebody else's folders can be there. The owner's own
+  workspaces folder is where the configuration says, so there it deletes them also behind a link;
 - keeps and reports a workspace it can't remove instead of aborting the sweep, and reports a pass that fails (a missing
   docker executable, say) in `errors` while the other passes run (#1066). On a Linux host the root sandbox
   can leave root-owned files in a workspace, so a tree owned by someone else is first handed back to the daemon user
@@ -304,9 +306,15 @@ class Maintenance:
     def _clean_workspace(self, path, now: float, retention: float, report: dict, root: Path | None = None) -> None:
         s = self.db.sessions.get_session(path.name)
         if s is None:
-            if now - path.stat().st_mtime > 3600:  # never race a session being created
-                self._remove_contained(path, root or path.parent)
-                report["orphans_removed"].append(path.name)
+            if now - path.stat().st_mtime <= 3600:  # never race a session being created
+                return
+            root = root or path.parent
+            if root != self.cfg.workspaces_dir and storage.is_reparse_point(root):
+                report["kept"].append({"session": storage.readable(path), "reason": "no session has that name, and the "
+                                       "workspaces folder is a link, so whose it is can't be told"})
+                return
+            self._remove_contained(path, root)
+            report["orphans_removed"].append(path.name)
             return
         if not self._expired(s, now, retention):
             return
@@ -386,8 +394,13 @@ class Maintenance:
         """Why the workspace that the row of session `s` has is not its to save or remove, or ''. For one outside the
         workspaces folder `remove_workspace` says so."""
         path, root = Path(s["workspace"]), storage.session_dirs(self.cfg, s)["workspaces"]
-        if storage.is_own_workspace(path, root, s["id"]) or not storage.contained(path, root, allow_missing=True):
+        if storage.is_own_workspace(path, root, s["id"]):
             return ""
+        try:
+            if not storage.contained(path, root, allow_missing=True):
+                return ""
+        except ValueError:      # no file can have that path, so it isn't the session's own either
+            pass
         return "its record names another folder as its workspace"
 
     def unsaved_work(self, s: dict) -> str:

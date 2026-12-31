@@ -1237,6 +1237,18 @@ def grant_tree_owner_access(path: Path) -> None:
         ops.close(parent)
 
 
+def grant_owner_access(path: Path) -> None:
+    """Owner access for `path` alone, as `remove_tree` gives it to each folder that it goes into: never through a link or a
+    junction. Nothing is raised where that can't be done, for example for a folder of another user."""
+    ops: _TreeOps = _tree_ops()
+    with contextlib.suppress(OSError):
+        parent = ops.open_parent(path)
+        try:
+            _grant_one(ops, path.name, parent)
+        finally:
+            ops.close(parent)
+
+
 def remove_tree(path: Path) -> None:
     """Remove the directory `path` with everything in it, however deep, also read-only files and directories with no
     owner access: git objects are read-only, and a failed step can leave a directory that its owner can't list.

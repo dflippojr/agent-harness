@@ -1092,6 +1092,18 @@ the working directory is gone from the server's workspaces folder. Files of the 
 they may be the only ones: for example on another disk, when the working directory was a link to it, or where the server's
 data was before it was moved.
 
+An erase that a known error ended blocks no other delete, and the same delete can be sent again. Two cases do block every
+later delete in the App, and the erase of the App: `erase_unconfirmed` (above), and an erase whose end isn't known, for
+example because the server was stopped or killed while it ran, or could not record it. After the second, later deletes get
+`503 audit_record_incomplete` until the server's owner has looked at what that erase left (see
+[Private operational audit](#private-operational-audit-120-471)).
+
+The session's `agent/<session id>` branch in a local project's repository or on a runner is deleted if that is possible.
+When it isn't, for example because the repository can't be read, or the project isn't configured any more, the erase is done
+all the same, and the branch stays. The server's log says so where the server notices it, which isn't always: it doesn't, for
+example, when the branch can't be read in a repository that can, when the project's name stands for another repository now, or
+when a runner answers without an error. So a log without such a line is no proof that the branch is gone.
+
 In a local project's repository the erase deletes the session's branch, not the commits and files it held. They can stay
 in that repository until git cleans it up (`git gc` drops what nothing refers to once it is old enough, two weeks by
 default). The erase doesn't start that cleanup.

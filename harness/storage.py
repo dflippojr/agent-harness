@@ -16,20 +16,24 @@ import errno
 import functools
 import logging
 import os
+import stat
 import time
 import unicodedata
 from pathlib import Path
 
-from .fileops import _CANT_RESOLVE_FILENAME, SizeUnknown, ToolError, dir_size, resolve_path
+from .fileops import _CANT_RESOLVE_FILENAME, SizeUnknown, ToolError, dir_size, grant_owner_access, resolve_path
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
-ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND = 2, 3
+ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_INVALID_NAME = 2, 3, 123
 USAGE_RETRY_SECONDS = 0.5  # before a failed measurement of an account is tried once more
 MAX_PATH = 260  # UTF-16 units with the closing NUL, where Windows' long paths are off
+# Bytes with the closing NUL: a longer path is refused whatever its names are, elsewhere than on Windows.
+_PATH_MAX = os.pathconf("/", "PC_PATH_MAX") if hasattr(os, "pathconf") else 4096
+APP_FOLDERS = ("workspaces", "transcripts", "artifacts", "checkpoints")     # in an App's folder, for its sessions' files
 
 
 class ContainmentError(ValueError):
@@ -236,17 +240,34 @@ def is_own_workspace(path: Path, root: Path, sid: str) -> bool:
     """Whether `path` is `own_workspace(root, sid)` itself, not only a link that leads there."""
     try:
         return resolve_path(path.parent) / path.name == resolve_path(root) / own_workspace(root, sid).name
-    except (OSError, RuntimeError, ContainmentError):
+    except (OSError, RuntimeError, ValueError):     # ValueError: also for a path that no file can have
         return False
 
 
 def is_there(path: Path) -> bool:
-    """Whether something is at `path`, a link that leads nowhere included. OSError when that can't be told."""
+    """Whether something is at `path`, a link that leads nowhere included. Nothing is where a name in it is one that no
+    file there can have. OSError when it can't be told."""
     try:
         os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError as e:
+        if _no_such_name(e):
+            return False
+        if e.errno != errno.ENAMETOOLONG:
+            raise
+        # A name in it is too long, or only the path as a whole, whose folders can be there all the same. The part of it
+        # that is short enough to be asked for tells which.
+        askable = next(p for p in (path, *path.parents) if len(os.fsencode(p)) < _PATH_MAX)
+        if askable == path or not is_there(askable):
+            return False
+        raise
     return True
+
+
+def _no_such_name(e: OSError) -> bool:
+    """Whether Windows refused a path since no file can have such a name."""
+    return getattr(e, "winerror", None) == ERROR_INVALID_NAME
 
 
 def readable(path: str | Path) -> str:
@@ -254,12 +275,54 @@ def readable(path: str | Path) -> str:
     return str(path).encode("utf-8", "backslashreplace").decode()
 
 
-def link_target(link: Path) -> str:
-    """Where `link` leads, for a person to read."""
+def read_link(path: Path) -> str:
+    """Where the link `path` leads, for a person to read. '' when that can't be read: then it may be no link at all, for
+    example a folder whose files are in a cloud, which Windows marks as it marks a link."""
     try:
-        return readable(os.readlink(link))
+        return readable(os.readlink(path))
     except (OSError, ValueError):       # ValueError: on Windows, for one that is neither a symlink nor a junction
-        return "a place that can't be read"
+        return ""
+
+
+def link_target(link: Path) -> str:
+    """`read_link`, with words for a place that can't be read."""
+    return read_link(link) or "a place that can't be read"
+
+
+def leads_to_files(path: Path) -> bool:
+    """Whether `path` is a link, or may be one, to something other than an empty folder, or to nothing. False for a folder
+    and where nothing is, and for a plain file that only has the mark of a link, as Windows gives one to a file that is kept
+    in a cloud. OSError when it can't be told."""
+    if not is_reparse_point(path):
+        return False
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is not None
+    except (FileNotFoundError, NotADirectoryError):
+        return is_there(path) and not stat.S_ISREG(os.lstat(path).st_mode)
+    except PermissionError:
+        if read_link(path):     # a link all the same, to something that can't be looked at
+            return True
+        raise
+
+
+def link_in(folder: Path) -> Path | None:
+    """The first entry right in `folder` that `leads_to_files`, None where there is none, or no folder. What its owner can't
+    look into gets the owner's access first, as `remove_tree` gives it. OSError when it can't be told."""
+    try:
+        return _link_in(folder)
+    except PermissionError:
+        grant_owner_access(folder)
+        return _link_in(folder)
+
+
+def _link_in(folder: Path) -> Path | None:
+    try:
+        with os.scandir(folder) as found:
+            names = sorted(entry.name for entry in found)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return next((folder / name for name in names if leads_to_files(folder / name)), None)
 
 
 def _in_a_circle(e: OSError) -> bool:
@@ -311,7 +374,7 @@ def folder_led_to(link: Path, root: Path) -> str:
     except (FileNotFoundError, NotADirectoryError):
         return ""
     except OSError as e:
-        if _in_a_circle(e):
+        if _in_a_circle(e) or _no_such_name(e) or e.errno == errno.ENAMETOOLONG:    # the last: a name in its target
             return ""
         # Something is there that can't be looked at: its name still says where.
     root_r, target = resolve_path(root), resolve_path(link)
@@ -353,7 +416,7 @@ def ensure_app_dirs(cfg, app_id: str) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     if is_reparse_point(root):
         raise ContainmentError("App storage must not be a link")
-    for sub in ("workspaces", "transcripts", "artifacts", "checkpoints"):
+    for sub in APP_FOLDERS:
         path = root / sub
         if path.exists() and (path.is_symlink() or _escapes_via_link(path, root)):
             raise ContainmentError("App storage must not be a link")

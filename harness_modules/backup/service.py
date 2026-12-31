@@ -296,13 +296,15 @@ class BackupService:
             if user_id != OWNER_USER_ID:
                 count += self._archive_transcripts(storage.transcripts_dir(self.cfg, user_id),
                                                    dest / "users" / f"{user_id}.zip", warnings)
-        root = Path(self.cfg.data_dir) / "apps"
+        root, erasing = Path(self.cfg.data_dir) / "apps", self.db.apps.apps_erasing()
         if self._skip_transcript_link(root, warnings) or not root.is_dir():
             return count
         for folder in sorted(root.iterdir()):
             try:
                 app_dir(self.cfg.data_dir, folder.name)
             except ValueError:
+                continue
+            if folder.name in erasing:      # `_backup_app_stores` has said so
                 continue
             count += self._archive_transcripts(storage.transcripts_dir(self.cfg, OWNER_USER_ID, folder.name),
                                                dest / "apps" / f"{folder.name}.zip", warnings)
@@ -312,12 +314,16 @@ class BackupService:
         backup_sqlite(self.cfg.db_path, db_copy)
 
     def _backup_app_stores(self, dest: Path) -> int:
-        """Every App's store, one file per App: `apps/<app_id>.sqlite3` (#330 decision 6). Returns how many."""
-        root, count = Path(self.cfg.data_dir) / "apps", 0
+        """Every App's store, one file per App: `apps/<app_id>.sqlite3` (#330 decision 6). Returns how many. An App whose
+        folder is being removed is left out, so that no new copy is made of what is to go."""
+        root, count, erasing = Path(self.cfg.data_dir) / "apps", 0, self.db.apps.apps_erasing()
         for folder in sorted(root.iterdir()) if root.is_dir() else ():
             try:
                 store = app_dir(self.cfg.data_dir, folder.name) / APP_STORE_FILE
             except ValueError:  # not an App's folder
+                continue
+            if folder.name in erasing:
+                log.info("App %s is being erased: its store and transcripts are not backed up", folder.name)
                 continue
             if store.is_file():
                 dest.mkdir(exist_ok=True)
