@@ -1010,7 +1010,11 @@ class Manager:
         are never a substitute."""
         if backend not in member_keys.BACKENDS:
             raise HarnessError(403, "household members can use the local model, Claude or Codex", "member_backend_unsupported")
-        if not self.member_keys.has(owner_id, backend):
+        try:
+            has = self.member_keys.has(owner_id, backend)
+        except member_keys.MemberKeyError as e:
+            raise self._key_error(e) from e
+        if not has:
             raise HarnessError(403, f"add your {member_keys.BACKENDS[backend]['provider']} API key in your settings "
                                     f"to use {backend.title()}", member_keys.REQUIRED)
 

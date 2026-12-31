@@ -486,6 +486,29 @@ with a warning and leaves the database backup usable. A key is never written wit
 the key logs this warning. Keep the key copy somewhere other than where the database backups are kept off-site;
 the default provides local separation only. Copy the key directory separately when taking backups off-site.
 
+**The member key file.** The server makes `<data_dir>/member-keys.key` when the first member adds an API key. While any
+member's key is stored, it neither makes nor replaces that file. If the file is missing, damaged or can't be read, the
+server's log names it and the cause the next time the server reads it: at the first use after a start, when a key is
+added, or when a stored key doesn't open. Until it can be used, a hosted run or a new key of a member is refused with
+`member_unavailable`; a server that had read the file before still opens the stored keys, but adds none. The file is
+read again at the next try, so no restart is needed.
+
+- **It can't be read:** repair the file's permissions or the disk. Don't delete the file: its content may be whole.
+- **A folder, or a link that leads nowhere, is in its place:** bring back what the link leads to, or move the folder or
+  the link away and go on as for a missing file.
+- **It is missing or damaged:** copy the newest `<SHA-256>.key` of the key directory above to
+  `<data_dir>/member-keys.key`, readable only for the account that the server runs under. If the log then says that a
+  member's key could not be decrypted, it may be the wrong copy: put another one in its place before the member adds
+  the key again. No restart is needed. A key that a member adds while a wrong copy is in place stops opening once the
+  right copy is back, and has to be added again.
+- **There is no copy:** the stored keys can't be opened any more. Move a damaged file away and make a new one with the
+  command below, as the account that the server runs under; it refuses to replace a file. Then each member adds their
+  key again.
+
+```
+python -c "import base64, os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), base64.b64encode(os.urandom(32)))" <data_dir>/member-keys.key
+```
+
 Check a backup at any time; it changes nothing and can run while the daemon is up:
 
 ```powershell
@@ -511,7 +534,8 @@ configured port, or something holds a store's write lock). It restores into the 
 - `member-keys.key` from the separate key directory, only when its fingerprint matches the database snapshot.
   For an off-site restore, set `backup.member_key_dir` to the separately retrieved key directory. Missing,
   unreadable, invalid or mismatched copies produce a warning and the database restore still succeeds; members
-  must re-add their API keys if the existing key cannot decrypt them. Older backups without a fingerprint also
+  must re-add their API keys if the existing key cannot decrypt them. If members' keys are stored and
+  there is no usable key file after such a restore, put one in its place first (see "The member key file" above). Older backups without a fingerprint also
   warn and leave the existing key in place;
 - the owner's, members' and Apps' transcripts. Each transcripts folder is replaced as a whole;
 - the configuration audit snapshot, with or without `--include-config` (it is history, not configuration). It is
