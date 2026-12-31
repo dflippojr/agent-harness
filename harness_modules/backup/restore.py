@@ -272,7 +272,9 @@ def _plan_member_key(cfg, folder: Path, p: Plan) -> None:
             if source:
                 p.items.append(Item("member_key", source, Path(cfg.data_dir) / KEY_FILE, "member encryption key"))
                 return
-    p.warnings.append(f"{reason}; members must re-add their API keys if their existing key cannot decrypt them")
+    p.warnings.append(f"{reason}; members must re-add their API keys if their existing key cannot decrypt them. If "
+                      f"members' keys are stored and there is no usable {KEY_FILE} in {cfg.data_dir}, they can't until "
+                      "a usable one is in its place: see \"The member key file\" in docs/INSTALL.md")
 
 
 def _matching_member_key(cfg, folder: Path, digest: str) -> tuple[Path | None, str]:

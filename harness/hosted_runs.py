@@ -540,7 +540,10 @@ class HostedRuns:
         if member:
             # A household member's own API key (#393), whatever the owner has configured: never the owner's login,
             # token or key. Without a key the credential is denied and the session refused.
-            key = self.member_keys.get(member, s["backend"]) if self.member_keys is not None else ""
+            try:
+                key = self.member_keys.open(member, s["backend"]) if self.member_keys is not None else ""
+            except member_keys.MemberKeyError as e:     # it can't be read now, which is not "no key"
+                raise CliBackendError(str(e), e.code) from e
             return {"policy": "api_key" if key else "denied", "key": key, "source": "member_api_key",
                     "assignment_id": "", "path": "", "marker": None}
         if s.get("end_user"):

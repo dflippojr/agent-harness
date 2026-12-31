@@ -228,6 +228,12 @@ class AccountStore(CoreStore):
                                      "WHERE user_id = ? ORDER BY backend", (user_id,)).fetchall()
         return [dict(r) for r in rows]
 
+    @_reads
+    def any_member_api_key(self) -> bool:
+        """Whether any member has a stored key."""
+        with self.lock:
+            return self.conn.execute("SELECT 1 FROM member_api_keys LIMIT 1").fetchone() is not None
+
     @_writes
     def set_member_api_key(self, user_id: str, backend: str, ciphertext: bytes, last4: str) -> None:
         now = time.time()

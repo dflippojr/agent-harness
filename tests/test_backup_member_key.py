@@ -102,6 +102,8 @@ def test_unavailable_key_warns_and_restores_database(snapshot, damage):
     assert target.db_path.is_file()
     assert not (target.data_dir / member_key.KEY_FILE).exists()
     assert any("members must re-add their API keys" in line for line in lines)
+    assert any("If members' keys are stored and there is no usable member-keys.key" in line
+               and '"The member key file" in docs/INSTALL.md' in line for line in lines)
     if damage == "mismatch":
         assert any("does not match" in line for line in lines)
 

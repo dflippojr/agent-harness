@@ -248,21 +248,23 @@ bearer token, the owner, an App or a guest) and carry no user id, so nobody mana
 | Call | Does |
 | --- | --- |
 | `GET /api/v1/me/api-keys` | `{keys: [{backend, provider, env, configured, last4, updated_at}], billing_warning, usage}`: `last4` is all that is ever shown; `usage` is the member's session and token counts per backend |
-| `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it) |
-| `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key |
+| `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it). `503 member_unavailable` while the server can't use its master key: nothing is stored |
+| `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key, `503 member_unavailable` while the stored key can't be read |
 | `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume |
 
 Each set, replace, delete and test writes one owner-reviewable audit row (`member_key.*`: member id, backend, configured/replaced and the outcome only; never the key, ciphertext, last four or provider response) in the same transaction as the stored change. See [admin-api.md](admin-api.md#credential-pairing-and-provider-grant-history-468).
 
 A member's `POST /api/v1/sessions` with `backend` `claude` or `codex` runs on their key. Without one it is refused with
 `403 member_api_key_required` ("add your API key in your settings"); it never falls back to the owner's login,
-`CLAUDE_CODE_OAUTH_TOKEN` (#390) or keys. `GET /api/v1/backends` for a member still lists the local model only; the
+`CLAUDE_CODE_OAUTH_TOKEN` (#390) or keys. While a stored key can't be read it is refused with `503
+member_unavailable`, and a run that needs the key then ends with that failure code: the key is still stored, so the member has
+nothing to add. `GET /api/v1/backends` for a member still lists the local model only; the
 Web New task page adds Claude and Codex once a key is saved.
 
-**Storage.** The key is sealed with AES-GCM under a master key in `<data_dir>/member-keys.key` (created on first use).
-The database holds the ciphertext, bound to (member, backend), and the last four characters. The master key is not in
-nightly backups: after a restore members add their keys again. The key is never in config, logs, events, transcripts,
-backups in clear or any response.
+**Storage.** The key is sealed with AES-GCM under a master key in `<data_dir>/member-keys.key` (created with the
+first key, and neither made nor replaced while any member's key is stored). The database holds the ciphertext, bound to (member, backend), and the last four characters. Nightly backups copy the master key separately from the
+database; [INSTALL.md](INSTALL.md) says what to do when the file is lost. The key is never in config, logs, events,
+transcripts, backups in clear or any response.
 
 **Session wiring.** A member is treated like an App's end user of the Web domain ([End users' own
 logins](#end-users-own-logins)): the session's `end_user` is `member:<user_id>` (the prefix is reserved; an App naming

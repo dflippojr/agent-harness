@@ -3,8 +3,11 @@
 A member adds an Anthropic key (Claude Code) or an OpenAI key (Codex) in Stables and their hosted sessions
 run on it, billed to their own account. The owner's login, token and keys are never used for a member's session.
 
-- **Storage:** the key is sealed with AES-GCM under a master key in `<data_dir>/member-keys.key` (created on first
-  use, owner-readable only where the OS has modes). The database holds only the ciphertext and the last four
+- **Storage:** the key is sealed with AES-GCM under a master key in `<data_dir>/member-keys.key` (created when the
+  first key is added, owner-readable only where the OS has modes). Once any member's key is stored, that file is never
+  made or replaced here: while it can't be used, none can be added, and stored ones open only in a server that has
+  read it before (else 503 `member_unavailable`); each try reads it again. The database holds only the ciphertext and
+  the last four
   characters, bound to (member, backend) so a row can't be moved to another member. Nightly backups copy the master
   key separately (#414); restore uses it only when its fingerprint matches the database snapshot. Nothing logs, emits or
   returns a key; the API shows the last four characters.
@@ -21,11 +24,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import logging
 import os
 import re
 import secrets
-import threading
+import stat
 from pathlib import Path
 from typing import Callable
 
@@ -42,6 +46,7 @@ PREFIX = cli_domains.MEMBER_PREFIX
 KEY_FILE = "member-keys.key"
 _STATE_OWED = "member_state_owed:"    # a meta key per member: their CLI state has still to be deleted
 REQUIRED = "member_api_key_required"
+UNAVAILABLE = "member_unavailable"
 BACKENDS = {
     "claude": {"provider": "Anthropic", "env": "ANTHROPIC_API_KEY"},
     "codex": {"provider": "OpenAI", "env": "OPENAI_API_KEY"},
@@ -65,6 +70,11 @@ class MemberKeyError(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(message)
         self.status, self.code = status, code
+
+
+def _unavailable() -> MemberKeyError:
+    return MemberKeyError(503, UNAVAILABLE, "the server can't open stored API keys right now; try again later, or ask "
+                                            "the owner to look at the server's log")
 
 
 def _probe(backend: str, key: str) -> tuple[bool | None, str]:
@@ -93,31 +103,62 @@ class MemberKeys:
         self.db = db
         self._probe = probe
         self._aead: AESGCM | None = None
-        self._guard = threading.Lock()
+        self._logged = ""       # why the master key could not be used at the last try, so that each cause is logged once
 
     # --- sealing -----------------------------------------------------------------------------------------------
     def _cipher(self) -> AESGCM:
-        with self._guard:
-            if self._aead is None:
-                self._aead = AESGCM(self._master_key(Path(self.cfg.data_dir) / KEY_FILE))
-            return self._aead
+        """The cipher that opens stored keys. Raises the 503 while the master key can't be used; the next call reads
+        the file again."""
+        if self._aead is None:
+            self._aead = AESGCM(self._master_key(make=False))
+        return self._aead
+
+    def _master_key(self, make: bool) -> bytes:
+        """The master key in the file. With `make`, a missing or damaged file is made anew if no key is stored."""
+        path = Path(self.cfg.data_dir) / KEY_FILE
+        try:
+            key, wrong = self._read_master(path)
+            if key is None and make:
+                # The database's write lock: of two processes one makes the file and the other finds it, and no key is
+                # stored between the look and the making.
+                key, wrong = self._write(lambda: self._make_master(path))
+        except OSError as e:
+            key, wrong = None, f"can't be read or made ({e.strerror or type(e).__name__})"
+        if key is None:
+            if wrong != self._logged:
+                log.error("the member key file %s %s. While members' API keys are stored, the server makes no new file: "
+                          "until this one can be used, stored keys may not open, and none can be added. No restart is needed "
+                          "then. If the file is lost or damaged, put the copy that the backup keeps in its place: see "
+                          "\"The member key file\" in docs/INSTALL.md", path, wrong)
+                self._logged = wrong
+            raise _unavailable()
+        self._logged = ""
+        return key
 
     @staticmethod
-    def _read_master(path: Path) -> bytes | None:
+    def _read_master(path: Path) -> tuple[bytes | None, str]:
+        """(the key, ""), or (None, what is wrong) for a missing file and for one that holds no full key. Raises
+        OSError when that can't be told: the file can't be read, or it is a link that leads nowhere."""
         try:
-            key = base64.b64decode(path.read_bytes().strip(), validate=True)
-        except (OSError, ValueError):
-            return None
-        return key if len(key) == 32 else None
+            content = path.read_bytes()
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return None, "is missing"
+        with contextlib.suppress(ValueError):
+            key = base64.b64decode(content.strip(), validate=True)
+            if len(key) == 32:
+                return key, ""
+        return None, "is damaged: it holds no full key"
 
-    def _master_key(self, path: Path) -> bytes:
-        """The master key, created whole or not at all: written to a temp file and linked into place, so a crash or a
-        second process never leaves a partial key. A file that is not a full key can't have sealed anything and is
-        replaced."""
-        key = self._read_master(path)
-        if key is not None:
-            return key
+    def _make_master(self, path: Path) -> tuple[bytes | None, str]:
+        """`_read_master`, after making the file if it is missing or damaged and no key is stored that the old one may
+        have sealed. It is made whole or not at all: written to a temp file and linked into place."""
+        key, wrong = self._read_master(path)
+        if key is not None or self.db.accounts.any_member_api_key():
+            return key, wrong
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._remove_left_over(path)
         tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -125,42 +166,75 @@ class MemberKeys:
                 f.write(base64.b64encode(secrets.token_bytes(32)))
                 f.flush()
                 os.fsync(f.fileno())
-            if path.exists():
-                path.unlink()   # unreadable or short: nothing was ever sealed under it
-            try:
-                os.link(tmp, path)
-            except FileExistsError:
-                pass            # another process won the race: use its key
+            path.unlink(missing_ok=True)
+            os.link(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
-        key = self._read_master(path)
-        if key is None:
-            raise RuntimeError("the member key file could not be created")
-        return key
+        if os.name != "nt":     # a directory can't be opened for syncing on Windows
+            with contextlib.suppress(OSError):  # some file systems can't
+                folder = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(folder)    # the file's name is on disk before a key sealed under it is stored
+                finally:
+                    os.close(folder)
+        return self._read_master(path)
+
+    @staticmethod
+    def _remove_left_over(path: Path) -> None:
+        """Remove the temp files of makings that were cut off. Only under the write lock, where no other making is under
+        way, and only plain files by exactly that name: a link or a folder stays."""
+        left_over = re.compile(re.escape(path.name) + r"\.[0-9a-f]{8}\.tmp")
+        names: list[str] = []
+        with contextlib.suppress(OSError):      # a folder that can't be listed doesn't hold up the making
+            names = os.listdir(path.parent)
+        for name in names:
+            if not left_over.fullmatch(name):
+                continue
+            try:
+                if stat.S_ISREG(os.lstat(path.parent / name).st_mode):
+                    os.unlink(path.parent / name)
+            except Exception as e:  # noqa: BLE001 - one that can't be removed holds up neither the others nor the making
+                log.warning("could not remove %s, left over from an earlier making of the member key file: %s",
+                            path.parent / name, e)
 
     @staticmethod
     def _aad(user_id: str, backend: str) -> bytes:
         return f"member-api-key\0{user_id}\0{backend}".encode()
 
     def _seal(self, user_id: str, backend: str, key: str) -> bytes:
+        aead = self._aead = AESGCM(self._master_key(make=True))     # read again: what is sealed must open after a restart
         nonce = secrets.token_bytes(12)
-        return nonce + self._cipher().encrypt(nonce, key.encode(), self._aad(user_id, backend))
+        return nonce + aead.encrypt(nonce, key.encode(), self._aad(user_id, backend))
 
     # --- reads -------------------------------------------------------------------------------------------------
-    def get(self, user_id: str, backend: str) -> str:
-        """The member's key for `backend`, or "" (none stored, or unreadable: a restored backup, a new master key)."""
+    def open(self, user_id: str, backend: str) -> str:
+        """The member's key for `backend`, or "" (none stored, or sealed under another master key than the file holds
+        now). Raises the 503 while the master key can't be used: whether the stored key opens is not known then."""
         row = self.db.accounts.member_api_key(user_id, backend) if backend in BACKENDS else None
         if not row:
             return ""
         blob = bytes(row["ciphertext"])
+        # If it doesn't open, the file may hold another key by now. That one is kept only if it opens this stored key:
+        # the one in memory may still open others.
+        for cipher in (self._cipher, lambda: AESGCM(self._master_key(make=False))):
+            aead = cipher()
+            with contextlib.suppress(InvalidTag, ValueError):
+                key = aead.decrypt(blob[:12], blob[12:], self._aad(user_id, backend)).decode()
+                self._aead = aead
+                return key
+        log.warning("a member's %s key could not be decrypted; it must be added again", backend)
+        return ""
+
+    def get(self, user_id: str, backend: str) -> str:
+        """The member's key if it can be used now, else "", whatever the reason. `open` tells the reasons apart."""
         try:
-            return self._cipher().decrypt(blob[:12], blob[12:], self._aad(user_id, backend)).decode()
-        except (InvalidTag, ValueError):
-            log.warning("a member's %s key could not be decrypted; it must be added again", backend)
+            return self.open(user_id, backend)
+        except MemberKeyError:
             return ""
 
     def has(self, user_id: str, backend: str) -> bool:
-        return bool(self.get(user_id, backend))
+        """Whether the member has a key that opens. Raises as `open` does."""
+        return bool(self.open(user_id, backend))
 
     def status(self, user_id: str) -> dict:
         rows = {r["backend"]: r for r in self.db.accounts.member_api_keys(user_id)}
@@ -199,7 +273,11 @@ class MemberKeys:
             self._audit(ctx, user_id, "member_key.set", "denied", {"backend": backend, "reason": "invalid_key"})
             raise MemberKeyError(400, "invalid_key",
                                  f"that does not look like an {BACKENDS[backend]['provider']} API key")
-        sealed = self._seal(user_id, backend, key)  # encrypted first; the stored change and its audit commit together
+        try:
+            sealed = self._seal(user_id, backend, key)  # encrypted first; the stored change and its audit commit together
+        except MemberKeyError:
+            self._audit(ctx, user_id, "member_key.set", "unavailable", {"backend": backend, "result": "unavailable"})
+            raise
 
         def commit() -> bool:
             if access_ended(self.db, {"owner_id": user_id}):    # switched off since the request was let in
@@ -253,7 +331,12 @@ class MemberKeys:
         except MemberKeyError:
             self._audit(ctx, user_id, "member_key.test", "denied", {"reason": "unsupported_backend"})
             raise
-        key = self.get(user_id, backend)
+        try:
+            key = self.open(user_id, backend)
+        except MemberKeyError:
+            self._audit(ctx, user_id, "member_key.test", "unavailable",
+                        {"backend": backend, "configured": True, "result": "unavailable"})
+            raise
         if not key:
             self._audit(ctx, user_id, "member_key.test", "noop",
                         {"backend": backend, "configured": False, "result": "noop"})
@@ -283,13 +366,17 @@ class MemberApiKey(credential_sources.CredentialSource):
         if backend not in BACKENDS:
             raise CredentialRefused("member_backend_unsupported", f"{backend} can't run on a member's API key")
         store = self.store
-        if store is None or not await asyncio.to_thread(store.has, member_of(end_user), backend):
+        try:
+            has = store is not None and await asyncio.to_thread(store.has, member_of(end_user), backend)
+        except MemberKeyError as e:
+            raise CredentialRefused(e.code, str(e)) from e
+        if not has:
             raise CredentialRefused(REQUIRED, f"add your {BACKENDS[backend]['provider']} API key in your settings "
                                               f"to use {backend.title()}")
         try:
             await cli_domains.prepare(backend, cfg, "", end_user)
         except RuntimeError as e:
-            raise CredentialRefused("member_unavailable", str(e)) from e
+            raise CredentialRefused(UNAVAILABLE, str(e)) from e
 
 
 SOURCE = credential_sources.register(MemberApiKey())
