@@ -286,11 +286,12 @@ class Checkpointer:
         """End a rewind that is recorded or marked unsettled: the workspace as it was before may now be reclaimed."""
         done.store.release(done.sid)
 
-    def unfinished_rewinds(self) -> tuple[list[tuple[dict, Store]], list[str]]:
+    def unfinished_rewinds(self, roots: list[Path] | None = None) -> tuple[list[tuple[dict, Store]], list[str]]:
         """The sessions whose last rewind never reached its `release` (the daemon ended first), each with its store;
-        and the ids of those for which that could not be told. For start-up, before anything can rewind."""
+        and the ids of those for which that could not be told. For start-up, before anything can rewind, or for the
+        checkpoint folders `roots` alone."""
         found, unread = [], []
-        for root in storage.checkpoint_roots(self.cfg):
+        for root in storage.checkpoint_roots(self.cfg) if roots is None else roots:
             try:
                 bases = sorted(root.iterdir()) if root.is_dir() else []
             except Exception:       # noqa: BLE001 (one folder that cannot be listed must not hide the others)

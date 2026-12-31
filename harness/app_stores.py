@@ -36,10 +36,11 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -48,7 +49,7 @@ from .session_store import SessionStore, approval_link_digest
 from .fileops import remove_tree
 from .migrations import keep_wal
 from .sqlite_backup import backup_sqlite
-from .storage import lost_link
+from .storage import is_reparse_point, is_there, lost_link, readable
 
 log = logging.getLogger(__name__)
 
@@ -115,6 +116,23 @@ _APP_ROWS = frozenset({"register_end_user", "end_users", "forget_end_user", "ins
                        "prune_namespace_audit", "namespace_audit_page"})
 
 
+APP_READ_SECONDS = 5.0      # how long the look into an App's store waits for another program that has locked it
+# SQLite would read the last writes to an earlier store, which can be there, as if they were those of the one put in its place.
+_BESIDE = "the files that have its name with -wal and -shm after it"
+PUT_BACK = f"put the store back. If it comes from a backup, move {_BESIDE} away first"
+EXCHANGED = f"Stop the server. Move the store that is there away, with {_BESIDE}. Put the right store there and start the server"
+MOVED = f"If the store that the server has open was only moved, move it back. Otherwise: {EXCHANGED}"
+CHANGED = f"If nobody put another store there, leave all as it is and restart the server. Otherwise: {EXCHANGED}"
+
+
+class StoreUnread(RuntimeError):
+    """What is in an App's store isn't known, so neither are its sessions. `missing`: no store is there, though the App had
+    one or has files. `exchanged`: another one is there, which must not be opened."""
+    def __init__(self, why: str, missing: bool = False, exchanged: bool = False):
+        super().__init__(why)
+        self.missing, self.exchanged = missing, exchanged
+
+
 class WebStoreMismatch(RuntimeError):
     """The rows copied into Web's store do not match the main store's: the move is aborted and rolled back."""
 
@@ -124,6 +142,28 @@ def app_dir(data_dir: Path, app_id: str) -> Path:
     if not _APP_ID.fullmatch(app_id or ""):
         raise ValueError(f"not an App id: {app_id!r}")
     return Path(data_dir) / "apps" / app_id
+
+
+def _has_files(folder: Path) -> bool:
+    """Whether anything but empty folders is in an App's folder. OSError when it can't be told."""
+    def fail(e: OSError) -> None:
+        raise e
+    if lost := lost_link(folder):
+        raise StoreUnread(f"{folder} leads to {lost}, where nothing is")
+    if not folder.is_dir():
+        return False
+    return any(files or any(is_reparse_point(Path(top, name)) for name in folders)
+               for top, folders, files in os.walk(folder, onerror=fail))
+
+
+def _file_id(path: Path) -> tuple[int, int, int, int] | None:
+    """What tells the file at `path` from any other: its place on the disk, and its size and last write, since a new file
+    can get the place of one that is gone, and one can be copied over another. None when no file can be read there."""
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    return (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) if stat.S_ISREG(now.st_mode) else None
 
 
 def _same_path(a: str | Path, b: Path) -> bool:
@@ -326,8 +366,8 @@ class SessionStores:
     """The main Database plus one lazily opened store per App, behind the Database interface.
 
     Session calls route by session id through an in-memory index of App sessions (id -> App, owner, kind, status),
-    read from the App stores at startup and kept current by `insert_session`, `update_session`, `delete_session` and
-    `adopt_unnamed_run`.
+    read from the App stores at startup (one that can't be read then is read later, `unread`) and kept current by
+    `insert_session`, `update_session`, `delete_session` and `adopt_unnamed_run`.
     Ids not in the index belong to Web's store (`self.web`; the main store until `migrate_web_store` has moved the
     owner's and members' sessions there), which is not indexed: it is open for the daemon's life. The index never
     runs ahead of what has committed: a new session routes to its App from the insert on (so the transaction creating
@@ -361,6 +401,13 @@ class SessionStores:
         # Apps whose store and folder are gone, or are being removed (`mark_app_erasing`): never reopened
         self._erased: set[str] = set(main.apps.apps_erasing())
         self._gone: set[str] = set()         # App sessions erased since startup: writes about them are refused
+        # Each App whose store was looked at, with the file that it was (`_file_id`), or None: it has no store and no files
+        # either. Unless the App is in `_unread`, all its sessions are in the index.
+        self._known: dict[str, tuple[int, ...] | None] = {}
+        self._unread: dict[str, StoreUnread] = {}   # why the last look into an App's store failed
+        self._looking: dict[str, threading.Lock] = {}
+        self.read_late: set[str] = set()     # Apps with sessions that were read after the startup: `Manager` resumes those
+        self._started = False
         self._closed = False
         self._stop = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -369,8 +416,10 @@ class SessionStores:
         self.key_request_counts: Callable[[list[str]], dict[str, int]] = lambda key_ids: {}
         self.migrate_app_sessions()
         self.web = self.migrate_web_store()
+        self._web_file = _file_id(self.store_path(WEB_APP_ID)) if self.web is not self.main else None
         self._load_index()
         self.migrate_app_files()
+        self._started = True
 
     # stores -----------------------------------------------------------------------------------------------------------
     def _open_store(self, app_id: str) -> Database:
@@ -394,6 +443,8 @@ class SessionStores:
             return sorted(self._open)
 
     def _acquire(self, app_id: str) -> Database:
+        if unread := self.unread(app_id):   # to open it could make an empty store
+            raise StoreUnread(f"the store of App {app_id} can't be used: {unread}", unread.missing)
         with self._lock:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
@@ -402,10 +453,17 @@ class SessionStores:
             entry = self._open.get(app_id)
             if entry is None:
                 entry = self._open[app_id] = _OpenStore(self._open_store(app_id))
+                if not self._known.get(app_id):     # a new store; what was read before stays what counts
+                    self._known[app_id] = _file_id(self.store_path(app_id))
                 self._start_reaper()
             entry.users += 1
             entry.last_used = time.monotonic()
             return entry.db
+
+    def make_store(self, app_id: str) -> None:
+        """App `app_id`'s store, before any of its files (`_read_store`)."""
+        self._acquire(app_id)
+        self._release(app_id)
 
     async def _aacquire(self, app_id: str) -> Database:
         with self._lock:
@@ -462,10 +520,18 @@ class SessionStores:
         """Close every App store unused for `idle_seconds`; returns their App ids."""
         now = time.monotonic() if now is None else now
         with self._lock:
-            idle = [a for a, e in self._open.items() if e.users == 0 and now - e.last_used >= self.idle_seconds]
-            closing = [self._open.pop(a).db for a in idle]
-        for db in closing:
+            # One that was exchanged stays open, so that this can still be told, and so does one whose file is gone.
+            idle = [a for a, e in self._open.items() if e.users == 0 and now - e.last_used >= self.idle_seconds
+                    and (file := _file_id(self.store_path(a))) and self._same(a, file)]
+            closing = [(a, self._open.pop(a).db) for a in idle]
+            for app_id in idle:     # until it is closed, only its place on the disk tells it from another
+                self._known[app_id] = (self._known.get(app_id) or ())[:2]
+        for app_id, db in closing:
             db.close()  # the writer finishes what is queued, then stops
+            with self._lock:    # the server's own last writes don't make it another file
+                seen, after = self._known.get(app_id), _file_id(self.store_path(app_id))
+                if seen and after and seen[:2] == after[:2]:
+                    self._known[app_id] = after
         return idle
 
     def close(self) -> None:
@@ -507,6 +573,14 @@ class SessionStores:
         with self._lock:
             entry = self._sessions.get(sid)
         return entry["app_id"] if entry else ""
+
+    def whose(self, sid: str) -> dict | None:
+        """Session `sid`'s row, or only what the index has of it while its App's store can't be read."""
+        with self._lock:
+            entry = dict(self._sessions.get(sid) or {})
+        if entry and self.unread(entry["app_id"]):
+            return {"id": sid, **entry}
+        return self.sessions.get_session(sid)
 
     def core_store(self, name: str):
         """Core store `name` as every wrapper hands it out: the main store's. A store whose rows are routed per session
@@ -554,7 +628,8 @@ class SessionStores:
             return [(sid, e) for sid, e in self._sessions.items() if e["committed"] and pred(e)]
 
     def _apps(self, pred=lambda e: True) -> list[str]:
-        return sorted({e["app_id"] for _, e in self._indexed(pred)})
+        """The Apps with a session matching `pred`, but none whose store went missing: it must not fail everybody's list."""
+        return [a for a in sorted({e["app_id"] for _, e in self._indexed(pred)}) if not self.unread(a)]
 
     @staticmethod
     def _reads_web(app_id: str | None) -> bool:
@@ -845,7 +920,8 @@ class SessionStores:
     def _stores_with(self, pred) -> list[str]:
         """The Apps whose stores hold a session matching `pred`, including one whose insert has not committed yet."""
         with self._lock:
-            return sorted({e["app_id"] for e in self._sessions.values() if pred(e)})
+            apps = sorted({e["app_id"] for e in self._sessions.values() if pred(e)})
+        return [a for a in apps if not self.unread(a)]
 
     def list_sessions(self, limit: int = 50, owner_id: str | None = None, kind: str = "agent",
                       with_app: str | None = None, *, before: tuple[float, str] | None = None,
@@ -953,35 +1029,136 @@ class SessionStores:
     # startup ----------------------------------------------------------------------------------------------------------
     def _load_index(self) -> None:
         """Read every App store's session ids (and approval ids) without opening the stores."""
-        if not self.apps_dir.is_dir():
-            return
-        for folder in sorted(self.apps_dir.iterdir()):
-            path = folder / APP_STORE_FILE
-            if folder.name == WEB_APP_ID or folder.name in self._erased or not (
-                    _APP_ID.fullmatch(folder.name) and path.is_file()):
-                continue
-            conn = sqlite3.connect(str(path))
-            conn.row_factory = sqlite3.Row
-            try:
-                sessions = conn.execute("SELECT id, owner_id, kind, status FROM sessions").fetchall()
-                approvals = conn.execute("SELECT id, token FROM approvals").fetchall()
-                # Below the digest migration a store holds each link as issued, whatever its shape.
-                links_as_issued = conn.execute("PRAGMA user_version").fetchone()[0] < LINK_DIGEST_VERSION
-            except sqlite3.OperationalError:  # created but never migrated: no sessions yet
-                continue
-            finally:
-                keep_wal(conn, path)  # it may be a store that its open refuses
-                conn.close()
+        self._known.clear()     # of an App whose sessions `migrate_app_sessions` has just moved, too
+        self.unread_apps()
+
+    def unread_apps(self) -> dict[str, StoreUnread]:
+        """Why the sessions of an App aren't known, for each App with a folder or with sessions in the index where that is
+        so. OSError when the Apps' folder can't be listed."""
+        folders = [f.name for f in self.apps_dir.iterdir()] if self.apps_dir.is_dir() else []
+        with self._lock:
+            apps = {e["app_id"] for e in self._sessions.values()}
+        apps.update(folders)
+        return {a: why for a in sorted(apps) if (why := self.unread(a))}
+
+    def unread(self, app_id: str, again: bool = False) -> StoreUnread | None:
+        """Why the sessions of App `app_id` aren't known, None when they are, and for what is no App's id. A store that has
+        not been read yet, or is another file now, is read now, one that could not be only `again`. One that was exchanged
+        while the server had it open waits for the next start: it isn't read, and the old one stays open."""
+        if app_id == WEB_APP_ID:
+            return self._web_unread()
+        if not _APP_ID.fullmatch(app_id) or self._is_known(app_id):
+            return None
+        if not again and (why := self._unread.get(app_id)):
+            return why
+        with self._looking.setdefault(app_id, threading.Lock()):
+            if self._is_known(app_id):      # another thread's look
+                return None
+            path = self.store_path(app_id)
+            before, now, wal = self._unread.get(app_id), _file_id(path), True
+            with suppress(OSError):     # when it can't be told, it counts as there
+                wal = is_there(Path(f"{path}-wal"))
             with self._lock:
-                for r in sessions:
-                    self._sessions[r["id"]] = {"app_id": folder.name, "owner_id": r["owner_id"] or "",
-                                               "kind": r["kind"] or "", "status": r["status"] or "",
-                                               "seq": 0, "committed": True}
-                for r in approvals:
-                    self._approvals[r["id"]] = folder.name
-                    if r["token"]:
-                        digest = approval_link_digest(r["token"]) if links_as_issued else r["token"]
-                        self._tokens[digest] = folder.name
+                held = app_id in self._open
+                another = now and self._known.get(app_id) and not self._same(app_id, now) and (wal or held)
+            try:
+                if another:
+                    raise StoreUnread(f"{path} is another file, or was changed. {MOVED if held else CHANGED}", exchanged=True)
+                self._known[app_id] = self._read_store(app_id)
+            except (OSError, sqlite3.Error, StoreUnread) as e:
+                why = self._unread[app_id] = e if isinstance(e, StoreUnread) else StoreUnread(
+                    f"{path} can't be read: {type(e).__name__}: {e}")
+                if not why.exchanged:       # (0,): whose the last writes beside a missing store are can't be told later
+                    self._known[app_id] = now or self._known.get(app_id) or ((0,) if why.missing and wal else None)
+                if str(before) != str(why):
+                    log.warning("the sessions of App %s aren't known, so it can't be used, and nothing in its folder is taken for "
+                                "left over: %s%s", app_id, readable(str(why)), "" if why.exchanged else f". {MOVED}" if held and
+                                why.missing else f". End the program that has locked the store, give the server's user access, or "
+                                f"{PUT_BACK}. The next cleanup reads it again, without a restart")
+                return why
+            if self._unread.pop(app_id, None):
+                log.info("the store of App %s has been read now", app_id)
+            return None
+
+    def _web_unread(self) -> StoreUnread | None:
+        """Why the owner's and members' sessions aren't known: their store is another file than the one that is open."""
+        path, seen = self.store_path(WEB_APP_ID), self._web_file
+        if self._closed or not seen or (now := _file_id(path)) and now[:2] == seen[:2]:
+            self._unread.pop(WEB_APP_ID, None)
+            return None
+        why = StoreUnread(f"{path} is not the file any more that the server has open. {MOVED}", exchanged=True)
+        before, self._unread[WEB_APP_ID] = self._unread.get(WEB_APP_ID), why
+        if str(before) != str(why):
+            log.warning("nothing in the owner's and members' workspaces is taken for left over, and what the server writes of their "
+                        "sessions goes to the old store: %s", readable(str(why)))
+        return why
+
+    def _is_known(self, app_id: str) -> bool:
+        with self._lock:
+            if self._closed or app_id in self._erased:
+                return True
+            # One without a store is looked at each time: its folder can come later, for example with a disk.
+            return bool(app_id not in self._unread and self._known.get(app_id) and (now := _file_id(self.store_path(app_id)))
+                        and self._same(app_id, now))
+
+    def _same(self, app_id: str, now: tuple[int, ...]) -> bool:
+        """Whether App `app_id`'s store is still the file that was looked at. While it is open, the server itself writes to
+        it, and no other file can get its place on the disk. False when nothing is known of it."""
+        seen = self._known.get(app_id)
+        if not seen:
+            return False
+        return seen[:2] == now[:2] if app_id in self._open else seen == now[:len(seen)]
+
+    def _read_store(self, app_id: str) -> tuple[int, int, int, int] | None:
+        """Read App `app_id`'s sessions and approvals into the index. Returns which file that was, None without a store.
+        Files without one mean that it is missing (`make_store`), except in a folder that belongs to no App, or to one that
+        was erased. A session that only an earlier file had stays in the index: what is left of it is no leftover."""
+        path = self.store_path(app_id)
+        if not is_there(path):
+            key = self.main.credentials.get_api_key(app_id)
+            lost = self._known.get(app_id) or (key and not key["erased_at"] and _has_files(path.parent))
+            if not is_there(path):      # another request can have made it during the look
+                if lost:
+                    raise StoreUnread(f"{path} is missing", missing=True)
+                return None
+        if lost := lost_link(path):
+            raise StoreUnread(f"{path} leads to {lost}, where nothing is")
+        seen = _file_id(path)       # before it is read: one that comes during that counts as another
+        conn = sqlite3.connect(str(path), timeout=APP_READ_SECONDS)
+        conn.row_factory = sqlite3.Row
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            # Created but never migrated, or not to the end: `Database` goes on with that.
+            if not version and (not tables or "sessions" in tables and not conn.execute(
+                    "SELECT 1 FROM sessions LIMIT 1").fetchone()):
+                return seen
+            sessions = conn.execute("SELECT id, owner_id, kind, status FROM sessions").fetchall()
+            approvals = conn.execute("SELECT id, token FROM approvals").fetchall()
+        finally:
+            keep_wal(conn, path)  # it may be a store that its open refuses
+            conn.close()
+        with self._lock:
+            new = app_id in self._unread
+            for r in sessions:
+                row = {k: r[k] or "" for k in _INDEXED if k != "app_id"}
+                entry = self._sessions.get(r["id"])
+                if entry is None:
+                    self._sessions[r["id"]] = {"app_id": app_id, **row, "seq": 0, "committed": True}
+                    new = True
+                # Of an open store, its own transactions keep the index right.
+                elif entry["app_id"] == app_id and app_id not in self._open and any(entry[k] != row[k] for k in row):
+                    entry.update(row)
+                    new = True
+            for r in approvals:
+                self._approvals[r["id"]] = app_id
+                if r["token"]:
+                    # Below the digest migration a store holds each link as issued, whatever its shape.
+                    digest = approval_link_digest(r["token"]) if version < LINK_DIGEST_VERSION else r["token"]
+                    self._tokens[digest] = app_id
+        if sessions and new and self._started:
+            self.read_late.add(app_id)
+        return seen
 
     def migrate_app_sessions(self) -> Path | None:
         """Move App sessions still in the main store (written before #330) into their Apps' stores, with everything
@@ -1023,6 +1200,11 @@ class SessionStores:
         main = self.main
         dry_run = os.environ.get(WEB_MIGRATION_ENV, "").strip().lower() in ("dry-run", "dry_run", "dryrun")
         migrated = bool(main.get_meta(WEB_STORE_META))
+        if migrated and not self.store_path(WEB_APP_ID).is_file():
+            raise StoreUnread(f"{self.store_path(WEB_APP_ID)} is missing, the store of the owner's and members' sessions. The "
+                              "server doesn't start without it: with a new one, the cleanup would remove their workspaces as "
+                              f"left over. So {PUT_BACK}. If it is lost for good, move what you still need out of the "
+                              f"workspaces, move {_BESIDE} away, then make an empty file in its place", missing=True)
         sids = [r[0] for r in main.read(lambda: main.conn.execute(
             "SELECT id FROM sessions ORDER BY created_at").fetchall())]
         if not sids:
@@ -1113,7 +1295,11 @@ class SessionStores:
         backups = []
         for app_id, sids in sorted(by_app.items()):
             root = self.store_path(app_id).parent
-            stored = dict(self._raw_rows(app_id, "SELECT id, workspace FROM sessions"))
+            try:
+                stored = dict(self._raw_rows(app_id, "SELECT id, workspace FROM sessions"))
+            except sqlite3.Error as e:      # the next start looks again
+                log.warning("not looking for old files of App %s: %s: %s", app_id, type(e).__name__, e)
+                continue
             moves = [(src, root / sub / src.name) for sid in sorted(sids) for sub, src in
                      (("workspaces", old_ws / sid), ("checkpoints", old_ckpt / sid),
                       ("transcripts", old_tr / f"{sid}.md")) if src.exists()]
@@ -1146,8 +1332,6 @@ class SessionStores:
         conn = sqlite3.connect(str(self.store_path(app_id)))
         try:
             return [tuple(r) for r in conn.execute(sql).fetchall()]
-        except sqlite3.OperationalError:  # created but never migrated
-            return []
         finally:
             keep_wal(conn, self.store_path(app_id))
             conn.close()

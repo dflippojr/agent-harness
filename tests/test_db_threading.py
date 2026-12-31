@@ -1,9 +1,13 @@
 """SQLite off the event loop (#294): one writer thread, a pool of read-only WAL connections, awaitable API."""
 
 import asyncio
+import contextlib
+import os
 import sqlite3
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -262,3 +266,159 @@ def test_a_reader_never_sees_an_empty_allowlist_mid_save(db):
     skills.set_skill_allowlist("commit-style", ["alpha", "beta", "gamma"])
     assert seen and all(s == ["alpha", "beta"] for s in seen)  # never [] or part-way between DELETE and INSERTs
     assert skills.skill_allowlist("commit-style") == ["alpha", "beta", "gamma"]
+
+
+def _reads_at_once(db: Database, count: int = 6) -> list[int]:
+    """`count` reads while one connection is held: more are made, or they wait for that one."""
+    found: list[int] = []
+
+    def read():
+        found.append(db.read(lambda: db.conn.execute("SELECT count(*) FROM sessions").fetchone()[0]))
+    threads = [threading.Thread(target=read, daemon=True) for _ in range(count)]
+    with db.reading():
+        for thread in threads:
+            thread.start()
+        threads[0].join(timeout=0.3)
+    for thread in threads:
+        thread.join(timeout=scaled(10))
+    return found
+
+
+@pytest.mark.parametrize("name", ["t.db", "a b%20c#d é.db", "a link"])
+def test_more_read_connections_are_made_to_the_same_file(tmp_path, name):
+    path = tmp_path / name
+    if name == "a link":
+        try:
+            path.symlink_to(tmp_path / "real.db")
+        except OSError:     # Windows, without the right to make one
+            name = "t.db"
+            path = tmp_path / name
+    with contextlib.closing(Database(path)) as db:
+        db.sessions.insert_session(_session("s1"))
+        assert _reads_at_once(db) == [1] * 6 and len(db._readers) > 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted({name, "real.db"} if name == "a link" else {name})
+
+
+@pytest.mark.parametrize("then", ["nothing", "another one"])
+@pytest.mark.parametrize("when", ["before", "between the look and the opening", "right after the opening"])
+def test_no_read_connection_is_made_to_another_file(tmp_path, monkeypatch, then, when):
+    """Reads use one that is open. No file appears, and the other store stays as it is."""
+    path, away, other = tmp_path / "t.db", tmp_path / "away.db", tmp_path / "other.db"
+    with contextlib.closing(Database(other)) as db:
+        for number in range(50):
+            db.sessions.insert_session(_session(f"other{number}"))
+    whole, real, moved = other.read_bytes(), sqlite3.connect, []
+    with contextlib.closing(Database(path)) as db:
+        db.sessions.insert_session(_session("s1"))
+        try:
+            os.replace(path, away)
+            os.replace(away, path)
+        except PermissionError:     # on Windows nobody can move it while it is open
+            if sys.platform != "win32":
+                raise
+            return
+
+        def exchange():
+            if not moved:
+                moved.append(True)
+                os.replace(path, away)
+                if then == "another one":
+                    os.replace(other, path)
+
+        def connect(*args, **kwargs):
+            if when == "between the look and the opening":
+                exchange()
+            conn = real(*args, **kwargs)
+            exchange()
+            return conn
+        if when == "before":
+            exchange()
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        if when == "between the look and the opening" and then == "nothing":
+            with db.reading():
+                failed = []
+
+                def read():
+                    try:
+                        db.sessions.get_session("s1")
+                    except sqlite3.OperationalError as e:
+                        failed.append(str(e))
+                thread = threading.Thread(target=read, daemon=True)
+                thread.start()
+                thread.join(timeout=1)
+            thread.join(timeout=scaled(10))
+            assert failed == ["unable to open database file"]
+        assert _reads_at_once(db) == [1] * 6 and len(db._readers) == 1 and moved
+        db.sessions.insert_session(_session("s2"))
+        assert _reads_at_once(db) == [2] * 6
+    assert path.exists() == (then == "another one") and (then == "nothing" or path.read_bytes() == whole)
+
+
+def _handles(path) -> int:
+    """How many file handles this process has on `path`, where that can be told."""
+    folder = "/proc/self/fd"
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    return sum(os.path.realpath(os.path.join(folder, name)) == os.path.realpath(path) for name in names)
+
+
+@pytest.mark.parametrize("statement", ["PRAGMA query_only", "SELECT 1 FROM sqlite_master LIMIT"])
+def test_a_read_connection_that_fails_after_its_opening_is_closed(tmp_path, monkeypatch, statement):
+    path, real, made, failing = tmp_path / "t.db", sqlite3.connect, [], [False]
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if failing[0] and sql.startswith(statement):
+                raise sqlite3.OperationalError("unable to open database file")
+            return super().execute(sql, *args)
+
+    def connect(*args, **kwargs):
+        if not kwargs.get("uri"):       # the writer's
+            return real(*args, **kwargs)
+        made.append(real(*args, factory=Connection, **kwargs))
+        return made[-1]
+
+    def closed(conn) -> bool:
+        try:
+            conn.cursor()
+        except sqlite3.ProgrammingError:
+            return True
+        return False
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with contextlib.closing(Database(path)) as db, ThreadPoolExecutor(1) as other:
+        db.sessions.insert_session(_session("s1"))
+        before = _handles(path)
+        with db.reading():
+            failing[0] = True
+            for _ in range(5):
+                with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+                    other.submit(db.sessions.get_session, "s1").result(timeout=scaled(10))
+            assert len(made) == 6 and all(closed(conn) for conn in made[1:]) and len(db._readers) == 1
+            assert _handles(path) <= before + 1     # SQLite keeps one for its next connection to the file
+            failing[0] = False
+            assert other.submit(db.sessions.get_session, "s1").result(timeout=scaled(10))["id"] == "s1"
+            assert len(db._readers) == 2
+    failing[0] = True
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        Database(path)
+    assert closed(made[-1]) and _handles(path) == 0
+
+
+def test_a_closed_database_makes_no_read_connection(db, monkeypatch):
+    """Also for a read that began just before: it gets a connection that is closed."""
+    said: list[Exception] = []
+
+    def read():
+        try:
+            db.sessions.get_session("s1")
+        except Exception as e:  # noqa: BLE001 - looked at below
+            said.append(e)
+    thread = threading.Thread(target=read, daemon=True)
+    with db.reading():
+        db.close()
+        monkeypatch.setattr(db, "_closed", False)       # it had looked before the end
+        monkeypatch.setattr(sqlite3, "connect", None)
+        thread.start()
+        thread.join(timeout=0.3)
+    thread.join(timeout=scaled(10))
+    assert [type(e) for e in said] == [sqlite3.ProgrammingError] and db._readers == []
+    monkeypatch.undo()

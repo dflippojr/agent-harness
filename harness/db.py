@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import functools
 import json
+import os
 import queue
 import sqlite3
 import threading
@@ -20,6 +21,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence, cast
+from urllib.parse import quote
 
 from . import migrations as migrations_mod
 from .migrations.baseline import BASELINE_VERSION, LEGACY_COLUMNS
@@ -670,6 +672,14 @@ def bootstrap(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {BASELINE_VERSION}")
 
 
+def _place(path: Path) -> tuple[int, int] | None:     # on the disk: it tells an open file from any other
+    try:
+        now = os.stat(path)
+    except OSError:
+        return None
+    return now.st_dev, now.st_ino
+
+
 class Database:
     """The core's one SQLite file (#992): the writer thread, the pooled readers, transactions, migrations and the
     `meta` table, with each core store as an attribute (`db.credentials`, `db.sessions`, `db.accounts`, `db.apps`,
@@ -682,6 +692,7 @@ class Database:
         self._local = threading.local()
         self._closed = False
         self._wconn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self.path, self._file = path, _place(path)
         try:
             # Refuse a database from a newer harness, or from one with other steps, before anything writes to it.
             version = migrations_mod.check_store(self.conn, steps)
@@ -695,16 +706,19 @@ class Database:
                 bootstrap(self.conn)
             backup = version >= BASELINE_VERSION or had_tables is not None
             migrations_mod.apply_pending(self.conn, path, steps, backup=backup)
+            reader = self._open_reader()    # there is always one: later, no other may be made (`_open_reader`)
+            if reader is None:
+                raise sqlite3.OperationalError(f"{path} was exchanged while it was opened")
         except BaseException as e:
             if isinstance(e, (migrations_mod.SchemaTooNewError, migrations_mod.SchemaMismatchError)):
                 migrations_mod.keep_wal(self._wconn, path)  # refused: every byte stays
             self._wconn.close()
             raise
         self._ensure_search_index_columns()
-        self.path = path
         self._wlock = TimedLock()
         self._idle: queue.LifoQueue = queue.LifoQueue()
-        self._readers: list[sqlite3.Connection] = []
+        self._idle.put(reader)
+        self._readers: list[sqlite3.Connection] = [reader[0]]
         self._pool_lock = threading.Lock()
         self._writer = _Writer(self._wconn, self._wlock, self._local)
         self._writer.start()
@@ -754,10 +768,24 @@ class Database:
         self._writer.jobs.put((future, context.run, (fn, *args), kwargs))
         return future
 
-    def _open_reader(self) -> tuple[sqlite3.Connection, TimedLock]:
-        conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
+    def _open_reader(self) -> tuple[sqlite3.Connection, TimedLock] | None:
+        """None when the file that the writer has open isn't at the path any more. SQLite would make an empty store there, or
+        read another one with the last writes to this one, and write those into it at the end."""
+        if _place(self.path) != self._file:
+            return None
+        name = self.path.absolute().as_posix()      # on Windows it begins with a drive
+        uri = f"file://{'' if name.startswith('/') else '/'}{quote(os.fsencode(name))}?mode=rw"     # which never makes a file
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+        try:
+            if _place(self.path) != self._file:
+                conn.close()    # it has read the file's header at most, and no -wal file, so this writes nothing
+                return None
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()      # opens the -wal file, while it is this store's
+        except BaseException:
+            conn.close()    # or its file handle stays until the writer's connection is closed
+            raise
         return conn, TimedLock()
 
     @contextmanager
@@ -772,13 +800,11 @@ class Database:
         try:
             conn, lock = self._idle.get_nowait()
         except queue.Empty:
-            with self._pool_lock:
-                create = len(self._readers) < READ_CONNECTIONS
-                if create:
-                    conn, lock = self._open_reader()
-                    self._readers.append(conn)
-            if not create:
-                conn, lock = self._idle.get()
+            with self._pool_lock:       # none are left once it is closed
+                new = self._open_reader() if 0 < len(self._readers) < READ_CONNECTIONS else None
+                if new:
+                    self._readers.append(new[0])
+            conn, lock = new or self._idle.get()
         local.conn, local.lock = conn, lock
         try:
             yield conn

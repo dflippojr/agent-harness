@@ -289,6 +289,10 @@ class Manager:
         self.access_end = AccessEnd(self)
         self.member_clones = MemberOps()    # clones from public addresses, stopped as the ones with a GitHub sign-in
         self._access_leftovers: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._apps_lock = asyncio.Lock()        # held by `read_unread_apps`, so that no session is taken up twice
+        self.not_resumed: dict[str, str] = {}   # App's session (or a whole App) that could not be taken up -> why
+        self._reading_apps: asyncio.Task | None = None      # `read_unread_apps`, begun by an App's request
         # By account, held while it creates a project (`acreate_member_project`).
         self.project_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # By session: the view of its changes that waits to begin, and the lock of the one that is read (`changes`).
@@ -416,23 +420,11 @@ class Manager:
         self._scanner_boot = asyncio.create_task(self._bootstrap_scanner(), name="secret-scanner")
         if maintenance:
             self.maintenance.start()
+        self._loop = asyncio.get_running_loop()
         await self._settle_unfinished_rewinds()  # before anything can send to a session or resume one
         self.modules.start()
         self._end_interrupted_canary()
-        for s in self.db.sessions.sessions_with_run_flag(END_PENDING):
-            if s["status"] not in ACTIVE:
-                log.info("ending session %s (%s): the daemon stopped before its run ended", s["id"], s["status"])
-                self._spawn_task(s["id"], self.runner.end_pending_run(s["id"]))
-        recovering = self.db.sessions.sessions_with_status(*ACTIVE)
-        # Before any of them runs: a run saved before places were recorded gets its place first, so no other run's
-        # admission can count without it (#524).
-        for s in recovering:
-            await self.runner.mark_recovered_place(s)
-            if self.db.sessions.adopt_unnamed_run(s["id"]):  # saved before runs had ids: its calls are asked again
-                log.info("session %s: its run was saved before runs had ids; it gets one", s["id"])
-        for s in recovering:
-            log.info("resuming session %s (%s)", s["id"], s["status"])
-            self._spawn(s["id"], recovered=True)
+        await self._resume_sessions()
         self._access_leftovers = asyncio.create_task(self.access_end.finish_members(), name="access-leftovers")
         if self.canary is not None:
             self.canary.start()
@@ -449,6 +441,100 @@ class Manager:
         if orphans:
             from .snippets import remove_orphans
             self._snippet_cleanup = asyncio.create_task(remove_orphans(orphans), name="snippet-cleanup")
+
+    async def _resume_sessions(self, app_id: str = "", only: set[str] | None = None) -> None:
+        """Go on with the sessions that the last daemon left in the middle: all, or App `app_id`'s (`only` those). One of an
+        App's that can't be taken up waits (`not_resumed`) and holds up none of the others."""
+        def left(rows: list[dict]) -> list[dict]:
+            return [s for s in rows if not app_id or s["id"] not in self.tasks and (only is None or s["id"] in only)]
+        db = self.db.for_app(app_id) if app_id else self.db
+        for s in left(db.sessions.sessions_with_run_flag(END_PENDING)):
+            if s["status"] not in ACTIVE:
+                log.info("ending session %s (%s): the daemon stopped before its run ended", s["id"], s["status"])
+                self._spawn_task(s["id"], self.runner.end_pending_run(s["id"]))
+        recovering = left(db.sessions.sessions_with_status(*ACTIVE))
+        # Before any of them runs: a run saved before places were recorded gets its place first, so no other run's
+        # admission can count without it (#524).
+        over = set(self.not_resumed) - {s["id"] for s in recovering}
+        for sid in over & set(self.db.app_session_ids(app_id)):
+            del self.not_resumed[sid]
+        for s in list(recovering):
+            try:
+                await self.runner.mark_recovered_place(s)
+                if self.db.sessions.adopt_unnamed_run(s["id"]):  # saved before runs had ids: its calls are asked again
+                    log.info("session %s: its run was saved before runs had ids; it gets one", s["id"])
+            except Exception as e:  # noqa: BLE001 - see above
+                if not app_id:
+                    raise
+                raise_pending_cancel(e)
+                recovering.remove(s)
+                self._could_not_resume(s["id"], f"the sessions of App {app_id}: {s['id']} can't be taken up", e)
+        for s in recovering:
+            log.info("resuming session %s (%s)", s["id"], s["status"])
+            self.not_resumed.pop(s["id"], None)
+            self._spawn(s["id"], recovered=True)
+
+    def _could_not_resume(self, key: str, what: str, e: Exception) -> None:
+        why = f"{type(e).__name__}: {e}"
+        before, self.not_resumed[key] = self.not_resumed.get(key), why
+        if before != why:
+            log.warning("could not go on with %s; the next look tries again", what, exc_info=e)
+
+    async def read_unread_apps(self) -> None:
+        """Look again at each App's store that could not be read. The sessions of one that was read after the start are
+        taken up as at a start, and until then the App waits (`require_app_store`)."""
+        def look() -> None:
+            for app_id in self.db.unread_apps():
+                self.db.unread(app_id, again=True)
+        async with self._apps_lock:
+            try:
+                await asyncio.to_thread(look)
+            except OSError as e:
+                log.warning("could not look for Apps whose store has to be read again: %s", type(e).__name__)
+            waiting: dict[str, set[str]] = {}
+            for sid in self.not_resumed:
+                if app_id := self.db.app_of(sid):
+                    waiting.setdefault(app_id, set()).add(sid)
+            for app_id in {*self.db.read_late, *waiting}:
+                late = app_id in self.db.read_late
+                if self.db.unread(app_id):
+                    continue
+                try:
+                    if late:
+                        await self._settle_unfinished_rewinds(app_id)
+                    await self._resume_sessions(app_id, None if late else waiting[app_id])
+                except Exception as e:  # noqa: BLE001 - one App's sessions must not hold up the others
+                    self._could_not_resume(app_id, f"the sessions of App {app_id}", e)
+                    raise_pending_cancel(e)
+                    continue
+                self.not_resumed.pop(app_id, None)
+                self.db.read_late.discard(app_id)
+
+    def _known_sessions(self, app_id: str) -> list[str]:
+        """The sessions that the erase of App `app_id` can deal with one by one: none when its store went missing."""
+        return [] if self.db.unread(app_id) else self.db.app_session_ids(app_id)
+
+    def _lacks_sessions(self, app_id: str) -> bool:
+        """Whether App `app_id`'s store, exchanged while the server runs, has no such session as the App had."""
+        return any(self.db.sessions.get_session(sid) is None for sid in self._known_sessions(app_id))
+
+    def require_app_store(self, app_id: str) -> None:
+        """Refuse a request of App `app_id` while its sessions aren't known: to it they would look gone."""
+        if self.db.unread(app_id) or app_id in self.db.read_late:
+            self._look_again_later("this App's sessions can't be read at the moment; retry later")
+
+    def require_resumed(self, sid: str) -> None:
+        """Refuse a request about an App's session that could not be taken up yet: nothing else may run it meanwhile."""
+        if sid in self.not_resumed:
+            self._look_again_later("this session can't go on at the moment; retry later")
+
+    def _look_again_later(self, why: str) -> NoReturn:
+        def look() -> None:
+            if self._reading_apps is None or self._reading_apps.done():
+                self._reading_apps = asyncio.create_task(self.read_unread_apps(), name="read-app-stores")
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(look)
+        raise HarnessError(503, why, "app_store_unavailable")
 
     def record_key_activity(self, key_id: str) -> None:
         """Best-effort metadata: at most one queued write per key per minute, off the response path."""
@@ -477,8 +563,7 @@ class Manager:
             await self.canary.stop()
         await asyncio.gather(*list(self._key_activity_tasks.values()), return_exceptions=True)
         tasks = list(self.tasks.values())
-        if self._access_leftovers is not None:
-            tasks.append(self._access_leftovers)
+        tasks += [task for task in (self._access_leftovers, self._reading_apps) if task is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -631,6 +716,8 @@ class Manager:
         self._check_free_space(remote, member, target, owner_id, app_id)
 
         sid = uuid.uuid4().hex[:10]
+        if app_id:
+            self.db.make_store(app_id)
         workspace = self._new_workspace(remote, target, owner_id, sid, app_id=app_id)
         system, branch = ((TOOLS_ONLY_PROMPT.format(app=app["name"]), "") if tools_only
                           else self._system_prompt(chat, remote, target, sid, spec, defaults, app))
@@ -1340,20 +1427,24 @@ class Manager:
                 raise HarnessError(error.status, error.shown) from e
             await self._settled_thread(cp.release, done)
 
-    async def _settle_unfinished_rewinds(self) -> None:
+    async def _settle_unfinished_rewinds(self, app_id: str = "") -> None:
         """Settle the rewinds that the daemon's last end cut off (`_rewind` ran neither its record nor its undo, or
         not its release): the workspace is held until then, so the hold is what is left of one. If the files are not
         those of the recorded conversation, the session is unsettled, as after a rewind that could not be undone. The
         branch and index of before are gone with the daemon, so the held files alone cannot undo it."""
+        from . import storage
+        roots = [storage.checkpoints_dir(self.cfg, OWNER_USER_ID, app_id)] if app_id else None
         cp = self.runner.checkpointer
         try:
-            unfinished, unread = await asyncio.to_thread(cp.unfinished_rewinds)
+            unfinished, unread = await asyncio.to_thread(cp.unfinished_rewinds, roots)
         except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
             log.exception("could not look for rewinds that the last daemon left unfinished")
             return
         self.unsettled.update(unread)  # in memory only: the next start looks at them again
         for s, store in unfinished:
             sid = s["id"]
+            if sid in self.operations:      # an App's store that is read later: this rewind is only not over yet
+                continue
             try:
                 # A session that runs, or whose workspace is gone, went on after that rewind: nothing to compare.
                 if s["status"] not in ACTIVE and not s["workspace_removed"] \
@@ -2686,7 +2777,7 @@ class Manager:
                                                       self.db.sessions_to_erase(app_id)):
                 with _settles_erase(f"App {app_id}"):
                     async with contextlib.AsyncExitStack() as claims:
-                        for sid in self.db.app_session_ids(app_id):
+                        for sid in self._known_sessions(app_id):
                             await claims.enter_async_context(self._erase_claim(sid))
                         await self._erase_app(app_id)
 
@@ -2694,11 +2785,20 @@ class Manager:
         """Erase a revoked App's store and folder and its hosted CLIs' state and login volumes (#371), leaving a
         tombstone in the registry: its running sessions are stopped and their sandboxes removed first. A step that failed
         is done again by a repeat, with those before it. Once the removal of the folder has begun, a repeat only goes on
-        with that, since the store may be gone already (`only_removal_left`)."""
+        with that, since the store may be gone already (`only_removal_left`). A store that can't be read holds up the
+        erase, a missing one does not."""
         from . import storage
         removing = self.db.only_removal_left(app_id)
-        await self._settled_thread(self._refuse_linked_folders, app_id, removing)
+        unread = None if removing else await self._settled_thread(self.db.unread, app_id)
+        # Whose files are behind a linked workspaces folder can't be told without the store.
+        await self._settled_thread(self._refuse_linked_folders, app_id, removing or bool(unread and unread.missing)
+                                   or not unread and await self._settled_thread(self._lacks_sessions, app_id))
         if not removing:
+            if unread and not unread.missing:
+                log.warning("the erase of App %s waits until its store can be read: %s%s", app_id, storage.readable(str(unread)),
+                            "" if unread.exchanged else ". If it is lost for good, move it away: without a store, the erase is done "
+                            "with what is in the App's folder")
+                raise EraseIncomplete("this App's store could not be read; the next cleanup tries again")
             await self._erase_app_outside_its_folder(app_id)
         await self._settled_thread(self._erase_path, storage.app_root(self.cfg, app_id),
                                    lambda _folder: self.db.drop_app(app_id), _APP_FILES_STAY)
@@ -2707,12 +2807,24 @@ class Manager:
     async def _erase_app_outside_its_folder(self, app_id: str) -> None:
         """What the App's store is needed for: its sessions and end users are known only from there."""
         from . import cli_domains
-        for sid in self.db.app_session_ids(app_id):
-            await self._stop_run(sid)
+        for sid in self._known_sessions(app_id):
+            if self.db.sessions.get_session(sid) is None:       # the App's store was exchanged
+                if task := self.tasks.get(sid):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            else:
+                await self._stop_run(sid)
             await self._remove_sandbox(sid)
         await self._settled_thread(self._erase_linked_workspaces, app_id)
         if self.cfg.backends:
             await cli_domains.drop_app_volumes(self.cfg.backends, app_id)
+        if self.db.unread(app_id):
+            log.warning("the store of App %s is missing, so its end users aren't known: the Docker volumes with their sign-ins "
+                        "(harness-eu-...) may stay", app_id)
+            return
+        if await self._settled_thread(self._lacks_sessions, app_id):
+            log.warning("the store of App %s was exchanged, so it may not know all of its end users: the Docker volumes with "
+                        "their sign-ins (harness-eu-...) may stay", app_id)
         end_users = await self._settled_thread(self.db.for_app(app_id).sessions.end_users)
         if end_users:  # every end user's login and CLI state goes with the App (#365)
             try:
@@ -2728,7 +2840,7 @@ class Manager:
         of the App's folder would take only the link and leave the files, and whose those are can't be told from there. So
         the erase isn't done while such a link leads to files or nowhere, and nothing of them is removed. The sessions' own
         files behind a linked workspaces folder are known while the App's store is there (`_erase_linked_workspaces`), but
-        no more once `removing`. What is in `workspaces` is the sessions' own to link: of that, as of links still deeper,
+        no more once `removing`, or without the store. What is in `workspaces` is the sessions' own to link: of that, as of links still deeper,
         only the links are removed."""
         from . import storage
         from .app_stores import APP_STORE_FILE
@@ -2760,12 +2872,14 @@ class Manager:
         """`needed`: it is the App's store, without which the erase doesn't know the App's sessions and end users."""
         from . import storage
         link, name = storage.read_link(path), storage.readable(path)
+        lost = f". If the store is lost for good, remove the link {name}: the erase is done then with what is in the App's folder" \
+            if needed and storage.lost_link(path) else ""
         what = f"is a link to {link}" if link else "may be a link or a folder: where it leads can't be read"
         if needed:
             log.warning("the erase of App %s is incomplete: %s %s. It is the App's own store, and the erase needs what is in it. "
                         "Stop the server in the ordinary way. Move the store itself to where the link is, and to beside it the "
                         "files that have the store's name with -wal or -shm after it, if there are any: they need the store's new "
-                        "name before that ending. Then start the server again. The next cleanup goes on", app_id, name, what)
+                        "name before that ending. Then start the server again. The next cleanup goes on%s", app_id, name, what, lost)
         else:
             log.warning("the erase of App %s is incomplete: %s %s. Whose files are there can't be told, so none is removed. "
                         "Look at them and remove the App's, or move them to where the App's folder is; then remove %s "
@@ -2779,7 +2893,7 @@ class Manager:
         root = storage.workspaces_dir(self.cfg, OWNER_USER_ID, app_id)
         if not storage.is_reparse_point(root):
             return
-        sessions = [s for sid in self.db.app_session_ids(app_id) if (s := self.db.sessions.get_session(sid))]
+        sessions = [s for sid in self._known_sessions(app_id) if (s := self.db.sessions.get_session(sid))]
         for s in sessions:
             self._erase_workspace(s, root)
         for s in sessions:      # now that each own one is gone, so that no row holds up the erase with another's
@@ -2815,6 +2929,7 @@ class Manager:
         counted from their last activity. A failing one is logged and the sweep goes on, unless it was cancelled
         meanwhile: then it ends there."""
         now = time.time() if now is None else now
+        await self.read_unread_apps()
         report: dict[str, list] = {"apps_erased": [], "sessions_expired": []}
         for row in self.db.apps.pending_erasures(due_by=now):
             try:
@@ -2825,7 +2940,7 @@ class Manager:
                 raise_pending_cancel(e)
         defaults = {k["id"]: k.get("retention_days") for k in self.db.main.credentials.list_api_keys()}
         for app_id in defaults:
-            if app_id == "app-web" or self.db.only_removal_left(app_id):
+            if app_id == "app-web" or self.db.only_removal_left(app_id) or self.db.unread(app_id):
                 continue
             try:
                 if self.db.store_path(app_id).is_file():

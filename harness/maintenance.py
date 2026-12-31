@@ -39,8 +39,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import projects, audit_context, operation_audit, storage
+from .app_stores import EXCHANGED, MOVED, WEB_APP_ID, SessionStores, StoreUnread
 from .config import Config
-from .db import Database, raise_pending_cancel
+from .db import raise_pending_cancel
 from .fileops import SizeUnknown, remove_tree
 from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
@@ -106,7 +107,7 @@ class HandBackFailed(PermissionError):
 
 
 class Maintenance:
-    def __init__(self, cfg: Config, db: Database, runner: Runner, image_archive=None):
+    def __init__(self, cfg: Config, db: SessionStores, runner: Runner, image_archive=None):
         self.cfg = cfg
         self.db = db
         self.runner = runner
@@ -175,7 +176,7 @@ class Maintenance:
                                            "apps_erased", "sessions_expired")):
                     log.info("cleanup: %s", {k: len(v) for k, v in report.items() if isinstance(v, list)})
                 # Preserve aggregate effect evidence even if audit settlement fails.
-                self.last_report = {key: len(value) if isinstance(value, list) and key != "errors" else value
+                self.last_report = {key: len(value) if isinstance(value, list) and key not in ("errors", "warnings") else value
                                     for key, value in report.items()}
                 audit.update(removed=sum(len(report[k]) for k in (
                     "containers_removed", "workspaces_removed", "orphans_removed", "apps_erased")),
@@ -185,7 +186,8 @@ class Maintenance:
     def _log_kept(self, kept: list[dict]) -> None:
         """Name each kept workspace with its reason in the log, once until the reason changes: the report that the API
         returns holds counts only."""
-        reasons = {entry["session"]: str(entry["reason"])[:500] for entry in kept}
+        # What an App's unread store keeps has been logged when it could not be read (`SessionStores.unread`).
+        reasons = {entry["session"]: str(entry["reason"])[:500] for entry in kept if "app" not in entry}
         for sid, reason in reasons.items():
             if self._kept.get(sid) != reason:
                 log.warning("cleanup kept workspace %s: %r", sid, reason)
@@ -211,6 +213,12 @@ class Maintenance:
                                       "--format", "{{json .}}"], timeout=60)
         if code != 0:
             return
+        try:
+            unread = await asyncio.to_thread(self.db.unread_apps)
+        except OSError as e:
+            log.warning("container sweep: the Apps' folder can't be listed (%s), so each container of an unknown session is "
+                        "left alone", type(e).__name__)
+            unread = None
         idle = self.cfg.cleanup.container_idle_hours * 3600
         install = install_identity(self.cfg.data_dir)
         for line in out.splitlines():
@@ -222,7 +230,17 @@ class Maintenance:
             sid = labels.get("agent-harness.session", "")
             if labels.get(INSTALL_LABEL, install) != install:   # another install's, on the same engine
                 continue
-            s = self.db.sessions.get_session(sid) if sid else None
+            try:
+                s = self.db.sessions.get_session(sid) if sid else None
+            except Exception as e:  # noqa: BLE001 - one session that can't be read holds up no other's container
+                log.warning("container sweep: %s was left alone, its session can't be read: %s", item.get("Names"),
+                            type(e).__name__)
+                continue
+            if s is None and sid and (unread is None or WEB_APP_ID in unread or self.db.app_of(sid)
+                                      or any(self._may_have_workspace(app_id, sid) for app_id in unread)):
+                log.info("container sweep: %s was left alone, it may belong to a session of a store that isn't known",
+                         item.get("Names"))
+                continue
             if INSTALL_LABEL not in labels and s is None:
                 # No install label and a session this install does not know: it may be another install's (one that
                 # does not label its containers), so it is left alone.
@@ -247,6 +265,13 @@ class Maintenance:
                                 item["Names"], e)
             self.runner._sandboxes.pop(sid, None)
             report["containers_removed"].append(item["Names"])
+
+    def _may_have_workspace(self, app_id: str, sid: str) -> bool:
+        root = storage.workspaces_dir(self.cfg, OWNER_USER_ID, app_id)
+        try:
+            return storage.is_there(root / sid) or bool(storage.lost_link(root))
+        except OSError:
+            return True
 
     async def _container_sizes(self) -> list[dict]:
         if self.cfg.fake_model is not None:
@@ -286,7 +311,12 @@ class Maintenance:
 
         def kept(name: str, e: Exception, what: str = "list the workspaces") -> None:
             report["kept"].append({"session": name, "reason": f"could not {what}: {type(e).__name__}: {e}"})
+        unread: dict[str, StoreUnread] = {}
         for root in self._workspace_roots(kept):
+            app_id = self._whose_store(root)
+            if why := self.db.unread(app_id):
+                unread[app_id] = why
+                continue
             try:
                 paths = sorted(root.iterdir()) if root.is_dir() else []
             except OSError as e:
@@ -296,12 +326,28 @@ class Maintenance:
                 try:
                     if path.is_dir() and not is_reparse_point(path):
                         self._clean_workspace(path, now, retention, report, root)
+                except StoreUnread as e:
+                    unread[app_id] = e
+                    break
                 except Exception as e:  # noqa: BLE001 - see above
                     kept(path.name, e, "remove the workspace")
                     fault = f"workspaces: {type(e).__name__}: {e}"[:500]
-                    if not isinstance(e, OSError) and fault not in report["errors"]:    # not about this one folder
+                    # Not about this one folder, or its App.
+                    if not isinstance(e, OSError) and fault not in report["errors"]:
                         log.exception("cleanup of workspace %s failed", path.name)
                         report["errors"].append(fault)
+        if unread:
+            report["kept"] += [{"session": "", "app": app_id, "reason": str(why)} for app_id, why in unread.items()]
+            owners = unread.pop(WEB_APP_ID, None)
+            report["warnings"] = ["the store of the owner's and members' sessions is not the one that the server has open, so "
+                                  "nothing in their workspaces was removed as left over. The server's log names it. " + MOVED] if owners else []
+            if unread:
+                report["warnings"].append(f"the sessions of {len(unread)} App(s) could not be read, so nothing in their folders "
+                                          "was removed as left over. The server's log names each App and says what to do")
+
+    def _whose_store(self, root: Path) -> str:
+        """The App in whose store the sessions with a workspace in `root` are."""
+        return root.parent.name if root.parent.parent == self.cfg.data_dir / "apps" else WEB_APP_ID
 
     def _clean_workspace(self, path, now: float, retention: float, report: dict, root: Path | None = None) -> None:
         s = self.db.sessions.get_session(path.name)
@@ -309,6 +355,16 @@ class Maintenance:
             if now - path.stat().st_mtime <= 3600:  # never race a session being created
                 return
             root = root or path.parent
+            # Asked again for each: the store can go or be exchanged at any time.
+            if why := self.db.unread(self._whose_store(root)):
+                raise why
+            if self.db.app_of(path.name):
+                if self.db.sessions.get_session(path.name):     # it was read only now
+                    return
+                report["kept"].append({"session": path.name, "reason": "its App's store has no such session any more, though "
+                                       "it had one. After the next start the workspace counts as left over and is removed, so "
+                                       f"move what you need. If the store is the wrong one: {EXCHANGED}"})
+                return
             if root != self.cfg.workspaces_dir and storage.is_reparse_point(root):
                 report["kept"].append({"session": storage.readable(path), "reason": "no session has that name, and the "
                                        "workspaces folder is a link, so whose it is can't be told"})
