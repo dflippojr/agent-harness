@@ -233,6 +233,29 @@ class UntrustedToolError(ToolError):
         self.banner = banner
 
 
+_WORD_MOST = 128    # characters. No id is longer. A longer run is cut where the limit is, also through an id in it
+_WORD_END, _WORD_START = re.compile(r"[\w%-]*\Z", re.ASCII), re.compile(r"[\w%-]*", re.ASCII)
+
+
+def _split_word(text: str, at: int) -> tuple[int, int]:
+    """Where the word begins and ends that a cut at `at` would split; `at` twice when it would split none."""
+    before = _WORD_END.search(text[max(0, at - _WORD_MOST):at])
+    after = _WORD_START.match(text[at:at + _WORD_MOST])
+    left, right = len(before[0]) if before else 0, len(after[0]) if after else 0
+    return (at - left, at + right) if left and right and left + right <= _WORD_MOST else (at, at)
+
+
+def first_part(text: str, most: int) -> str:
+    """At most the first `most` characters. A word that the cut would split is left out, since the log couldn't
+    tell a part of an id from other text (harness/log_codes.py); one of over `_WORD_MOST` characters is split all the same."""
+    return text if len(text) <= most else text[:_split_word(text, most)[0]]
+
+
+def last_part(text: str, most: int) -> str:
+    """At most the last `most` characters, as `first_part` cuts."""
+    return text if len(text) <= most else text[_split_word(text, len(text) - most)[1]:]
+
+
 def truncate_middle(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text

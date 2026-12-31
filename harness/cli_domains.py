@@ -36,7 +36,9 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import log_codes
 from .config import is_volume_name
+from .fileops import first_part
 from .sandbox import CLIENT_DRAIN, run_cmd
 
 log = logging.getLogger("harness.cli_domains")
@@ -249,7 +251,7 @@ async def prepare(backend: str, cfg, app_id: str = "", end_user: str = "") -> No
         return
     code, out, err = await run_cmd(prepare_command(backend, cfg, app_id, end_user), timeout=120)
     if code != 0:
-        raise RuntimeError(f"could not prepare the {backend} volumes: {(err or out).strip()[:300]}")
+        raise RuntimeError(f"could not prepare the {backend} volumes: {first_part((err or out).strip(), 300)}")
     _prepared.add(key)
 
 
@@ -351,7 +353,7 @@ async def _volume_present(volume: str) -> bool:
         return True
     if _no_such_volume(volume, err):
         return False
-    raise EraseFailed(f"could not confirm that the CLI volume {volume} exists: {err.strip()[:300]}", stopped=True)
+    raise EraseFailed(f"could not confirm that the CLI volume {volume} exists: {first_part(err.strip(), 300)}", stopped=True)
 
 
 async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, end_user: str = "") -> None:
@@ -377,7 +379,8 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
     try:
         code, out, err = await run_cmd(command, timeout=120, input_=source, drain=CLIENT_DRAIN)
         if code == 0:
-            log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip())
+            log.info("erased %s history %s (%s items)", backend, conversation_id, out.strip(),
+                     extra=log_codes.holds(conversation_id))
             return
         stopped = await container_gone(name)  # the same check whatever the answer: output alone does not end a process
     except asyncio.CancelledError:
@@ -389,7 +392,7 @@ async def erase_history(backend: str, cfg, app_id: str, conversation_id: str, en
         from .backends.print_mode import PRINT_MODE_PARSERS
         if PRINT_MODE_PARSERS[cfg.parser].erase_missing(f"{err}\n{out}", conversation_id):
             return  # nothing left of it
-    raise EraseFailed(f"could not erase {backend} history {conversation_id}: {(err or out).strip()[:300]}",
+    raise EraseFailed(f"could not erase {backend} history {conversation_id}: {first_part((err or out).strip(), 300)}",
                       stopped=stopped, name=name)
 
 
@@ -423,7 +426,7 @@ async def drop_app_volumes(backends: dict, app_id: str) -> None:
         raise RuntimeError(f"could not remove the CLI volumes of App {app_id}: a volume name is not a Docker volume name")
     code, out, err = await run_cmd(["docker", "volume", "rm", "-f", "--", *names], timeout=120)
     if code != 0:
-        raise RuntimeError(f"could not remove the CLI volumes of App {app_id}: {(err or out).strip()[:300]}")
+        raise RuntimeError(f"could not remove the CLI volumes of App {app_id}: {first_part((err or out).strip(), 300)}")
     log.info("removed the CLI volumes of App %s", app_id)
 
 
@@ -440,5 +443,5 @@ async def drop_end_user_volumes(app_id: str, end_users: list[str], backends=END_
         _prepared.discard(key)
     code, out, err = await run_cmd(["docker", "volume", "rm", "-f", "--", *names], timeout=120)
     if code != 0:
-        raise RuntimeError(f"could not remove end-user volumes of App {app_id}: {(err or out).strip()[:300]}")
+        raise RuntimeError(f"could not remove end-user volumes of App {app_id}: {first_part((err or out).strip(), 300)}")
     log.info("removed %s end-user volumes", len(names))

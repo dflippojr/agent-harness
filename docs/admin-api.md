@@ -527,7 +527,8 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   backups keep the App's store until they rotate out.
 - **When the erase of an App fails.** The App stays in `GET /api/admin/v1/apps/erasures`, `apps_erased` doesn't count it,
   and every later sweep tries again, also after a restart. Nothing has to be sent. The server's log says what
-  failed, for a folder that stays with its full path: put that right (a file that another program holds open, say, or one that
+  failed, for a folder that stays with its path, in which a code stands in place of a session's id
+  ([From a line to the folder or container](production-signals.md#from-a-line-to-the-folder-or-container)): put that right (a file that another program holds open, say, or one that
   belongs to another user), and the next sweep goes on where this one stopped. Once the removal of the folder has begun,
   the App's store is never opened again, no later backup has the App's store or transcripts, and the App can't be restored.
   The failure holds up no other App's erase. An earlier erase in the App, or of it, does hold this one up in two cases: its
@@ -565,8 +566,8 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   in the right one.
 - **Links in an App's folder.** The server makes none itself. The erase fails where the App's folder is a link. It also
   fails where one of these in it is a link that leads to files or nowhere: the store `harness.sqlite3`, `pre-migration`,
-  `transcripts`, `checkpoints`, `artifacts`, or an entry right in one of the last three. The log names the link and, if that
-  can be read, where it leads: whose the files are can't be told, so none is removed. Remove or move them and the link, and
+  `transcripts`, `checkpoints`, `artifacts`, or an entry right in one of the last three. The log names the link (with a code for
+  a session's id, as above) and, if that can be read, where it leads: whose the files are can't be told, so none is removed. Remove or move them and the link, and
   the next sweep goes on. The erase needs the store, though: stop the server in the ordinary way, move the store itself to
   where the link is, and start the server again. The files beside the store that have its name with `-wal` or `-shm` after
   it, if there are any, go with it, and need the store's new name before that ending.
@@ -575,7 +576,8 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   that ran on the server, the erase fails. Once the removal of the App's folder has begun, or when the App's store
   is missing or lacks a session that the App had, a link there is treated like the others. The ordinary
   cleanup, too, removes behind such a link, an App's or a member's, only what is a session's. A folder without a session is
-  kept there: once it is over an hour old, `kept` counts it and the log names it. In the owner's own workspaces folder,
+  kept there: once it is over an hour old, `kept` counts it and the log names it, a session's id by its code
+  ([From a line to the folder or container](production-signals.md#from-a-line-to-the-folder-or-container)). In the owner's own workspaces folder,
   whose place the configuration says, it is removed also behind a link.
 - **What can stay after an erase that is done.** What a session's workspace leads to, where that is a link or has links in
   it; what any other link in the App's folder leads to that isn't named above, for example one deeper in `checkpoints`: only

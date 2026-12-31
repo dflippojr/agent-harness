@@ -74,7 +74,9 @@ Allowlist: plex-webhook, prometheus, grafana, cadvisor, ntfy, harness-demo. Port
   git can't tell. In a linked worktree, commits that only its reflog names count as well, so a workspace stays after
   commits there were amended or rebased. One that was moved without git keeps the workspace until
   `git worktree repair <folder>`. Files that git ignores, such as build output, don't keep one. The Server's
-  log names each workspace that stays, with the reason; Discard in review removes it by hand.
+  log names each workspace that stays, by the code of its session's id
+  ([From a line to the folder or container](production-signals.md#from-a-line-to-the-folder-or-container)), with
+  the reason; Discard in review removes it by hand.
   A removed workspace makes the session read-only (continue with "Run again").
 - Workspace quota 5 GB (per-project `quota_mb`): checked after `run_shell`, `git_clone`, and `write_file`, at most
   every 30 s until the workspace is past 80% of quota. Growing past the quota stops the run (`quota_exceeded`);

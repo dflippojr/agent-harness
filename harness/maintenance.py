@@ -42,7 +42,7 @@ from . import projects, audit_context, operation_audit, storage
 from .app_stores import EXCHANGED, MOVED, WEB_APP_ID, SessionStores, StoreUnread
 from .config import Config
 from .db import raise_pending_cancel
-from .fileops import SizeUnknown, remove_tree
+from .fileops import SizeUnknown, first_part, remove_tree
 from .principal import OWNER_USER_ID
 from .storage import checkpoints_dir
 from .runner_contract import RunnerError
@@ -187,7 +187,7 @@ class Maintenance:
         """Name each kept workspace with its reason in the log, once until the reason changes: the report that the API
         returns holds counts only."""
         # What an App's unread store keeps has been logged when it could not be read (`SessionStores.unread`).
-        reasons = {entry["session"]: str(entry["reason"])[:500] for entry in kept if "app" not in entry}
+        reasons = {entry["session"]: first_part(str(entry["reason"]), 500) for entry in kept if "app" not in entry}
         for sid, reason in reasons.items():
             if self._kept.get(sid) != reason:
                 log.warning("cleanup kept workspace %s: %r", sid, reason)
@@ -546,7 +546,7 @@ class Maintenance:
         finally:
             _remove_helper(name)
         if done.returncode != 0:
-            detail = ((done.stderr or "") + (done.stdout or "")).strip()[:300]
+            detail = first_part(((done.stderr or "") + (done.stdout or "")).strip(), 300)
             raise HandBackFailed(f"could not hand {path.name} back to the daemon user: docker exited "
                                  f"{done.returncode}: {detail}")
         log.info("handed workspace %s back to the daemon user", path.name)

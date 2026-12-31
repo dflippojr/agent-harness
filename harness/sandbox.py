@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from .config import SandboxConfig
 from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
-from .fileops import CappedStream
+from .fileops import CappedStream, first_part, last_part
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
@@ -340,7 +340,7 @@ def install_owner(install: str, workspace_of: Callable[[str], str | None]) -> Ca
 def network_option_error(net: str, detail: str) -> SandboxUnavailable:
     return SandboxUnavailable(
         f"could not create sandbox network {net} with {' and '.join(NO_HOST_ADDRESS)} (needs Docker Engine 28.0 or "
-        f"newer): {detail.strip()[:300]}")
+        f"newer): {first_part(detail.strip(), 300)}")
 
 
 def _diagnostic(text: str) -> list[str]:
@@ -364,7 +364,7 @@ async def _running_session_containers(session_id: str, install: str) -> list[str
                                     "--filter", "status=restarting",
                                     "--format", f'{{{{.ID}}}} {{{{.Label "{INSTALL_LABEL}"}}}}'], timeout=30)
     if code != 0:
-        raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
+        raise SandboxUnavailable(f"docker is not reachable: {first_part((err or out).strip(), 300)}")
     running: list[str] = []
     for line in out.splitlines():
         cid, _, owner = line.strip().partition(" ")
@@ -410,7 +410,7 @@ async def ensure_engine() -> None:
     if _engine_checked:
         return
     code, out, err = await run_cmd(["docker", "version", "--format", "{{.Server.Version}}"], timeout=30)
-    problem = engine_problem(out) if code == 0 else f"could not read the Docker Engine version: {(err or out).strip()[:300]}"
+    problem = engine_problem(out) if code == 0 else f"could not read the Docker Engine version: {first_part((err or out).strip(), 300)}"
     if problem:
         raise SandboxUnavailable(f"{problem}: the sandbox networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}")
     _engine_checked = True
@@ -423,7 +423,7 @@ async def inspect_network(net: str) -> dict | None:
     if code != 0:
         if network_not_found(f"{out}\n{err}", net):
             return None
-        raise SandboxUnavailable(f"could not inspect network {net}: {(err or out).strip()[:300]}")
+        raise SandboxUnavailable(f"could not inspect network {net}: {first_part((err or out).strip(), 300)}")
     info = one_network(out)
     if info is None:
         raise SandboxUnavailable(f"could not read the inspection of network {net}")
@@ -515,7 +515,7 @@ def cli_network_problem(net: str, setting: str = "") -> str | None:
     if not _engine_checked:
         code, out, err = docker_sync(["version", "--format", "{{.Server.Version}}"])
         problem = engine_problem(out) if code == 0 else \
-            f"could not read the Docker Engine version: {(err or out).strip()[:300]}"
+            f"could not read the Docker Engine version: {first_part((err or out).strip(), 300)}"
         if problem:
             return f"{problem}: the CLI backend networks need 28.0 or newer for {' and '.join(NO_HOST_ADDRESS)}"
         _engine_checked = True
@@ -523,7 +523,7 @@ def cli_network_problem(net: str, setting: str = "") -> str | None:
     if code != 0:
         if network_not_found(f"{out}\n{err}", net):
             return f"network {net} does not exist"
-        return f"could not inspect network {net}: {(err or out).strip()[:300]}"
+        return f"could not inspect network {net}: {first_part((err or out).strip(), 300)}"
     info = one_network(out)
     if info is None:
         return f"could not read the inspection of network {net}"
@@ -562,7 +562,7 @@ async def ensure_networks(cfg: SandboxConfig) -> str:
     await ensure_engine()
     code, out, err = await run_cmd(["docker", "network", "ls", "--format", "{{.Name}}"], timeout=30)
     if code != 0:
-        raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
+        raise SandboxUnavailable(f"docker is not reachable: {first_part((err or out).strip(), 300)}")
     existing = set(out.split())
     if cfg.network not in existing:
         code, out, err = await run_cmd(["docker", "network", "create", *SANDBOX_NETWORK_OPTIONS, cfg.network],
@@ -594,7 +594,7 @@ async def inspect_container(ref: str) -> dict | None:
     if code != 0:
         if container_not_found(f"{out}\n{err}", ref):
             return None
-        raise SandboxUnavailable(f"could not inspect container {ref}: {(err or out).strip()[:300]}")
+        raise SandboxUnavailable(f"could not inspect container {ref}: {first_part((err or out).strip(), 300)}")
     try:
         found = json.loads(out)
     except ValueError:
@@ -636,7 +636,7 @@ async def _drop_network(net_id: str, members: list[str]) -> None:
         await run_cmd(["docker", "network", "disconnect", "-f", net_id, member], timeout=30)
     code, out, err = await run_cmd(["docker", "network", "rm", net_id], timeout=30)
     if await inspect_network(net_id) is not None:
-        raise PlacementError(f"could not remove network {net_id}: {(err or out).strip()[:300] or 'it is still there'}")
+        raise PlacementError(f"could not remove network {net_id}: {first_part((err or out).strip(), 300) or 'it is still there'}")
 
 
 async def remove_egress_network(cfg: SandboxConfig, session_id: str, owns: Callable[[dict], bool]) -> bool:
@@ -719,7 +719,7 @@ class Sandbox:
             if cid == self.container_id:
                 self._retire = True     # still removed before anything else uses the sandbox
             await run_cmd(["docker", "kill", cid], timeout=30)   # what runs in it ends even while it stays
-            raise SandboxUnavailable(f"could not remove sandbox container {cid[:12]}: {(err or out).strip()[:300]}")
+            raise SandboxUnavailable(f"could not remove sandbox container {cid[:12]}: {first_part((err or out).strip(), 300)}")
         self.staying.discard(cid)
         if cid == self.container_id:
             self.container_id, self.name, self._retire = "", "", False
@@ -757,7 +757,7 @@ class Sandbox:
         code, out, err = await run_cmd(["docker", "ps", "-a", "--no-trunc", "--filter",
                                         f"label={SANDBOX_LABEL}={self.session_id}", "--format", "{{.ID}}"], timeout=30)
         if code != 0:
-            raise SandboxUnavailable(f"docker is not reachable: {(err or out).strip()[:300]}")
+            raise SandboxUnavailable(f"docker is not reachable: {first_part((err or out).strip(), 300)}")
         found = out.split()
         if any(not FULL_ID.fullmatch(cid) for cid in found):
             raise SandboxUnavailable("could not read the list of sandbox containers")
@@ -857,7 +857,7 @@ class Sandbox:
                 raise PlacementError(f"sandbox network {self.cfg.network} changed before the container started")
             code, out, err = await run_cmd(["docker", "start", cid], timeout=60)
             if code != 0:
-                raise SandboxUnavailable(f"could not start sandbox container {self.name}: {(err or out).strip()[:300]}")
+                raise SandboxUnavailable(f"could not start sandbox container {self.name}: {first_part((err or out).strip(), 300)}")
             info = await inspect_container(cid)
             if info is None or (info.get("State") or {}).get("Status") != "running" or not self._placed(info, expected):
                 _networks_checked.pop(self.cfg.network, None)   # checked again before the next container
@@ -906,7 +906,7 @@ class Sandbox:
                 await self._settle_attempts()
             except Exception as e:
                 log.warning("sandbox %s: %s", self.legacy_name, e)
-            raise SandboxUnavailable(f"could not create sandbox container: {(err or out).strip()[:500]}")
+            raise SandboxUnavailable(f"could not create sandbox container: {first_part((err or out).strip(), 500)}")
         self._attempts.remove((name, ended))
         self.container_id, self.name, self._found = cid, name, True
         await self._start(cid, net_id)
@@ -998,7 +998,7 @@ class Sandbox:
         for member in (proxy_id, cid):   # a new network has no members, so any error is a failure
             code, out, err = await run_cmd(["docker", "network", "connect", egress_id, member], timeout=30)
             if code != 0:
-                raise SandboxUnavailable(f"could not enable network: {(err or out).strip()[:300]}")
+                raise SandboxUnavailable(f"could not enable network: {first_part((err or out).strip(), 300)}")
         # What Docker reports, not what the connects said: the proxy on this network, and the session container on
         # exactly its sandbox network and this one (checked by the exec's own admission).
         proxy_networks = attachments(await self._inspect_held(cid, proxy_id) or {})
@@ -1052,7 +1052,7 @@ class Sandbox:
         try:
             code, out, err = await self._with_egress(
                 lambda egress: self._run_in(self._proxy_env(), self.setup, SETUP_TIMEOUT, egress))
-            detail = "" if code == 0 else f"exit {code}: {(err or out).strip()[-500:]}"
+            detail = "" if code == 0 else f"exit {code}: {last_part((err or out).strip(), 500)}"
         except (ProxyNotRunning, DiskLimitExceeded) as e:
             code, detail = 1, str(e)
         except SandboxUnavailable:
@@ -1195,7 +1195,7 @@ class Sandbox:
             return True, ""
         if cid == self.container_id:
             self._retire = True
-        detail = ((err or out).strip()[-300:] or f"docker rm exit {code}") + "; "
+        detail = (last_part((err or out).strip(), 300) or f"docker rm exit {code}") + "; "
         code, out, err = await run_cmd(["docker", "kill", cid], timeout=30)
         if code == 0:
             return True, ""
@@ -1205,7 +1205,7 @@ class Sandbox:
             info = {}
         if info is None or (info.get("State") or {}).get("Status") in ("exited", "dead", "created"):
             return True, ""
-        return False, detail + ((err or out).strip()[-300:] or f"docker kill exit {code}")
+        return False, detail + (last_part((err or out).strip(), 300) or f"docker kill exit {code}")
 
     def mark_recovered(self) -> None:
         """The run this sandbox serves was recovered after a daemon restart or crash: an earlier process may have left
@@ -1242,7 +1242,7 @@ class Sandbox:
             self.stop_failed = code != 0
             if self.stop_failed:
                 log.warning("sandbox %s: docker stop failed (exit %s): %s", self.name or self.legacy_name, code,
-                            err.strip()[-300:])
+                            last_part(err.strip(), 300))
             if self._sweep_running and not idle:
                 try:
                     await self._remove_left_running()

@@ -498,9 +498,10 @@ prompted >`, then reads the code from stdin. Codex stays display-only (`codex lo
 - **A CLI that can't be stopped:** the run waits up to 60 seconds (`CLI_STOP_SECONDS`), then ends and gives back its slot
   and its place under the running cap. Only the login stays locked. Runs that wait for it, and new ones, fail with a
   retryable `provider_unavailable` that names the session and says to try again. The Server tries again every 15
-  seconds and frees the login as soon as the container is gone. If Docker can't remove the container (the log names
-  it), remove it by hand with `docker rm -f <container>`, and the next try finds it gone. Remove it before you restart
-  the Server.
+  seconds and frees the login as soon as the container is gone. If Docker can't remove the container, remove it
+  by hand with `docker rm -f <container>`, and the next try finds it gone. The log names it with a code in place of the
+  session's id: [From a line to the folder or container](production-signals.md#from-a-line-to-the-folder-or-container)
+  has the command that finds it. Remove it before you restart the Server.
 
 #### Claude: the owner's long-lived token (#390)
 
