@@ -19,6 +19,7 @@ from .db import CoreStore, _reads, _writes
 
 APP_LIMITS_META = "app_limits:"           # meta key prefix: an App's owner-set session caps (#524)
 APP_LIMIT_KEYS = ("max_running", "max_queued")
+APP_ERASING_META = "app_erasing:"         # meta key prefix: of an App's erase only the removal of its folder is left
 
 
 class AppStore(CoreStore):
@@ -36,13 +37,31 @@ class AppStore(CoreStore):
         return [dict(r) for r in rows]
 
     @_writes
+    def mark_app_erasing(self, kid: str, sessions: int) -> None:
+        """Note that of App `kid`'s erase only the removal of its folder is left, and how many `sessions` it had. From then
+        on its store is never opened again, also after a restart, since part of it can be gone, and nothing else knows the
+        number: a note that is there already stays as it is. `mark_app_erased` takes the note away."""
+        with self.lock:
+            self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                              (APP_ERASING_META + kid, json.dumps({"at": time.time(), "sessions": sessions})))
+
+    @_reads
+    def apps_erasing(self) -> dict[str, int]:
+        """The Apps with a note of `mark_app_erasing`, each with its number of sessions, 0 where the note has none."""
+        with self.lock:
+            rows = self.conn.execute("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+                                     (len(APP_ERASING_META), APP_ERASING_META)).fetchall()
+        notes = {r["key"][len(APP_ERASING_META):]: json.loads(r["value"]) for r in rows}
+        return {kid: note["sessions"] if isinstance(note, dict) else 0 for kid, note in notes.items()}
+
+    @_writes
     def mark_app_erased(self, kid: str) -> None:
         """Leave only a tombstone of an erased App in the registry: its id, name, kind and dates. Its settings,
         provider credentials and error counts go with its store.
 
         One transaction across stores, on purpose (#992 decision 4): the tombstone (`api_keys`, CredentialStore's), the
         provider credentials (`app_provider_credentials`, CredentialStore's), the settings (this store's) and the
-        `app_error:`/`app_limits:` meta keys commit together or not at all, so a failed erase never leaves an App
+        `app_error:`/`app_limits:`/`app_erasing:` meta keys commit together or not at all, so a failed erase never leaves an App
         half-erased. `tests/test_app_retention.py` checks that."""
         with self.lock:
             if self.conn.execute("SELECT 1 FROM api_keys WHERE id = ? AND kind = 'web'", (kid,)).fetchone():
@@ -51,7 +70,8 @@ class AppStore(CoreStore):
                               "retention_days = NULL WHERE id = ?", (time.time(), kid))
             self.conn.execute("DELETE FROM app_settings WHERE app_id = ?", (kid,))
             self.conn.execute("DELETE FROM app_provider_credentials WHERE app_id = ?", (kid,))
-            self.conn.execute("DELETE FROM meta WHERE key IN (?, ?)", ("app_error:" + kid, APP_LIMITS_META + kid))
+            self.conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
+                              ("app_error:" + kid, APP_LIMITS_META + kid, APP_ERASING_META + kid))
 
     @_writes
     def set_app_retention(self, kid: str, days: float | None) -> bool:

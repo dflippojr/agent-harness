@@ -217,6 +217,7 @@ class _NoText:
         return os.readlink(path, **kwargs)
 
 
+# Shows the own place alone: while the link there can't be removed, the erase isn't done. The recorded place is further below.
 def test_an_erase_is_not_done_while_a_link_of_an_unknown_kind_stays(app, tmp_path, monkeypatch):
     (sid, own), (other, _) = app.session(), app.session()
     fileops.remove_tree(own)
@@ -296,7 +297,8 @@ def test_an_erase_is_not_done_while_the_recorded_place_is_a_link_of_an_unknown_k
     with monkeypatch.context() as patch:
         patch.setattr(storage, "os", _NoText(link))
         app.refused(sid, other)
-    assert there(link) and f"{link} (a link to a place that can't be read" in said(caplog)
+    assert there(link) and f"{link} (it may be a link or a folder" in said(caplog)
+    assert "a link to" not in said(caplog) and "Look at what is in it" in said(caplog)
     os.unlink(link)
     assert app.erase(sid) == 204
 
@@ -343,7 +345,7 @@ def test_an_erase_is_not_done_while_the_recorded_folder_is_of_unknown_owner(app,
     assert app.erase(sid) == 503
     assert (unknown / "stuck").exists()
     assert str(unknown) in caplog.text and "Look at what is in it" in caplog.text
-    assert "no session was found by exactly that name" in caplog.text and "(a link to" not in caplog.text
+    assert "no session of this App (or account) was found by exactly that name" in caplog.text and "(a link to" not in caplog.text
     unknown.rename(tmp_path / "looked-at")
     assert app.erase(sid) == 204
 

@@ -48,6 +48,7 @@ from .session_store import SessionStore, approval_link_digest
 from .fileops import remove_tree
 from .migrations import keep_wal
 from .sqlite_backup import backup_sqlite
+from .storage import lost_link
 
 log = logging.getLogger(__name__)
 
@@ -357,7 +358,8 @@ class SessionStores:
         self._sessions: dict[str, dict] = {}
         self._approvals: dict[str, str] = {}   # approval id -> App
         self._tokens: dict[str, str] = {}      # approval link digest -> App
-        self._erased: set[str] = set()       # Apps whose store and folder are gone: never reopened
+        # Apps whose store and folder are gone, or are being removed (`mark_app_erasing`): never reopened
+        self._erased: set[str] = set(main.apps.apps_erasing())
         self._gone: set[str] = set()         # App sessions erased since startup: writes about them are refused
         self._closed = False
         self._stop = threading.Event()
@@ -724,13 +726,29 @@ class SessionStores:
         """The Apps that have sessions, from the index."""
         return self._apps()
 
+    def only_removal_left(self, app_id: str) -> bool:
+        """Whether `drop_app` has begun with App `app_id`, now or before a restart: only the removal of its folder can be
+        left of its erase, and its store tells nothing any more."""
+        with self._lock:
+            return app_id in self._erased
+
+    def sessions_to_erase(self, app_id: str) -> int:
+        """How many sessions App `app_id` has, or had when `drop_app` began with it."""
+        if self.only_removal_left(app_id):
+            return self.main.apps.apps_erasing().get(app_id, 0)
+        return len(self.app_session_ids(app_id))
+
     def drop_app(self, app_id: str) -> None:
         """Erase App `app_id`'s store and folder: every session it holds and their files. Stop its sessions first;
         the store is closed under any call still using it. It is never reopened: a later call about it raises.
+        OSError when something stays; a repeat, also after a restart, goes on with what is left.
         Web's store is never erased: it holds the owner's and members' sessions."""
         if app_id == WEB_APP_ID:
             raise ValueError("Stables' store is never erased")
         folder = self.store_path(app_id).parent
+        if lost := lost_link(self.apps_dir):     # the App's folder looks missing then
+            raise OSError(f"the folder of all Apps leads to {lost}, where nothing is")
+        self.main.apps.mark_app_erasing(app_id, len(self.app_session_ids(app_id)))
         with self._lock:
             self._erased.add(app_id)
             entry = self._open.pop(app_id, None)
@@ -939,7 +957,8 @@ class SessionStores:
             return
         for folder in sorted(self.apps_dir.iterdir()):
             path = folder / APP_STORE_FILE
-            if folder.name == WEB_APP_ID or not (_APP_ID.fullmatch(folder.name) and path.is_file()):
+            if folder.name == WEB_APP_ID or folder.name in self._erased or not (
+                    _APP_ID.fullmatch(folder.name) and path.is_file()):
                 continue
             conn = sqlite3.connect(str(path))
             conn.row_factory = sqlite3.Row

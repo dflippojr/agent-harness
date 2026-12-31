@@ -157,6 +157,8 @@ class _RunStillEnding(Exception):
 
 
 class HarnessError(Exception):
+    settles_audit = False       # `operation_audit.operation`: whether it settles the receipt as a known failure
+
     def __init__(self, status: int, message: str, code: str = "", keys: dict | None = None,
                  details: dict | None = None):
         super().__init__(message)
@@ -194,6 +196,31 @@ class EraseIncomplete(HarnessError):
 
 
 _FILES_STAY = "files of this session could not be removed; the session is kept, retry"
+_APP_FILES_STAY = "files of this App could not be removed; the next cleanup tries again"
+_NO_REPOSITORY = "its project isn't configured any more, or has no repository"
+
+
+@contextlib.contextmanager
+def _settles_erase(what: str, answer: str = ""):
+    """For the steps of an erase that a repeat may simply do again: whatever ended them, all that can still come of them is
+    the removal of what the repeat removes too. So any error settles the receipt as a known failure, which blocks no later
+    erase. With `answer`, an error that isn't the harness's own becomes an `EraseIncomplete` with that text.
+
+    A cancel is no error: it goes through and leaves the receipt open, as a server that is killed does. The CLI history has
+    rules of its own (`_erase_cli_history`), since its eraser may still run after an error."""
+    from .storage import readable
+    try:
+        yield
+    except HarnessError as e:
+        e.settles_audit = True
+        raise
+    except Exception as e:  # noqa: BLE001 - see above
+        log.warning("an erase is incomplete: %s: %s: %s", what, type(e).__name__, readable(str(e)),
+                    exc_info=not isinstance(e, OSError))
+        if answer:
+            raise EraseIncomplete(answer) from e
+        setattr(e, "settles_audit", True)  # noqa: B010 - `operation_audit.operation` reads it; no Exception declares it
+        raise
 
 
 class NoNotifier:
@@ -2397,7 +2424,9 @@ class Manager:
 
     @contextlib.asynccontextmanager
     async def _erase_claim(self, sid):
-        async with self._claim(sid, "erase", lambda: self._refuse_during_operation(sid)):
+        async with contextlib.AsyncExitStack() as held:
+            with _settles_erase("the session could not be taken", "the session could not be erased; it is kept, retry"):
+                await held.enter_async_context(self._claim(sid, "erase", lambda: self._refuse_during_operation(sid)))
             yield
 
     async def _recover_erasers(self, scope: str) -> None:
@@ -2415,27 +2444,40 @@ class Manager:
         """Erase session `sid` and everything tied to it: stop it if it runs, remove its sandbox, its hosted CLI's own
         copy of the conversation (#371), workspace, checkpoints, transcript and (for an App session) its published
         branch, then its rows (events, tool calls and results, approvals, artifacts, checkpoints,
-        search entries). Rows go last; an interrupted private erasure retains its unresolved aggregate evidence
+        search entries). Rows go last, so after a step that failed the session is still there, and a repeat goes on with
+        what is left (`_settles_erase`). An interrupted private erasure retains its unresolved aggregate evidence
         and blocks automatic replay pending inspection. False when already erased."""
-        s = self.db.sessions.get_session(sid)
-        if s is None:
-            return False
-        await self._stop_run(sid)
-        s = self.db.sessions.get_session(sid) or s
-        sandbox = self.runner._sandboxes.pop(sid, None)
-        if sandbox is not None:
-            await sandbox.remove()
+        with _settles_erase("the session could not be stopped", "the session could not be stopped; it is kept, retry"):
+            s = self.db.sessions.get_session(sid)
+            if s is None:
+                return False
+            await self._stop_run(sid)
+            s = self.db.sessions.get_session(sid) or s
+            await self._remove_sandbox(sid)
         await self._erase_cli_history(s)
         await self._erase_remote_app_branch(s)
         await self._settled_thread(self._erase_files, s)
         await self._erase_app_branch(s)
-        try:
-            await self._settled_thread(self.db.sessions.delete_session, sid)
-        finally:
-            if self.db.sessions.get_session(sid) is None:  # so also when this erase was cancelled meanwhile
-                self.bus.end(sid)
+        with _settles_erase("the session's records stay",
+                            "the records of this session could not be removed; the session is kept, retry"):
+            try:
+                await self._settled_thread(self.db.sessions.delete_session, sid)
+            finally:
+                if self.db.sessions.get_session(sid) is None:  # so also when this erase was cancelled meanwhile
+                    self.bus.end(sid)
         log.info("session erasure completed")
         return True
+
+    async def _remove_sandbox(self, sid: str) -> None:
+        """Remove the sandbox of session `sid`. After an error it is still known, for the repeat."""
+        sandbox = self.runner._sandboxes.pop(sid, None)
+        if sandbox is None:
+            return
+        try:
+            await sandbox.remove()
+        except Exception:
+            self.runner._sandboxes.setdefault(sid, sandbox)
+            raise
 
     async def _stop_run(self, sid: str) -> None:
         """Stop session `sid` if it runs, and wait for its run task to be over, its end included: the status is
@@ -2483,12 +2525,13 @@ class Manager:
     def _erase_files(self, s: dict) -> None:
         """Remove the session's files. EraseIncomplete when one stays: a retry only repeats the removals."""
         from . import storage
-        dirs = storage.session_dirs(self.cfg, s)
-        self._erase_path(dirs["workspaces"], lambda root: storage.own_workspace(root, s["id"]))   # also for the next two
-        self._erase_workspace(s, dirs["workspaces"])
-        self._refuse_another_place(s, dirs["workspaces"])
-        self._erase_path(dirs["checkpoints"] / s["id"], remove_tree)
-        self._erase_path(dirs["transcripts"] / f"{s['id']}.md", lambda path: path.unlink(missing_ok=True))
+        with _settles_erase("files of a session stay", _FILES_STAY):
+            dirs = storage.session_dirs(self.cfg, s)
+            self._erase_path(dirs["workspaces"], lambda root: storage.own_workspace(root, s["id"]))   # also for the next two
+            self._erase_workspace(s, dirs["workspaces"])
+            self._refuse_another_place(s, dirs["workspaces"])
+            self._erase_path(dirs["checkpoints"] / s["id"], remove_tree)
+            self._erase_path(dirs["transcripts"] / f"{s['id']}.md", lambda path: path.unlink(missing_ok=True))
 
     def _erase_workspace(self, s: dict, root: Path) -> None:
         """Remove the session's own workspace in the workspaces folder `root`, and what is left of its first clone."""
@@ -2497,12 +2540,13 @@ class Manager:
             return
         lost = self._erase_path(root, storage.lost_link)
         if lost:
-            log.warning("the erase of session %s is incomplete: the workspaces folder %s is a link to %s, which leads "
-                        "nowhere, so whether the session's files are there can't be told. Bring back what it leads to, "
-                        "for example a disk that isn't mounted, or correct the link; then retry", s["id"], root, lost)
+            log.warning("the erase of session %s is incomplete: the workspaces folder %s %s %s, where nothing is, so "
+                        "whether the session's files are there can't be told. Bring back what was there, for example a "
+                        "disk that isn't mounted, or correct what leads there; then retry", s["id"], root,
+                        "is a link to" if storage.read_link(root) else "leads to", lost)
             raise EraseIncomplete(_FILES_STAY)
         own = self._erase_path(root, lambda root: storage.own_workspace(root, s["id"]))
-        self._erase_path(own, lambda own: self._remove_own_workspace(own, root))
+        self._erase_path(own, lambda own: self._remove_own_workspace(s, own, root))
         for left in self._erase_path(root, lambda _root: projects.unfinished_clones(own, s["id"])):
             self._erase_path(left, remove_tree)
 
@@ -2519,7 +2563,7 @@ class Manager:
         places = self._erase_path(recorded, lambda path: storage.places_inside(path, root))
         for place, name in places:
             if self._erase_path(place, storage.is_there):
-                self._erase_unclear(s["id"], place, name)
+                self._erase_unclear(s, place, name)
         if places:
             return
         if storage.holds(recorded, root):
@@ -2529,7 +2573,7 @@ class Manager:
             log.warning("an erase: the session's record names a place outside the workspaces folder as its workspace. What "
                         "is there stays; it may belong to another session")
 
-    def _remove_own_workspace(self, own: Path, root: Path) -> None:
+    def _remove_own_workspace(self, s: dict, own: Path, root: Path) -> None:
         """A folder there goes with everything in it. Of a link only the link goes, and what it leads to stays, unless
         that is in `root` and no session's by its name: it may be this one's then, and the link is the only trace of it,
         so both stay, and the erase isn't done. What is logged of a link that goes names nothing, as in
@@ -2541,43 +2585,58 @@ class Manager:
             remove_tree(own)
             return
         name = storage.folder_led_to(own, root)
-        if name and not self._is_a_session(name):
-            self._erase_unclear(own.name, root / name, name)
-        log.warning("an erase: the session's workspace is a link. Only the link is removed, and what it leads to stays")
+        if name and not self._shares_the_folder(s, name):
+            self._erase_unclear(s, root / name, name)
+        link = storage.read_link(own)
         own.unlink()
+        if link:
+            log.warning("an erase: the session's workspace was a link. Only the link is removed, and what it leads to stays")
+        else:
+            log.warning("an erase: the session's workspace was no folder, and where it led can't be read. Only what was at "
+                        "its own place is removed. If it led to files, they stay")
 
-    def _is_a_session(self, name: str) -> bool:
-        """Whether a session has exactly the id `name`, which a folder has. A folder's name can be no text, for example
-        bytes that aren't UTF-8 on Linux. No session has such an id, and the database can't be asked for it."""
+    def _shares_the_folder(self, s: dict, name: str) -> bool:
+        """Whether a session with exactly the id `name` keeps its workspace in the same folder as `s`: one of the same
+        App, else of the same account. Another App's isn't asked for: a folder here can't be its workspace. `name` is a
+        folder's, which can be no text, for example bytes that aren't UTF-8 on Linux. No session has such an id, and the
+        database can't be asked for it."""
+        if s.get("app_id"):
+            return self.db.app_of(name) == s["app_id"]
         try:
-            return self.db.sessions.get_session(name) is not None
+            other = self.db.for_app("").sessions.get_session(name)
         except UnicodeEncodeError:
             return False
+        return other is not None and session_user_id(other) == session_user_id(s)
 
     @staticmethod
-    def _erase_path(path: Path, step: Callable[[Path], Any]) -> Any:
-        from .storage import ContainmentError, readable
+    def _erase_path(path: Path, step: Callable[[Path], Any], answer: str = _FILES_STAY) -> Any:
+        from .storage import readable
         try:
             return step(path)
-        except (OSError, ContainmentError) as e:
+        except HarnessError:        # it has said already what stays
+            raise
+        except Exception as e:  # noqa: BLE001 - whatever it is, the files may still be there, and a repeat looks again
             log.warning("an erase is incomplete, %s stays: %s: %s", readable(path), type(e).__name__, readable(str(e)))
-            raise EraseIncomplete(_FILES_STAY) from None
+            raise EraseIncomplete(answer) from None
 
-    def _erase_unclear(self, sid: str, place: Path, name: str) -> NoReturn:
-        """`place` is in the entry `name` of the workspaces folder, and may be the workspace of session `sid`."""
+    def _erase_unclear(self, s: dict, place: Path, name: str) -> NoReturn:
+        """`place` is in the entry `name` of the workspaces folder, and may be the workspace of session `s`."""
         from . import storage
-        what, look = storage.readable(place), "Look at what is in it. "
-        if storage.is_reparse_point(place):
-            what, look = f"{what} (a link to {storage.link_target(place)}; only the link is meant, not that)", ""
-        if name != sid and self._is_a_session(name):
+        sid, what, look = s["id"], storage.readable(place), "Look at what is in it. "
+        if link := storage.read_link(place):
+            what, look = f"{what} (a link to {link}; only the link is meant, not that)", ""
+        elif storage.is_reparse_point(place):
+            what = f"{what} (it may be a link or a folder: where it leads can't be read)"
+        if name != sid and self._shares_the_folder(s, name):
             log.warning("the erase of session %s is incomplete: its record names %s as its workspace, which belongs to "
                         "session %s. Leave it where it is and look at session %s: when that is to go too, erase it first, "
                         "then retry. When it is to stay, the record of session %s has to be corrected first",
                         sid, what, name, name, sid)
         else:
-            log.warning("the erase of session %s is incomplete: %s may be its workspace or somebody else's: no session was "
-                        "found by exactly that name. %sWhen a session has that name in other upper or lower case, leave it "
-                        "where it is and look at that session. Otherwise retry once it is out of the workspaces folder",
+            log.warning("the erase of session %s is incomplete: %s may be its workspace or somebody else's: no session of "
+                        "this App (or account) was found by exactly that name. %sWhen a session has that name in other upper "
+                        "or lower case, leave it where it is and look at that session. Otherwise retry once it is out of the "
+                        "workspaces folder",
                         sid, what, look)
         raise EraseIncomplete("a folder that may be this session's could not be told from others; the session is kept. "
                               "The server's owner finds the folder in the server's log; retry once it is dealt with")
@@ -2587,49 +2646,70 @@ class Manager:
         is asleep keeps them until its own cleanup)."""
         if not s.get("app_id") or not s.get("branch") or s["target"] == "tower":
             return
-        project = self.project_for_session(s)
-        if project is None or not project.repo:
-            return
         try:
+            project = self.project_for_session(s)
+            if project is None or not project.repo:
+                log.warning("could not delete an erased App session's branch on its runner (%s)", _NO_REPOSITORY)
+                return
             await self.remote(s, "discard", {"repo": project.repo, "branch": s["branch"],
                                              "base_branch": s["base_branch"], "title": s["title"]}, timeout=600)
-        except HarnessError:
-            log.warning("could not delete an erased App session's branch on its runner")
+        except Exception as e:  # noqa: BLE001 - best effort: whatever it is, the erase goes on
+            log.warning("could not delete an erased App session's branch on its runner (%s)", type(e).__name__)
+            raise_pending_cancel(e)
 
     async def _erase_app_branch(self, s: dict) -> None:
-        """An App session's published agent/<sid> branch in a local source goes with the session. Owner sessions'
-        branches are the owner's to keep or discard in review."""
+        """An App session's published agent/<sid> branch in a local source goes with the session (best effort). Owner
+        sessions' branches are the owner's to keep or discard in review."""
         if not s.get("app_id") or not s.get("branch"):
             return
-        project = self.project_for_session(s)
-        if project is None or not project.repo:
-            return
         try:
+            project = self.project_for_session(s)
+            if project is None or not project.repo:
+                log.warning("could not delete an erased App session's branch from its local source (%s)", _NO_REPOSITORY)
+                return
+            source = projects.source_path(project)
+            if source is not None:
+                # Asked only for its error where no repository can be asked, for example on a disk that isn't there at the
+                # moment: `projects.discard` takes that for a branch that is gone.
+                await self._settled_thread(projects._is_bare, source)
             # Without a limit: nothing would delete the branch later.
             await self._in_repository(projects.discard, project, s["branch"], wait=None)
-        except projects.GitError:
-            log.warning("could not delete an erased App session's branch from its local source")
+        except Exception as e:  # noqa: BLE001 - best effort: whatever it is, the erase goes on
+            log.warning("could not delete an erased App session's branch from its local source (%s)", type(e).__name__)
+            raise_pending_cancel(e)
 
     async def erase_app(self, app_id: str, *, context=None, reason="revoked_app") -> None:
         async with self._erase_lock(app_id):
             await self._recover_erasers(app_id)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, app_id)
             async with namespace_audit.erase_operation(self.db, app_id, context, "app", reason,
-                                                      len(self.db.app_session_ids(app_id))):
-                async with contextlib.AsyncExitStack() as claims:
-                    for sid in self.db.app_session_ids(app_id):
-                        await claims.enter_async_context(self._erase_claim(sid))
-                    await self._erase_app(app_id)
+                                                      self.db.sessions_to_erase(app_id)):
+                with _settles_erase(f"App {app_id}"):
+                    async with contextlib.AsyncExitStack() as claims:
+                        for sid in self.db.app_session_ids(app_id):
+                            await claims.enter_async_context(self._erase_claim(sid))
+                        await self._erase_app(app_id)
 
     async def _erase_app(self, app_id: str) -> None:
         """Erase a revoked App's store and folder and its hosted CLIs' state and login volumes (#371), leaving a
-        tombstone in the registry: its running sessions are stopped and their sandboxes removed first."""
+        tombstone in the registry: its running sessions are stopped and their sandboxes removed first. A step that failed
+        is done again by a repeat, with those before it. Once the removal of the folder has begun, a repeat only goes on
+        with that, since the store may be gone already (`only_removal_left`)."""
+        from . import storage
+        removing = self.db.only_removal_left(app_id)
+        await self._settled_thread(self._refuse_linked_folders, app_id, removing)
+        if not removing:
+            await self._erase_app_outside_its_folder(app_id)
+        await self._settled_thread(self._erase_path, storage.app_root(self.cfg, app_id),
+                                   lambda _folder: self.db.drop_app(app_id), _APP_FILES_STAY)
+        self.db.apps.mark_app_erased(app_id)
+
+    async def _erase_app_outside_its_folder(self, app_id: str) -> None:
+        """What the App's store is needed for: its sessions and end users are known only from there."""
         from . import cli_domains
         for sid in self.db.app_session_ids(app_id):
             await self._stop_run(sid)
-            sandbox = self.runner._sandboxes.pop(sid, None)
-            if sandbox is not None:
-                await sandbox.remove()
+            await self._remove_sandbox(sid)
         await self._settled_thread(self._erase_linked_workspaces, app_id)
         if self.cfg.backends:
             await cli_domains.drop_app_volumes(self.cfg.backends, app_id)
@@ -2637,15 +2717,64 @@ class Manager:
         if end_users:  # every end user's login and CLI state goes with the App (#365)
             try:
                 await self._settled_thread(self.end_user_logins.cancel_app, app_id)
-            except RuntimeError as e:   # a container that still uses a login volume keeps it from being removed below
-                log.warning("%s", e)
+            except Exception as e:  # noqa: BLE001 - a container that still uses a login volume keeps it from being removed below
+                log.warning("%s", e if isinstance(e, RuntimeError) else f"a sign-in could not be ended: {type(e).__name__}")
+                raise_pending_cancel(e)
             await cli_domains.drop_end_user_volumes(app_id, end_users)
-        await self._settled_thread(self.db.drop_app, app_id)
-        self.db.apps.mark_app_erased(app_id)
+
+    def _refuse_linked_folders(self, app_id: str, removing: bool) -> None:
+        """The server makes the App's folder and what is in it itself, never as links. Where the folder, its store, one of the
+        folders in it or an entry right in `transcripts`, `checkpoints` or `artifacts` is a link all the same, the removal
+        of the App's folder would take only the link and leave the files, and whose those are can't be told from there. So
+        the erase isn't done while such a link leads to files or nowhere, and nothing of them is removed. The sessions' own
+        files behind a linked workspaces folder are known while the App's store is there (`_erase_linked_workspaces`), but
+        no more once `removing`. What is in `workspaces` is the sessions' own to link: of that, as of links still deeper,
+        only the links are removed."""
+        from . import storage
+        from .app_stores import APP_STORE_FILE
+        folder = storage.app_root(self.cfg, app_id)
+        if self._erase_path(folder, storage.is_reparse_point, _APP_FILES_STAY):
+            self._refuse_link(app_id, folder)
+        store, subs = folder / APP_STORE_FILE, [sub for sub in storage.APP_FOLDERS if sub != "workspaces"]
+        named = [*subs, "pre-migration", *(["workspaces"] if removing else [])]
+        for path in (store, *(folder / name for name in named)):
+            if self._erase_path(path, storage.leads_to_files, _APP_FILES_STAY):
+                self._refuse_link(app_id, path, needed=path == store and not removing)
+        for sub in subs:
+            if link := self._erase_path(folder / sub, self._link_in, _APP_FILES_STAY):
+                self._refuse_link(app_id, link)
+
+    @staticmethod
+    def _link_in(folder: Path) -> Path | None:
+        from . import storage
+        try:
+            return storage.link_in(folder)
+        except PermissionError as e:
+            log.warning("an erase is incomplete, %s can't be looked into: %s. The user that runs the server has no access and "
+                        "could not give itself any. Give that user the folder with all that is in it. The next cleanup goes on",
+                        storage.readable(folder), storage.readable(str(e)))
+            raise EraseIncomplete(_APP_FILES_STAY) from None
+
+    @staticmethod
+    def _refuse_link(app_id: str, path: Path, needed: bool = False) -> NoReturn:
+        """`needed`: it is the App's store, without which the erase doesn't know the App's sessions and end users."""
+        from . import storage
+        link, name = storage.read_link(path), storage.readable(path)
+        what = f"is a link to {link}" if link else "may be a link or a folder: where it leads can't be read"
+        if needed:
+            log.warning("the erase of App %s is incomplete: %s %s. It is the App's own store, and the erase needs what is in it. "
+                        "Stop the server in the ordinary way. Move the store itself to where the link is, and to beside it the "
+                        "files that have the store's name with -wal or -shm after it, if there are any: they need the store's new "
+                        "name before that ending. Then start the server again. The next cleanup goes on", app_id, name, what)
+        else:
+            log.warning("the erase of App %s is incomplete: %s %s. Whose files are there can't be told, so none is removed. "
+                        "Look at them and remove the App's, or move them to where the App's folder is; then remove %s "
+                        "itself. The next cleanup goes on", app_id, name, what, name)
+        raise EraseIncomplete(_APP_FILES_STAY)
 
     def _erase_linked_workspaces(self, app_id: str) -> None:
-        """The workspaces of App `app_id`'s sessions where its workspaces folder is a link: with the App's folder only
-        the link goes. A folder that is no link goes with everything in it, so there is nothing to do then."""
+        """The workspaces of App `app_id`'s sessions where its workspaces folder is a link, and then the link. A folder
+        that is no link goes with the App's folder and everything in it, so there is nothing to do then."""
         from . import storage
         root = storage.workspaces_dir(self.cfg, OWNER_USER_ID, app_id)
         if not storage.is_reparse_point(root):
@@ -2655,10 +2784,27 @@ class Manager:
             self._erase_workspace(s, root)
         for s in sessions:      # now that each own one is gone, so that no row holds up the erase with another's
             self._refuse_another_place(s, root)
+        if self._erase_path(root, self._has_entries, _APP_FILES_STAY):
+            log.warning("the erase of App %s: something that isn't the workspace of one of its sessions is in %s, where its "
+                        "workspaces folder leads. It stays; only the link is removed", app_id, storage.link_target(root))
+        self._erase_path(root, Path.unlink, _APP_FILES_STAY)
+
+    @staticmethod
+    def _has_entries(link: Path) -> bool:
+        """Whether something is where `link` leads: a file, or a folder that isn't empty. OSError when it can't be told, also
+        where `leads_to_files` says yes because it is a link at least."""
+        from . import storage
+        if storage.lost_link(link):
+            return False
+        try:
+            return any(link.iterdir())
+        except NotADirectoryError:
+            return True
 
     def restore_app(self, app_id: str) -> tuple[dict, str]:
-        """Undo the revoke of App `app_id` during its erasure grace; returns its key row and new token."""
-        restored = self.db.restore_listed_api_key(app_id)
+        """Undo the revoke of App `app_id` during its erasure grace; returns its key row and new token. Once the removal of
+        its folder has begun, it counts as erased here, whatever the clock says."""
+        restored = None if self.db.only_removal_left(app_id) else self.db.restore_listed_api_key(app_id)
         if restored is None:
             raise HarnessError(404, "no App with a pending erasure has that id")
         return restored
@@ -2679,12 +2825,23 @@ class Manager:
                 raise_pending_cancel(e)
         defaults = {k["id"]: k.get("retention_days") for k in self.db.main.credentials.list_api_keys()}
         for app_id in defaults:
-            if not self.db.store_path(app_id).is_file() or app_id == "app-web":
+            if app_id == "app-web" or self.db.only_removal_left(app_id):
                 continue
-            await asyncio.to_thread(self.db.for_app(app_id).sessions.prune_namespace_audit, now,
-                                    defaults.get(app_id) or 30)
+            try:
+                if self.db.store_path(app_id).is_file():
+                    await asyncio.to_thread(self.db.for_app(app_id).sessions.prune_namespace_audit, now,
+                                            defaults.get(app_id) or 30)
+            except Exception as e:  # noqa: BLE001 - one App's store must not end the sweep of the others
+                log.warning("could not remove expired audit records of App %s: %s", app_id, type(e).__name__)
+                raise_pending_cancel(e)
         for app_id in self.db.indexed_apps():
-            for r in await asyncio.to_thread(self.db.for_app(app_id).sessions.session_activity):
+            try:
+                activity = await asyncio.to_thread(self.db.for_app(app_id).sessions.session_activity)
+            except Exception as e:  # noqa: BLE001 - see above
+                log.warning("could not look for expired sessions of App %s: %s", app_id, type(e).__name__)
+                raise_pending_cancel(e)
+                continue
+            for r in activity:
                 days = r["retention_days"] or defaults.get(app_id)
                 if not days or r["active_at"] + float(days) * 86400 > now:
                     continue

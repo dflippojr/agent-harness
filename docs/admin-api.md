@@ -293,7 +293,8 @@ one gets 200 with `{"ok": true, "cron": "<normalized>", "next": [<timestamps>]}`
 `harness.sqlite3`, each App store in `apps/<app_id>.sqlite3` (including Web), config files and managed overlays,
 the owner's `transcripts.zip`, and nonempty transcript archives for known members in
 `transcripts/users/<user_id>.zip` and Apps in `transcripts/apps/<app_id>.zip`. All transcript archives use
-deflate compression and relative file paths. Working directories, checkpoints and artifacts are excluded.
+deflate compression and relative file paths. Working directories, checkpoints and artifacts are excluded. An App whose
+folder is being removed (see the retention section) is left out, which the log says.
 
 The backup result and `/maintenance` backup status add `transcript_archives` (the count of completed archives,
 including the owner's) and `warnings` (a list of skipped links/reparse points and member/App archive failures).
@@ -518,12 +519,39 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
   be cancelled: the App stays revoked. A container that is still to be removed doesn't hold that up. A session's next
   run waits for its earlier CLI's container as a member's does; one for an end user is refused until the earlier CLI has
   ended. `404`
-  when nothing is pending for that id (never revoked, already restored, or erased). The Apps card's **Undo** button
-  does this.
+  when nothing is pending for that id (never revoked, already restored, or erased), and once the removal of the App's
+  folder has begun. The Apps card's **Undo** button does this.
 - **After the grace.** The sweep stops the App's running sessions, then erases its store and folder. The registry
   keeps a tombstone: the key row with `erased_at` set and no scopes, origins or retention. The App's settings,
   provider credentials and error counts are deleted with it; usage rows stay as the owner's metadata. Older nightly
   backups keep the App's store until they rotate out.
+- **When the erase of an App fails.** The App stays in `GET /api/admin/v1/apps/erasures`, `apps_erased` doesn't count it,
+  and every later sweep tries again, also after a restart. Nothing has to be sent. The server's log says what
+  failed, for a folder that stays with its full path: put that right (a file that another program holds open, say, or one that
+  belongs to another user), and the next sweep goes on where this one stopped. Once the removal of the folder has begun,
+  the App's store is never opened again, no later backup has the App's store or transcripts, and the App can't be restored.
+  The failure holds up no other App's erase. An earlier erase in the App, or of it, does hold this one up in two cases: its
+  end isn't known, for example because the server was stopped or killed while it ran, or the container that erases a hosted
+  CLI's history isn't confirmed gone
+  ([Private operational audit](app-api.md#private-operational-audit-120-471)).
+- **Links in an App's folder.** The server makes none itself. The erase fails where the App's folder is a link. It also
+  fails where one of these in it is a link that leads to files or nowhere: the store `harness.sqlite3`, `pre-migration`,
+  `transcripts`, `checkpoints`, `artifacts`, or an entry right in one of the last three. The log names the link and, if that
+  can be read, where it leads: whose the files are can't be told, so none is removed. Remove or move them and the link, and
+  the next sweep goes on. The erase needs the store, though: stop the server in the ordinary way, move the store itself to
+  where the link is, and start the server again. The files beside the store that have its name with `-wal` or `-shm` after
+  it, if there are any, go with it, and need the store's new name before that ending.
+- **A linked `workspaces` folder** of an App. The erase of the App removes the workspaces of its sessions behind the link
+  and then the link. Whatever else is there stays, which the log says. When the link leads nowhere and the App has sessions
+  that ran on the server, the erase fails. Once the removal of the App's folder has begun, a link there is treated like the others. The ordinary
+  cleanup, too, removes behind such a link, an App's or a member's, only what is a session's. A folder without a session is
+  kept there: once it is over an hour old, `kept` counts it and the log names it. In the owner's own workspaces folder,
+  whose place the configuration says, it is removed also behind a link.
+- **What can stay after an erase that is done.** What a session's workspace leads to, where that is a link or has links in
+  it; what any other link in the App's folder leads to that isn't named above, for example one deeper in `checkpoints`: only
+  the link is removed; a session's files at an older place that its record still names; and the `agent/<session id>`
+  branches of the App's sessions in projects' repositories, with what they have on a runner. Git keeps a deleted branch's
+  objects until it cleans up, and backups made before the erase still hold the App's data.
 
 <a id="web-store"></a>
 ## Web's store and the data layout
