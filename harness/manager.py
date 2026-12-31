@@ -2114,8 +2114,10 @@ class Manager:
             raise HarnessError(409, "the repository was never checked out")
         if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
             raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
-                                    "whether its base branch is the project's own. Its work is in the project's "
-                                    f"repository: merge {s['branch']} there yourself")
+                                    "whether its base branch is the project's own. To merge it yourself: ask the agent to "
+                                    f"commit everything on {s['branch']}, and wait until the session shows that the branch "
+                                    f"is saved, without an error about it. Then look at what {s['branch']} brings along, "
+                                    "and merge it in the project's repository")
         if s["target"] != "tower":
             return await self._review_remote(sid, s, project, action)
         ws = Path(s["workspace"])
