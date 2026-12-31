@@ -1,8 +1,9 @@
 """The tower deployment script's Linux path (#812): pwsh 7, systemd, and the installer's supervisor.
 
 tests/test_deploy_ci.py covers the Windows path with Windows PowerShell; these run the same script under pwsh on
-Linux with fake git, docker and systemctl commands on PATH. The daemon is a systemd user unit, so a fake sudo on
-PATH only records calls, and every run asserts there were none.
+Linux with fake docker and systemctl commands on PATH, and a fake git or, for what follows a tested commit on main
+(#1345), the real one with made-up repositories. The daemon is a systemd user unit, so a fake sudo on PATH only
+records calls, and every run asserts there were none.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import subprocess
 import sys
 
 import pytest
+
+from tests import main_tip_cases as tips
 
 
 ROOT = Path(__file__).parents[1]
@@ -361,7 +364,7 @@ def set_egress(egress: Path, service: str, deploy: Path, *, status: str = "runni
 
 def _deploy_object(layout: dict[str, object]) -> dict[str, str]:
     return {
-        "Commit": COMMIT,
+        "Commit": str(layout.get("commit", COMMIT)),
         "ReleaseRoot": str(layout["release"]),
         "DeployDir": str(layout["deploy"]),
         "InstallDir": str(layout["install"]),
@@ -993,6 +996,128 @@ def test_linux_rerun_of_the_deployed_commit_is_a_verified_no_op(tmp_path, deploy
     assert status["supervisor_venv"] == str(layout["staged_venv"])
     assert (layout["staged_venv"] / "bin" / "python").exists()
     assert egress_calls(layout) == [["build", "inactive", "claude", "sandbox"]]
+
+
+# Git is the real one in the tests below; only the Stables checkout's commit is made up. deploy-ci.ps1 names the folder
+# with -C; ci_gate.py runs git in it, and that must be the live checkout.
+REAL_GIT = r"""#!/usr/bin/env bash
+if [[ $1 == -C ]]; then command=$3; else command=$1
+    if [[ ! . -ef $FAKE_DEPLOY ]]; then echo "fatal: git $command outside the live checkout, in $PWD" >&2; exit 97; fi
+fi
+if [[ $2 == "$FAKE_STABLES" && $3 == rev-parse ]]; then echo "$FAKE_STABLES_COMMIT"; exit 0; fi
+if [[ $command == "$FAKE_GIT_FAILS" ]]; then echo "fatal: made-up $command failure" >&2; exit 128; fi
+exec "$REAL_GIT" "$@"
+"""
+
+
+@pytest.fixture(scope="session")
+def tip_origin(tmp_path_factory: pytest.TempPathFactory) -> tips.Origin:
+    return tips.write_origin(tmp_path_factory.mktemp("tips"))
+
+
+def tip_layout(tmp_path: Path, deploy_venv: Path, history: tips.Origin) -> dict[str, object]:
+    """The layout with real repositories: the live checkout is at LIVE, and `release_of` sets its origin's main."""
+    # A deployment only runs the installer's environment, so a link to the shared one does.
+    venv = tmp_path / "install" / "venv"
+    venv.parent.mkdir()
+    venv.symlink_to(deploy_venv, target_is_directory=True)
+    layout = _layout(tmp_path, python=venv / "bin" / "python")
+    layout["env"]["REAL_GIT"] = shutil.which("git")
+    _executable(tmp_path / "fake-bin" / "git", REAL_GIT)
+    origin = tmp_path / "origin.git"
+    tips.git(tmp_path, "clone", "-q", "--bare", "--shared", str(history.path), str(origin))
+    deploy, release = layout["deploy"], layout["release"]
+    for checkout in (deploy, release):
+        tips.git(checkout, "init", "-q", "-b", "main")
+        tips.git(checkout, "remote", "add", "origin", str(origin))
+    # The layout's own files (the fake migration, the egress policies) and the deployment's pointers.
+    (deploy / ".git" / "info").mkdir(exist_ok=True)
+    (deploy / ".git" / "info" / "exclude").write_text(
+        "__pycache__/\n/harness/*\n/ops/\n/.venv-path\n/.stables-path\n", encoding="utf-8")
+    tips.git(deploy, "fetch", "-q", "origin", history.id(tips.LIVE))
+    tips.git(deploy, "reset", "-q", "--hard", history.id(tips.LIVE))
+    (release / "scripts").mkdir()
+    shutil.copy2(ROOT / "scripts" / "ci_gate.py", release / "scripts" / "ci_gate.py")
+    return {**layout, "origin": origin}
+
+
+def release_of(layout: dict[str, object], commit: str, main: str) -> None:
+    """The next deployment is of `commit`, and when it leaves the queue main's tip is `main`."""
+    tips.git(layout["origin"], "update-ref", "refs/heads/main", main)
+    tips.git(layout["release"], "fetch", "-q", "origin", commit)
+    tips.git(layout["release"], "update-ref", "--no-deref", "HEAD", commit)
+    layout["commit"] = commit
+
+
+def assert_live(layout: dict[str, object], commit: str) -> None:
+    assert tips.git(layout["deploy"], "rev-parse", "HEAD") == commit
+    assert tips.git(layout["deploy"], "status", "--porcelain") == ""
+    for image in ("sandbox", "cli"):
+        assert layout["state"][image].read_text(encoding="utf-8").strip().endswith(f"agent-harness-{image}:sha-{commit}")
+
+
+@pytest.mark.parametrize("case", tips.CASES, ids=lambda case: case.name)
+def test_linux_deploy_judges_what_follows_the_tested_commit_as_guard_does(tmp_path, deploy_venv, tip_origin, case):
+    layout = tip_layout(tmp_path, deploy_venv, tip_origin)
+    tested = tip_origin.id(tips.TESTED)
+    release_of(layout, tested, tip_origin.id(case.tip))
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode == 0, output(result)
+    if case.deploys:
+        assert f"Deployed {tested}" in output(result)
+        assert_live(layout, tested)  # the tested commit, never the untested docs commit after it
+        return
+    assert f"skipping obsolete deployment for {tested}" in output(result)
+    assert status["systemctl"] == []
+    assert tips.git(layout["deploy"], "rev-parse", "HEAD") == tip_origin.id(tips.LIVE)
+    assert layout["state"]["sandbox"].read_text(encoding="utf-8") == "sha256:old-sandbox"
+    assert layout["state"]["cli"].read_text(encoding="utf-8") == "sha256:old-cli"
+
+
+@pytest.mark.parametrize(("broken", "message"), [
+    ("rule", "could not judge the commits after"), ("python", "deployment Python is missing"),
+    ("fetch", "git failed with exit code 128"), ("cat-file", "could not judge the commits after"),
+    ("diff-tree", "could not judge the commits after")])
+def test_linux_deploy_changes_nothing_when_it_cannot_judge_a_docs_commit(tmp_path, deploy_venv, tip_origin, broken, message):
+    layout = tip_layout(tmp_path, deploy_venv, tip_origin)
+    release_of(layout, tip_origin.id(tips.TESTED), tip_origin.id(tips.DOCS))
+    if broken == "rule":
+        (layout["release"] / "scripts" / "ci_gate.py").write_text("raise RuntimeError\n", encoding="utf-8")
+    elif broken == "python":
+        (layout["deploy"] / ".venv-path").write_text(str(tmp_path / "gone"), encoding="utf-8")
+    else:
+        layout["env"]["FAKE_GIT_FAILS"] = broken
+    result, status = invoke(tmp_path, layout)
+    assert result.returncode != 0
+    assert message in status["error"]
+    assert "skipping obsolete" not in output(result)
+    assert status["systemctl"] == []
+    assert tips.git(layout["deploy"], "rev-parse", "HEAD") == tip_origin.id(tips.LIVE)
+    assert layout["state"]["sandbox"].read_text(encoding="utf-8") == "sha256:old-sandbox"
+    assert layout["state"]["cli"].read_text(encoding="utf-8") == "sha256:old-cli"
+
+
+def test_linux_deploys_around_a_docs_commit_only_move_forward(tmp_path, deploy_venv, tip_origin):
+    layout = tip_layout(tmp_path, deploy_venv, tip_origin)
+    tested, docs, following = (tip_origin.id(mark) for mark in (tips.TESTED, tips.DOCS, tips.NEXT))
+
+    release_of(layout, tested, docs)
+    result, _ = invoke(tmp_path, layout)
+    assert result.returncode == 0, output(result)
+    assert_live(layout, tested)
+
+    result, _ = invoke(tmp_path, layout)
+    assert f"{tested} is already deployed and the daemon is healthy; nothing to do" in output(result)
+
+    release_of(layout, following, following)
+    result, _ = invoke(tmp_path, layout)
+    assert result.returncode == 0, output(result)
+    assert_live(layout, following)  # a fast-forward over the docs commit
+
+    release_of(layout, tested, following)
+    result, _ = invoke(tmp_path, layout)
+    assert f"skipping obsolete deployment for {tested}" in output(result)
+    assert_live(layout, following)
 
 
 @pytest.mark.parametrize("service", INSTALLED_EGRESS)

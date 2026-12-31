@@ -15,6 +15,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from scripts import ci_gate  # noqa: E402
+from tests import main_tip_cases as tips  # noqa: E402
 
 ROOT = Path(__file__).parents[1]
 CI = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
@@ -214,9 +215,209 @@ def test_deploy_refuses_a_run_whose_test_job_did_not_pass(conclusion):
     assert allowed is False and "docs-only" in reason
 
 
-def test_deploy_refuses_an_older_commit_finishing_after_a_newer_one():
-    allowed, reason = ci_gate.deploy_decision("o/r", "1", "a" * 40, _gh("success", "b" * 40))
+def test_deploy_refuses_an_older_commit_finishing_after_a_newer_one(tip_origin, tmp_path, monkeypatch):
+    older, newer = tip_origin.id(tips.TESTED), tip_origin.id(tips.NEXT)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, older, sparse=True))
+    allowed, reason = ci_gate.deploy_decision("o/r", "1", older, _github("success", newer))
     assert allowed is False and "superseded" in reason
+
+
+@pytest.fixture(scope="module")
+def tip_origin(tmp_path_factory):
+    return tips.write_origin(tmp_path_factory.mktemp("tips"))
+
+
+def _checkout(origin: tips.Origin, folder: Path, commit: str, *, sparse: bool) -> Path:
+    """What actions/checkout leaves for `ref: <commit>`: that one commit, for `guard` without file contents."""
+    tips.git(folder, "init", "-q", "-b", "main")
+    tips.git(folder, "remote", "add", "origin", origin.path.as_uri())
+    tips.git(folder, "fetch", "-q", "--no-tags", "--depth=1", *(["--filter=blob:none"] if sparse else []),
+             "origin", commit)
+    tips.git(folder, "update-ref", "--no-deref", "HEAD", commit)
+    return folder
+
+
+def _github(test_conclusion: str, tip: str):
+    """The answers of `_gh`; git runs for real, in the current directory."""
+    answer = _gh(test_conclusion, tip)
+
+    def run(command):
+        if command[0] == "gh":
+            return answer(command)
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    return run
+
+
+@pytest.mark.parametrize("sparse", [True, False], ids=["guard", "publish-images"])
+@pytest.mark.parametrize("case", tips.CASES, ids=lambda case: case.name)
+def test_deploy_judges_what_follows_the_tested_commit(case, sparse, tip_origin, tmp_path, monkeypatch):
+    tested, tip = tip_origin.id(tips.TESTED), tip_origin.id(case.tip)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, tested, sparse=sparse))
+    allowed, reason = ci_gate.deploy_decision("o/r", "1", tested, _github("success", tip))
+    assert allowed is case.deploys, reason
+    assert tested in reason and (case.deploys or "superseded" in reason)
+
+
+@pytest.mark.parametrize("conclusion", ["skipped", "failure"])
+def test_deploy_refuses_an_untested_commit_under_a_docs_commit(conclusion, tip_origin, tmp_path, monkeypatch):
+    tested = tip_origin.id(tips.TESTED)
+    monkeypatch.chdir(_checkout(tip_origin, tmp_path, tested, sparse=True))
+    assert ci_gate.deploy_decision("o/r", "1", tested, _github(conclusion, tip_origin.id(tips.DOCS)))[0] is False
+
+
+@pytest.mark.parametrize("sparse", [True, False], ids=["guard", "publish-images"])
+@pytest.mark.parametrize("broken", ["origin", "tip", "read"])
+def test_deploy_job_fails_when_git_fails(broken, sparse, tip_origin, tmp_path, monkeypatch, capsys):
+    """Red, not a quiet skip: nobody would see that a tested commit was left undeployed."""
+    tested, tip = tip_origin.id(tips.TESTED), tips.MISSING if broken == "tip" else tip_origin.id(tips.DOCS)
+    checkout, output = tmp_path / "checkout", tmp_path / "github_output"
+    checkout.mkdir()
+    monkeypatch.chdir(_checkout(tip_origin, checkout, tested, sparse=sparse))
+    github = _github("success", tip)
+
+    def lose_origin():
+        tips.git(checkout, "remote", "set-url", "origin", (tmp_path / "gone").as_uri())
+
+    def run(command):
+        # A checkout without file contents fetches them when the rule reads them; the other one misses the commits.
+        if broken == "read" and command[0] == "git":
+            answer = github(command) if sparse else ""
+            lose_origin()
+            return answer
+        return github(command)
+
+    if broken == "origin":
+        lose_origin()
+    monkeypatch.setattr(ci_gate, "_run", run)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", "--head-sha", tested]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    printed = capsys.readouterr().out
+    assert "::error::" in printed and "fatal: " in printed  # with what git said
+
+
+@pytest.mark.parametrize("tip", ["", "main", "--upload-pack=x"])
+def test_deploy_job_fails_when_the_tip_is_not_a_commit_id(tip):
+    def no_fetch(command):
+        assert command[0] == "gh"
+        return _gh("success", tip)(command)
+    with pytest.raises(ValueError, match="not a commit id"):
+        ci_gate.deploy_decision("o/r", "1", "a" * 40, no_fetch)
+
+
+def test_generated_regions_are_the_ones_docs_regen_writes():
+    from scripts.docs import build
+    written = {name: target.file for name, target in build.TARGETS.items()}
+    written.update({name: target.file for name, target in build.code_tables.CODE_REGIONS.items()})
+    assert {name: path for path, names in ci_gate.GENERATED_REGIONS.items() for name in names} == written
+    assert ci_gate.MAX_DOCS_COMMITS == tips.LIMIT
+    # The regions exist as the rule reads them; otherwise it would refuse every docs regeneration.
+    for path in ci_gate.GENERATED_REGIONS:
+        content = (ROOT / path).read_bytes()
+        assert len(ci_gate._outside_regions(path, content)) < len(content)
+
+
+@pytest.mark.parametrize(("tip", "code", "said"), [
+    (tips.DOCS, 0, "only docs regeneration commits"), (tips.NEXT, 3, "its subject has no [skip ci]")])
+def test_still_newest_command_answers_with_its_exit_code(tip, code, said, tip_origin, capsys):
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tip)]
+    assert ci_gate.main(["still-newest", *arguments]) == code
+    assert said in capsys.readouterr().out
+
+
+def test_still_newest_command_fails_when_git_fails(tip_origin, capsys):
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tip_origin.id(tips.TESTED), "--tip", tips.MISSING]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    assert "::error::" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_still_newest_command_names_a_folder_it_cannot_work_in(kind, tip_origin, tmp_path, capsys):
+    checkout = tmp_path / "checkout"
+    if kind == "file":
+        checkout.write_text("", encoding="utf-8")
+    arguments = ["--checkout", str(checkout), "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tips.DOCS)]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    printed = capsys.readouterr().out
+    assert printed.startswith(f"::error::no deploy decision: cannot work in the folder {str(checkout)!r}: ")
+    assert printed.count("\n") == 1
+
+
+def test_still_newest_command_does_not_blame_the_folder_when_git_is_missing(tip_origin, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    tested, tip = tip_origin.id(tips.TESTED), tip_origin.id(tips.DOCS)
+    arguments = ["--checkout", str(tip_origin.path), "--commit", tested, "--tip", tip]
+    assert ci_gate.main(["still-newest", *arguments]) == 1
+    printed = capsys.readouterr().out
+    assert printed.startswith("::error::no deploy decision: git could not be started: ")
+    assert "folder" not in printed and tip_origin.path.name not in printed
+
+
+def test_deploy_job_fails_when_git_is_missing(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(ci_gate, "_run", _github("success", "b" * 40))
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", "--head-sha", "a" * 40]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    assert "::error::no deploy decision: " in capsys.readouterr().out
+
+
+def test_still_newest_command_takes_a_folder_that_looks_like_an_option(tip_origin, tmp_path, monkeypatch, capsys):
+    tips.git(tmp_path, "clone", "-q", "--bare", str(tip_origin.path), "./--version")
+    monkeypatch.chdir(tmp_path)
+    commands, run = [], subprocess.run
+
+    def record(command, **options):
+        commands.append(command)
+        return run(command, **options)
+    monkeypatch.setattr(subprocess, "run", record)
+    arguments = ["--checkout=--version", "--commit", tip_origin.id(tips.TESTED), "--tip", tip_origin.id(tips.DOCS)]
+    assert ci_gate.main(["still-newest", *arguments]) == 0
+    assert "only docs regeneration commits" in capsys.readouterr().out
+    assert commands and not any("--version" in command for command in commands)  # git never sees the folder's name
+
+
+# An option for git, 39 characters, and an id with a newline after it.
+NOT_COMMIT_IDS = pytest.mark.parametrize("value", ["-x", "a" * 39, "a" * 40 + "\n"], ids=["option", "short", "newline"])
+
+
+def _no_git(*arguments, **_):
+    raise AssertionError(f"git was called: {arguments}")
+
+
+@NOT_COMMIT_IDS
+@pytest.mark.parametrize(("option", "name"), [("--commit", "the tested commit"), ("--tip", "main's tip")],
+                         ids=["commit", "tip"])
+def test_still_newest_command_fails_when_an_id_is_not_a_commit_id(option, name, value, monkeypatch, capsys):
+    monkeypatch.setattr(ci_gate, "_git_bytes", _no_git)
+    ids = {"--commit": "b" * 40, "--tip": "c" * 40, option: value}
+    # `--tip=-x`: argparse itself refuses `--tip -x`.
+    arguments = ["--checkout", ".", *(f"{key}={commit}" for key, commit in ids.items())]
+    assert ci_gate.main(["still-newest", *arguments]) == 1  # neither 0 nor 3, so deploy-ci.ps1 throws
+    assert capsys.readouterr().out == f"::error::no deploy decision: {name} is not a commit id: {value!r}\n"
+
+
+def test_still_newest_command_fails_when_both_ids_are_the_same_option(capsys):
+    """Equal values mean that nothing follows the commit, so git would not even be asked."""
+    assert ci_gate.main(["still-newest", "--checkout", ".", "--commit=-x", "--tip=-x"]) == 1
+    assert "::error::" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("head_sha", "tip", "said"), [
+    ("-x", "b" * 40, "the tested commit is not a commit id: '-x'"),
+    ("a" * 39, "b" * 40, f"the tested commit is not a commit id: '{'a' * 39}'"),
+    ("b" * 40, "-x", "main's tip is not a commit id: '-x'"),
+    ("b" * 40, "a" * 39, f"main's tip is not a commit id: '{'a' * 39}'"),
+], ids=["head-sha-option", "head-sha-short", "tip-option", "tip-short"])
+def test_deploy_job_fails_when_an_id_is_not_a_commit_id(head_sha, tip, said, monkeypatch, tmp_path, capsys):
+    output = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(ci_gate, "_git_bytes", _no_git)
+    monkeypatch.setattr(ci_gate, "_run", lambda command: _gh("success", tip)(command) if command[0] == "gh" else "")
+    assert ci_gate.main(["deploy", "--repository", "o/r", "--run-id", "1", f"--head-sha={head_sha}"]) == 1
+    assert not output.exists()  # no answer, so no job goes on
+    assert capsys.readouterr().out == f"::error::no deploy decision: {said}\n"
 
 
 def test_deploy_command_writes_the_output(monkeypatch, tmp_path):
