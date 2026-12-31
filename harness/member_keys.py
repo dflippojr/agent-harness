@@ -222,7 +222,7 @@ class MemberKeys:
                 key = aead.decrypt(blob[:12], blob[12:], self._aad(user_id, backend)).decode()
                 self._aead = aead
                 return key
-        log.warning("a member's %s key could not be decrypted; it must be added again", backend)
+        log.warning("a member's %s key could not be decrypted; it must be added again", BACKENDS[backend]["provider"])
         return ""
 
     def get(self, user_id: str, backend: str) -> str:
