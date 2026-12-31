@@ -23,7 +23,7 @@ from .access_end import AccessEnd, access_ended
 from . import claims, cli_domains, local_owner, review_comments, tailscale_peer, tool_profiles
 from .changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, changes_from_diffs, published, repo_diffs,
                       workspace_changes)
-from .maintenance import Maintenance, remove_tree
+from .maintenance import Maintenance, hand_back_name, remove_tree
 from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, nests_deeper, shown_metadata
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
@@ -195,7 +195,27 @@ class EraseIncomplete(HarnessError):
         super().__init__(503, message, code="erase_incomplete")
 
 
+# Erases that may hand a workspace back at once. Each needs a thread for up to the time limits of a container, and other
+# requests need threads too: there are at least 5 (`asyncio.to_thread`).
+MOST_HAND_BACKS = 3
+
+
+class WorkspaceRefused(EraseIncomplete):
+    """The system refused the removal of files in the session's own workspace, as it does for another user's."""
+
+
+class UsedAgain(HarnessError):
+    """A session whose retention was over is in use again, so it is not erased. Nothing of it was touched."""
+    settles_audit = True
+
+    def __init__(self):
+        super().__init__(409, "this session is in use again")
+
+
 _FILES_STAY = "files of this session could not be removed; the session is kept, retry"
+# What is said of a session whose workspace `Maintenance.remove_workspace` kept.
+WORKSPACE_KEPT = ("the workspace was not removed: the place in the session's record could not be confirmed as the session's own "
+                  "folder on this server")
 _APP_FILES_STAY = "files of this App could not be removed; the next cleanup tries again"
 _NO_REPOSITORY = "its project isn't configured any more, or has no repository"
 
@@ -282,10 +302,13 @@ class Manager:
         # One lock per namespace (an App id, or a household member's user id), held by its erases and by every removal
         # of a CLI volume that its sessions' erases write to (end-user unlink, member key removal or purge), so that
         # no removal runs between an erase's check that the volume exists and its eraser's run there. Taken through
-        # `_erase_lock`, outermost (before an audit operation or a session claim), one key at a time, and never again
+        # `_erase_lock`, outermost (before an audit operation or a session claim, except for the second try of an erase,
+        # which holds its session: a claim waits for nothing), one key at a time, and never again
         # by what runs under it: an asyncio lock is not re-entrant. Active context managers/waiters retain their lock;
         # idle erased namespaces retain no cache entry.
         self.erase_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # Held by an erase while it hands a workspace back (`_hand_back_workspace`). None waits for it.
+        self._hand_backs = asyncio.Semaphore(MOST_HAND_BACKS)
         self.access_end = AccessEnd(self)
         self.member_clones = MemberOps()    # clones from public addresses, stopped as the ones with a GitHub sign-in
         self._access_leftovers: asyncio.Task | None = None
@@ -636,7 +659,8 @@ class Manager:
             default = names[0] if names else ""
         return {"default_backend": default, "backends": backends}
 
-    def delete_chat(self, ref: str) -> None:
+    def delete_chat(self, ref: str) -> str:
+        """Delete a chat with its workspace and checkpoints. `WORKSPACE_KEPT` when its workspace was kept, else ''."""
         s = self.get(ref)
         if s.get("kind") != "chat":
             raise HarnessError(404, "no chat matches that id")
@@ -645,9 +669,16 @@ class Manager:
         if self.snippets.running_in(s["id"]):
             raise HarnessError(409, "cancel the running snippet before deleting this chat")
         with self._held(s["id"], "delete"):  # refused while a cleanup (or other operation) holds the chat
-            self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
+            removed = self.maintenance.remove_workspace(s["id"], hand_back=False)  # on the event loop: no minutes-long container
+            if not removed:     # they go all the same: without the chat, nothing names them any more
+                self.maintenance.remove_checkpoints(s)
             self.db.sessions.delete_session(s["id"])
             self.bus.end(s["id"])
+        return "" if removed else WORKSPACE_KEPT
+
+    async def _remove_workspace(self, sid: str) -> str:
+        """Remove the workspace of session `sid`, which stays. `WORKSPACE_KEPT` when that was kept, else ''."""
+        return "" if await self._settled_thread(self.maintenance.remove_workspace, sid) else WORKSPACE_KEPT
 
     @contextlib.contextmanager
     def _held(self, sid: str, op: str):
@@ -2041,10 +2072,9 @@ class Manager:
                     # Claimed as review claims it. Refused while the member still runs or something else holds it:
                     # it is kept then, as a session of its own.
                     async with self._exclusive(sid, "review", REVIEW_BUSY):
-                        if not self.db.sessions.get_session(sid)["workspace_removed"]:
-                            await self._settled_thread(self.maintenance.remove_workspace, sid)
-                        self.db.sessions.update_session(sid, review="discarded",
-                                                        review_detail="compare group failed to start")
+                        kept = "" if self.db.sessions.get_session(sid)["workspace_removed"] else await self._remove_workspace(sid)
+                        self.db.sessions.update_session(sid, review="discarded", review_detail="; ".join(filter(None, (
+                            "compare group failed to start", kept))))
                 except Exception:
                     log.warning("compare rollback could not remove %s; it is kept", sid, exc_info=True)
             self.db.sessions.update_session(sid, compare_group="")
@@ -2147,9 +2177,9 @@ class Manager:
                 raise
             # Claimed as review claims it: the 409 may have been a workspace cleanup that still holds the session.
             async with self._exclusive(sid, "review", REVIEW_BUSY):
-                await self._settled_thread(self.maintenance.remove_workspace, sid)
-                self.db.sessions.update_session(sid, review="discarded",
-                                       review_detail="stopped before its repository was checked out")
+                kept = await self._remove_workspace(sid)
+                self.db.sessions.update_session(sid, review="discarded", review_detail="; ".join(filter(None, (
+                    "stopped before its repository was checked out", kept))))
 
     async def _compare_stop(self, sid: str) -> None:
         """Cancel a member that is still running. A run that ends on its own first is just as stopped."""
@@ -2231,7 +2261,8 @@ class Manager:
             await asyncio.gather(self.tasks[sid], return_exceptions=True)
             s = self.db.sessions.get_session(sid)
         if s["review"] == "discarded" or (s["workspace_removed"] and action != "discard"):
-            raise HarnessError(409, "the session's workspace is gone")
+            raise HarnessError(409, "the session's workspace is gone" if s["workspace_removed"]
+                               else "this session was discarded already")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
         if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
@@ -2282,9 +2313,8 @@ class Manager:
             await self._in_repository(projects.discard, project, s["branch"], wait=None,
                                       may=lambda: None if ended else self._refuse_ended(s))
             await self.runner.sandbox(s).remove()
-            if not s["workspace_removed"]:
-                await self._settled_thread(self.maintenance.remove_workspace, sid)
-            return "discarded", "branch deleted and workspace removed", ""
+            kept = "" if s["workspace_removed"] else await self._remove_workspace(sid)
+            return "discarded", f"branch deleted; {kept}" if kept else "branch deleted and workspace removed", ""
         raise HarnessError(404, f"unknown review action {action!r}")
 
     async def _scanned_head(self, sid: str, s: dict, project, ws: Path, action: str) -> str:
@@ -2491,22 +2521,77 @@ class Manager:
         return self.db.sessions.get_session(sid)
 
     # erasing App data (#330 decision 5)
-    async def erase_session(self, sid: str, *, context=None, reason="manual") -> bool:
+    async def erase_session(self, sid: str, *, context=None, reason="manual", due: Callable[[], bool] | None = None) -> bool:
+        """Erase session `sid`; False when it is erased already. Where its workspace holds files of another user, as the root
+        sandbox can leave them, that is handed back as the clean-up does it, and the erase is done once more. The first try
+        has removed files by then, so the session stays held until the second is over: no message is taken in between.
+        During the hand-back nothing else is held, since a container can take minutes: neither the namespace's erase lock nor
+        an open receipt, so that other erases don't wait, and a server that is stopped then leaves nothing unresolved.
+
+        `due` says, in a thread, whether the erase is still wanted. It is asked before anything of the session is touched, the
+        last time while that is held; `UsedAgain` when it isn't."""
+        kept: list[contextlib.AsyncExitStack] = []
+        try:
+            try:
+                return await self._erase_session_once(sid, context, reason, kept, due)
+            except WorkspaceRefused as e:
+                raise_pending_cancel(e)     # a server that stops starts no container
+                if not await self._hand_back_workspace(sid):
+                    raise
+            return await self._erase_session_once(sid, context, reason, kept)
+        finally:
+            for claim in kept:
+                await claim.aclose()
+
+    async def _hand_back_workspace(self, sid: str) -> bool:
+        """Hand the own workspace of session `sid`, which the erase holds, back to the server's user. False when there was
+        nothing to hand back, and when it failed or `MOST_HAND_BACKS` are running: that is logged, and a retry goes on. A
+        cancel ends the container, and is raised once that is over."""
+        from . import storage
+        if self._hand_backs.locked():
+            log.warning("an erase is incomplete: %d other workspaces are being handed back; retry", MOST_HAND_BACKS)
+            return False
+        s, name = self.db.sessions.get_session(sid), hand_back_name()
+        if s is None:       # the App's store was exchanged
+            return False
+        root = storage.session_dirs(self.cfg, s)["workspaces"]
+        async with self._hand_backs:
+            work = asyncio.ensure_future(self._settled_thread(self.maintenance._hand_back, storage.own_workspace(root, sid),
+                                                              root, name=name))
+            try:
+                return await asyncio.shield(work)
+            except OSError as e:
+                log.warning("an erase is incomplete: %s", storage.readable(str(e)))
+                return False
+            except asyncio.CancelledError:
+                end = self._settled_thread(self.maintenance.end_hand_back, name, work.done)
+                await finish_then_cancel(asyncio.gather(work, end, return_exceptions=True))
+                raise
+
+    async def _erase_session_once(self, sid: str, context, reason: str, kept: list, due: Callable[[], bool] | None = None) -> bool:
+        """One try of `erase_session`. For `kept`, see `_erase_claim`."""
+        async def refuse_used_again() -> None:
+            with _settles_erase("whether a session is in use can't be told", "the session could not be erased; it is kept, retry"):
+                if due is not None and not await self._settled_thread(due):
+                    raise UsedAgain()
         s = self.db.sessions.get_session(sid)
         if s is None:
             return False
         scope = namespace_audit.namespace(s)
         if not scope:  # the owner's own session: no namespace, so no receipt, but held like any other
-            async with self._erase_claim(sid):
+            async with self._erase_claim(sid, kept):
+                await refuse_used_again()
                 return await self._erase_session(sid)
         async with self._erase_lock(scope):
             if self.db.sessions.get_session(sid) is None:
                 return False
+            await refuse_used_again()       # before there is a receipt, which would call it a failure
             await self._recover_erasers(scope)
             await asyncio.to_thread(namespace_audit.refuse_unresolved_erase, self.db, scope)
             async with namespace_audit.erase_operation(self.db, scope, context,
                                                       "app" if s.get("app_id") else "account", reason, 1) as receipt:
-                async with self._erase_claim(sid):
+                async with self._erase_claim(sid, kept):
+                    await refuse_used_again()
                     token = _ERASE_RECEIPT.set(receipt)
                     try:
                         return await self._erase_session(sid)
@@ -2518,11 +2603,21 @@ class Manager:
         return self.erase_locks.setdefault(scope, asyncio.Lock())
 
     @contextlib.asynccontextmanager
-    async def _erase_claim(self, sid):
+    async def _erase_claim(self, sid, kept: list | None = None):
+        """Hold session `sid` for an erase. When files of its workspace are refused, the claim goes over to `kept`, which the
+        caller closes. With one in there the session is held already."""
+        if kept:
+            yield
+            return
         async with contextlib.AsyncExitStack() as held:
             with _settles_erase("the session could not be taken", "the session could not be erased; it is kept, retry"):
                 await held.enter_async_context(self._claim(sid, "erase", lambda: self._refuse_during_operation(sid)))
-            yield
+            try:
+                yield
+            except WorkspaceRefused:
+                if kept is not None:
+                    kept.append(held.pop_all())
+                raise
 
     async def _recover_erasers(self, scope: str) -> None:
         """Settle the namespace's earlier erases that failed with their CLI history eraser unconfirmed, once Docker
@@ -2677,7 +2772,7 @@ class Manager:
         if not storage.is_there(own):
             return
         if not storage.is_reparse_point(own):
-            remove_tree(own)
+            self._erase_path(own, remove_tree, refused=WorkspaceRefused)
             return
         name = storage.folder_led_to(own, root)
         if name and not self._shares_the_folder(s, name):
@@ -2704,7 +2799,8 @@ class Manager:
         return other is not None and session_user_id(other) == session_user_id(s)
 
     @staticmethod
-    def _erase_path(path: Path, step: Callable[[Path], Any], answer: str = _FILES_STAY) -> Any:
+    def _erase_path(path: Path, step: Callable[[Path], Any], answer: str = _FILES_STAY,
+                    refused: type[EraseIncomplete] = EraseIncomplete) -> Any:
         from .storage import readable
         try:
             return step(path)
@@ -2712,7 +2808,7 @@ class Manager:
             raise
         except Exception as e:  # noqa: BLE001 - whatever it is, the files may still be there, and a repeat looks again
             log.warning("an erase is incomplete, %s stays: %s: %s", readable(path), type(e).__name__, readable(str(e)))
-            raise EraseIncomplete(answer) from None
+            raise (refused if isinstance(e, PermissionError) else EraseIncomplete)(answer) from None
 
     def _erase_unclear(self, s: dict, place: Path, name: str) -> NoReturn:
         """`place` is in the entry `name` of the workspaces folder, and may be the workspace of session `s`."""
@@ -2930,7 +3026,8 @@ class Manager:
     async def sweep_app_data(self, now: float | None = None) -> dict:
         """Part of the maintenance sweep, whether or not the Apps are online: erase the revoked Apps whose grace is
         over, then the App sessions past their retention (their own `retention_days`, else their App's default),
-        counted from their last activity. A failing one is logged and the sweep goes on, unless it was cancelled
+        counted from their last activity. The age and the App's default are asked again when the session is held, since the
+        erases before it can take long. A failing one is logged and the sweep goes on, unless it was cancelled
         meanwhile: then it ends there."""
         now = time.time() if now is None else now
         await self.read_unread_apps()
@@ -2961,16 +3058,31 @@ class Manager:
                 raise_pending_cancel(e)
                 continue
             for r in activity:
-                days = r["retention_days"] or defaults.get(app_id)
-                if not days or r["active_at"] + float(days) * 86400 > now:
+                if not self._retention_over(r, defaults.get(app_id), now):
                     continue
+
+                def due(app_id=app_id, sid=r["id"]) -> bool:
+                    rows = self.db.for_app(app_id).sessions.session_activity(only=sid)
+                    default = (self.db.main.credentials.get_api_key(app_id) or {}).get("retention_days")
+                    return not rows or self._retention_over(rows[0], default, now)
                 try:
-                    await self.erase_session(r["id"], reason="retention")
+                    await self.erase_session(r["id"], reason="retention", due=due)
                     report["sessions_expired"].append(r["id"])
+                except UsedAgain as e:
+                    log.info("a session whose retention was over is in use again and stays")
+                    raise_pending_cancel(e)
                 except Exception as e:  # noqa: BLE001 - unresolved intent prevents repeating external effects
                     log.warning("expired session erasure incomplete; inspect aggregate receipt")
                     raise_pending_cancel(e)
         return report
+
+    def _retention_over(self, r: dict, default: float | None, now: float) -> bool:
+        """Whether the session of the row `r` of `session_activity` is past its retention. Not while the server works on its
+        run. One that only waits goes by the session's age, since some waits never end: for a target that is offline, for
+        an approval, in the queue, or because the server can't take it up."""
+        days = r["retention_days"] or default
+        works = r["status"] == "running" and r["id"] in self.tasks
+        return bool(days) and not works and r["active_at"] + float(days) * 86400 <= now
 
     @staticmethod
     def _failure(s: dict) -> dict | None:

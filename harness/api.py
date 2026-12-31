@@ -1123,10 +1123,10 @@ async def rename_chat(ref: str, body: SessionUpdate, request: Request):
 
 @api_router.delete("/chats/{ref}")
 async def delete_chat(ref: str, request: Request):
-    """Deletes an idle chat and its workspace; 409 while a reply or snippet is running."""
+    """Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running."""
     m, sid, _ = owned_chat(request, ref)
-    m.delete_chat(sid)
-    return {"deleted": sid}
+    kept = m.delete_chat(sid)
+    return {"deleted": sid, **({"note": kept} if kept else {})}
 
 
 @api_router.post("/chats/{ref}/messages", responses=idempotency.send_responses())

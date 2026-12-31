@@ -2096,10 +2096,10 @@ class Runner(HostedRuns):
         try:
             return await asyncio.to_thread(work, *args)
         except projects.LoginStays as e:
-            if not e.denied or self.hand_back is None:
-                raise
             from . import storage
             root = storage.session_dirs(self.cfg, s)["workspaces"]
+            if not e.denied or self.hand_back is None or not storage.is_own_workspace(Path(s["workspace"]), root, s["id"]):
+                raise
             try:
                 if not await asyncio.to_thread(self.hand_back, Path(s["workspace"]), root, ".git"):
                     raise
@@ -3229,14 +3229,14 @@ class Runner(HostedRuns):
 
     def _clear_tools_only_workspace(self, s: dict) -> None:
         """An App-tools-only session's working directory is a throwaway the hosted CLI needed; it goes when the run
-        ends (and is made again, empty, if the App sends another message)."""
+        ends (and is made again, empty, if the App sends another message). Another folder that the record names stays."""
         from . import storage
         from .maintenance import remove_tree
         path = Path(s["workspace"])
         try:
-            storage.require_contained(path, storage.session_dirs(self.cfg, s)["workspaces"], allow_missing=True)
-        except storage.ContainmentError:
-            log.warning("not removing the working directory of %s: it is outside the workspaces root", s["id"])
+            storage.require_own_workspace(path, storage.session_dirs(self.cfg, s)["workspaces"], s["id"])
+        except storage.ContainmentError as e:
+            log.warning("not removing the working directory of %s: %s", s["id"], storage.readable(str(e)))
             return
         remove_tree(path)
 
