@@ -40,15 +40,14 @@ import stat
 import threading
 import time
 import weakref
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable
 
 from .db import Database, merge_newest_first
 from .session_store import SessionStore, approval_link_digest
 from .fileops import remove_tree
-from .migrations import keep_wal
-from .sqlite_backup import backup_sqlite
+from .sqlite_backup import NoCopy, backup_sqlite, keep_wal, open_existing, write_copy
 from .storage import is_reparse_point, is_there, lost_link, readable
 
 log = logging.getLogger(__name__)
@@ -423,11 +422,12 @@ class SessionStores:
 
     # stores -----------------------------------------------------------------------------------------------------------
     def _open_store(self, app_id: str) -> Database:
-        """Open App `app_id`'s store (or Web's). Its main-store core stores (`_STORE_HOME`: credentials, accounts,
-        apps, usage) are the main store's (#992): the App registry, its per-App records, the usage log and the
-        household live there, so no route to this Database (`for_app`, `for_session` or a raw `db.<store>`) reaches
+        """Open App `app_id`'s store (or Web's), and make it only where none is known to have been. Its main-store core
+        stores (`_STORE_HOME`: credentials, accounts, apps, usage) are the main store's (#992): the App registry, its
+        per-App records, the usage log and the household live there, so no route to this Database (`for_app`, `for_session` or a raw `db.<store>`) reaches
         its own empty copy."""
-        db = Database(self.store_path(app_id))
+        had_one = self.main.get_meta(WEB_STORE_META) if app_id == WEB_APP_ID else self._known.get(app_id)
+        db = Database(self.store_path(app_id), must_exist=bool(had_one))
         for name, home in _STORE_HOME.items():
             if home == "main":
                 setattr(db, name, getattr(self.main, name))
@@ -443,8 +443,16 @@ class SessionStores:
             return sorted(self._open)
 
     def _acquire(self, app_id: str) -> Database:
-        if unread := self.unread(app_id):   # to open it could make an empty store
+        if unread := self.unread(app_id):
             raise StoreUnread(f"the store of App {app_id} can't be used: {unread}", unread.missing)
+        try:
+            return self._hold(app_id)
+        except sqlite3.OperationalError as e:       # it can have gone away since that look
+            if unread := self.unread(app_id):
+                raise StoreUnread(f"the store of App {app_id} can't be used: {unread}", unread.missing) from e
+            raise
+
+    def _hold(self, app_id: str) -> Database:
         with self._lock:
             if self._closed:
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
@@ -459,6 +467,59 @@ class SessionStores:
             entry.users += 1
             entry.last_used = time.monotonic()
             return entry.db
+
+    def stores_due(self) -> set[str]:
+        """The Apps, Web too, that have a folder, sessions, or a store that was looked at since the start. Not each of them has a
+        store: `unread` says whether one is missing. OSError when the Apps' folder can't be listed."""
+        apps = {f.name for f in self.apps_dir.iterdir() if _APP_ID.fullmatch(f.name)} if self.apps_dir.is_dir() else set()
+        with self._lock:
+            apps.update(e["app_id"] for e in self._sessions.values())
+            apps.update(app_id for app_id, file in self._known.items() if file)
+        return apps if self.web is self.main else apps | {WEB_APP_ID}
+
+    def copy_store(self, app_id: str, dest: Path) -> bool:
+        """Copy App `app_id`'s store (or Web's) to `dest`. False when the App has none. StoreUnread when one is missing, was
+        exchanged, can't be read or is damaged; any other error is one of writing the copy."""
+        if why := self.unread(app_id, again=True):
+            raise why
+        with self._lock:
+            entry = self._open.get(app_id)
+            if entry is not None:
+                entry.users += 1
+            seen = (self._known.get(app_id) or ())[:2]
+        path = self.store_path(app_id)
+        try:
+            if entry is not None:
+                entry.db.copy_to(dest)
+            elif app_id == WEB_APP_ID and self.web is not self.main:
+                self.web.copy_to(dest)
+            elif seen or is_there(path):
+                self._copy_closed(path, seen, dest)
+            else:
+                return False
+        except NoCopy as e:
+            raise StoreUnread(str(e)) from e
+        finally:
+            if entry is not None:
+                self._release(app_id)
+        return True
+
+    @staticmethod
+    def _copy_closed(path: Path, seen: tuple[int, ...], dest: Path) -> None:
+        """Copy the store at `path`, which the server does not have open, and leave it and the files beside it as they are."""
+        try:
+            with closing(open_existing(path, timeout=APP_READ_SECONDS)) as conn:
+                if seen and (_file_id(path) or ())[:2] != seen:     # no -wal file has been read yet
+                    raise NoCopy(f"{path} was exchanged while it was opened")
+                try:
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                    write_copy(dest, conn.backup)
+                finally:
+                    keep_wal(conn, path)
+        except sqlite3.Error as e:
+            if is_there(dest):      # the copy was begun
+                raise
+            raise NoCopy(f"{path} can't be read: {type(e).__name__}: {e}") from e
 
     def make_store(self, app_id: str) -> None:
         """App `app_id`'s store, before any of its files (`_read_store`)."""
@@ -1124,7 +1185,7 @@ class SessionStores:
         if lost := lost_link(path):
             raise StoreUnread(f"{path} leads to {lost}, where nothing is")
         seen = _file_id(path)       # before it is read: one that comes during that counts as another
-        conn = sqlite3.connect(str(path), timeout=APP_READ_SECONDS)
+        conn = open_existing(path, timeout=APP_READ_SECONDS)
         conn.row_factory = sqlite3.Row
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -1329,7 +1390,7 @@ class SessionStores:
 
     def _raw_rows(self, app_id: str, sql: str) -> list[tuple]:
         """Rows read from App `app_id`'s store file without opening the store (no migrations, no writer)."""
-        conn = sqlite3.connect(str(self.store_path(app_id)))
+        conn = open_existing(self.store_path(app_id))
         try:
             return [tuple(r) for r in conn.execute(sql).fetchall()]
         finally:

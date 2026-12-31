@@ -12,6 +12,8 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -55,6 +57,12 @@ def _move(store: Path, to: Path) -> None:
             os.replace(f"{store}{end}", f"{to}{end}")
 
 
+def opens(path, store: Path) -> bool:
+    """Whether `sqlite3.connect(path)` opens `store`, given as a path or as a file: URI."""
+    text = str(path)
+    return Path(url2pathname(urlsplit(text).path) if text.startswith("file:") else text) == store
+
+
 @contextlib.contextmanager
 def unreadable(why: str, store: Path, tmp_path: Path, monkeypatch):
     away = tmp_path / "away.sqlite3"
@@ -75,7 +83,7 @@ def unreadable(why: str, store: Path, tmp_path: Path, monkeypatch):
                 raise sqlite3.OperationalError("disk I/O error")
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, "connect", lambda path, *args, **kwargs: real(
-                path, *args, **kwargs, **({"factory": Broken} if Path(path) == store else {})))
+                path, *args, **kwargs, **({"factory": Broken} if opens(path, store) else {})))
             yield
         return
     _move(store, away)
