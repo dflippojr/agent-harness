@@ -11,9 +11,7 @@ import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -25,6 +23,7 @@ from harness.db import SCHEMA, Database
 from harness.manager import Manager
 from harness.runner import END_PENDING
 from harness.sandbox import INSTALL_LABEL, install_identity
+from harness.sqlite_backup import store_uri
 from harness_modules.backup.service import BackupService
 from test_erase_goes_on import outcomes, server  # noqa: F401 - a fixture among them
 from test_erase_workspace import lost_link, said, there
@@ -57,10 +56,21 @@ def _move(store: Path, to: Path) -> None:
             os.replace(f"{store}{end}", f"{to}{end}")
 
 
-def opens(path, store: Path) -> bool:
-    """Whether `sqlite3.connect(path)` opens `store`, given as a path or as a file: URI."""
+def opens(path, store: PurePath) -> bool:
+    """Whether `sqlite3.connect(path)` opens `store`, given as a path or as the address that the server makes for it."""
     text = str(path)
-    return Path(url2pathname(urlsplit(text).path) if text.startswith("file:") else text) == store
+    if text.startswith("file:"):
+        return text.partition("?")[0] == store_uri(store, "").partition("?")[0]
+    return type(store)(text) == store
+
+
+@pytest.mark.parametrize("store", [PureWindowsPath(r"C:\Users\made up\apps\k-1\harness.sqlite3"), PurePosixPath("/made up/a?b#c/harness.sqlite3"),
+                                   PureWindowsPath(r"\\127.0.0.1\none$\apps\k-1\harness.sqlite3")])
+def test_the_helper_knows_a_store_by_its_path_and_by_its_address(store):
+    other = store.with_name("other.sqlite3")
+    for how in ("mode=rw", "mode=ro&immutable=1"):
+        assert opens(store_uri(store, how), store) and not opens(store_uri(other, how), store)
+    assert opens(store, store) and opens(str(store), store) and not opens(other, store)
 
 
 @contextlib.contextmanager
@@ -76,15 +86,17 @@ def unreadable(why: str, store: Path, tmp_path: Path, monkeypatch):
             holder.close()
         return
     if why == "a disk error":
-        real = sqlite3.connect
+        real, broken = sqlite3.connect, []
 
         class Broken(sqlite3.Connection):
             def execute(self, *_args):
+                broken.append(True)
                 raise sqlite3.OperationalError("disk I/O error")
         with monkeypatch.context() as patch:
             patch.setattr(sqlite3, "connect", lambda path, *args, **kwargs: real(
                 path, *args, **kwargs, **({"factory": Broken} if opens(path, store) else {})))
             yield
+        assert broken, "nobody read the store, so no disk error was made up"
         return
     _move(store, away)
     if why == "a link to nowhere":

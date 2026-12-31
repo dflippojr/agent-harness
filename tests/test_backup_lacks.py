@@ -120,19 +120,23 @@ def test_the_newest_complete_backup_stays_while_a_store_is_missing(shop, backups
 
 @pytest.mark.parametrize("who", ["a look", "a request", "a backup"])
 def test_a_store_that_goes_away_right_before_its_opening_is_not_made_anew(shop, backups, tmp_path, monkeypatch, who):  # noqa: F811
-    shop.m.db.close_idle(time.monotonic() + 1e6)
-    assert shop.id not in shop.m.db.open_apps()
     if who == "a look":
         shop.stop()
-        shop.start()
+        shop.start()        # which opens the store
+    shop.m.db.close_idle(time.monotonic() + 1e6)
+    assert shop.id not in shop.m.db.open_apps()     # Windows moves no open file
+    if who == "a look":
         shop.m.db._known.pop(shop.id)
     aged_to(backups, OLD)
     real, moved = sqlite3.connect, []
 
     def connect(path, *args, **kwargs):
         if not moved and f"{shop.id}/{APP_STORE_FILE}" in str(path).replace(os.sep, "/"):
+            try:
+                _move(shop.store, tmp_path / "away")
+            except OSError as e:        # the server would take it for an error of its own
+                raise AssertionError(f"the store could not be moved, so nothing was tested: {e}") from e
             moved.append(True)
-            _move(shop.store, tmp_path / "away")
         return real(path, *args, **kwargs)
     monkeypatch.setattr(sqlite3, "connect", connect)
     if who == "a look":
