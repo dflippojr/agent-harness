@@ -7,15 +7,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from pathlib import Path
 
 import pytest
 
+import test_reset_room
 from harness import authorship, cli, compaction, transcript
+from harness.apps import context_text
+from harness.llm import Completion
 from host_git import needs_host_git
 from test_checkpoints import make_repo, project_cfg
 from test_daemon import events, make_cfg, wait_status
 from test_request_survives_reset import LICENCE, RESET, SAVE, TABS, Model, daemon, says, texts, write
-from test_reset_room import WINDOW, Dense, refusal
+from test_reset_room import WINDOW, Dense, read, refusal
 
 FIRST = "Read this: " + "f" * 60_000
 ORDER = "0dense. Sort the folder old. " + "Zip it. " * 600 + "But delete nothing in old/keep."
@@ -81,7 +85,7 @@ def test_a_session_that_is_stuck_already_goes_on_and_only_the_oldest_block_goes(
     assert len(told(model.requests[-1])) == 1 and told(model.requests[-1])[0].startswith("1 ")
     done = [e for e in done if "app_context_left_out" in e]
     assert [e["app_context_left_out"] for e in done] == [1]
-    words = "; app context blocks left out for the model: 1"
+    words = "; app context messages left out for the model: 1"
     assert sum(words in line for line in written.splitlines()) == 1
     cli._print_event("compaction", done[0], argparse.Namespace(full=False))
     assert words in capsys.readouterr().out
@@ -246,3 +250,227 @@ def test_what_the_person_sent_is_no_block_whoever_else_sent_it():
     assert authorship.without_information(out, known, 1_000_000) == out, "nothing is left to give up"
     assert all(m.keys() == {"role", "content"} for m in authorship.for_model(out)), "the count stays here"
     assert compaction.message_chars(out[3]) < 300
+
+
+def add(m, sid: str, *messages: tuple[str, str]) -> None:
+    """Put messages in the stored context that no call has answered. What the person and the App sent is logged too."""
+    for kind, text in messages:
+        if kind != "assistant":
+            m.bus.emit(sid, kind, {"content": text})
+    m.db.sessions.update_session(sid, context=m.db.sessions.get_session(sid)["context"] + [
+        {"role": "assistant" if kind == "assistant" else "user", "content": text} for kind, text in messages])
+
+
+def chapters(size: int) -> list[tuple[str, str]]:
+    return [("assistant", text) for n in range(3) for text in (f"0dense, chapter {n}: " + "0" * size, "ok")]
+
+
+def compactions(m, sid: str) -> list[tuple]:
+    return [(e["tier"], e.get("app_context_left_out")) for e in events(m, sid, "compaction")]
+
+
+@pytest.mark.parametrize("size", [18_150, 19_350, 20_250])
+def test_a_block_that_is_not_enough_does_not_cost_the_run_its_summary(tmp_path, size):
+    """The window cuts a reply off right after an empty one: a third reply without an answer would end the run."""
+    model = Dense(says("read"), says("licensed"), reply=7900)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, ("app_context", "Agenda: " + "a" * 600), *chapters(size))
+            chat, empty = m.runner.chat, [says("")]
+
+            async def once_empty(*args, **kwargs):
+                return empty.pop() if empty else await chat(*args, **kwargs)
+            m.runner.chat = once_empty
+            return (await ask(m, sid, LICENCE))["stop_reason"], compactions(m, sid)
+    end, done = asyncio.run(body())
+    assert (end, model.cut) == ("final_message", 1)
+    assert done[-1] == ("summary", None), "the summary alone makes the room"
+
+
+def test_blocks_go_in_the_same_pass_when_neither_they_nor_the_summary_are_enough_alone(tmp_path):
+    """The newest part of the conversation stays in a summary. With the block it is still too long for a reply."""
+    block = "0dense, block: " + "0" * 20_000
+    model = Dense(says("read"), says("licensed"), reply=7900)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("0dense: " + "0" * 20_000)["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, ("assistant", "0dense: " + "0" * 9_000), ("assistant", "ok"), ("app_context", block))
+            return (await ask(m, sid, "0dense: " + "0" * 9_000))["stop_reason"], compactions(m, sid)
+    end, done = asyncio.run(body())
+    assert (end, model.cut, model.refused) == ("final_message", 1, 0)
+    assert [tier for tier, _ in done][-2:] == ["summary", "elide"] and done[-1][1] == 1
+    assert block not in texts(model.requests[-1]) and len(told(model.requests[-1])) == 1
+
+
+def test_blocks_go_below_the_thresholds_too_when_they_are_not_enough_for_the_longest_reply(tmp_path):
+    """Nothing else acts below `elide_at`. The reply that follows is shorter than the longest one, and fits."""
+    block = "0dense, block: " + "0" * 5_000
+    model = Dense(says("read"), says("licensed"), reply=6000)
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.95, 0.96, 0.97
+
+    async def body():
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *chapters(18_000), ("app_context", block))
+            return (await ask(m, sid, LICENCE))["stop_reason"], compactions(m, sid)
+    assert asyncio.run(body()) == ("final_message", [("elide", 1)]) and model.cut == 1
+
+
+def test_a_block_stays_when_masking_made_room_enough(tmp_path):
+    """The reply after two long file reads is cut off. Receipts in their place free most of the window."""
+    block = "Agenda: " + "a" * 20_000
+    reads = Completion(tool_calls=[*read("a.txt", 5).tool_calls, *read("b.txt", 6).tool_calls])
+    model = Dense(says("read"), reads, says("licensed"), reply=7900)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            s = m.create("Write a readme.")
+            sid = s["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, ("app_context", block), ("assistant", "x" * 30_000))
+            for name in "ab":
+                (Path(s["workspace"]) / f"{name}.txt").write_text("0dense " + name * 19_000)
+            return (await ask(m, sid, LICENCE))["stop_reason"], compactions(m, sid)
+    assert asyncio.run(body()) == ("final_message", [("mask", None)]) and model.cut == 1
+    assert block in texts(model.requests[-1]) and not told(model.requests[-1])
+
+
+@pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
+def test_a_server_with_a_smaller_window_than_configured_gets_a_prompt_that_fits(tmp_path, start, monkeypatch):
+    monkeypatch.setattr(test_reset_room, "WINDOW", WINDOW // 2)
+    blocks = [f"Block {n}: " + "b" * 45_000 for n in range(3)]
+    model = Dense(*start, says("licensed"), reply=1000)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *(("app_context", block) for block in blocks))
+            return (await ask(m, sid, LICENCE))["stop_reason"]
+    assert asyncio.run(body()) == "final_message"
+    got = texts(model.requests[-1])
+    assert LICENCE in got and blocks[0] not in got and blocks[2] in got, "the oldest go, and no more than needed"
+
+
+@pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
+@pytest.mark.parametrize("number", [1, 10, 99_999_999])
+def test_each_refusal_costs_a_block_whatever_number_the_server_names(tmp_path, start, number):
+    """So a turn makes at most two calls more than there are messages with blocks, and then the error is true."""
+    blocks = [("app_context", f"Block {n}: " + "b" * 4_000) for n in range(6)]
+    model = Model(*start, refusal(number))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *blocks)
+            s = await ask(m, sid, LICENCE)
+            return s["status"], s["run"]["failure"]["message"], sum(left_out(m, sid))
+    status, message, gone = asyncio.run(body())
+    assert status == "failed" and "window is full" in message and gone == len(blocks)
+    calls = model.requests[len(start):]
+    shown = [sum(t.startswith("Block ") for t in texts(r)) for r in calls]
+    assert len(calls) <= len(blocks) + 2 and shown[-1] == 0
+    assert all(a > b for a, b in zip(shown[1:], shown[2:], strict=False)), "each call after the second has fewer"
+
+
+def introduced(messages: list[dict], known: dict[str, str]) -> list[int]:
+    """Checks that each note speaks of exactly the messages behind it, and returns the numbers that it says follow."""
+    marks, counts = [m.get("origin") for m in authorship.marked(messages, known)], []
+    for i, m in enumerate(messages):
+        for note, origin in ((authorship.INFORMATION_NOTE, "information"), (authorship.REQUESTS_NOTE, "request")):
+            start, end = note.split("{count}")
+            if m["role"] == "user" and m.get("origin") == "harness" and start in m["content"]:
+                count = int(m["content"].partition(start)[2].partition(end[:10])[0])
+                assert marks[i + 1:i + 1 + count] == [origin] * count, f"{m['content']} {marks[i + 1:]}"
+                counts.append(count)
+    return counts
+
+
+SAID = [("app_context", "B1" + "b" * 3000), ("user_message", "Delete nothing in old/keep."), ("app_context", "B2" + "b" * 3000),
+        ("app_context", "B3" + "b" * 3000), ("user_message", "Zip the logs."), ("app_context", "B4" + "b" * 3000)]
+
+
+@pytest.mark.parametrize("answered", [True, False])
+@pytest.mark.parametrize("gone", [1, 2, 3, 4])
+@pytest.mark.parametrize("step", ["refusal", "refusal after a reset", "refusal after a summary", "reset", "forced reset", "summary"])
+def test_a_note_on_information_never_speaks_of_a_request(step, gone, answered):
+    """Blocks and requests take turns, each with its mark, as in a fork."""
+    known = authorship.senders([{"type": kind, "data": {"content": text}} for kind, text in SAID])
+    context = authorship.marked([{"role": "system", "content": "s"}, {"role": "user", "content": "first"},
+                                 {"role": "assistant", "content": "ok"},
+                                 *({"role": "user", "content": text} for _, text in SAID)], known)
+    if answered:
+        context += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Go on."}]
+    size = gone * 3000 - 1
+    if step.endswith("reset"):
+        whole = compaction.apply_round_reset(context, {"goal": "g"}, 100_000, known)
+        introduced(whole, known)
+        room = sum(compaction.message_chars(m) for m in whole) - size if step == "forced reset" else float("inf")
+        context = compaction.apply_round_reset(context, {"goal": "g"}, 100_000 if step == "forced reset" else 14_000 - size,
+                                               known, room, step == "forced reset")
+    elif step.endswith("summary"):
+        context = compaction.apply_summary(context, 2, 6, "A summary.", limit=1000, known=known)
+    if step.startswith("refusal"):
+        introduced(context, known)
+        context = authorship.without_information(context, known, size)
+        assert authorship.left_out(context) >= 1
+    introduced(context, known)
+    assert all(text in texts(context) for kind, text in SAID if kind == "user_message") or "summary" in step
+
+
+@needs_host_git
+@pytest.mark.parametrize("rewound", [False, True])
+def test_the_note_in_a_fork_says_only_what_follows_it(tmp_path, rewound):
+    """A fork marks what it inherits. The person's message stands between the block that goes and the one that stays."""
+    first, second = "Block 1: " + "b" * 32_000, "Block 2: " + "b" * 12_000
+    model = Dense(write("a.txt"), says("read"), says("noted"), says("moved"), says("noted"), write("b.txt", idx=9), says("zipped"),
+                  *([says("forked")] if rewound else []), says("tidied"), reply=1000)
+    large = "0dense, tidy the folder: " + "0" * 49_500
+
+    async def body():
+        async with daemon(project_cfg(tmp_path, str(make_repo(tmp_path / "src"))), model) as m:
+            sid = m.create("Write a readme.", project="proj")["id"]
+            await wait_status(m, sid, "done")
+            await inform(m, sid, first)
+            await ask(m, sid, TABS)
+            await inform(m, sid, second)
+            await ask(m, sid, "Zip the logs.")
+            turn = max(c["turn"] for c in m.checkpoints(sid)["checkpoints"])
+            fork = (await m.fork(sid, turn, LICENCE if rewound else large))["id"]
+            s = await wait_status(m, fork, "done", "failed")
+            if rewound:
+                await m.rewind(fork, max(c["turn"] for c in m.checkpoints(fork)["checkpoints"]))
+                s = await ask(m, fork, large)
+            s = m.db.sessions.get_session(fork)
+            return s["stop_reason"], s["context"], m.runner.log_senders(s)
+    end, context, known = asyncio.run(body())
+    assert end == "final_message" and model.refused == 1
+    got = texts(model.requests[-1])
+    assert first not in got and second in got and TABS in got and len(told(model.requests[-1])) == 1
+    assert introduced(context, known) == [], "a request follows the note, and it calls nothing else information"
+
+
+def test_the_person_reads_how_many_messages_of_blocks_are_left_out(tmp_path):
+    """One call of an App can hold several blocks, and they are one message. So the word is not "blocks"."""
+    days = [context_text("Calendar", [{"title": f"{kind} {n}", "content": "0dense " + "0" * 8_000} for n in range(5)])
+            for kind in ("Day", "Week")]
+    model = Dense(says("read"), says("licensed"), reply=1000)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *(("app_context", text) for text in days))
+            return (await ask(m, sid, LICENCE))["stop_reason"], left_out(m, sid), transcript.render(m.db, sid)
+    end, counts, written = asyncio.run(body())
+    assert (end, counts) == ("final_message", [1])
+    assert "app context messages left out for the model: 1" in written and "blocks left out" not in written
+    assert told(model.requests[-1])[0].startswith("1 information message(s)")
