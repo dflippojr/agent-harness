@@ -307,6 +307,36 @@ def test_a_password_in_an_ignored_file_is_not_on_main_after_a_rewind(tmp_path, m
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("now", ["password = made-up-horse\n", "as committed\n"], ids=["changed", "as committed"])
+def test_a_rewind_to_a_commit_that_tracks_an_ignored_file_is_refused(tmp_path, now):
+    """No rule changes, but git ignores no file that is in the index, and the rewind puts that commit's index back."""
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        finish_merge(ws)
+        write(ws, {".gitignore": "local.txt\n", "local.txt": "as committed\n"})
+        sh(ws, "add", "-f", ".gitignore", "local.txt")
+        sh(ws, "commit", "-qm", "tracked and named by a rule")
+        turn = checkpoint(m, sid)
+        sh(ws, "rm", "-q", "--cached", "local.txt")
+        sh(ws, "commit", "-qm", "not tracked any more")
+        write(ws, {"local.txt": now})
+        before, git = files(ws), everything(ws)
+        if now == "as committed\n":
+            await m.rewind(sid, turn)
+        else:
+            with pytest.raises(HarnessError, match="nothing was rewound: git ignores 'local.txt' now.*commit of that checkpoint"):
+                await m.rewind(sid, turn)
+            assert everything(ws) == git
+        assert files(ws) == before and sid not in m.unsettled
+        write(ws, {"own.txt": "x\n"})
+        assert saved_since(ws, sh(ws, "rev-parse", "HEAD")) == {"own.txt"}
+        await merged(m, sid)
+        assert "password" not in on_main(src, "local.txt")
+        await m.stop()
+
+    asyncio.run(body())
+
+
 def test_a_rewind_to_a_checkpoint_with_the_rule_goes_through(tmp_path):
     """The other way out that the answer names."""
     async def body():
@@ -705,6 +735,11 @@ def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
         else:
             at = ws / dice.choice(NAMES)
             text = None if what < 0.45 else f"{dice.randrange(100)}\n"
+        if 0.8 < what < 0.9:        # what git tracks changes too
+            name = dice.choice(NAMES)
+            step = dice.choice([["rm", "-q", "--cached", "--", name], ["add", "-f", "--", name], ["add", "-A"], ["commit", "-qm", "a step"]])
+            sh(ws, *step, check=False)
+            continue
         if what > 0.95 and not os.path.lexists(ws / "lib"):
             clone(ws / "lib", {"own.txt": "1\n"})
             continue

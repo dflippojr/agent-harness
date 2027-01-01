@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects, storage
-from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Plan, Store, eligible, end_open_state, git_state,
+from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Plan, Store, eligible, end_open_state, files_of, git_state,
                           head_and_branch, named_in_index, put_git_state, put_open_state, ref_name, reset_branch)
 from .projects import GitError, Refusal, git_could_not, several, tell
 
@@ -261,7 +261,8 @@ class Checkpointer:
         saved = store.load_turn(turn)
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
             tracked = named_in_index(workspace) if host_git else set()
-            plan = store.plan(workspace, ckpt["sha"], Path(tmp), tracked)
+            commit = files_of(workspace, ckpt["head"]) if host_git and ckpt["head"] else {}
+            plan = store.plan(workspace, ckpt["sha"], Path(tmp), tracked, commit)
             locked = store.busy(workspace, plan)
             if locked:
                 raise Refusal("nothing was rewound: files another program has open (close them and retry): "
