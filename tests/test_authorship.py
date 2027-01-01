@@ -66,7 +66,20 @@ def test_a_shortened_request_is_whole_again_when_there_is_room():
     older = sent("s" * 9000, "short")
     kept = authorship.within(older, [], 5000)
     assert len(kept[0]["content"]) < 5000
-    assert authorship.within(kept, [], 20_000) == older
+    back = authorship.within(kept, [], 20_000)
+    assert back == [{**older[0], authorship.AGAIN: True}, older[1]]
+
+
+def test_a_request_counts_as_put_back_once_and_not_for_another_copy_of_its_text():
+    older = sent("s" * 9000, "s" * 9000)
+    cut = authorship.within(older, [], 15_000)
+    assert [authorship.WHOLE in m for m in cut] == [True, False]
+    listed = {"role": "assistant", "content": [{"type": "text", "text": "a list"}]}
+    assert not authorship.restored([*cut, listed], [*cut, listed]), "the other copy was whole before"
+    back = authorship.within(cut, [], 20_000)
+    assert authorship.restored(cut, back)
+    again = authorship.within(back, [], 15_000)
+    assert authorship.WHOLE in again[0] and not authorship.restored(again, authorship.within(again, [], 20_000))
 
 
 def test_room_in_the_window_bounds_the_older_requests_too():
@@ -82,7 +95,8 @@ def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it
     assert len(cut) == 1 and len(cut[0]["content"]) == 2500
     assert cut[0]["content"].startswith("START") and cut[0]["content"].endswith("END")
     assert authorship.within(cut, [], 9000, room=2500) == cut, "it stays so at the next reset"
-    assert authorship.within(cut, [], 9000, room=6000) == older[1:], "and is whole again when there is room"
+    back = authorship.within(cut, [], 9000, room=6000)
+    assert back == [{**older[1], authorship.AGAIN: True}], "and is whole again when there is room"
     least = authorship.within(older, [], 9000, room=-50, squeeze=True)
     assert len(least[0]["content"]) == authorship.NEWEST_MIN_CHARS
     assert authorship.within(least, [], 9000, room=-50, squeeze=True) == least

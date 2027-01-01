@@ -54,6 +54,15 @@ class Server(Model):
         return Completion(content=step.content, tool_calls=step.tool_calls, prompt_tokens=prompt, completion_tokens=self.reply)
 
 
+class Dense(Server):
+    """A message with "0dense" in it takes one token a character, all else three characters a token."""
+
+    async def __call__(self, model, messages, tools, *args, **kwargs):
+        size, dense = self.size(messages, tools), sum(compaction.message_chars(m) for m in messages if "0dense" in str(m))
+        self.ratio = 3 * size / (size + 2 * dense)
+        return await super().__call__(model, messages, tools, *args, **kwargs)
+
+
 def read(path: str, idx: int) -> Completion:
     return Completion(tool_calls=[call("read_file", idx, path=path)])
 
@@ -159,12 +168,15 @@ def test_a_cut_request_is_whole_again_as_soon_as_it_fits(tmp_path, capsys):
 
     async def body():
         async with daemon(cfg, model) as m:
+            read, m.runner.log_senders = m.runner.log_senders, lambda s: reads.append(len(model.requests)) or read(s)
             sid = m.create("Write a readme.")["id"]
             await wait_status(m, sid, "done")
             await ask(m, sid, asked)
             return events(m, sid, "compaction"), transcript.render(m.db, sid)
+    reads: list[int] = []
     done, written = asyncio.run(body())
     assert [asked in texts(r) for r in model.requests[2:]] == [True, True, False, True, True]
+    assert reads == [4, 5], "the event log is read once for each of the two resets, and for no other call"
     assert [(e["tier"], e.get("newest_message_shortened")) for e in done] == [("round_reset", True), ("round_reset", None)]
     told = [line for line in written.splitlines() if "Round reset" in line]
     assert ["newest message was shortened for the model" in line for line in told] == [True, False]
@@ -176,12 +188,7 @@ def test_a_cut_request_is_whole_again_as_soon_as_it_fits(tmp_path, capsys):
 
 def test_what_made_the_prompt_too_long_does_not_keep_the_request_cut(tmp_path):
     """A dense text, here one token a character, was refused beside a request of three characters a token. Once a reset
-    can drop it, the request fits."""
-    class Dense(Server):
-        async def __call__(self, model, messages, tools, *args, **kwargs):
-            dense = sum(compaction.message_chars(m) for m in messages if "0dense" in str(m))
-            self.ratio = 3 * self.size(messages, tools) / (self.size(messages, tools) + 2 * dense)
-            return await super().__call__(model, messages, tools, *args, **kwargs)
+    has dropped it and a call shows how long the rest is, the request comes back."""
     asked = "START of it: " + "h" * 110_000
     model = Dense(SAVE, says("one"), write("dense.txt", "0dense" + "0" * 35_000), write("a.txt", idx=1),
                   write("b.txt", idx=2), says("two"), reply=1000)
@@ -189,7 +196,36 @@ def test_what_made_the_prompt_too_long_does_not_keep_the_request_cut(tmp_path):
     cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.85, 0.9, 0.95  # only the refusal acts
     ends, _ = session(tmp_path, model, "Write a readme.", asked, cfg=cfg)
     assert ends == ["final_message"] * 2 and model.refused == 1
-    assert [asked in texts(r) for r in model.requests[2:]] == [True, False, True, True]
+    assert [asked in texts(r) for r in model.requests[2:]] == [True, False, False, True]
+
+
+def test_a_request_denser_than_the_rest_is_put_back_once(tmp_path):
+    """Each large exchange takes the room it needs. Going by the count of the whole prompt, a reset after that one puts it
+    back; the next large exchange is refused and cuts it again. That happens once, not for the rest of the run."""
+    asked = "0dense, START of it: " + "0" * 36_000
+    work = [write(f"{n}.txt", "t" * (300 if n % 3 else 24_000), idx=n) for n in range(24)]
+    model = Dense(SAVE, says("one"), *work, says("two"), reply=1500)
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.95, 0.96, 0.97  # no reset comes by the threshold
+    ends, tiers = session(tmp_path, model, "Read this: " + "f" * 60_000, asked, cfg=cfg)
+    whole = [asked in texts(r) for r in model.requests[2:]]
+    assert ends == ["final_message"] * 2 and False in whole
+    assert sum(now and not before for before, now in zip([True, *whole], whole, strict=False)) == 1
+    assert model.refused == 4, "the large exchanges alone cause these: no more than with the request left cut"
+
+
+LOG = "Check this log: " + "l" * 15_000
+
+
+@pytest.mark.parametrize("sent", [["Write a readme.", LOG, LOG], [LOG, LOG, "Now this: " + "y" * 10_000],
+                                  ["Write a readme.", LOG, LOG + "!"]], ids=["twice", "first-again", "different"])
+def test_the_same_text_sent_twice_causes_no_reset_before_every_call(tmp_path, sent):
+    """The older copy is shortened by the limit. The other one, which is whole, doesn't mean that it is back."""
+    work = [write(f"{n}.txt", idx=n) for n in range(12)]
+    model = Model(SAVE, says("one"), says("two"), write("a.txt"), RESET, *work, says("three"))
+    ends, tiers = session(tmp_path, model, *sent)
+    assert ends == ["final_message"] * 3 and tiers == ["round_reset"]
+    assert sum(m["role"] == "tool" for m in model.requests[-1]) == 13, "the exchanges since the reset stay"
 
 
 def test_the_model_is_told_when_no_older_request_is_kept(tmp_path):
@@ -214,13 +250,14 @@ def test_the_model_is_told_when_no_older_request_is_kept(tmp_path):
     assert "Some earlier messages are left out to save room." in got
 
 
-def test_a_cut_request_is_not_put_back_while_the_server_has_no_room_for_it(tmp_path):
+def test_a_cut_request_is_put_back_only_once_while_the_server_has_no_room_for_it(tmp_path):
     """More than one token a character, which the harness's own estimate doesn't reach: by it the request would fit."""
     asked = "START of it: " + "h" * 46_000
     work = [write(f"{n}.txt", "t" * 900, idx=n) for n in range(12)]
     model = Server(SAVE, says("one"), *work, says("two"), ratio=0.9, reply=1500)
     ends, tiers = session(tmp_path, model, "Write a readme.", asked)
-    assert ends == ["final_message"] * 2 and tiers.count("round_reset") == model.refused + model.cut == 2
+    assert ends == ["final_message"] * 2 and model.refused + model.cut == 2
+    assert tiers.count("round_reset") == 3, "one for each cut reply, and one that puts it back between them"
 
 
 @pytest.mark.parametrize("usage", [0, 9000], ids=["no-usage", "a-smaller-output-limit"])
