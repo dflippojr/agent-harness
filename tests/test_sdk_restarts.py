@@ -415,6 +415,24 @@ def test_attach_to_a_finished_session_settles_what_could_not_be_sent(clock, stat
     assert ordered == [1]
 
 
+@pytest.mark.parametrize("status", ["running", "cancelled"])
+def test_a_result_that_is_too_long_holds_up_attach_only_while_its_call_is_open(clock, status):
+    """The Server refuses its size (413) before it looks whether the call is open."""
+    server, ordered = StandIn(), []
+    server.down = _answer(is_result, 413, detail="tool output is larger than 200,000 characters")
+    tool = order_tool(ordered.append)
+    with server.client() as client:
+        for _ in range(2):
+            with pytest.raises(sdk.HarnessError) as e:
+                client.attach("s1", tools=[tool])
+            assert e.value.status == 413 and len(client.undelivered) == 1
+        server.status, server.state, server.output = status, "expired", ""
+        assert [c.call_id for c in client.attach("s1", tools=[tool]).refused] == ["c1"]
+        assert client.undelivered == []
+        assert client.attach("s1", tools=[tool]).refused == []
+    assert ordered == [1]
+
+
 def test_an_unknown_tool_leaves_nothing_to_deliver(clock):
     """No function ran, so an App that attaches again with the tool can still carry the call out."""
     server, ordered = StandIn(), []
