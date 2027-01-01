@@ -40,6 +40,7 @@ from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
+from . import authorship
 from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
 from . import sandbox as sandbox_mod
 from .sandbox import install_identity
@@ -1590,7 +1591,7 @@ class Manager:
                     cp.summary, parent, int(turn))
                 context, base_context = self._digest_context(parent, saved_context, log_digest, prompt)
             else:
-                base_context = saved_context
+                base_context = authorship.marked(saved_context, self.runner.log_senders(parent))
                 context = base_context + [{"role": "user", "content": prompt}]
             # The fork may run on another backend than its parent: its prompt follows the session it becomes (#641).
             backend = choice["backend"] if choice is not None else parent.get("backend", "local")

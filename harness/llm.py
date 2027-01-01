@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import ssl
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from typing import Awaitable, Callable
 
 import httpx
 
+from . import authorship
 from .config import ModelConfig
 
 
@@ -24,11 +26,18 @@ class LLMError(Exception):
 # exceed_context_size_error and the message "request (%d tokens) exceeds the available context size (%d tokens),
 # try increasing it" (checked in its llama-server-impl.dll).
 CONTEXT_OVERFLOW = "exceeds the available context size"
+PROMPT_TOKENS = re.compile(r"\((\d+) tokens\) " + CONTEXT_OVERFLOW)
 
 
 def is_context_overflow(error: LLMError) -> bool:
     message = str(error)
     return not error.retryable and message.startswith("HTTP 400") and CONTEXT_OVERFLOW in message
+
+
+def refused_tokens(error: LLMError) -> int:
+    """How long the refused prompt was, by the server's message; 0 where it doesn't say."""
+    found = PROMPT_TOKENS.search(str(error))
+    return int(found.group(1)) if found else 0
 
 
 @dataclass
@@ -105,7 +114,7 @@ def _payload(model: ModelConfig, messages: list[dict], tools: list[dict] | None,
              extra: dict | None, on_progress: ProgressCallback | None) -> dict:
     payload = {
         "model": model.name,
-        "messages": messages,
+        "messages": authorship.for_model(messages),
         "max_tokens": max_tokens or model.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
