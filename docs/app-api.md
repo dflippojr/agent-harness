@@ -1115,7 +1115,8 @@ branch returns **409** `secret_scan_head_changed` (review again), with nothing p
 ### `POST /api/v1/sessions/{id}/cancel`
 Ends the session's run and answers with the session as that run left it, so its status is never an active one: usually
 `cancelled`, or `done` or `failed` when the run ended by itself first. A run that is cancelled starts again neither later
-nor after a restart of the Server; only a new message starts the next one. `409` when the session is not active.
+nor after a restart of the Server. The next run starts with what is sent to the session next: a message, App context or
+review comments. `409` when the session is not active.
 
 Requires owning the session (or an owner token, for the owner's own sessions); `sessions:all` does not authorize this.
 
