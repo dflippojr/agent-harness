@@ -138,17 +138,12 @@ class RunnerHub:
     # runner side
     async def poll(self, name: str, instance: str, inflight: list[str], info: dict) -> dict:
         st = self.state[name]
-        was_online = self.online(name)
         if st.instance and instance != st.instance:
             self._fail_restarted(name, st)
         st.instance = instance
         st.info = info
-        st.last_seen = time.monotonic()
+        self._heard_from(name, st)
         st.seen.set()
-        if not was_online:
-            log.info("runner %s online (%s)", name, log_safe(instance[:8]))
-            if self.on_change:
-                self.on_change(name, True)
 
         deadline = time.monotonic() + POLL_HOLD_SECONDS
         inflight_ids = set(inflight or [])
@@ -163,6 +158,14 @@ class RunnerHub:
                 await asyncio.wait_for(st.work.wait(), timeout=min(5.0, deadline - now))
             except asyncio.TimeoutError:
                 pass
+
+    def _heard_from(self, name: str, st) -> None:
+        was_online = self.online(name)
+        st.last_seen = time.monotonic()
+        if not was_online:
+            log.info("runner %s online (%s)", name, log_safe(st.instance[:8]))
+            if self.on_change:
+                self.on_change(name, True)
 
     @staticmethod
     def _fail_restarted(name: str, st) -> None:
@@ -190,7 +193,7 @@ class RunnerHub:
     def result(self, name: str, rid: str, ok: bool, value=None, error: str = "", kind: str = "internal",
                shown: str = "") -> bool:
         st = self.state[name]
-        st.last_seen = time.monotonic()
+        self._heard_from(name, st)      # after a sleep the late answer can come before the first poll
         req = st.requests.pop(rid, None)
         if req is None or req.future.done():
             return False
@@ -214,15 +217,16 @@ class RunnerHub:
 
     # daemon side
     async def call(self, name: str, op: str, params: dict, timeout: float = TOOL_TIMEOUT_SECONDS,
-                   wait_if_offline: bool = True):
+                   wait_if_offline: bool = True, request_id: str = ""):
         """Send one request and wait for its result. Time spent while the runner is offline doesn't count
-        against `timeout`. With wait_if_offline False, raises RunnerOffline instead of queueing."""
+        against `timeout`. With wait_if_offline False, raises RunnerOffline instead of queueing. `request_id` asks again
+        for a request that was given up: the runner goes on with it, or answers it from its recent results."""
         st = self.state.get(name)
         if st is None:
             raise RunnerError(f"unknown runner {name!r}", status=400)
         if not wait_if_offline and not self.online(name):
             raise RunnerOffline(f"the {name} is offline or asleep")
-        req = Request(id=uuid.uuid4().hex[:12], op=op, params=params,
+        req = Request(id=request_id or uuid.uuid4().hex[:12], op=op, params=params,
                       future=asyncio.get_running_loop().create_future())
         st.requests[req.id] = req
         st.work.set()
