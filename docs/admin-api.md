@@ -94,7 +94,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/chats` | owner (`admin` scope) | Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200). | `harness/api.py` `create_chat` |
 | GET | `/api/admin/v1/chats/options` | owner (`admin` scope) | Backends, models and efforts a new chat can start with, and the default backend. | `harness/api.py` `chat_options` |
 | GET | `/api/admin/v1/chats/snippet-languages` | owner (`admin` scope) | Languages the snippet runner supports, with their aliases and size limits. | `harness/api.py` `snippet_languages` |
-| DELETE | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Deletes an idle chat and its workspace; 409 while a reply or snippet is running. | `harness/api.py` `delete_chat` |
+| DELETE | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running. | `harness/api.py` `delete_chat` |
 | GET | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Current state of one chat. | `harness/api.py` `get_chat` |
 | PATCH | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `rename_chat` |
 | PUT | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `rename_chat` |
@@ -299,8 +299,14 @@ folder is being removed (see the retention section) is left out, which the log s
 The backup result and `/maintenance` backup status add `transcript_archives` (the count of completed archives,
 including the owner's) and `warnings` (a list of skipped links/reparse points and member/App archive failures).
 A failed member or App archive is omitted and does not fail the backup; an owner archive failure still fails it.
+`missing` lists what the backup lacks, by its name in a backup (`apps/<app_id>.sqlite3`, `member-keys.key`), and is empty for a
+complete one. A backup is refused with `503 main_store_unavailable` when the main store isn't in its place, and with
+`409 backup_incomplete` when it lacks a store that today's earlier backup doesn't lack. The earlier backups stay then, and
+`error` in the status has the reason ([Backups and restore](INSTALL.md#backups-and-restore)).
 `backup.keep_days` prunes the entire dated folder, including every transcript archive. A delete, retention or
-revoke only erases live data: older backups retain the erased stores and transcripts until they rotate out.
+revoke only erases live data: older backups retain the erased stores and transcripts until they rotate out. When a
+backup lacks a store or can't be read, earlier ones that may still be needed stay longer than `backup.keep_days`
+([Backups and restore](INSTALL.md#backups-and-restore)).
 Backups and maintenance remain owner-only; no new API exposes member transcripts. The OS-level machine owner
 is outside the member privacy guarantee.
 
@@ -554,7 +560,7 @@ Each App's sessions live in its own store and folder (`<data_dir>/apps/<app_id>/
 - **To exchange a store**, stop the server first. Move the store that is there away, together with the files that have its
   name with `-wal` and `-shm` after it: they can hold its last writes, which damage another store. Put the right store
   there and start the server. When a store is exchanged while the server runs, its App waits until you have done that, and
-  `warnings` and the log say so. A backup leaves that store out, with a warning, and one that is missing without any. Only
+  `warnings` and the log say so. A backup leaves that store out and names it in `missing`, as it does one that is missing. Only
   one that the server had closed, with no `-wal` file there, is read again by itself. The workspaces of sessions that only
   the earlier one had then stay until the next start. An App can also wait when another program that wrote to its closed
   store was killed: then only restart the server. The server doesn't notice a store that is copied over the same file

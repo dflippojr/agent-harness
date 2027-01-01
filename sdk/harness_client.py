@@ -243,9 +243,24 @@ def tool(description: str, required: list[str] | None = None, timeout_seconds: i
 
 
 @dataclass
+class ToolResult:
+    """What an App's tool function returned for one call of the agent: `output` as the agent gets it, and `ok` false if
+    the function raised."""
+    session_id: str
+    call_id: str
+    name: str
+    args: dict
+    output: str
+    ok: bool
+
+
+@dataclass
 class RunResult:
+    """`refused` has the calls whose function ran although nobody gets the result: the call closed meanwhile (the person
+    cancelled the run, say, or its time was over), so the App may have to undo what it did."""
     session: Session
     events: list[Event] = field(default_factory=list)
+    refused: list[ToolResult] = field(default_factory=list)
 
     @property
     def answer(self) -> str:
@@ -300,6 +315,7 @@ class Harness:
         self.origin = origin
         self.audit_warning = ""
         self.paired_app: PairedApp | None = None  # set by pair(): the key it minted, without the secret
+        self._refused: dict[str, list[ToolResult]] = {}  # by session, until a RunResult says it: an error may come first
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         if origin:
             headers["Origin"] = origin
@@ -652,22 +668,26 @@ class Harness:
                 time.sleep(2)
 
     def _serve_tool_call(self, sid: str, by_name: dict[str, Tool], handled: set[str], call: dict) -> None:
-        if call["call_id"] in handled:
+        """Run the function of a call and send its result, if the call is still open right before that."""
+        call_id, name, args = call["call_id"], call["name"], call.get("args") or {}
+        if call_id in handled or not any(c["call_id"] == call_id for c in self.pending_tool_calls(sid)):
             return
-        handled.add(call["call_id"])
-        t = by_name.get(call["name"])
+        handled.add(call_id)
+        t = by_name.get(name)
         try:
-            output, ok = (str(t.fn(**(call.get("args") or {}))), True) if t else (f"unknown tool {call['name']}", False)
+            output, ok = (str(t.fn(**args)), True) if t else (f"unknown tool {name}", False)
         except Exception as e:  # noqa: BLE001 - report the app-side failure to the agent
             output, ok = f"{type(e).__name__}: {e}", False
         try:
-            self.submit_tool_result(sid, call["call_id"], output, ok)
+            self.submit_tool_result(sid, call_id, output, ok)
         except HarnessError as e:
-            if e.status != 409:  # 409: already answered (e.g. after a reconnect)
+            if e.status != 409:
                 raise
+            if t:  # the call closed while the function ran
+                self._refused.setdefault(sid, []).append(ToolResult(sid, call_id, name, args, output, ok))
 
     def _drive(self, sid: str, by_name: dict[str, Tool], result: RunResult, on_event: Callable[[dict], None] | None,
-               after: int = 0, confirm_replays: bool = False) -> RunResult:
+               after: int = 0) -> RunResult:
         handled: set[str] = set()
         for call in self.pending_tool_calls(sid):
             self._serve_tool_call(sid, by_name, handled, call)
@@ -676,15 +696,11 @@ class Harness:
             if on_event:
                 on_event(event)
             if event["type"] == "app_tool_call":
-                call = {**event["data"]}
-                # a replayed event may describe a call that was answered or expired since
-                if call["call_id"] not in handled and (
-                        not confirm_replays
-                        or any(c["call_id"] == call["call_id"] for c in self.pending_tool_calls(sid))):
-                    self._serve_tool_call(sid, by_name, handled, call)
+                self._serve_tool_call(sid, by_name, handled, event["data"])
             if event["type"] == "run_finished":
                 break
         result.session = self.session(sid)
+        result.refused = self._refused.pop(sid, [])
         return result
 
     def run(self, prompt: str, tools: list[Tool] | None = None, on_event: Callable[[dict], None] | None = None,
@@ -706,6 +722,7 @@ class Harness:
         s = self.session(sid)
         result = RunResult(session=s)
         if s.get("status") in ("done", "failed", "cancelled"):
+            result.refused = self._refused.pop(sid, [])
             return result
         after = s.get("last_event_seq") or 0
         if on_event:
@@ -718,7 +735,7 @@ class Harness:
                         result.events.append(event)
                         on_event(event)
         return self._drive(sid, {t.name: t for t in tools or []}, result, on_event,
-                           after=after, confirm_replays=True)
+                           after=after)
 
     # images
     def generate_image(self, prompt: str, model: str = "fast", aspect_ratio: str = "1:1", wait: bool = True,
