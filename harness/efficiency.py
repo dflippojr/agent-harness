@@ -21,8 +21,7 @@ INVALID_ARGUMENTS = "Error: tool arguments were not a valid JSON object"  # unpa
 UNKNOWN_TOOL = "Error: unknown tool "  # not a tool this session has (disabled by policy, say), never ran (runner)
 REJECTED_PREFIXES = (BAD_ARGUMENTS, INVALID_ARGUMENTS, UNKNOWN_TOOL)
 
-_INTERRUPTED_MARKS = ("the daemon restarted while this tool call was running",
-                      "the app had already answered this call when it was cut off")
+_INTERRUPTED_MARK = "the daemon restarted while this tool call was running"
 
 
 def canonical_args(args) -> str:
@@ -48,7 +47,7 @@ def seeds_failure(result: dict, call: dict | None) -> bool:
     if result.get("ok"):
         return False
     output = result.get("output") or ""
-    if any(mark in output for mark in _INTERRUPTED_MARKS):
+    if _INTERRUPTED_MARK in output:
         return False
     if "blocked by policy" in output:
         return False

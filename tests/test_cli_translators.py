@@ -105,7 +105,7 @@ def test_claude_replays_a_turn_with_a_permission_request_a_tool_error_and_rate_l
         ToolResult(bash["id"], "Bash", True, turn[8]["message"]["content"][0]["content"]),
         Assistant(tool_calls=(ToolCall(read["id"], "Read", read["input"]),)),
         ToolResult(read["id"], "Read", False, "<tool_use_error>File does not exist.</tool_use_error>"),
-        RateLimits(limits, limit_reached=False, resets_at=1795046400.0, billing=True),
+        RateLimits(limits, limit_reached=False, resets_at=1795046400.0, billing=True, window=7 * 86400.0),
         Delta("content", "All 3 tests pass."),
         Assistant(answer),
         Result(answer=answer, usage=result["usage"], turns=4, cost=0.1234, subtype="success"),
@@ -117,8 +117,9 @@ def test_claude_rejected_limit_and_rate_limited_result_reach_the_limit():
     events = replay(ClaudeTranslator(), limit)
     assert events[0] == Session(limit[0]["session_id"])
     assert events[1] == RateLimits(limit[1]["rate_limit_info"], limit_reached=True, resets_at=1794819600.0,
-                                   billing=True)
+                                   billing=True, window=5 * 3600.0)
     assert events[2].is_error and events[2].limit_reached and events[2].subtype == "success"
+    assert (events[2].resets_at, events[2].window) == (1794819600.0, 5 * 3600.0)
     # A failed result that isn't about a limit fails the run instead
     failed = ClaudeTranslator().translate({"type": "result", "subtype": "error_during_execution", "is_error": True,
                                            "result": "tool crashed", "num_turns": 1})
@@ -167,7 +168,7 @@ def test_codex_replays_a_turn_with_each_kind_of_approval_tool_errors_and_rate_li
         Assistant(tool_calls=(ToolCall(mcp["id"], "mcp__harness__web_search", search),)),
         PermissionRequest(2, "mcp__harness__web_search", search, mcp["id"], SEARCH_CARD, shown=True),
         ToolResult(mcp["id"], "mcp__harness__web_search", False, "search backend unavailable", 0.24),
-        RateLimits(limits, limit_reached=False, resets_at=1795046400.0),  # the longest window decides
+        RateLimits(limits, limit_reached=False, resets_at=1795046400.0, window=7 * 86400.0),  # the longest window decides
         Delta("content", "The 3 tests pass."),
         Assistant(answer),
         Result(answer=answer, turns=1, subtype="success", usage={
@@ -180,8 +181,10 @@ def test_codex_reached_limit_and_usage_limit_failure_reach_the_limit():
     events = replay(CodexTranslator(), limit)
     assert events[0] == Session(limit[0]["params"]["thread"]["id"])
     assert isinstance(events[1], RateLimits) and events[1].limit_reached and events[1].info["status"] == "rejected"
+    five_hours = {"resets_at": 1794819600.0, "window": 5 * 3600.0}      # used up, and the week is not
+    assert {"resets_at": events[1].resets_at, "window": events[1].window} == five_hours
     error = json.dumps(limit[3]["params"]["turn"]["error"], ensure_ascii=False)
-    assert events[2] == Result(answer=error, turns=1, is_error=True, subtype="failed", limit_reached=True, usage={
+    assert events[2] == Result(answer=error, turns=1, is_error=True, subtype="failed", limit_reached=True, **five_hours, usage={
         "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "reasoning_output_tokens": 0})
 
 
