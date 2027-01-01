@@ -168,6 +168,7 @@ class HostedRuns:
         _mcp_grants: dict[str, list[dict]]
         _locks: credential_sources.KeyedLocks
         _app_waits: dict[str, int]
+        app_tools: Any      # apps.AppToolBroker
         policy_checks: PolicyChecks
 
         async def aset_status(self, sid: str, status: str, **fields) -> None: ...
@@ -373,6 +374,8 @@ class HostedRuns:
         self._cli_sessions[sid] = cli
         self._unswept_runs.discard(sid)     # it removes what an earlier process left before it starts, or as it stops
         await self._take_over_stops(sid)
+        if self.app_tools is not None:
+            self.app_tools.forget_handed(sid)
         await cli.start()
         prompt = ("The harness restarted; continue the task." if recovered else
                   next((m["content"] for m in reversed(s["context"][1:])
@@ -677,6 +680,8 @@ class HostedRuns:
             if not ok:
                 counts["tool_errors"] = run.get("tool_errors", 0) + 1
             self.db.sessions.patch_run(sid, **counts)
+            if bare and self.app_tools is not None:
+                self.app_tools.reported(sid, call_id)
             self.bus.emit(sid, "tool_result", {"id": call_id, "name": name, "ok": ok, "seconds": seconds,
                                                "output_chars": len(output),
                                                "output": truncate_middle(output, 20000)})
@@ -996,6 +1001,8 @@ class HostedRuns:
         CLI starts; if an earlier process left it, or the session isn't the owner's own, it is tried again until then."""
         self.mcp_tokens.revoke(sid)
         self._mcp_grants.pop(sid, None)
+        if self.app_tools is not None:
+            self.app_tools.forget_handed(sid)
         left_over = self._left_over_clis.pop(sid, None)
         cli = self._cli_sessions.pop(sid, None) or left_over
         if cli is None:
