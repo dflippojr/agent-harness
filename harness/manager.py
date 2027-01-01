@@ -899,7 +899,7 @@ class Manager:
                     contextlib.AsyncExitStack() as held:
                 for sid in self.db.app_session_ids(app_id):
                     s = self.db.sessions.get_session(sid)
-                    if s and s.get("end_user") == end_user and s["backend"] == backend and s["status"] in ACTIVE:
+                    if s and s.get("end_user") == end_user and s["backend"] == backend:
                         await self._stop_and_hold(sid, held)
                 await self.end_user_logins.unlink(app_id, end_user, backend)
         except LoginError as e:
@@ -955,8 +955,7 @@ class Manager:
         end_user = member_keys.end_user_id(user_id)
         async with self._erase_lock(user_id), contextlib.AsyncExitStack() as held:
             for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
-                # Asked again: it can have ended while another one was being stopped, and be under review.
-                if s.get("end_user") == end_user and s["backend"] in backends and self._is_active(s["id"]):
+                if s.get("end_user") == end_user and s["backend"] in backends:
                     await self._stop_and_hold(s["id"], held)
             try:
                 await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
@@ -2716,7 +2715,10 @@ class Manager:
 
     async def _stop_and_hold(self, sid: str, held: contextlib.AsyncExitStack) -> None:
         """Stop session `sid`, which takes no message until `held` closes: that would start a run with what is being taken
-        away."""
+        away. One that has ended by itself isn't held, since a review may hold it, but its run can still be in its last steps
+        and its CLI be there: wait for that."""
+        if not self._is_active(sid):
+            return await self._run_over(sid)
         await held.enter_async_context(self._claim(sid, "stop", lambda: self._refuse_during_operation(sid)))
         await self._stop_run(sid)
 

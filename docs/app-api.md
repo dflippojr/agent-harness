@@ -253,7 +253,7 @@ bearer token, the owner, an App or a guest) and carry no user id, so nobody mana
 | `GET /api/v1/me/api-keys` | `{keys: [{backend, provider, env, configured, last4, updated_at}], billing_warning, usage}`: `last4` is all that is ever shown; `usage` is the member's session and token counts per backend |
 | `PUT /api/v1/me/api-keys/{claude\|codex}` | Body `{"key": "..."}`: store or replace. `400 invalid_key` when it doesn't look like that provider's key (the body is read by hand, so no error repeats it). `503 member_unavailable` while the server can't use its master key: nothing is stored |
 | `POST /api/v1/me/api-keys/{backend}/test` | One cheap provider call (list models) with the stored key: `{ok, checked, message}`. `409 member_api_key_required` without a key, `503 member_unavailable` while the stored key can't be read |
-| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume. Until it is done, a message to one of the sessions it stops gets `409` and is not kept |
+| `DELETE /api/v1/me/api-keys/{backend}` | Deletes the key, stops the member's running sessions on that backend and removes their CLI state volume. `503 member_state_unavailable` when the volume could not be removed: the key is gone either way, and a retry removes the volume. `409` when something else took hold of one of these sessions at that moment: the key is gone, but sessions may still run and the volume stays; a retry finishes both. [Messages meanwhile](#messages-while-a-sign-in-or-key-is-removed) |
 
 Each set, replace, delete and test writes one owner-reviewable audit row (`member_key.*`: member id, backend, configured/replaced and the outcome only; never the key, ciphertext, last four or provider response) in the same transaction as the stored change. See [admin-api.md](admin-api.md#credential-pairing-and-provider-grant-history-468).
 
@@ -835,7 +835,7 @@ an App token with the `sessions` scope; end users belong to the calling App alon
 | `POST /api/v1/end-users/{id}/logins/{backend}` | Starts the CLI's own login in a throwaway container on that person's volume. `201` with `{attempt_id, verification_url, user_code?, needs_code, state, expires_in}`. Starting again replaces the person's last attempt |
 | `POST /api/v1/end-users/{id}/logins/{backend}/{attempt_id}/code` | Claude only. Body `{"code": "..."}`: the one-time code the person pasted. `200`. Once per attempt (`409 code_already_submitted` after) |
 | `GET /api/v1/end-users/{id}/logins/{backend}` | `{backend, linked, attempt}`: `linked` is whether the person is signed in now; `attempt` is `null` or `{attempt_id, state, needs_code, expires_in}` (`waiting`, `submitted`, `completed`, `failed`, `expired`, `cancelled`), for the popup to poll |
-| `DELETE /api/v1/end-users/{id}/logins/{backend}` | Unlink: stops the person's running sessions on that backend, runs the CLI's own logout and deletes their volume. `204`; harmless to repeat. Until it is done, a message to one of the sessions it stops gets `409` and is not kept. The person has to sign in again before the session can go on |
+| `DELETE /api/v1/end-users/{id}/logins/{backend}` | Unlink: stops the person's running sessions on that backend, runs the CLI's own logout and deletes their volume. `204`; harmless to repeat. `409` when something else took hold of one of these sessions at that moment: the person is still signed in and sessions may still run; a retry finishes it. [Messages meanwhile](#messages-while-a-sign-in-or-key-is-removed) |
 
 **The popup contract.**
 
@@ -869,6 +869,14 @@ and `retryable: true`. The harness keeps trying to stop it, so try again in a fe
 **Revocation.** Unlinking and erasing the App delete the person's volumes. A logout inside the CLI does not
 necessarily revoke the grant at the provider (unconfirmed for both CLIs, `docs/per-user-subscriptions-study.md`
 section 4), so tell people they can remove the CLI's authorisation in their provider account settings.
+
+#### Messages while a sign-in or key is removed
+
+The running sessions are stopped one after the other. From the moment a session is being stopped until the removal is
+over, a message to it gets `409` and is not kept, so it has to be sent again. A message to a session whose turn is still
+to come is accepted as usual, but the run that would answer it is ended, so it can stay without an answer. A session that
+isn't running, or has ended by the time its turn comes, isn't held: a message to it starts a run. After the removal an end
+user has to sign in again, and a member has to store a key again, before a session can go on.
 
 ### App-tools-only sessions
 

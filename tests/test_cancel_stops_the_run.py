@@ -714,7 +714,7 @@ async def one_ends_by_itself(tmp_path, monkeypatch, who: str, ended):
 
 
 @WHOSE
-def test_a_session_that_ended_and_is_under_review_does_not_hold_up_the_removal(tmp_path, monkeypatch, no_docker, who):  # noqa: F811 - the fixture
+def test_a_session_that_ended_and_is_under_review_does_not_hold_up_the_removal_of_a_key(tmp_path, monkeypatch, no_docker, who):  # noqa: F811 - the fixture
     """Its run is over, and the review neither ends the removal nor makes it wait."""
     async def body():
         def review(m, sid) -> None:
