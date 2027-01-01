@@ -1,0 +1,415 @@
+"""A cancel that is answered with `cancelled` stops the run, wherever the run is at that moment (#1369).
+
+A run starts in two steps: its session is committed as `queued`, then a task works on it. A cancel can fall between the
+two, or after the task was made and before its first step; a task that is cancelled then runs none of its code. Each
+place that starts a run is held at these moments here, so no case depends on timing:
+
+- a new session: recorded and given its task in one turn of the event loop, so only the second moment exists;
+- a message to a finished session: both moments;
+- a fork: both moments;
+- a session that is taken up again after a start: both moments. Here the first one is long, as a look at each session
+  comes before the tasks.
+
+`Held` keeps the store's writer busy, so that a write which was asked for hasn't happened yet.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from harness import cli_backends, namespace_audit
+from harness.config import BackendConfig
+from harness.llm import Completion
+from harness.manager import Manager
+from harness.runner import ACTIVE
+from host_git import needs_host_git
+from test_checkpoints import started
+from test_daemon import events, make_cfg, wait_status
+from waits import scaled
+
+KINDS = ["native", "hosted"]
+
+
+class Model:
+    """Answers every call, and keeps what it was asked. Also the factory of the hosted CLI, which it refuses to start."""
+
+    def __init__(self):
+        self.requests, self.clis = [], []
+
+    async def __call__(self, model, messages, tools, *_args, **_kwargs):
+        self.requests.append([m["content"] for m in messages if m["role"] == "user"])
+        return Completion(content="answered")
+
+    def cli(self, **kwargs):
+        self.clis.append(kwargs["session_id"])
+        raise cli_backends.CliBackendError("no CLI here")
+
+    def asked(self) -> int:
+        return len(self.requests) + len(self.clis)
+
+
+class Held:
+    """The writer of session `sid`'s store, busy until `go_on`. `asked` has the writes that wait behind it."""
+
+    def __init__(self, m, sid, monkeypatch):
+        db, self.go, self.asked = m.db.for_session(sid), threading.Event(), []
+        real = db._submit
+        real(self.go.wait, scaled(30))
+
+        def submit(*args, **kwargs):
+            job = real(*args, **kwargs)
+            self.asked.append(job)
+            return job
+        monkeypatch.setattr(db, "_submit", submit)
+
+    async def until_asked(self, *tasks) -> None:
+        while not self.asked and not any(task.done() for task in tasks):
+            await asyncio.sleep(0)
+
+    def go_on(self) -> None:
+        self.go.set()
+
+
+@pytest.fixture
+def model(monkeypatch):
+    async def docker(cmd, **_kwargs):
+        return 0, "", ""
+    monkeypatch.setattr(cli_backends, "run_cmd", docker)
+    return Model()
+
+
+def config(tmp_path):
+    cfg = make_cfg(tmp_path)
+    cfg.backends["codex"] = BackendConfig(enabled=True)
+    return cfg
+
+
+@contextlib.asynccontextmanager
+async def server(cfg, model):
+    m = Manager(cfg, chat=model)
+    m.runner.codex_factory = model.cli
+    await m.start(maintenance=False)
+    try:
+        yield m
+    finally:
+        await m.stop()
+
+
+def recorded(m, monkeypatch, kind: str, status: str) -> str:
+    """A session in the store with `status`, and nothing that works on it."""
+    with monkeypatch.context() as patch:
+        patch.setattr(m, "_spawn", lambda *args, **kwargs: None)
+        sid = m.create("order two", backend="codex" if kind == "hosted" else "local")["id"]
+    m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, status=status))
+    return sid
+
+
+def hold_the_first_step(m, monkeypatch) -> asyncio.Event:
+    """Runs get their task, and none of their code runs. The event is set when a task is there."""
+    there = asyncio.Event()
+
+    async def run(sid, recovered=False):
+        there.set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(m.runner, "run", run)
+    return there
+
+
+async def over(m, sid) -> None:
+    """Whatever works on the session has ended."""
+    while task := m.tasks.get(sid):
+        await asyncio.wait([task], timeout=scaled(30))
+        assert task.done()
+        await asyncio.sleep(0)
+
+
+async def stays_cancelled(m, sid, answer, model, asked: int = 0) -> None:
+    await over(m, sid)
+    s = m.db.sessions.get_session(sid)
+    assert (answer["status"], s["status"], s["stop_reason"]) == ("cancelled", "cancelled", "cancelled")
+    assert model.asked() == asked
+    said = [e["status"] for e in events(m, sid, "status")]
+    assert said[-1] == "cancelled" and "running" not in said
+    assert sid not in m.runner.user_cancelled and m.scheduler.holder is None
+
+
+async def the_next_message_starts_a_run(m, sid, model, asked: int = 0) -> None:
+    await m.send(sid, "don't order")
+    s = await wait_status(m, sid, "done", "failed")
+    assert model.asked() == asked + 1 and s["status"] == ("done" if model.requests else "failed")
+    assert len(events(m, sid, "run_finished")) >= 1
+
+
+async def after_a_restart(cfg, sid, model, asked: int = 0) -> None:
+    async with server(cfg, model) as m:
+        await over(m, sid)
+        assert m.db.sessions.get_session(sid)["status"] == "cancelled" and model.asked() == asked
+        await the_next_message_starts_a_run(m, sid, model, asked)
+
+
+# --- before the run has a task ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_cancel_between_the_commit_of_a_message_and_its_run(tmp_path, monkeypatch, model, kind):
+    cfg = config(tmp_path)
+
+    async def body():
+        async with server(cfg, model) as m:
+            sid = recorded(m, monkeypatch, kind, "done")
+            real, later = m.db.after_commit, []
+            with monkeypatch.context() as patch:
+                patch.setattr(m.db, "after_commit", lambda call: real(lambda: later.append(call)))
+                await m.send(sid, "order three")
+            assert m.db.sessions.get_session(sid)["status"] == "queued" and sid not in m.tasks
+            with monkeypatch.context() as patch:
+                held = Held(m, sid, patch)
+                cancel = asyncio.create_task(m.cancel(sid))
+                await held.until_asked(cancel)
+                for call in later:              # what the commit of the message started: its run among it
+                    call()
+                while sid not in m.runner._unended:
+                    await asyncio.sleep(0)
+                held.go_on()
+                answer = await cancel
+            await stays_cancelled(m, sid, answer, model)
+        await after_a_restart(cfg, sid, model)
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_a_cancel_between_the_commit_of_a_fork_and_its_run(tmp_path, monkeypatch, model):
+    async def body():
+        m, parent = await started(tmp_path)
+        m.runner.chat = model
+        real, recorded_, go_on = m._fork, asyncio.Event(), asyncio.Event()
+        ids = []
+
+        async def fork(*args):
+            ids.append(await real(*args))
+            recorded_.set()
+            await go_on.wait()
+            return ids[0]
+        monkeypatch.setattr(m, "_fork", fork)
+        forking = asyncio.create_task(m.fork(parent["id"], 1, "order three"))
+        await recorded_.wait()
+        with monkeypatch.context() as patch:
+            held = Held(m, ids[0], patch)
+            cancel = asyncio.create_task(m.cancel(ids[0]))
+            await held.until_asked(cancel)
+            go_on.set()
+            while ids[0] not in m.runner._unended:
+                await asyncio.sleep(0)
+            held.go_on()
+            answer = await cancel
+        await forking
+        await stays_cancelled(m, ids[0], answer, model)
+        await the_next_message_starts_a_run(m, ids[0], model)
+        await m.stop()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_message_after_the_cancel_of_a_session_that_is_taken_up_has_one_run(tmp_path, monkeypatch, model, kind):
+    """The start looks at each session first. One that is cancelled and used again meanwhile has its run already."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = recorded(m, monkeypatch, kind, "queued")
+            looks, go_on = asyncio.Event(), asyncio.Event()
+
+            async def look(_s):
+                looks.set()
+                await go_on.wait()
+            monkeypatch.setattr(m.runner, "mark_recovered_place", look)
+            resuming = asyncio.create_task(m._resume_sessions())
+            await looks.wait()
+            answer = await m.cancel(sid)
+            await stays_cancelled(m, sid, answer, model)
+            with monkeypatch.context() as patch:
+                hold_the_first_step(m, patch)
+                await m.send(sid, "don't order")
+                run = m.tasks[sid]
+                go_on.set()
+                await resuming
+                assert m.tasks[sid] is run and not run.done()
+                await m.cancel(sid)
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_session_that_is_cancelled_before_it_is_taken_up_is_not_run(tmp_path, monkeypatch, model, kind):
+    cfg = config(tmp_path)
+
+    async def body():
+        async with server(cfg, model) as m:
+            sid = recorded(m, monkeypatch, kind, "queued")
+            looks, go_on = asyncio.Event(), asyncio.Event()
+
+            async def look(_s):
+                looks.set()
+                await go_on.wait()
+            monkeypatch.setattr(m.runner, "mark_recovered_place", look)
+            resuming = asyncio.create_task(m._resume_sessions())
+            await looks.wait()
+            answer = await m.cancel(sid)
+            go_on.set()
+            await resuming
+            await stays_cancelled(m, sid, answer, model)
+        await after_a_restart(cfg, sid, model)
+    asyncio.run(body())
+
+
+# --- the run has a task that took no step yet -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("starts", ["a new session", "a message", "a restart"])
+def test_a_cancel_before_the_first_step_of_a_run(tmp_path, monkeypatch, model, kind, starts):
+    cfg = config(tmp_path)
+
+    async def body():
+        async with server(cfg, model) as m:
+            with monkeypatch.context() as patch:
+                there = hold_the_first_step(m, patch)
+                if starts == "a new session":
+                    sid = m.create("order two", backend="codex" if kind == "hosted" else "local")["id"]
+                elif starts == "a message":
+                    sid = recorded(m, monkeypatch, kind, "done")
+                    await m.send(sid, "order three")
+                else:
+                    sid = recorded(m, monkeypatch, kind, "running")
+                    await m._resume_sessions()
+                await there.wait()
+                answer = await m.cancel(sid)
+            await stays_cancelled(m, sid, answer, model)
+        await after_a_restart(cfg, sid, model)
+    asyncio.run(body())
+
+
+@needs_host_git
+def test_a_cancel_before_the_first_step_of_a_fork(tmp_path, monkeypatch, model):
+    async def body():
+        m, parent = await started(tmp_path)
+        m.runner.chat = model
+        with monkeypatch.context() as patch:
+            there = hold_the_first_step(m, patch)
+            sid = (await m.fork(parent["id"], 1, "order three"))["id"]
+            await there.wait()
+            answer = await m.cancel(sid)
+        await stays_cancelled(m, sid, answer, model)
+        await the_next_message_starts_a_run(m, sid, model)
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_a_cancel_in_the_same_turn_of_the_event_loop(tmp_path, model):
+    """Nothing is held here: no step of the run can come between the two lines."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = m.create("order two")["id"]
+            await stays_cancelled(m, sid, await m.cancel(sid), model)
+            await the_next_message_starts_a_run(m, sid, model)
+    asyncio.run(body())
+
+
+# --- the answer, and what comes after it ------------------------------------------------------------------------------
+
+def test_the_answer_names_the_end_also_when_a_message_comes_before_it(tmp_path, monkeypatch, model):
+    """The message is taken as soon as the run is over, which can be before the cancel is answered."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = recorded(m, monkeypatch, "native", "running")
+            real, sent = m._settled_thread, []
+
+            async def settled(fn, *args, **kwargs):
+                if fn is namespace_audit.record:        # the cancel's own last step
+                    with monkeypatch.context() as patch:
+                        jobs, submit = [], m.db.for_session(sid)._submit
+                        patch.setattr(m.db.for_session(sid), "_submit", lambda *a, **k: jobs.append(submit(*a, **k)) or jobs[-1])
+                        sent.append(asyncio.create_task(m.send(sid, "don't order")))
+                        while not (jobs and jobs[0].done()):
+                            await asyncio.sleep(0)
+                return await real(fn, *args, **kwargs)
+            monkeypatch.setattr(m, "_settled_thread", settled)
+            answer = await m.cancel(sid)
+            assert answer["status"] not in ACTIVE and answer["status"] == "cancelled"
+            await sent[0]
+            assert (await wait_status(m, sid, "done"))["answer"] == "answered" and model.asked() == 1
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("status", ["cancelled", "waiting_app"])
+def test_no_late_call_of_a_hosted_cli_replaces_cancelled(tmp_path, monkeypatch, model, status):
+    """The CLI's calls come in requests of their own, so one can look at the session while the cancel is being written."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = recorded(m, monkeypatch, "hosted", "running")
+            s = m.db.sessions.get_session(sid)
+            held, real = Held(m, sid, monkeypatch), m.runner.set_status
+
+            async def call(_s, _call_id, _name, _args, on_wait, on_resume):
+                on_wait()
+                return "late"
+
+            def set_status(*args, **kwargs):
+                held.go_on()                    # asked for after the cancel's write, so it comes after it
+                real(*args, **kwargs)
+            monkeypatch.setattr(m.runner, "app_tools", SimpleNamespace(names=lambda _s: {"order"}, call=call))
+            monkeypatch.setattr(m.runner, "set_status", set_status)
+            cancel = asyncio.create_task(m.cancel(sid))
+            await held.until_asked(cancel)
+            if status == "waiting_app":
+                assert await m.runner._dispatch_mcp(s, "c1", "order", {}) == "late"
+            held.go_on()
+            answer = await cancel
+            await stays_cancelled(m, sid, answer, model)
+    asyncio.run(body())
+
+
+# --- more than one, and failures --------------------------------------------------------------------------------------
+
+def test_two_cancels_at_once_are_both_answered(tmp_path, monkeypatch, model):
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            with monkeypatch.context() as patch:
+                there = hold_the_first_step(m, patch)
+                sid = m.create("order two")["id"]
+                await there.wait()
+                answers = await asyncio.gather(m.cancel(sid), m.cancel(sid))
+            for answer in answers:
+                await stays_cancelled(m, sid, answer, model)
+            assert len(events(m, sid, "run_finished")) == 1
+    asyncio.run(body())
+
+
+def test_a_cancel_whose_client_goes_away_is_carried_out(tmp_path, monkeypatch, model):
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            with monkeypatch.context() as patch:
+                there = hold_the_first_step(m, patch)
+                sid = m.create("order two")["id"]
+                await there.wait()
+                request = asyncio.create_task(m.cancel(sid))
+                await asyncio.sleep(0)
+                request.cancel()
+                await asyncio.wait([request], timeout=scaled(30))
+            assert request.cancelled()
+            await stays_cancelled(m, sid, {"status": "cancelled"}, model)
+    asyncio.run(body())
+
+
+def test_a_cancel_that_can_not_be_written_is_no_success(tmp_path, monkeypatch, model):
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = recorded(m, monkeypatch, "native", "queued")
+            with monkeypatch.context() as patch:
+                def no_room(*_args, **_kwargs):
+                    raise OSError("made up")
+                patch.setattr(m.runner, "_status_writer", lambda *_args: no_room)
+                with pytest.raises(OSError, match="made up"):
+                    await m.cancel(sid)
+            assert m.db.sessions.get_session(sid)["status"] == "queued" and sid not in m.runner.user_cancelled
+            await stays_cancelled(m, sid, await m.cancel(sid), model)
+    asyncio.run(body())
