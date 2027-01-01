@@ -375,3 +375,23 @@ def test_the_answer_of_finish_survives_a_stop_before_the_run_ends(tmp_path, held
             s = await wait_status(m, sid, "done")
             assert (s["answer"], s["stop_reason"]) == ("the second answer", "final_message")
     asyncio.run(body())
+
+
+def test_a_cancel_inside_finish_keeps_the_kept_answer_out_of_the_record_of_the_run(tmp_path):
+    """The answer was never given, so the event of the run's end doesn't hold it either."""
+    async def body():
+        async with daemon(tmp_path, Model(finish("the answer"))) as m:
+            reached, join = asyncio.Event(), m.runner._join_checkpoint
+
+            async def hold(sid):
+                if "finish_answer" in m.db.sessions.get_session(sid)["run"] and not reached.is_set():
+                    reached.set()
+                    await asyncio.Event().wait()
+                return await join(sid)
+            m.runner._join_checkpoint = hold
+            sid = m.create("go")["id"]
+            await asyncio.wait_for(reached.wait(), scaled(30))
+            assert (await m.cancel(sid))["status"] == "cancelled"
+            [ended] = events(m, sid, "run_finished")
+            assert (ended["status"], ended["answer"]) == ("cancelled", "") and "finish_answer" not in ended["run"]
+    asyncio.run(body())

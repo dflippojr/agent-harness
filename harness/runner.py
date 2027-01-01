@@ -1455,6 +1455,7 @@ class Runner(HostedRuns):
         try:
             while True:
                 s = self.db.sessions.get_session(sid)
+                assert s is not None  # a session is erased only after its run has ended
                 if s["status"] not in ACTIVE:
                     return
                 pending = unresolved_calls(s["context"])
@@ -1960,8 +1961,9 @@ class Runner(HostedRuns):
         set_done = self._status_writer(sid, "done", {"stop_reason": "finished", "answer": answer})
 
         def finished() -> bool:
-            run = self.db.sessions.get_session(sid)["run"]
-            self.db.sessions.update_session(sid, run={k: v for k, v in run.items() if k != FINISH_ANSWER})
+            current = self.db.sessions.get_session(sid)
+            assert current is not None  # a session is erased only after its run has ended
+            self.db.sessions.update_session(sid, run={k: v for k, v in current["run"].items() if k != FINISH_ANSWER})
             if self._goes_on_for_inbox(sid):
                 return False
             set_done()
@@ -3408,6 +3410,7 @@ class Runner(HostedRuns):
     async def _run_finished(self, sid: str) -> dict:
         self._emit_turn_metrics(sid, final=True)
         s = self.db.sessions.get_session(sid)
+        assert s is not None  # `_end_run_inner` looked
         extra, fields, quotes = {}, {}, []
         # A scheduled job's own run: the answer's last STATUS line decides how loudly to notify (jobs.py).
         if s.get("job_id") and SCHEDULED_RUN not in s["run"]:
@@ -3428,7 +3431,7 @@ class Runner(HostedRuns):
                 self.db.sessions.patch_run(sid, ungrounded_quotes=quotes)
                 self.bus.emit(sid, "ungrounded_quotes", {"quotes": quotes})
             final = self.db.sessions.get_session(sid)
-            run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, SCHEDULED_RUN)}
+            run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, SCHEDULED_RUN, FINISH_ANSWER)}
             self.db.sessions.patch_run(sid, **{END_PENDING: RUN_FINISHED})
             self.bus.emit(sid, "run_finished", {"status": final["status"], "stop_reason": final["stop_reason"],
                                                 "answer": final["answer"], "run": run, **extra})
