@@ -429,6 +429,27 @@ def test_a_checkpoint_store_that_cant_be_read_doesnt_refuse_merge_and_push(tmp_p
     asyncio.run(body())
 
 
+def test_a_rewind_whose_hold_fails_changed_nothing_and_doesnt_refuse_merge(tmp_path, monkeypatch):
+    """The hold is the last step before the workspace changes."""
+    def unreadable(*_args):
+        raise PermissionError(13, "Permission denied")
+
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        finish_merge(ws)
+        before = everything(ws)
+        monkeypatch.setattr(checkpoints.Store, "hold", unreadable)
+        monkeypatch.setattr(checkpoints.Store, "holds", unreadable)
+        with pytest.raises(PermissionError):
+            await m.rewind(sid, 1)
+        assert everything(ws) == before and checkpoints.UNSETTLED not in m.db.sessions.get_session(sid)["run"]
+        assert "squash-merged" in await merged(m, sid)
+        assert_others_kept(src)
+        await m.stop()
+
+    asyncio.run(body())
+
+
 @pytest.mark.parametrize("unread", ["store", "row", "store, after it was recorded"])
 def test_a_cut_off_rewind_refuses_merge_also_when_its_store_or_row_cant_be_read(tmp_path, monkeypatch, unread):
     """It was on its way forward to a finished merge: the branch has main's work already, and the files don't."""
