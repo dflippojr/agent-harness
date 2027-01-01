@@ -503,18 +503,11 @@ class SessionStore(CoreStore):
         return {**dict(row), "taint": json.loads(row["taint"] or "[]")} if with_taint else dict(row)
 
     @_reads
-    def events(self, sid: str, after: int = 0) -> list[dict]:
+    def events(self, sid: str, after: int = 0, types: tuple[str, ...] = ()) -> list[dict]:
+        of = f"AND type IN ({', '.join('?' * len(types))}) " if types else ""
         with self.lock:
-            rows = self.conn.execute("SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq",
-                                     (sid, after)).fetchall()
-        return _rows(rows)
-
-    @_reads
-    def sent_events(self, sid: str) -> list[dict]:
-        """A session's events that hold what was sent to it, oldest first."""
-        with self.lock:
-            rows = self.conn.execute("SELECT * FROM events WHERE session_id = ? AND type IN ('user_message', "
-                                     "'app_context') ORDER BY seq", (sid,)).fetchall()
+            rows = self.conn.execute(f"SELECT * FROM events WHERE session_id = ? AND seq > ? {of}ORDER BY seq",
+                                     (sid, after, *types)).fetchall()
         return _rows(rows)
 
     @_reads

@@ -2900,7 +2900,7 @@ class Runner(HostedRuns):
         logged: list[dict] = []
         source: dict | None = s
         while source is not None:
-            logged += self.db.sessions.sent_events(source["id"])
+            logged += self.db.sessions.events(source["id"], types=tuple(authorship.EVENT_ORIGINS))
             source = self.db.sessions.get_session(source["parent_id"]) if source.get("parent_id") else None
         return authorship.senders(logged)
 
