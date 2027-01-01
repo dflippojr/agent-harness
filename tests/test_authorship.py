@@ -88,6 +88,8 @@ def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it
     assert authorship.within(least, [], 9000, room=-50, squeeze=True) == least
     ordinary = sent("o" * authorship.NEWEST_MIN_CHARS)
     assert authorship.within(ordinary, [], 9000, room=-50, squeeze=True) == ordinary, "never cut"
+    bit_longer = sent("o" * (authorship.NEWEST_MIN_CHARS + 100))
+    assert authorship.within(bit_longer, [], 9000, room=-50, squeeze=True) == bit_longer, "that would free next to nothing"
 
 
 def test_what_is_left_out_can_be_a_limit_and_the_model_is_told_so():
