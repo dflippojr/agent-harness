@@ -917,6 +917,8 @@ class Runner(HostedRuns):
     def _status_writer(self, sid: str, status: str, fields: dict):
         def set_status() -> None:
             clock = self._clocks.get(sid)
+            if status != "cancelled" and self._is_cancelled(sid):
+                return      # a late call of a hosted CLI, say. Only a message starts the session again, with a run of its own.
             self.db.sessions.update_session(sid, status=status, **fields)
             if "run" not in fields and (status == "running" or (clock is not None and clock.since is not None)):
                 # Its first `running` marks its place; leaving `running` records the time it has spent (#524).
@@ -929,6 +931,10 @@ class Runner(HostedRuns):
             self.db.after_commit(lambda: self._tick_clock(sid))
             self.db.after_commit(self.scheduler.recheck)
         return set_status
+
+    def _is_cancelled(self, sid: str) -> bool:
+        brief = self.db.sessions.session_brief(sid, kind=None)
+        return brief is not None and brief["status"] == "cancelled"
 
     def _tick_clock(self, sid: str) -> None:
         """Count the live run's time in `running` only: queue, approval, Mac and App waits are not its time (#524).
@@ -3237,7 +3243,9 @@ class Runner(HostedRuns):
     async def cancel_idle(self, sid: str) -> None:
         """Cancel an active session that no run works on, and end it as a run's cancel would."""
         self._unended.add(sid)
-        self._note_recovered(sid)
+        s = self.db.sessions.get_session(sid)
+        if s is None or s["status"] != "queued" or s["run"].get(HOLDS_PLACE):     # else it never ran: it left nothing
+            self._note_recovered(sid)
         try:
             try:
                 await finish_then_cancel(self._record_cancel_and_end(sid))
@@ -3335,7 +3343,8 @@ class Runner(HostedRuns):
         if s["run"].get(END_PENDING) != RUN_FINISHED:  # else a restart after its run_finished: just the rest
             s = await self._run_finished(sid)
         if s.get("backend", "local") == "local":
-            await asyncio.shield(self.sandbox(s).stop())
+            if sid in self._sandboxes or sid in self._recovered_runs or s["run"].get(HOLDS_PLACE):     # else it never ran
+                await asyncio.shield(self.sandbox(s).stop())
         else:
             await asyncio.shield(self._stop_cli(sid))
             if sid in self._sandboxes:  # split mode: its shell and file tools ran there, maybe still running

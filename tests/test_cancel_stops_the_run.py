@@ -25,7 +25,7 @@ from harness import cli_backends, namespace_audit
 from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import Manager
-from harness.runner import ACTIVE
+from harness.runner import ACTIVE, END_PENDING
 from host_git import needs_host_git
 from test_checkpoints import started
 from test_daemon import events, make_cfg, wait_status
@@ -397,6 +397,26 @@ def test_a_cancel_whose_client_goes_away_is_carried_out(tmp_path, monkeypatch, m
                 await asyncio.wait([request], timeout=scaled(30))
             assert request.cancelled()
             await stays_cancelled(m, sid, {"status": "cancelled"}, model)
+    asyncio.run(body())
+
+
+def test_a_cancel_is_answered_when_a_later_step_of_the_end_fails(tmp_path, monkeypatch, model):
+    """`cancelled` is committed by then. The next start ends the rest."""
+    cfg = config(tmp_path)
+
+    async def body():
+        async with server(cfg, model) as m:
+            sid = recorded(m, monkeypatch, "native", "queued")
+
+            async def broken(_sid):
+                raise OSError("made up")
+            monkeypatch.setattr(m.runner, "save_branch", broken)
+            await stays_cancelled(m, sid, await m.cancel(sid), model)
+            assert END_PENDING in m.db.sessions.get_session(sid)["run"]
+        async with server(cfg, model) as m:
+            await over(m, sid)
+            s = m.db.sessions.get_session(sid)
+            assert s["status"] == "cancelled" and END_PENDING not in s["run"] and model.asked() == 0
     asyncio.run(body())
 
 
