@@ -8,13 +8,17 @@ import asyncio
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 
 from harness import compaction, llm
+from harness.api import create_app
 from harness.llm import Completion, LLMError
+from harness.manager import Manager
 from harness.runner import CONTINUE_NUDGE
 from host_git import needs_host_git
 from test_checkpoints import make_repo, project_cfg
 from test_daemon import call, events, make_cfg, wait_status
+from test_phase6 import wait_for
 from test_request_survives_reset import LICENCE, RESET, SAVE, TABS, Model, ask, daemon, resets, says, texts, write
 
 WINDOW = 65_536
@@ -234,3 +238,24 @@ def test_a_fork_keeps_what_it_inherited_when_its_parent_is_deleted(tmp_path):
     asyncio.run(body())
     wanted = [LICENCE, "Take the Apache licence.", TABS]
     assert [t for t in texts(model.requests[-1]) if t in wanted] == wanted
+
+
+def test_an_app_sessions_requests_are_read_from_the_apps_own_store(tmp_path):
+    """Its event log isn't in the database that holds the owner's sessions."""
+    model = Model(SAVE, says("done"), says("added"), RESET, write("a.txt"), says("tabs"))
+    with TestClient(create_app(Manager(make_cfg(tmp_path), chat=model))) as client:
+        key = client.post("/keys", json={"name": "an-app", "kind": "app", "scopes": ["sessions"]}).json()["key"]
+        auth = {"Authorization": f"Bearer {key}"}
+        made = client.post("/api/v1/sessions", headers=auth, json={"prompt": "Write a readme.", "project": "scratch"})
+        assert made.status_code == 201, made.text
+        at = f"/api/v1/sessions/{made.json()['id']}"
+
+        def idle() -> bool:
+            return client.get(at, headers=auth).json()["status"] == "done"
+        wait_for(idle)
+        for text, calls in ((LICENCE, 3), (TABS, 6)):
+            sent = client.post(f"{at}/messages", headers=auth, json={"content": text})
+            assert sent.status_code < 300, sent.text
+            wait_for(lambda calls=calls: len(model.requests) == calls and idle())
+    got = texts(model.requests[-1])
+    assert got[1].startswith(compaction.STATE_TAG) and [t for t in got if t in (LICENCE, TABS)] == [LICENCE, TABS]
