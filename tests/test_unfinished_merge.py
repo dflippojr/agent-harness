@@ -76,6 +76,14 @@ def open_merge(ws: Path) -> None:
     assert (ws / ".git" / "MERGE_HEAD").exists()
 
 
+def says_it_has_main(ws: Path) -> bool:
+    """Whether the branch contains main's newest commit. The number of parents doesn't tell: git leaves out one that the
+    other contains."""
+    done = subprocess.run(["git", "-C", str(ws), "merge-base", "--is-ancestor", "origin/main", "HEAD"], check=False, timeout=60)
+    assert done.returncode in (0, 1)
+    return done.returncode == 0
+
+
 def on_main(src: Path, name: str) -> str:
     return sh(src, "show", f"main:{name}", check=False)
 
@@ -113,8 +121,10 @@ def test_a_merge_after_a_rewind_out_of_an_open_merge_keeps_the_others_work(tmp_p
         open_merge(ws)
         await m.rewind(sid, 1)
         commit(ws, {"unrelated.txt": "small\n"}, "something small")
+        says = says_it_has_main(ws)
         await merged(m, sid)
         assert_others_kept(src)
+        assert not says
         await m.stop()
 
     asyncio.run(body())
@@ -212,7 +222,7 @@ def test_a_rewind_to_a_checkpoint_of_an_open_merge_ends_it_too(tmp_path):
         await m.rewind(sid, turn)
         assert "<<<<<<<" in (ws / "app.py").read_text() and (ws / "others.txt").exists() and notes(ws) == {}
         commit(ws, {"unrelated.txt": "small\n"}, "something small")
-        assert len(sh(ws, "log", "-1", "--format=%P").split()) == 1
+        assert not says_it_has_main(ws)
         assert await merged(m, sid) == ""
         assert {name: on_main(src, name) for name in THEIRS} == {name: text.strip() for name, text in THEIRS.items()}
         await m.stop()
@@ -335,7 +345,8 @@ def test_a_fork_from_a_checkpoint_of_an_open_merge_has_none(tmp_path):
         fork = await finished(m, (await m.fork(sid, turn, "go on"))["id"])
         its = Path(fork["workspace"])
         assert notes(its) == {} and "<<<<<<<" in (its / "app.py").read_text()
-        assert all(len(line.split()) < 2 for line in sh(its, "log", "--format=%P").splitlines())
+        theirs = sh(src, "rev-parse", "main")
+        assert theirs not in sh(its, "rev-list", "HEAD").split()
         await merged(m, fork["id"])
         assert {name: on_main(src, name) for name in THEIRS} == {name: text.strip() for name, text in THEIRS.items()}
         await m.stop()
@@ -417,7 +428,7 @@ def test_what_else_was_open_after_a_rewind(tmp_path, command):
         assert folders == {"cherry-pick of two": {"sequencer"}, "rebase": {"rebase-merge"}}.get(command, set())
         commit(ws, {"unrelated.txt": "small\n"}, "something small")
         assert sh(ws, "log", "-1", "--format=%s|%an").split("|") == ["something small", "a"]
-        assert len(sh(ws, "log", "-1", "--format=%P").split()) == 1
+        assert not says_it_has_main(ws)
         if folders:     # the agent goes on with what git says is in progress
             sh(ws, "add", "-A")
             sh(ws, "-c", "core.editor=true", command.split()[0], "--continue", check=False)
