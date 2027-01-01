@@ -15,7 +15,9 @@ turns into events:
   progress with the same server and arguments. The card shows every field that changes what is approved, and a request
   with something a card cannot show is declined (`COMMAND_FIELDS`, `FILE_FIELDS`, `ELICITATION_FIELDS`);
 - `item/permissions/requestApproval`: Codex asks for more access for the turn or the session, which is declined;
-- `thread/tokenUsage/updated` (kept for the result), `account/rateLimits/updated`, `turn/completed`, `error`.
+- `thread/tokenUsage/updated` (kept for the result), `account/rateLimits/updated`, `turn/completed`;
+- `error`: with `willRetry: true` Codex lost the connection to its provider and tries again by itself
+  (`Reconnecting`). Any other one ends the run.
 
 Responses to the harness's own requests carry no method and are the transport's business.
 """
@@ -34,8 +36,9 @@ from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER, canonical_args
 from ..policy_paths import relative
 from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, path_field, quoted, statement, tool_card, with_direction
+from .events import Reconnected, Reconnecting
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
-                     ToolResult, obj, text_of)
+                     ToolResult, epoch, obj, text_of)
 
 # Thread items an App-tools-only Codex session may produce. Anything else means a built-in tool ran: the run stops.
 # Split mode (#427) turns off the same tools, except the plan tool, which touches no environment.
@@ -94,12 +97,18 @@ DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 LEFT_OUT = "[REDACTED_SECRET]"
 DELTAS = {"item/agentMessage/delta": "content", "item/reasoning/summaryTextDelta": "reasoning",
           "item/reasoning/textDelta": "reasoning"}
+MODEL_ITEMS = ("agentMessage", "reasoning")  # the items whose text those stream
+OWN_ITEMS = ("userMessage", "hookPrompt", "contextCompaction")  # the items that Codex starts without the model
+# The calls of a script that the model wrote (Codex's code mode): `submit_nested_tool` in its tools/code_mode/mod.rs
+# names each one this and a UUID. Any other call has the provider's name for it.
+SCRIPT_CALL = "exec-"
 # The item id of a network request, a format internal to Codex (`approval_id_for_key` in its network_approval.rs, then
 # a UUID; the same in 0.154.0 and 0.166.0). Only the environment id, matched greedily, can hold a "#".
 NETWORK_ITEM = re.compile(r"network#.*#([^#]+)#([^#]+)#([1-9][0-9]{0,4})#[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
                           re.DOTALL)
 NETWORK_ITEM_PROTOCOLS = {"socks5-tcp": "socks5Tcp", "socks5-udp": "socks5Udp"}  # the others are spelled the same
 LIMIT_MARKERS = ("ratelimit", "rate_limit", "usage limit")
+NO_FULL_WINDOW_SECONDS = 3600.0  # the longest wait at a reached limit when no window in the report is full
 
 
 def rate_window(slot: str, value: dict) -> tuple[int, str, dict]:
@@ -116,18 +125,45 @@ def rate_window(slot: str, value: dict) -> tuple[int, str, dict]:
     return minutes, name, window
 
 
+def rate_windows(snapshot: dict) -> list[tuple[int, str, dict]]:
+    """The usage windows a report names (`rate_window`): none, one or two."""
+    return [rate_window(slot, value) for slot in ("primary", "secondary")
+            if isinstance(value := snapshot.get(slot), dict) and value.get("usedPercent") is not None]
+
+
+def limit_end(snapshot: dict) -> tuple[float, float]:
+    """When a reached limit is over, and the length of its window in seconds: of the windows that are full, the one that
+    ends last. A spending limit (`individualLimit`) counts as one when `spendControlReached` says so. Without that it
+    counts when nothing is left of it, except beside a full window with the type `rate_limit_reached`: then that window
+    is what stopped the turn. The type doesn't say which window it is.
+
+    With no full window (the credits are gone, or a share was rounded down) nothing says what has to end. Then it is the
+    soonest end that is named, and no later than NO_FULL_WINDOW_SECONDS from now: too soon costs one more start of the
+    CLI, too late would outlast the limit. (0, 0) when no time is named."""
+    windows = [(epoch(window.get("resetsAt")), minutes * 60.0, window["utilization"] >= 1)
+               for minutes, _, window in rate_windows(snapshot)]
+    full = [(at, length) for at, length, is_full in windows if is_full]
+    spending = obj(snapshot, "individualLimit")
+    left = spending.get("remainingPercent")
+    spent = isinstance(left, (int, float)) and left <= 0 and not (
+        full and snapshot.get("rateLimitReachedType") == "rate_limit_reached")
+    if spending and (snapshot.get("spendControlReached") or spent):
+        full.append((epoch(spending.get("resetsAt")), 0.0))
+    if full:
+        return max(full)
+    named = [at for at, _, _ in windows if at]
+    return (min(named), NO_FULL_WINDOW_SECONDS) if named else (0.0, 0.0)
+
+
 def rate_limits(snapshot: dict) -> dict:
-    """App-server's percent windows in the shared 0..1 shape: the longest window decides `utilization` and
-    `resetsAt`, and a reached limit (or spend control) makes the status `rejected`."""
+    """App-server's percent windows in the shared 0..1 shape, as the usage display shows them: the longest window decides
+    `utilization` and `resetsAt`, and a reached limit (or spend control) makes the status `rejected`. When a reached
+    limit ends is `limit_end`'s business."""
     windows: dict[str, dict] = {}
     ranked: list[tuple[int, str, float, float]] = []
-    for slot in ("primary", "secondary"):
-        value = snapshot.get(slot)
-        if not isinstance(value, dict) or value.get("usedPercent") is None:
-            continue
-        minutes, name, window = rate_window(slot, value)
+    for minutes, name, window in rate_windows(snapshot):
         windows[name] = window
-        ranked.append((minutes, name, window["utilization"], float(value.get("resetsAt") or 0)))
+        ranked.append((minutes, name, window["utilization"], float(window.get("resetsAt") or 0)))
     longest = max(ranked, default=(0, "", 0.0, 0.0))
     reached = snapshot.get("rateLimitReachedType") or ("spend_control" if snapshot.get("spendControlReached") else "")
     result = {**snapshot, "status": "rejected" if reached else "allowed", "unifiedWindows": windows}
@@ -349,20 +385,29 @@ class CodexTranslator:
         self.mode = mode
         self.items: dict[str, dict] = {}
         self.asked: set[object] = set()
+        self.retries = 0        # the tries to connect again since the connection was lost
+        self.partial = False    # text was streamed of a message that isn't complete yet
         self.last_answer = ""
         self.token_usage: dict = {}
+        self.limits: dict = {}  # the latest usage report, for a turn that fails on a limit
 
     def translate(self, record: object) -> list[Event]:
         if not isinstance(record, dict):
             return []
         method = str(record.get("method") or "")
         params = obj(record, "params")
+        if self.retries and self._model_speaks(method, params):
+            self.retries = 0
+            return [Reconnected(), *self.translate(record)]
         if method == "thread/started":
             thread_id = str(obj(params, "thread").get("id") or "")
             return [Session(thread_id)] if thread_id else []
         if method in DELTAS:
             text = params.get("delta")
-            return [Delta(DELTAS[method], text)] if isinstance(text, str) and text else []
+            if not isinstance(text, str) or not text:
+                return []
+            self.partial = True
+            return [Delta(DELTAS[method], text)]
         if method == "item/started":
             return self._started(obj(params, "item"))
         if method == "item/completed":
@@ -372,9 +417,12 @@ class CodexTranslator:
                 self.token_usage = params["tokenUsage"]
             return []
         if method == "account/rateLimits/updated":
-            limits = rate_limits(obj(params, "rateLimits"))
-            return [RateLimits(limits, limit_reached=limits["status"] == "rejected",
-                               resets_at=float(limits.get("resetsAt") or 0))]
+            self.limits = obj(params, "rateLimits")
+            limits = rate_limits(self.limits)
+            reached = limits["status"] == "rejected"
+            resets_at, window = limit_end(self.limits) if reached else (
+                epoch(limits.get("resetsAt")), 60.0 * max((m for m, _, _ in rate_windows(self.limits)), default=0))
+            return [RateLimits(limits, limit_reached=reached, resets_at=resets_at, window=window)]
         if method in (COMMAND_APPROVAL, FILE_APPROVAL):
             return [self._approval(record, method, params)]
         if method == ELICITATION:
@@ -384,9 +432,36 @@ class CodexTranslator:
             return [_declined(record, "request_permissions", args, self._new_id(params), EXTRA_PERMISSIONS)]
         if method == "turn/completed":
             return [self._result(obj(params, "turn"))]
+        if method == "error" and params.get("willRetry") is True:
+            return [self._reconnecting(obj(params, "error"))]
         if method == "error":
             return [Error(f"Codex app-server error: {params.get('error') or params}")]
         return []
+
+    def _model_speaks(self, method: str, params: dict) -> bool:
+        """Whether a message comes from an answer of the model, so the provider is connected: its text, a call that it
+        makes itself, or more tokens in the thread's total, which Codex reports once an answer and its calls are done.
+
+        Codex says other things without the provider too. A command goes on and ends, and a script of the model can go
+        on in the background: it starts commands, looks at running ones (`item/commandExecution/terminalInteraction`)
+        and changes the plan (`turn/plan/updated`). Codex also repeats the token report with the same total. None of
+        these counts, or a run that is cut off could go on without end."""
+        if method in DELTAS:
+            return True
+        if method == "thread/tokenUsage/updated":
+            total = obj(obj(params, "tokenUsage"), "total")
+            return bool(total) and total != obj(self.token_usage, "total")
+        item = obj(params, "item")
+        kind = item.get("type")
+        if str(item.get("id") or "").startswith(SCRIPT_CALL):
+            return False
+        return (method == "item/started" and kind not in OWN_ITEMS) or (method == "item/completed" and kind in MODEL_ITEMS)
+
+    def _reconnecting(self, error: dict) -> Reconnecting:
+        self.retries += 1
+        partial, self.partial = self.partial, False
+        message, cause = str(error.get("message") or "Reconnecting..."), str(error.get("additionalDetails") or "")
+        return Reconnecting(f"{message} ({cause})" if cause else message, self.retries, partial)
 
     def _keep(self, item: dict) -> str:
         item_id = str(item.get("id") or "")
@@ -422,6 +497,8 @@ class CodexTranslator:
 
     def _completed(self, item: dict) -> list[Event]:
         item_id, kind = self._keep(item), str(item.get("type") or "")
+        if kind in MODEL_ITEMS:
+            self.partial = False
         if kind == "agentMessage":
             self.last_answer = str(item.get("text") or "")
             return [Assistant(self.last_answer)]
@@ -544,10 +621,12 @@ class CodexTranslator:
         error = turn.get("error")
         error_text = json.dumps(error, ensure_ascii=False) if error else ""
         usage = obj(self.token_usage, "last")
+        limit_reached = status == "failed" and any(x in error_text.lower() for x in LIMIT_MARKERS)
+        resets_at, window = limit_end(self.limits) if limit_reached else (0.0, 0.0)
         return Result(
             answer=self.last_answer or error_text, turns=1, is_error=status != "completed",
             subtype="success" if status == "completed" else status or "failed",
-            limit_reached=status == "failed" and any(x in error_text.lower() for x in LIMIT_MARKERS),
+            limit_reached=limit_reached, resets_at=resets_at, window=window,
             usage={"input_tokens": int(usage.get("inputTokens") or 0),
                    "output_tokens": int(usage.get("outputTokens") or 0),
                    "cached_input_tokens": int(usage.get("cachedInputTokens") or 0),
