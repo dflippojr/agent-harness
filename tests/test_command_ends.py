@@ -449,7 +449,9 @@ def test_reading_a_long_line_takes_time_in_proportion_to_its_length():
     for heads, pieces in (
             (("FAILED test_x.py::test_x[", "FAILED test_x.py::", "FAILED ", "ERROR    "),
              (" - ", "[", "] ", "] -", "::", "x.py::", " ", ".a", "a", "[ - ")),
-            (("1 failed", "= 1 failed", "="), (" in 1s", " in 1s (", " in 1", "1", "=", " "))):
+            (("1 failed", "= 1 failed", "="), (" in 1s", " in 1s (", " in 1", "1", "=", " ")),
+            ((f"{SUMMARY}ERROR my tests", "_ ERROR collecting my tests _\nERROR my tests"), (" - ", " ", ".a", ".a - ", "_")),
+            (("_ ERROR collecting ",), ("_", " ", " _"))):
         for head, piece in itertools.product(heads, pieces):
             short, long = (seconds(head + piece * (n // len(piece))) for n in (20_000, 400_000))
             assert long < short * 20 * 8, (head, piece, short, long)
