@@ -425,9 +425,15 @@ retried.
 What an App sends as context blocks can fill the window, also after the model's
 last reply, where a reset keeps everything. So when the server refuses a prompt,
 blocks are left out, oldest first, until the context has room for a reply by the
-server's count (#1394). If masking, a reset or a summary already made that room,
-they stay. All the blocks of one call to the App's context route are one message,
-and go together.
+estimate (#1394). The estimate spreads the server's count for the whole prompt evenly
+over its characters. If masking, a reset or a summary already made that room by the
+estimate, they stay. All the blocks of one call to the App's context route are one
+message, and go together.
+
+So a block can go although there was room without that: when masking took a result
+with many tokens a character, what is left counts as larger than it is. And when the
+server's own output limit ended a reply, not the window, the window counts as smaller
+than it is, and more blocks can go than needed.
 
 If the server refuses the retry too, at least one more of these messages goes
 before each further try, whatever number of tokens the server names. So one turn

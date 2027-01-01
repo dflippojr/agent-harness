@@ -2994,9 +2994,10 @@ class Runner(HostedRuns):
 
     def _give_up_information(self, s: dict, context: list, counted: int, known: dict,
                              enough: bool = False) -> dict | None:
-        """`context` stored without the oldest context blocks of an app, so that it leaves room for a reply. `s`, as it
-        was sent, took `counted` tokens by the server's count and was too long, so the window is no larger than that.
-        None if there is none to give up, no need to, or not `enough` of it."""
+        """`context` stored without the oldest context blocks of an app, so that by the estimate it leaves room for a
+        reply. `s`, as it was sent, took `counted` tokens by the server's count and was too long, so the window is taken
+        to be no larger than that. The estimate goes by the average density of all of `s`: where masking took a dense
+        result, a block can go although there was room. None if there is none to give up, no need to, or not `enough`."""
         sid, model = s["id"], self.cfg.models[s["model"]]
         tools = len(json.dumps(self.tool_schemas(s, self.workspace(s))))
         ratio = (sum(compaction.message_chars(m) for m in s["context"]) + tools) / counted
