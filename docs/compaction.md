@@ -430,7 +430,64 @@ model to call `update_state` first and does not schedule a reset. A threshold
 trigger with no valid state falls through to ordinary elide/summary and does
 not increment round-reset accounting. A successful reset keeps the pinned
 head, injects the tagged state (including derived `files_modified`), a fixed
-next-step message, and the latest tool-call exchange.
+next-step message and what was sent to the session after the first message
+([Later requests](#later-requests)), and keeps the latest exchange: the model's
+last reply with everything after it.
+
+After a first reset, the threshold resets the context again only when that frees
+at least 10% of the window. Otherwise the context stays as it is, without elide
+or summary, and grows until a reset frees that much. So a newest request that
+alone holds the context over `reset_at` doesn't cause a reset before every model
+call. An explicit `reset_round` always resets.
+
+### Later requests
+
+The first message of a session is pinned. Later ones follow the next-step
+message, oldest first, each as a user message of its own and word for word
+(#1364). A note of the harness stands before them: the saved state may be older
+than they are, and where the two differ the messages count, the newest first.
+
+| How the words reach a native session | After a reset |
+| --- | --- |
+| The first message | Kept, pinned |
+| A later message that starts a new run; the owner's review comments and a secret-rewrite request come the same way | Kept as a request |
+| A message during a run | Kept as a request |
+| A fork's instruction | Kept as a request, after those the fork inherits. In a fork that starts from a transcript digest it is part of the pinned first message |
+| An App's message | Kept as a request |
+| An App's context blocks, sent after the start | Kept as information, in the room that requests leave |
+| An answer to something the agent asked | There is no question tool: the answer is a later message, so it is kept as a request |
+| The note on a denied approval | Not kept once it is older than the latest exchange: it is part of a tool result |
+
+The kept messages share a limit of 0.3 characters for each token of the window:
+19,660 characters for 65,536 tokens, a tenth of the window at three characters a
+token. Messages in the latest exchange stay in any case, and use up the limit
+too. Above the limit:
+
+- The newest request stays whole, also when it alone is over the limit: it is
+  what the model is working on.
+- Older requests get the room that is left, the newer ones first. Those that
+  don't fit are left out, but the newest of them is shortened to its start and
+  its end when at least 1,000 characters of room remain.
+- Context blocks come last, and are left out when they don't fit.
+- The note says how many messages are left out.
+
+A private key on the stored message tells a request from a text of the harness;
+what the text says doesn't count (`harness/authorship.py`). The harness marks
+its own: nudges, the saved state, the next-step message, this note, summaries.
+The key goes with the context through checkpoints, rewinds and forks, and is
+taken out of every request to the model server.
+
+A conversation that began before these marks has none on its system message. In
+it, a message counts as sent only if the session's own event log holds it. So a
+fork made back then still loses the later requests it inherited, but not its
+instruction. A request that an earlier reset dropped doesn't come back.
+
+A **summary** keeps the messages it stands for beside it, unseen by the model,
+and the next reset puts them back under the same limit. In a conversation that
+has been reset, a summary leaves them in the context itself. The exception is a
+newest request that alone is over the limit: until the next reset the model then
+has only the summary's words for it, because the summary is what gets that
+context under the window again.
 
 ## Workspace guidance and repo map
 

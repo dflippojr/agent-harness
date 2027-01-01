@@ -25,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, sandbox as sandbox_mod, state as agent_state, stuck, taint, telemetry, tool_profiles
+from . import audit_context, authorship, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, sandbox as sandbox_mod, state as agent_state, stuck, taint, telemetry, tool_profiles
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -1484,7 +1484,7 @@ class Runner(HostedRuns):
         current = self.db.sessions.get_session(sid)
         if current is None or not current["inbox"]:
             return
-        context = current["context"] + [{"role": "user", "content": m} for m in current["inbox"]]
+        context = current["context"] + authorship.from_inbox(current["inbox"])
         self.db.sessions.update_session(sid, context=context, inbox=[])
 
     def _goes_on_for_inbox(self, sid: str) -> bool:
@@ -1717,12 +1717,12 @@ class Runner(HostedRuns):
     def _nudge(self, sid: str, context: list, run: dict, completion, quotes: list[str]) -> None:
         """Steer a reply that isn't a final answer: fix ungrounded quotes, or keep going with the tools."""
         if quotes:
-            context.append({"role": "user", "content": grounding.nudge(quotes)})
+            context.append(authorship.harness_message(grounding.nudge(quotes)))
             self.bus.emit(sid, "quote_check", {"quotes": quotes})
         elif not completion.tool_calls:
             run["idle"] += 1
             nudge = CUT_OFF_NUDGE if completion.finish_reason == "length" else CONTINUE_NUDGE
-            context.append({"role": "user", "content": nudge})
+            context.append(authorship.harness_message(nudge))
         else:
             run["idle"] = 0
 
@@ -2889,12 +2889,17 @@ class Runner(HostedRuns):
         paths = agent_state.files_modified_since(Path(s["workspace"]), baseline)
         return touched if paths is None else paths
 
+    def _log_senders(self, s: dict) -> dict[str, str]:
+        """Who sent what, by the event log, for a conversation from before the marks (harness/authorship.py)."""
+        return {} if authorship.recorded(s["context"]) else authorship.senders(self.db.sessions.events(s["id"]))
+
     def _round_reset(self, s: dict, context: list, before: int, cpt: float, overhead: int) -> dict:
         sid = s["id"]
         model = self.cfg.models[s["model"]]
         payload = agent_state.inject_payload(s["run"].get("state"), self._files_modified(s),
                                              self.cfg.state_max_chars)
-        new_context = compaction.apply_round_reset(context, payload)
+        new_context = compaction.apply_round_reset(context, payload, authorship.limit_chars(model.context_tokens),
+                                                   self._log_senders(s))
         if self._guidance_eligible(s):  # the one place the guidance and map are refreshed after the start
             new_context = self._with_workspace_context(s, new_context)
         after = compaction.estimate_tokens(new_context, cpt) + overhead
@@ -2931,6 +2936,9 @@ class Runner(HostedRuns):
         explicit = bool(s["run"].get("pending_round_reset"))
         valid = self.has_valid_saved_state(s)
         if (explicit or pressure >= self.cfg.reset_at * n) and valid:
+            if not explicit and not compaction.reset_worthwhile(
+                    context, compaction.RESET_MIN_SHARE * n * cpt, authorship.limit_chars(n), self._log_senders(s)):
+                return s  # what is left is mostly what the user wrote: no summary in place of that either
             with telemetry.span("compaction", {"harness.compaction_tier": "round_reset",
                                                "harness.tokens_before": before}):
                 return self._round_reset(s, context, before, cpt, overhead)
@@ -3065,7 +3073,8 @@ class Runner(HostedRuns):
                     totals=totals)
         if summary.content.strip():
             context = compaction.apply_summary(context, start, end, summary.content,
-                                               notes=s["run"].get("notes", ""))
+                                               notes=s["run"].get("notes", ""),
+                                               limit=authorship.limit_chars(n), known=self._log_senders(s))
             after = compaction.estimate_tokens(context, cpt) + overhead
             data.update(tier="summary", tokens_after=after, summarized_messages=end - start,
                         summary=summary.content)

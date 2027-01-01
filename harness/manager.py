@@ -40,7 +40,7 @@ from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
-from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import audit_context, authorship, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
 from . import sandbox as sandbox_mod
 from .sandbox import install_identity
 
@@ -740,7 +740,8 @@ class Manager:
             "effort": effort or "", "tool_profile": opts.tool_profile,
             "title": title or (first_line[:80] + ("…" if len(first_line) > 80 else "")),
             "status": "queued", "workspace": str(workspace), "created_at": now, "updated_at": now,
-            "context": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            "context": [{"role": "system", "content": system, authorship.ORIGIN: authorship.HARNESS},
+                        authorship.message(prompt)],
             "run": run, "totals": {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0,
                                              "total_cost_usd": 0.0},
             "inbox": [], "branch": branch,
@@ -1258,7 +1259,9 @@ class Manager:
             self.bus.emit(sid, kind, {"content": content})
             if current["status"] in ACTIVE:
                 # Delivered before the agent's next model call.
-                self.db.sessions.update_session(sid, inbox=current["inbox"] + [model_content])
+                local = current.get("backend", "local") == "local"
+                self.db.sessions.update_session(sid, inbox=current["inbox"] + [
+                    authorship.for_inbox(model_content, kind) if local else model_content])
             else:
                 if s["status"] in ACTIVE and session_user_id(current) != OWNER_USER_ID:
                     self._require_member_start(self.db.accounts.account_by_id(session_user_id(current)), "session",
@@ -1272,7 +1275,8 @@ class Manager:
                     run["max_completion_tokens"] = tokens
                 # What the last run left in the inbox was sent first (#1195). A hosted run sends its inbox to the CLI.
                 waiting = current["inbox"] if current.get("backend", "local") == "local" else []
-                context_ = current["context"] + [{"role": "user", "content": c} for c in [*waiting, model_content]]
+                context_ = [*current["context"], *authorship.from_inbox(waiting),
+                            authorship.message(model_content, kind)]
                 self.db.sessions.update_session(sid, context=context_, inbox=current["inbox"][len(waiting):], run=run,
                                                 status="queued", stop_reason="", answer="")
                 self.bus.emit(sid, "status", {"status": "queued"})

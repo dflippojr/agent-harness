@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 
 import httpx
 
+from . import authorship
 from .config import ModelConfig
 
 
@@ -105,7 +106,7 @@ def _payload(model: ModelConfig, messages: list[dict], tools: list[dict] | None,
              extra: dict | None, on_progress: ProgressCallback | None) -> dict:
     payload = {
         "model": model.name,
-        "messages": messages,
+        "messages": authorship.for_model(messages),
         "max_tokens": max_tokens or model.max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
