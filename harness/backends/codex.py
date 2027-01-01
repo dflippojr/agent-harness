@@ -98,6 +98,10 @@ LEFT_OUT = "[REDACTED_SECRET]"
 DELTAS = {"item/agentMessage/delta": "content", "item/reasoning/summaryTextDelta": "reasoning",
           "item/reasoning/textDelta": "reasoning"}
 MODEL_ITEMS = ("agentMessage", "reasoning")  # the items whose text those stream
+OWN_ITEMS = ("userMessage", "hookPrompt", "contextCompaction")  # the items that Codex starts without the model
+# The calls of a script that the model wrote (Codex's code mode): `submit_nested_tool` in its tools/code_mode/mod.rs
+# names each one this and a UUID. Any other call has the provider's name for it.
+SCRIPT_CALL = "exec-"
 # The item id of a network request, a format internal to Codex (`approval_id_for_key` in its network_approval.rs, then
 # a UUID; the same in 0.154.0 and 0.166.0). Only the environment id, matched greedily, can hold a "#".
 NETWORK_ITEM = re.compile(r"network#.*#([^#]+)#([^#]+)#([1-9][0-9]{0,4})#[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
@@ -431,12 +435,24 @@ class CodexTranslator:
             return [Error(f"Codex app-server error: {params.get('error') or params}")]
         return []
 
-    @staticmethod
-    def _model_speaks(method: str, params: dict) -> bool:
-        """Whether a message comes from the model's answer, so the provider is connected. A command that was started
-        earlier goes on and ends without it."""
-        return (method in DELTAS or method == "item/started"
-                or (method == "item/completed" and obj(params, "item").get("type") in MODEL_ITEMS))
+    def _model_speaks(self, method: str, params: dict) -> bool:
+        """Whether a message comes from an answer of the model, so the provider is connected: its text, a call that it
+        makes itself, or more tokens in the thread's total, which Codex reports once an answer and its calls are done.
+
+        Codex says other things without the provider too. A command goes on and ends, and a script of the model can go
+        on in the background: it starts commands, looks at running ones (`item/commandExecution/terminalInteraction`)
+        and changes the plan (`turn/plan/updated`). Codex also repeats the token report with the same total. None of
+        these counts, or a run that is cut off could go on without end."""
+        if method in DELTAS:
+            return True
+        if method == "thread/tokenUsage/updated":
+            total = obj(obj(params, "tokenUsage"), "total")
+            return bool(total) and total != obj(self.token_usage, "total")
+        item = obj(params, "item")
+        kind = item.get("type")
+        if str(item.get("id") or "").startswith(SCRIPT_CALL):
+            return False
+        return (method == "item/started" and kind not in OWN_ITEMS) or (method == "item/completed" and kind in MODEL_ITEMS)
 
     def _reconnecting(self, error: dict) -> Reconnecting:
         self.retries += 1

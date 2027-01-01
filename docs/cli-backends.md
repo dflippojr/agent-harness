@@ -260,7 +260,7 @@ Codex says whether an `error` notice ends the turn, in its field `willRetry`:
 
 | `error` notice | What Codex does | What the harness does |
 | --- | --- | --- |
-| `willRetry: true`, "Reconnecting... 2/5" | tries again: 5 times after a stream that broke or a provider that failed | the run goes on |
+| `willRetry: true`, "Reconnecting... 2/5" | tries again: 5 times after a stream that broke or a provider that failed | the run goes on, for 30 minutes at most |
 | `willRetry: true`, "Reconnecting... waiting for network" | tries again without end, up to a minute apart, while it can't connect | the run goes on, for 30 minutes at most |
 | `willRetry: false`, or no such field | ends the turn: the tries are used up, or trying again can't help (the login, the request, the context's size, a usage limit) | the run ends with the notice's text |
 
@@ -268,7 +268,13 @@ Each try is an `llm_retry` event, so the person sees "Reconnecting..." and the c
 `harness watch`. Codex doesn't announce its first try when it uses WebSockets. Text that was streamed before the loss is
 dropped (`discard_partial`), because Codex starts the message again.
 
-The 30 minutes count from the first notice to the model's next word. After that the run ends as `provider_unavailable`
-with the last reason. Codex's own 5 tries usually end sooner, since it gives each one up after 5 silent minutes. They can
-take longer: the provider can ask for a pause before a try, and a change from WebSockets to HTTPS brings 5 more. Then the
-30 minutes end first. The session keeps its backend slot meanwhile.
+The 30 minutes count from the first notice until something shows that the provider answers: text of the model, a call
+that it makes itself, or more tokens in the thread's total, which Codex reports once an answer and its calls are done.
+Calls that a script of the model makes (Codex's code mode) don't count, because a script can go on without the provider.
+Nor does a look at a running command, or a change of the plan. So a model that has its provider back, and at first only
+waits for a command or a script, can still be cut off if that wait is going on when the 30 minutes end.
+
+After the 30 minutes the run ends as `provider_unavailable` with the last reason. The `llm_retry` events and that failure
+show a reason on one line, cut after 480 characters. Codex's own 5 tries usually end sooner, since it gives each one up
+after 5 silent minutes. They can take longer: the provider can ask for a pause before a try, and a change from WebSockets
+to HTTPS brings 5 more. Then the 30 minutes end first. The session keeps its backend slot meanwhile.

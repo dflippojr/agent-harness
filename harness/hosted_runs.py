@@ -20,7 +20,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from . import claude_token, credential_sources, member_keys, taint, telemetry, tool_profiles
+from . import claude_token, credential_sources, member_keys, projects, taint, telemetry, tool_profiles
 from .backend_state import billing_warning
 from .backends.card_text import shows, with_remark
 from .backends.cards import about_call, in_former_form
@@ -57,6 +57,7 @@ CLI_STOP_RETRY_SECONDS = 15     # and how long until the next try to end a CLI w
 # How long a CLI may try to get back the connection to its provider before the run ends. With no network Codex tries for
 # ever. Its bounded tries usually end sooner: 5 of them, each given up after 5 silent minutes.
 RECONNECT_SECONDS = 1800
+RECONNECT_REASON_MOST = 480     # characters of the reason
 
 
 class ToolsOnlyUnsupported(CliBackendError):
@@ -488,11 +489,13 @@ class HostedRuns:
                                   f"back within {RECONNECT_SECONDS / 60:g} minutes: {reason}", "provider_unavailable")
 
     def _reconnecting(self, sid: str, event: Reconnecting) -> None:
-        """Show that the CLI is connecting again, as a model call's retry, and keep since when."""
+        """Show that the CLI is connecting again, as a model call's retry, and keep since when and the reason. Both
+        texts hold the reason on one line, cut, and without a login of an address."""
         since, _ = self._lost_connections.get(sid, (time.monotonic(), ""))
-        self._lost_connections[sid] = (since, event.message)
+        reason = projects.clean(event.message)[:RECONNECT_REASON_MOST]
+        self._lost_connections[sid] = (since, reason)
         self.bus.emit(sid, "llm_retry", {"attempt": event.attempt, "discard_partial": event.discard_partial,
-                                         "error": f"{self._live(sid)['backend']}: {event.message}"[:500]})
+                                         "error": f"{self._live(sid)['backend']}: {reason}"})
 
     def _left_over(self, sid: str, aid: str) -> bool | None:
         """Whether nothing waits for this pending approval, as far as the Server can know; None when the next look will
