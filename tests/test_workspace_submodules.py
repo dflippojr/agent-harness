@@ -1090,8 +1090,7 @@ COMMANDS = {
     "diff-tree": ("-r", "HEAD~1", "HEAD"), "for-each-ref": (), "gc": ("--quiet",), "hash-object": ("-w", "f"),
     "init": ("-q", "other"), "ls-files": ("--stage", "--modified", "--others"), "ls-remote": ("SOURCE",),
     "ls-tree": ("-r", "HEAD"),
-    "merge": ("-q", "--ff-only", "HEAD"), "merge-base": ("HEAD", "HEAD~1"),
-    "merge-tree": ("--write-tree", "HEAD", "HEAD~1"), "mktree": (), "pack-refs": ("--all",),
+    "merge": ("-q", "--ff-only", "HEAD"), "merge-base": ("HEAD", "HEAD~1"), "mktree": (), "pack-refs": ("--all",),
     "pack-objects": ("-q", "--all", "made"),
     "reflog": ("expire", "--all"), "remote": ("update",), "rev-list": ("--objects", "HEAD"), "rev-parse": ("HEAD",),
     "symbolic-ref": ("HEAD",), "update-index": ("--add", "--remove", "--", "lib", "f"),
@@ -1111,8 +1110,7 @@ NOTHING_TO_DO = {
     "config": ("--get", "core.bare"), "diff-tree": ("-p", "HEAD", "HEAD"), "for-each-ref": ("refs/none",),
     "gc": ("--auto",), "hash-object": ("f",), "init": (), "ls-files": ("--", "none"),
     "ls-remote": ("SOURCE", "none"), "ls-tree": ("HEAD", "none"),
-    "merge": ("--ff-only", "HEAD~1"), "merge-base": ("HEAD", "HEAD"), "merge-tree": ("--write-tree", "HEAD", "HEAD"),
-    "mktree": (), "pack-refs": (), "reflog": (),
+    "merge": ("--ff-only", "HEAD~1"), "merge-base": ("HEAD", "HEAD"), "mktree": (), "pack-refs": (), "reflog": (),
     "pack-objects": ("-q", "made"),
     "remote": (), "rev-list": ("HEAD..HEAD",), "rev-parse": ("--git-dir",), "symbolic-ref": ("-q", "HEAD"),
     "update-index": ("--refresh", "-q"), "update-ref": ("HEAD", "HEAD"), "write-tree": (),
@@ -1125,7 +1123,7 @@ FAILS = {
     "commit-tree": ("none", "-m", "x"), "config": ("--get", "no.key"), "diff-tree": ("none",),
     "for-each-ref": ("--none",), "gc": ("--none",), "hash-object": ("none",), "init": ("f",),
     "ls-files": ("--error-unmatch", "none"), "ls-remote": ("--exit-code", "SOURCE", "none"),
-    "ls-tree": ("none",), "merge": ("side",), "merge-base": ("HEAD", "none"), "merge-tree": ("--write-tree", "HEAD", "side"),
+    "ls-tree": ("none",), "merge": ("side",), "merge-base": ("HEAD", "none"),
     "mktree": ("--none",), "pack-objects": ("--none",), "pack-refs": ("--none",), "reflog": ("--none",),
     "remote": ("show", "none"),
     "rev-list": ("none",), "rev-parse": ("--verify", "none"), "symbolic-ref": ("none",),
@@ -1170,37 +1168,6 @@ def test_a_listed_command_leaves_submodules_alone(case, monkeypatch, command, do
     assert (result.code != 0) is does.startswith("fails"), result.text
     assert not case.marker.exists(), case.marker.read_text(encoding="utf-8")
     assert started_inside(trace, case) == []
-
-
-@needs_host_git
-def test_the_save_of_a_resolved_merge_leaves_submodules_alone(case, monkeypatch):
-    """Both sides moved the submodule's pointer, and git itself would look into it to compare them."""
-    plain = ("-c", "core.hooksPath=", "-c", "core.fsmonitor=", "-c", "filter.z.clean=")
-    begun, first = sh(case.ws, "rev-parse", "HEAD"), sh(case.lib, "rev-parse", "HEAD")
-    second = sh(case.lib, *plain, "commit-tree", "HEAD^{tree}", "-p", first, "-m", "two")
-    third = sh(case.lib, *plain, "commit-tree", "HEAD^{tree}", "-p", first, "-m", "three")
-    sides = []
-    for text, pointer in (("ours", second), ("theirs", third)):
-        blob = sh(case.ws, "hash-object", "-w", "--stdin", input_=f"{text}\n")
-        tree = sh(case.ws, "mktree", input_=f"100644 blob {blob}\tf\n160000 commit {pointer}\tlib\n")
-        sides.append(sh(case.ws, "commit-tree", tree, "-p", begun, "-m", text))
-    sh(case.ws, *plain, "reset", "-q", "--hard", sides[0])
-    sh(case.ws, *plain, "merge", sides[1], check=False)
-    (case.ws / "f").write_text("both\n", encoding="utf-8")
-    sh(case.ws, "update-index", "--cacheinfo", f"160000,{third},lib")
-    sh(case.lib, *plain, "update-ref", "HEAD", third)
-    config, trace = case.root / "gitconfig", case.root / "trace"
-    config.write_text(RECURSE, encoding="utf-8")
-    trace.mkdir()
-    case.marker.unlink(missing_ok=True)
-    with monkeypatch.context() as during:
-        during.setenv("GIT_CONFIG_GLOBAL", str(config))
-        during.setenv("GIT_TRACE2_EVENT", str(trace))
-        assert projects.snapshot(case.ws, "work") is True
-    assert not case.marker.exists(), case.marker.read_text(encoding="utf-8")
-    assert started_inside(trace, case) == []
-    assert sh(case.ws, "log", "-1", "--format=%P").split() == sides
-    assert sh(case.ws, "rev-parse", "HEAD:lib") == third
 
 
 @needs_host_git

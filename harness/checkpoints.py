@@ -526,8 +526,8 @@ def put_open_state(workspace: Path, before: dict | None) -> None:
 
 def git_state(workspace: Path, branch: str) -> dict | None:
     """What `reset_branch` changes, for `put_git_state` to undo: HEAD, ORIG_HEAD, the index, and the branch's tip, '' when
-    there is no such branch; and, as `open`, what `end_open_state` removes. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
-    missing: a rewind can still leave such a branch behind."""
+    there is no such branch; and, as `open`, what `end_open_state` removes. Raises GitError when git can't tell. The tip
+    is the id the ref holds, also when that commit is missing: a rewind can still leave such a branch behind."""
     if not (workspace / ".git").exists():
         return None
     index_dir, metadata, _ = projects._resolve_workspace_git(workspace)
@@ -561,7 +561,7 @@ def put_git_state(workspace: Path, state: dict | None) -> None:
             problem = e
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
-    projects.put_state_file(metadata, "ORIG_HEAD", state["orig_head"])      # `git reset` wrote it; see `_OpenMerge`
+    projects.put_state_file(metadata, "ORIG_HEAD", state["orig_head"])      # `git reset` wrote it, as a merge does
     if problem is not None:
         raise problem
 

@@ -1,5 +1,5 @@
-"""A merge of main that stays open in a workspace: a rewind ends it, the harness's own save finishes it only when it is
-done, and no Merge takes away what others put on main (#1361). Every repository here is synthetic and under `tmp_path`."""
+"""A merge of main that stays open in a workspace: a rewind ends it, one that is undone opens it again, and no Merge after
+that takes away what others put on main (#1361). Every repository here is synthetic and under `tmp_path`."""
 
 from __future__ import annotations
 
@@ -8,12 +8,11 @@ import os
 import sqlite3
 import stat
 import subprocess
-from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from harness import changes, checkpointer, checkpoints, projects
+from harness import checkpointer, checkpoints, projects
 from harness.config import Project
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -268,45 +267,19 @@ def reset_then_fail(*args) -> None:
     raise OSError("disk full")
 
 
-@pytest.mark.parametrize("where", ["a new file", "the resolved file"])
-def test_a_secret_in_a_merge_that_the_harness_saves_is_found(tmp_path, where):
+def test_an_undone_rewind_puts_orig_head_back(tmp_path, monkeypatch):
+    """A merge writes the commit it began at there, and so does the rewind's `git reset`, after a commit that came since."""
     async def body():
-        m, sid, ws, src = await session(tmp_path)
-        open_merge(ws)
-        key = "ghp_" + "".join(chr(97 + n * 7 % 26) + str(n % 10) for n in range(18))      # made up
-        write(ws, {"app.py": "VALUE = 11\n"})
-        write(ws, {"app.py" if where == "the resolved file" else "new.txt": f'VALUE = "{key}"\n'})
-        begun = sh(src, "rev-parse", "main")
-        with pytest.raises(HarnessError, match="possible secret") as refused:
-            await m.review(sid, "merge")
-        assert refused.value.status == 409 and key not in str(refused.value)
-        assert says_it_has_main(ws) and sh(src, "rev-parse", "main") == begun
-        await m.stop()
-
-    asyncio.run(body())
-
-
-@pytest.mark.parametrize("other", ["text", "binary"])
-def test_an_undone_rewind_doesnt_make_an_unresolved_file_look_resolved(tmp_path, monkeypatch, other):
-    """Two files are in conflict, a run ends, a rewind fails and is undone, and the next run resolves only one of them."""
-    async def body():
-        m, sid, ws, src = await session(tmp_path)
-        name, ours, theirs = {"text": ("more.txt", "ours\n", "theirs\n"), "binary": ("more", b"\0ours", b"\0theirs")}[other]
-        commit(ws, {name: ours}, "ours")
-        commit(src, {name: theirs}, "theirs too")
+        m, sid, ws, _ = await session(tmp_path)
         open_merge(ws)
         projects.save_work(ws, "the run ends")
         before = everything(ws)
+        assert sh(ws, "rev-parse", "ORIG_HEAD") != sh(ws, "rev-parse", "HEAD")
         with monkeypatch.context() as broken:
             broken.setattr(checkpointer, "reset_branch", reset_then_fail)
             with pytest.raises(HarnessError, match="nothing was rewound"):
                 await m.rewind(sid, 1)
         assert everything(ws) == before
-        write(ws, {"app.py": "VALUE = 11\n"})
-        assert await merged(m, sid) == ""
-        assert not says_it_has_main(ws)
-        assert sh(src, "show", f"main:{name}") == (theirs if isinstance(theirs, str) else theirs.decode()).strip()
-        assert_others_kept(src)
         await m.stop()
 
     asyncio.run(body())
@@ -489,7 +462,7 @@ def test_what_else_was_open_after_a_rewind(tmp_path, command):
     asyncio.run(body())
 
 
-# ------------------------------------------------------------------------------------------------ the harness's own save
+# ------------------------------------------------------------------------------------------------ the harness's own save, as before
 
 class Work:
     """A session's workspace without a Server: one commit of the session, and one of others on main."""
@@ -512,260 +485,33 @@ class Work:
         return projects.merge(self.project, self.ws, "s1", self.branch, self.base, "Work of s1", start=self.start)
 
 
-def test_a_conflict_resolved_in_the_files_is_saved_as_a_merge(tmp_path):
+# name: what the agent did after the conflict. Nothing that it leaves uncommitted ends the merge, resolved or not (#1381).
+LEFT = {
+    "nothing": lambda ws: None,
+    "resolved": lambda ws: write(ws, {"app.py": "VALUE = 11\n"}),
+    "resolved and staged": lambda ws: (write(ws, {"app.py": "VALUE = 11\n"}), sh(ws, "add", "-A")),
+    "given up": lambda ws: sh(ws, "checkout", "HEAD", "--", "."),
+}
+
+
+@pytest.mark.parametrize("left", LEFT)
+def test_a_save_beside_an_open_merge_is_an_ordinary_commit(tmp_path, left):
     work = Work(tmp_path, {"app.py": "VALUE = 2\n"}, THEIRS)
-    before = sh(work.ws, "rev-parse", "HEAD")
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    assert work.save() == [before, work.theirs]
-    assert work.merge()["merged"] is True
-    assert on_main(work.src, "app.py") == "VALUE = 11"
-    assert_others_kept(work.src)
-
-
-NUL = b"\0"
-MORE = {"picture": NUL + b"0", "gone.txt": "text\n", "late.txt": LINES}
-
-
-def staged(name: str, content: str | bytes) -> Callable[[Work], None]:
-    def act(work: Work) -> None:
-        write(work.ws, {name: content})
-        sh(work.ws, "add", name)
-    return act
-
-
-def run(*commands: str) -> Callable[[Work], None]:
-    def act(work: Work) -> None:
-        for command in commands:
-            sh(work.ws, *command.split())
-    return act
-
-
-def files(**content: str | bytes | None) -> Callable[[Work], None]:
-    return lambda work: write(work.ws, {name.replace("_", "."): value for name, value in content.items()})
-
-
-def then(*steps: Callable[[Work], object]) -> Callable[[Work], None]:
-    def act(work: Work) -> None:
-        for step in steps:
-            step(work)
-    return act
-
-
-def again(work: Work) -> None:
-    """A run ends here, and the session goes on."""
-    write(work.ws, {"progress.txt": "half way\n"})
-    assert len(work.save()) == 1 and "MERGE_HEAD" in notes(work.ws)
-
-
-APP, OURS = {"app.py": "VALUE = 9\n"}, {"app.py": "VALUE = 2\n"}
-TWO = {"notes.txt": LINES.replace("line 1\n", "line one\n")}
-TWO_THEIRS = {"notes.txt": LINES.replace("line 1\n", "line uno\n")}
-HEADING = {"app_py": "Heading\n=======\nVALUE = 11\n"}
-# name: ours, theirs, what the agent does, what main has for a file in the end
-FINISHED = {
-    "staged": (OURS, THEIRS, staged("app.py", "VALUE = 11\n"), {"app.py": "VALUE = 11"}),
-    "staged, and main has no other change": (OURS, APP, staged("app.py", "VALUE = 11\n"), {"app.py": "VALUE = 11"}),
-    "its own side": (OURS, THEIRS, run("checkout --ours app.py"), {"app.py": "VALUE = 2"}),
-    "its own side, staged": (OURS, THEIRS, run("checkout --ours app.py", "add app.py"), {"app.py": "VALUE = 2"}),
-    "its own side, and main has no other change": (OURS, APP, run("checkout --ours app.py"), {"app.py": "VALUE = 2"}),
-    "main's side": (OURS, THEIRS, run("checkout --theirs app.py"), {"app.py": "VALUE = 9"}),
-    "a heading": (OURS, THEIRS, files(**HEADING), {"app.py": HEADING["app_py"].strip()}),
-    "and a change beside main's": (OURS, THEIRS, files(app_py="VALUE = 11\n", notes_txt=THEIRS["notes.txt"] + "more\n"),
-                                   {"app.py": "VALUE = 11"}),
-    "and a change of main's own line": (OURS, THEIRS, files(app_py="VALUE = 11\n", notes_txt=LINES.replace(
-        "line 9", "line nine, and more")), {"app.py": "VALUE = 11"}),
-    "and a change of main's own line, staged": (OURS, THEIRS, then(files(app_py="VALUE = 11\n", notes_txt=LINES.replace(
-        "line 9", "line nine, and more")), run("add -A")), {"app.py": "VALUE = 11"}),
-    "two files": ({**OURS, **TWO}, {**APP, **TWO_THEIRS, "others.txt": "from others\n"}, then(
-        run("checkout --ours notes.txt", "add notes.txt"), files(app_py="VALUE = 11\n")),
-        {"app.py": "VALUE = 11", "notes.txt": TWO["notes.txt"].strip()}),
-    "in two runs": ({**OURS, **TWO}, {**APP, **TWO_THEIRS, "others.txt": "from others\n"}, then(
-        run("checkout --theirs notes.txt"), again, files(app_py="VALUE = 11\n")),
-        {"app.py": "VALUE = 11", "notes.txt": TWO_THEIRS["notes.txt"].strip()}),
-    "a binary file, its own side": ({"picture": NUL + b"2"}, {"picture": NUL + b"9", "others.txt": "from others\n"},
-                                    run("add picture"), {"picture": "\x002"}),
-    "a binary file, main's side": ({"picture": NUL + b"2"}, {"picture": NUL + b"9", "others.txt": "from others\n"},
-                                   run("checkout --theirs picture"), {"picture": "\x009"}),
-    "a deleted file is kept": ({"gone.txt": "changed\n"}, {"gone.txt": None, "others.txt": "from others\n"},
-                               run("add gone.txt"), {"gone.txt": "changed"}),
-    "a deleted file is deleted": ({"gone.txt": "changed\n"}, {"gone.txt": None, "others.txt": "from others\n"},
-                                  files(gone_txt=None), {"gone.txt": ""}),
-    "a file where a folder is": ({"place/a.txt": "a\n"}, {"place": "a file\n", "others.txt": "from others\n"},
-                                 lambda work: (work.ws / "place~origin_main").rename(work.ws / "place.txt"), {"place.txt": "a file", "place/a.txt": "a"}),
-    "renamed on both sides": ({"gone.txt": None, "one.txt": "text\n"}, {"gone.txt": None, "two.txt": "text\n",
-                              "others.txt": "from others\n"}, run("rm -q --cached gone.txt", "add one.txt two.txt"),
-                              {"one.txt": "text", "two.txt": "text"}),
-}
-
-
-@pytest.mark.parametrize("case", FINISHED)
-def test_a_merge_that_the_agent_resolved_is_saved_as_one(tmp_path, case):
-    ours, theirs, act, expected = FINISHED[case]
-    work = Work(tmp_path, ours, theirs, **MORE)
-    act(work)
-    before = sh(work.ws, "rev-parse", "HEAD")
-    assert work.save() == [before, work.theirs]
-    assert notes(work.ws) == {} and sh(work.ws, "status", "--porcelain") == ""
-    assert sh(work.ws, "fsck", "--no-dangling") == ""
-    answer = work.merge()
-    nothing = case in ("main's side", "a binary file, main's side", "a deleted file is deleted")    # main has all of it
-    assert answer["merged"] is not nothing, answer
-    assert {name: on_main(work.src, name) for name in expected} == expected
-    if "others.txt" in theirs:
-        assert on_main(work.src, "others.txt") == "from others"
-    assert work.save() == sh(work.ws, "log", "-1", "--format=%P").split()       # and nothing is left to save
-
-
-# name: ours, theirs, what the agent does
-OPEN_STILL = {
-    "nothing": (OURS, THEIRS, then()),
-    "the conflict staged as it is": (OURS, THEIRS, run("add -A")),
-    "one line of it is left": (OURS, THEIRS, files(app_py="VALUE = 11\n>>>>>>> origin/main\n")),
-    "one of two files": ({**OURS, **TWO}, {**APP, **TWO_THEIRS, "others.txt": "from others\n"},
-                         files(app_py="VALUE = 11\n")),
-    "a binary file": ({"picture": NUL + b"2"}, {"picture": NUL + b"9", "others.txt": "from others\n"}, then()),
-    "a binary file, in two runs": ({"picture": NUL + b"2"}, {"picture": NUL + b"9", "others.txt": "from others\n"}, again),
-    "a binary file beside a resolved one, in two runs": (
-        {**OURS, "picture": NUL + b"2"}, {**THEIRS, "picture": NUL + b"9"}, then(again, files(app_py="VALUE = 11\n"))),
-    "a deleted file": ({"gone.txt": "changed\n"}, {"gone.txt": None, "others.txt": "from others\n"}, then()),
-    "a deleted file, in two runs": ({"gone.txt": "changed\n"}, {"gone.txt": None, "others.txt": "from others\n"}, again),
-    "a file where a folder is": ({"place/a.txt": "a\n"}, {"place": "a file\n", "others.txt": "from others\n"}, then()),
-    "a file where a folder is, in two runs": ({"place/a.txt": "a\n"}, {"place": "a file\n", "others.txt": "from others\n"},
-                                              again),
-    "every file is put back": (OURS, THEIRS, run("checkout HEAD -- .")),
-    "every file is put back and one is edited": (OURS, THEIRS, then(run("checkout HEAD -- ."), files(
-        notes_txt=LINES.replace("line 5", "line five")))),
-    "every file is put back and main's own line is edited": (OURS, THEIRS, then(run("checkout HEAD -- ."), files(
-        app_py="VALUE = 11\n", notes_txt=LINES.replace("line 9", "line 9, and more")))),
-    "a file is put back and main's own line is edited, in two runs": (
-        {**OURS, **TWO}, {**APP, "notes.txt": LINES.replace("line 1\n", "line uno\n"), "late.txt": LINES + "x\n"}, then(
-            again, lambda work: sh(work.ws, "checkout", "HEAD~2", "--", "late.txt"),
-            files(app_py="VALUE = 11\n", notes_txt="both\n", late_txt=LINES + "y\n"))),
-    "one of two changes in a file is put back": (OURS, {**APP, "notes.txt": LINES.replace("line 9", "line nine").replace(
-        "line 1\n", "line one\n")}, then(files(app_py="VALUE = 11\n", notes_txt=LINES.replace("line 9", "line 9, and more")),
-                                        run("add notes.txt"))),
-    "the only file is put back": (OURS, APP, run("checkout HEAD -- .")),
-    "a file of the others is removed": (OURS, THEIRS, then(files(app_py="VALUE = 11\n"), run("rm -qf others.txt"))),
-}
-
-
-@pytest.mark.parametrize("case", OPEN_STILL)
-def test_a_merge_that_isnt_finished_is_not_saved_as_one(tmp_path, case):
-    """What there is goes into an ordinary commit, as before, and git's notes stay for the agent."""
-    ours, theirs, act = OPEN_STILL[case]
-    work = Work(tmp_path, ours, theirs, **MORE)
-    had = {name: on_main(work.src, name) for name in theirs}
-    act(work)
+    LEFT[left](work.ws)
     write(work.ws, {"unrelated.txt": "small\n"})
     before, noted = sh(work.ws, "rev-parse", "HEAD"), notes(work.ws)
-    assert work.save() == [before]
+    assert work.save() == [before] and not says_it_has_main(work.ws)
     assert notes(work.ws) == noted and "MERGE_HEAD" in noted
-    assert sh(work.ws, "show", "HEAD:unrelated.txt") == "small"
-    try:
+    with pytest.raises(projects.GitError, match="merge conflicts"):
         work.merge()
-    except projects.GitError as e:
-        assert "merge conflicts" in str(e)
-    assert {name: on_main(work.src, name) for name in theirs} == had
-
-
-def test_a_merge_without_a_conflict_is_saved_as_one(tmp_path):
-    work = Work(tmp_path, OURS, THEIRS)
-    sh(work.ws, "merge", "--abort")
-    write(work.src, {"app.py": "VALUE = 1\n"})
-    work.theirs = commit(work.src, {}, "theirs, without the conflict")
-    sh(work.ws, "fetch", "-q", "origin")
-    sh(work.ws, "merge", "-q", "--no-commit", "origin/main")
-    before = sh(work.ws, "rev-parse", "HEAD")
-    assert work.save() == [before, work.theirs]
-    assert work.merge()["merged"] is True
-    assert_others_kept(work.src)
-
-
-def test_what_a_rewind_left_open_before_this_was_fixed_is_not_saved_as_a_merge(tmp_path):
-    """Git's notes are there, and the files, the index and the branch are those from before the merge."""
-    for theirs in (THEIRS, APP):
-        (tmp_path / str(len(theirs))).mkdir()
-        work = Work(tmp_path / str(len(theirs)), OURS, theirs)
-        left = notes(work.ws)
-        sh(work.ws, "reset", "-q", "--hard")
-        for name, (content, _) in left.items():
-            (work.ws / ".git" / name).write_bytes(content)
-        write(work.ws, {"unrelated.txt": "small\n"})
-        assert len(work.save()) == 1
-        with pytest.raises(projects.GitError, match="merge conflicts"):
-            work.merge()
-
-
-@pytest.mark.parametrize("content", KINDS + ["no commit id", "a commit that isn't there", "two commits"])
-def test_a_save_goes_on_beside_a_note_that_it_cant_use(tmp_path, content):
-    work = Work(tmp_path, OURS, THEIRS)
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    note = work.ws / ".git" / "MERGE_HEAD"
-    if content in KINDS:
-        put(work.ws / ".git", "MERGE_HEAD", content, tmp_path / "outside")
-    else:
-        note.write_text({"no commit id": "ref: refs/heads/main\n", "a commit that isn't there": "1" * 40 + "\n",
-                         "two commits": f"{work.theirs}\n{sh(work.ws, 'rev-parse', 'HEAD~1')}\n"}[content])
-    before = sh(work.ws, "rev-parse", "HEAD")
-    assert work.save() == [before]
-    assert os.path.lexists(note) and sh(work.ws, "show", "HEAD:app.py") == "VALUE = 11"
-
-
-def test_what_a_saved_merge_added_is_among_the_commits_that_are_scanned(tmp_path):
-    """Git's log shows no changes of a merge unless it is told to. A Push sends the commit also when a later one takes the
-    line out again."""
-    work = Work(tmp_path, OURS, THEIRS)
-    write(work.ws, {"app.py": "VALUE = 11\n", "new.txt": "a made-up secret\n"})
-    assert len(work.save()) == 2
-    commit(work.ws, {"new.txt": None}, "taken out")
-    shown = changes.repo_diffs(work.ws, work.start, strict=True)[0]["commits"]
-    assert any("+a made-up secret" in one["diff"] for one in shown)
-
-
-def test_an_old_git_saves_an_ordinary_commit(tmp_path, monkeypatch):
-    work, real = Work(tmp_path, OURS, THEIRS), projects._run
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    monkeypatch.setattr(projects, "_run", lambda args, **options: projects.GitResult(129, "", "usage: git merge-tree")
-                        if "merge-tree" in args else real(args, **options))
-    assert len(work.save()) == 1 and "MERGE_HEAD" in notes(work.ws)
-
-
-def test_the_notes_of_a_merge_that_is_saved_already_go_with_the_next_save(tmp_path):
-    """The Server ended between the commit and their removal."""
-    work = Work(tmp_path, OURS, THEIRS)
-    left = notes(work.ws)
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    parents = work.save()
-    for name, (content, _) in left.items():
-        (work.ws / ".git" / name).write_bytes(content)
-    assert work.save() == parents and notes(work.ws) == {}
-
-
-def test_what_an_open_merge_put_aside_stays_until_the_agents_next_commit(tmp_path):
-    work = Work(tmp_path, OURS, THEIRS)
-    sh(work.ws, "merge", "--abort")
-    write(work.ws, {"notes.txt": LINES.replace("line 2", "line two")})
-    sh(work.ws, "merge", "--autostash", "origin/main", check=False)
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    assert len(work.save()) == 2 and set(notes(work.ws)) == {"MERGE_AUTOSTASH"}
-    commit(work.ws, {"more.txt": "more\n"}, "more")
-    assert (work.ws / "notes.txt").read_text() == THEIRS["notes.txt"].replace("line 2", "line two")
-
-
-def test_a_program_for_merges_in_the_owners_settings_doesnt_run(tmp_path, monkeypatch):
-    work = Work(tmp_path, OURS, THEIRS, **{".gitattributes": "* merge=mine\n"})
-    config, marker = tmp_path / "gitconfig", tmp_path / "ran"
-    config.write_text(f'[merge "mine"]\n\tdriver = touch {marker}\n')
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
-    write(work.ws, {"app.py": "VALUE = 11\n"})
-    assert len(work.save()) == 2 and not marker.exists()
+    assert {name: on_main(work.src, name) for name in THEIRS} == {name: text.strip() for name, text in THEIRS.items()}
 
 
 # ------------------------------------------------------------------------------------------------ Merge itself
 
 @pytest.mark.parametrize("how", ["its own side of a file without a conflict", "its own side of every file"])
 def test_a_merge_that_the_agent_committed_goes_through_as_it_is(tmp_path, how):
-    work = Work(tmp_path, OURS, THEIRS)
+    work = Work(tmp_path, {"app.py": "VALUE = 2\n"}, THEIRS)
     if how == "its own side of every file":
         sh(work.ws, "merge", "--abort")
         sh(work.ws, "merge", "-q", "-s", "ours", "-m", "ours", "origin/main")
@@ -780,7 +526,7 @@ def test_merge_cant_tell_a_rewound_merge_from_one_that_kept_its_own_side(tmp_pat
     """The two commits are the same one, down to the id. So only what happens before the commit can keep them apart."""
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_DATE", "@1700000000 +0000")
-    work = Work(tmp_path, OURS, THEIRS)
+    work = Work(tmp_path, {"app.py": "VALUE = 2\n"}, THEIRS)
     begun = sh(work.ws, "rev-parse", "HEAD")
     sh(work.ws, "rm", "-qf", "others.txt")
     sh(work.ws, "checkout", "HEAD", "--", ".")
