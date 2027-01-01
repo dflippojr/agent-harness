@@ -933,6 +933,11 @@ NAMES = ["a", "a/b", "a/b/c.log", "a/keep.txt", ".env", "b.log", "build/out", "k
          "lib/dep/k", "a.local", ".vscode/s", *ODD_NAMES, *(f"sub/{name}" for name in ODD_NAMES)]
 
 
+def git_step(ws: Path, *args: str) -> None:
+    """Whether or not it works; its words can have a name that isn't UTF-8."""
+    subprocess.run(["git", "-C", str(ws), *args], capture_output=True, check=False, timeout=60)
+
+
 def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
     """A few changes as an agent's commands make them: files, rules, folders in the place of files, and clones."""
     for _ in range(steps):
@@ -946,7 +951,7 @@ def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
         if 0.8 < what < 0.9:        # what git tracks changes too
             name = dice.choice([*NAMES, "a.local", ".vscode/s", *ODD_NAMES])
             step = dice.choice([["rm", "-q", "--cached", "--", name], ["add", "-f", "--", name], ["add", "-A"], ["commit", "-qm", "a step"]])
-            subprocess.run(["git", "-C", str(ws), *step], capture_output=True, check=False, timeout=60)     # its words can have a name
+            git_step(ws, *step)
             continue
         if what > 0.92:     # a clone, in the place of a file if there is one, or one in the clone that is there
             at = ws / "lib" / "dep" if (ws / "lib" / ".git").exists() else ws / "lib"
@@ -1031,7 +1036,7 @@ def one_read_only(ws: Path, dice: random.Random):
 @pytest.mark.parametrize("seed", range(int(os.environ.get("REWIND_SEEDS", "4"))))
 def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
     """One that goes through keeps each file that was ignored, unless it is in a clone that the checkpoint hasn't. And after any
-    rewind the harness's save commits none of them."""
+    rewind the harness's save commits none of them, also when they have changed by then."""
     async def body():
         hosts_own_ignore(tmp_path, monkeypatch, HOSTS)
         dice = random.Random(seed)
@@ -1039,10 +1044,18 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
         cp, seen = m.runner.checkpointer, set()
         for _ in range(10):
             shuffle(ws, dice, 5)
+            once = dice.choice(["a.local", *(name.replace(".key", ".local") for name in ODD_NAMES)]) if dice.random() < 0.4 else ""
+            if once:        # tracked at the checkpoint, and not any more at the rewind
+                write(ws, {once: "1\n"})
+                git_step(ws, "add", "-f", "--", once)
+                git_step(ws, "commit", "-qm", "tracked")
             turn = checkpoint(m, sid)
             if dice.random() < 0.3:
                 hosts_own_ignore(tmp_path, monkeypatch, dice.choice([HOSTS, "", "keep.txt\n*.local\n"]))
             shuffle(ws, dice, 5)
+            if once:
+                git_step(ws, "rm", "-q", "--cached", "--", once)
+                git_step(ws, "commit", "-qm", "not tracked any more")
             before, git, commit_before = files(ws), everything(ws), sh(ws, "rev-parse", "HEAD")
             ignored = listed(ws, "ls-files", "-o", "-i", "-z", "--exclude-standard")
             with one_read_only(ws, dice) as shut, one_fault(monkeypatch, dice, shut), pytest.raises(HarnessError, match="nothing was rewound") as error:
@@ -1061,6 +1074,9 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
                 assert [name for name in sorted(ignored) if after.get(name) != before.get(name)] == []
                 commit_before = sh(ws, "rev-parse", "HEAD")
             seen.add("refused" if refused else "undone" if fails else "through")
+            for name in ignored:
+                if (ws / name).is_file() and not name.endswith(".gitignore"):       # one of those can name itself
+                    write(ws, {name: "password = made-up-horse\n"})
             assert saved_since(ws, commit_before) & ignored == set()
         assert len(seen) > 1
         await m.stop()
