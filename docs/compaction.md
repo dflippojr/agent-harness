@@ -492,13 +492,13 @@ limit too. Above the limit:
   kept, a note says that some earlier messages are left out.
 
 A shortened request comes back whole at the next reset that has room for it, for
-an older one within the limit above. Below `reset_at` the harness resets for that
-alone, at most once for each request. It
-estimates the room before each call from the server's count of the last prompt,
-so it can be a call late, or too early when the request takes more tokens a
-character than the rest. A request that was put back and then shortened again
-waits for a reset that happens for another reason. Like every reset, the one that
-puts a request back drops the exchanges before the latest one.
+an older one within the limit above. When no other reset is due, the harness
+resets for that alone, at most once for each request. It estimates the room
+before each call from the server's count of the last prompt, so it can be a call
+late, or too early when the request takes more tokens a character than the rest.
+A request that was put back and then shortened again waits for a reset that
+happens for another reason. Like every reset, the one that puts a request back
+drops the exchanges before the latest one.
 
 When the newest message is shortened, the `compaction` event has
 `newest_message_shortened: true`, and the transcript and the command line say so
