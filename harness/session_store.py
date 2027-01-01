@@ -57,21 +57,31 @@ def _like_prefix(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
+# What a list reads from `run` is read only from valid JSON: one damaged row would fail the query for all.
+_RUN_FAILURE = (
+    "CASE WHEN json_valid(run) THEN CASE 'object' "
+    "WHEN json_type(run, '$.failure') THEN json_extract(run, '$.failure') "
+    "WHEN json_type(run, '$.provider_failure') THEN json_extract(run, '$.provider_failure') END END")
+
+
+def _scheduled(column: str) -> str:
+    """`column` as the scheduled run left it (runner.SCHEDULED_RUN), when the session has run again since."""
+    return f"COALESCE(CASE WHEN json_valid(run) THEN json_extract(run, '$.scheduled_run.{column}') END, {column})"
+
+
 _SESSION_LIST_COLUMNS = (
     "SELECT id, project, target, model, backend, title, status, stop_reason, created_at, updated_at, totals, "
     "branch, review, workspace_removed, app_id, job_id, job_status, owner_id, "
-    "COALESCE(json_extract(run, '$.failure'), json_extract(run, '$.provider_failure')) AS failure FROM sessions")
+    f"{_RUN_FAILURE} AS failure FROM sessions")
 
 
 JOB_ANSWER_CHARS = 300
 
 
-# A job's runs, newest first: each as its scheduled run ended, also when the session has run again since
-# (runner.SCHEDULED_RUN).
+# A job's runs, newest first, each as its scheduled run ended.
 _JOB_RUNS = (
-    "SELECT id, title, COALESCE(json_extract(run, '$.scheduled_run.status'), status) AS status, "
-    "COALESCE(json_extract(run, '$.scheduled_run.stop_reason'), stop_reason) AS stop_reason, job_status, created_at, "
-    f"updated_at, substr(COALESCE(json_extract(run, '$.scheduled_run.answer'), answer), 1, {JOB_ANSWER_CHARS}) AS answer "
+    f"SELECT id, title, {_scheduled('status')} AS status, {_scheduled('stop_reason')} AS stop_reason, job_status, "
+    f"created_at, updated_at, substr({_scheduled('answer')}, 1, {JOB_ANSWER_CHARS}) AS answer "
     "FROM sessions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?")
 
 

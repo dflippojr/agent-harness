@@ -27,7 +27,7 @@ from harness_modules.jobs.routes import job_view
 from test_backend_override import started
 from test_daemon import call, events, make_cfg, wait_status
 from test_late_message import Model, daemon, finish
-from test_leftover_card_deadline import WorkingCli, _until
+from test_leftover_card_deadline import WorkingCli, _time_is_over, _until
 from test_phase7 import add_job, jobs_cfg
 from waits import scaled
 
@@ -358,6 +358,18 @@ def test_left_over_cards_that_are_asked_again_one_after_the_other_all_hold(tmp_p
                 assert await asked_for(m, sid, cli, asks(f"again-{n}", **commands[n])) == "allow"
             assert len(m.db.sessions.approvals(sid)) == 2
             assert await asked_for(m, sid, cli, asks("r-3")) == "a new card"      # each holds once
+    asyncio.run(body())
+
+
+def test_an_approval_from_before_holds_past_a_card_that_closed_at_its_deadline(tmp_path, no_docker):
+    """The CLI has asked for nothing else."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1"), asks("r-2", command="make lint")) as (m, sid, cli, [card, late]):
+            m.decide(sid, card, approve=True)
+            _time_is_over(m, late)
+            await _until(lambda: m.db.sessions.get_approval(late)["status"] == "cancelled", 30)
+            assert m.db.sessions.get_session(sid)["status"] == "running"
+            assert await asked_for(m, sid, cli, asks("r-3")) == "allow"
     asyncio.run(body())
 
 

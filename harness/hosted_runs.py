@@ -157,6 +157,7 @@ class HostedRuns:
         cli_route_ready: Callable
         gpu_poll_seconds: float
         _recovery_unanswered: dict[str, set[str]]
+        _recovery_past: set[str]
         _read_clis: dict[str, Any]
         _cli_sessions: dict[str, Transport]
         _left_over_clis: dict[str, LeftOverCli]
@@ -248,6 +249,7 @@ class HostedRuns:
                 recovered = True
             finally:
                 self._recovery_unanswered.pop(sid, None)
+                self._recovery_past.discard(sid)
                 self._held_slots.pop(sid, None)
                 self._unreserve(sid)
                 await self._release_cli_turn(sid)  # a local-model CLI turn's leases on the model (#168)
@@ -623,6 +625,8 @@ class HostedRuns:
 
     async def _permission_request(self, sid: str, cli, event: PermissionRequest, recovered: bool) -> None:
         if not event.decidable:  # nothing a person could decide on a card (see `PermissionRequest`)
+            if recovered:
+                self._recovery_past.add(sid)
             if event.tool:  # recorded as a policy deny is (`_ask_cli_policy`)
                 await self.bus.aemit(sid, "tool_call", {"id": event.call_id or self._unnamed_call(), "name": event.tool,
                                                         "args": event.args, "decision": DENY,
@@ -719,12 +723,16 @@ class HostedRuns:
         if existing is not None and (existing["used_at"] is not None or existing["status"] == "cancelled"
                                      or not self._reads(existing, card)):
             existing = None  # it let this call run, closed undecided, or showed something else: this one is another
+        answers = existing is not None and existing["id"] in self._recovery_unanswered.get(sid, set())
         if existing is None and recovered:
             existing = self._recovery_approval(sid, name, args, card)
             if existing is not None and existing["status"] == "cancelled":
                 # Closed at its deadline: it decides nothing, but `_earlier_cards` still has to find it.
                 self._recovery_unanswered[sid].add(existing["id"])
                 existing = None
+            answers = existing is not None
+        if recovered and not answers:       # no left-over card answers it: from here on no earlier approval holds
+            self._recovery_past.add(sid)
         if existing is None:
             earlier = self._earlier_cards(sid, call_id, name, args, card)
             existing = (self._still_denied(earlier, call_id, name, args)
@@ -767,6 +775,7 @@ class HostedRuns:
             ids |= {approval["id"] for approval in self.db.sessions.approvals(sid)
                     if approval["id"] in kept and approval["status"] in ("denied", "cancelled")}
         self._recovery_unanswered[sid] = ids
+        self._recovery_past.discard(sid)
         if sorted(ids) != sorted(kept):
             self.db.sessions.patch_run(sid, **{UNANSWERED: sorted(ids)})
 
@@ -795,8 +804,10 @@ class HostedRuns:
         the interrupted tool request with a new tool_use_id after --resume; it binds to the one durable approval with
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
-        request comes back) and binds once, within the run that asked it. The same command asked and decided before
-        the restart is history (#925). `card`: only an approval that showed the same (`_reads`). A network request whose
+        request comes back) and binds once, within the run that asked it. An approval does so only until the CLI asks for
+        something that no such card answers (`_recovery_past`): the CLI is past the call that the restart cut off then,
+        and the same call later is a new one. A denial, and a card still open, bind as before. The same command asked and
+        decided before the restart is history (#925). `card`: only an approval that showed the same (`_reads`). A network request whose
         target is not fully known (reusable_decision) never takes a decision already made: it binds only to a still
         pending approval that names its host, so the owner decides this live request from the card it would get anyway.
         So does every network request here: each has an item id of its own, and only the same id is the same request."""
@@ -807,6 +818,7 @@ class HostedRuns:
                    and (approval.get("run_id") or "") == run_id
                    and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)
                    and self._reads(approval, card)
+                   and not (approval["status"] == "approved" and sid in self._recovery_past)
                    and (not self._names_a_network(approval)
                         or (approval["status"] == "pending" and approval["args"].get("host") and card is not None))]
         if len(matches) != 1:

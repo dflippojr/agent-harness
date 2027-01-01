@@ -362,6 +362,8 @@ class Runner(HostedRuns):
         self.approval_events: dict[str, asyncio.Event] = {}
         # Per recovered session: the approvals a restart left unanswered, the only ones a regenerated request binds to.
         self._recovery_unanswered: dict[str, set[str]] = {}
+        # Of those, the sessions whose CLI has asked since for something that none of these approvals answers.
+        self._recovery_past: set[str] = set()
         self._read_clis: dict[str, Any] = {}          # hosted session -> its CLI, while its records are read
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
@@ -1237,6 +1239,8 @@ class Runner(HostedRuns):
             if s is not None and access_ended(self.db, s):
                 await finish_then_cancel(self._record_cancel_and_end(sid))
                 return
+            if s is not None and FINISH_ANSWER in s["run"] and await finish_then_cancel(self._finish_kept(sid, s)):
+                return
             if s.get("kind") == TOOLS_ONLY and s.get("backend", "local") not in TOOLS_ONLY_BACKENDS:
                 raise ToolsOnlyUnsupported(f"backend {s['backend']!r} can't run App-tools-only sessions")
             if s.get("backend", "local") != "local":
@@ -1459,11 +1463,6 @@ class Runner(HostedRuns):
                 if s["status"] not in ACTIVE:
                     return
                 pending = unresolved_calls(s["context"])
-                if FINISH_ANSWER in s["run"]:       # the server stopped between the result of `finish` and the end
-                    if await self._finish(sid, s["run"][FINISH_ANSWER], pending):
-                        await self._end_run(sid)
-                        return
-                    continue
                 if pending:
                     if turn is telemetry.NOOP_SPAN:
                         # Calls left pending by an earlier run (daemon restart) resolve under their own turn.
@@ -1952,6 +1951,14 @@ class Runner(HostedRuns):
         await self._record_bounded(sid, call, "finish", "Task finished.",
                                    change=lambda: self.db.sessions.patch_run(sid, **{FINISH_ANSWER: answer}))
         return await self._finish(sid, answer, rest)
+
+    async def _finish_kept(self, sid: str, s: dict) -> bool:
+        """After a stop of the server between the result of `finish` and the end: end the run with the kept answer, before
+        anything that could fail a run or end it early. False when a message waits: then the run goes on."""
+        if not await self._finish(sid, s["run"][FINISH_ANSWER], unresolved_calls(s["context"])):
+            return False
+        await self._end_run(sid)
+        return True
 
     async def _finish(self, sid: str, answer: str, rest: list[dict]) -> bool:
         """End the run with the answer of its `finish` call, whose result is recorded; `rest` are the calls after it that
@@ -3438,6 +3445,8 @@ class Runner(HostedRuns):
                 self.bus.emit(sid, "ungrounded_quotes", {"quotes": quotes})
             final = self.db.sessions.get_session(sid)
             run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, SCHEDULED_RUN, FINISH_ANSWER)}
+            if FINISH_ANSWER in final["run"]:       # the run ended another way, so this answer was never given
+                self.db.sessions.update_session(sid, run={k: v for k, v in final["run"].items() if k != FINISH_ANSWER})
             self.db.sessions.patch_run(sid, **{END_PENDING: RUN_FINISHED})
             self.bus.emit(sid, "run_finished", {"status": final["status"], "stop_reason": final["stop_reason"],
                                                 "answer": final["answer"], "run": run, **extra})
