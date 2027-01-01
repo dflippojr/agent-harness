@@ -4,6 +4,7 @@ Also at the time limit of the call, and when the run is cut off before the agent
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from contextlib import asynccontextmanager
 
 import pytest
@@ -15,7 +16,7 @@ from harness.manager import Manager
 from harness.policy import TOOLS_ONLY
 from test_app_calls_close import (ORDER, PLACE, _calls, _hold_the_gpu, _told, hosted, parks_at_once,  # noqa: F401
                                   shop)
-from test_daemon import Script, events, make_cfg, wait_status
+from test_daemon import Script, call, events, make_cfg, wait_status
 from waits import scaled
 
 ONCE = [Completion(tool_calls=[PLACE]), Completion(content="ok")]
@@ -170,6 +171,108 @@ def test_a_long_answer_is_cut_for_the_agent_as_any_other_result_is(tmp_path):
             [result] = events(m, sid, "tool_result")
             assert told.startswith("xxx") and len(told) < 100_000 and "read_artifact" in told
             assert m.db.sessions.full_artifact(sid, result["artifact_id"]) == "x" * 200_000
+    asyncio.run(body())
+
+
+# Long answers to three calls of one reply, which share what the window has for the results of a turn
+THREE = [Completion(tool_calls=[call("order", i, n=i) for i in range(3)]), Completion(content="ok")]
+WINDOW = 8192
+LONG = "x" * 200_000
+ANSWER_TO = [LONG[:3000], LONG, LONG]  # after the first one there is room left, but less than a whole turn's
+
+
+def _small(m: Manager) -> Manager:
+    m.cfg.models["fake"] = dataclasses.replace(m.cfg.models["fake"], context_tokens=WINDOW)
+    return m
+
+
+async def _answer(m: Manager, sid: str, number: int, ok: bool) -> None:
+    """The App's answer to the call with this number, once the run waits for it."""
+    async with asyncio.timeout(scaled(20)):
+        while [state for _, state in _calls(m, sid)] != ["done"] * number + ["pending"] \
+                or m.db.sessions.get_session(sid)["status"] != "waiting_app":
+            await asyncio.sleep(0.005)
+    assert m.app_tools.submit(sid, _calls(m, sid)[number][0], ANSWER_TO[number], ok)
+
+
+def _results(m: Manager, sid: str) -> list[dict]:
+    return [{key: value for key, value in e.items() if key != "seconds"} for e in events(m, sid, "tool_result")]
+
+
+@pytest.mark.parametrize("cut", ["a cancel", "a restart"])
+@pytest.mark.parametrize("ok", [True, False], ids=["done", "an error"])
+def test_a_long_answer_takes_no_more_room_when_its_run_was_cut_off(tmp_path, ok, cut):
+    """The second of three calls is cut off once the App has its 200. Each result is the one of a run that wasn't."""
+    async def body():
+        async with shop(tmp_path / "whole", THREE) as app:
+            m, sid = _small(app.m), app.order()
+            for number in range(3):
+                await _answer(m, sid, number, ok)
+            await wait_status(m, sid, "done")
+            whole = _results(m, sid)
+        async with shop(tmp_path / "cut", THREE) as app:
+            m, sid = _small(app.m), app.order()
+            await _answer(m, sid, 0, ok)
+            async with asyncio.timeout(scaled(20)):
+                while len(_calls(m, sid)) < 2 or m.db.sessions.get_session(sid)["status"] != "waiting_app":
+                    await asyncio.sleep(0.005)
+            asked, _ = _hold_the_gpu(m)
+            await _answer(m, sid, 1, ok)
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            if cut == "a cancel":
+                await m.cancel(sid)
+                got = _results(m, sid)
+                assert [len(text) for text in _told(m, sid)[:2]] == [len(result["output"]) for result in whole[:2]]
+        if cut == "a restart":
+            m = _small(Manager(make_cfg(tmp_path / "cut"), chat=Script(THREE)))
+            await m.start()
+            try:
+                await _answer(m, sid, 2, ok)
+                await wait_status(m, sid, "done")
+                got = _results(m, sid)
+            finally:
+                await m.stop()
+                m.db.close()
+        assert [len(result["output"]) for result in got[:2]] == [len(result["output"]) for result in whole[:2]]
+        assert got[:2] == whole[:2]
+        if cut == "a restart":
+            assert got[2] == whole[2]
+        else:
+            assert got[2]["output"] == "Not run: the user cancelled the task."
+    asyncio.run(body())
+
+
+def test_a_long_answer_is_cut_short_where_the_model_is_gone(tmp_path):
+    """Nothing says how much fits then, and the run has to end all the same."""
+    async def body():
+        async with shop(tmp_path, ONCE) as app:
+            m, sid = app.m, await app.start()
+            asked, _ = _hold_the_gpu(m)
+            assert m.app_tools.submit(sid, PLACE["id"], LONG, False)
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            model = m.cfg.models.pop("fake")
+            try:
+                await m.cancel(sid)
+                [told] = _told(m, sid)
+                assert m.db.sessions.get_session(sid)["status"] == "cancelled"
+            finally:
+                m.cfg.models["fake"] = model
+            assert told.startswith("Error: xxx") and len(told) < 2_500
+    asyncio.run(body())
+
+
+def test_the_result_of_a_cut_off_call_says_how_long_the_app_took(tmp_path):
+    async def body():
+        async with shop(tmp_path, ONCE) as app:
+            m, sid = app.m, await app.start()
+            asked, _ = _hold_the_gpu(m)
+            store = m.db.for_session(sid)
+            store.write(lambda: store.conn.execute("UPDATE app_tool_calls SET created_at = created_at - 30"))
+            assert m.app_tools.submit(sid, PLACE["id"], "ordered", True)
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            await m.cancel(sid)
+            [result] = events(m, sid, "tool_result")
+            assert 30 <= result["seconds"] < 30 + scaled(20)
     asyncio.run(body())
 
 
