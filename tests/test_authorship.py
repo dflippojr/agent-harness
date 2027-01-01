@@ -39,83 +39,88 @@ def test_the_limit_is_a_tenth_of_the_window_at_three_characters_a_token():
 
 def test_requests_within_the_limit_stay_whole_and_above_it_the_older_ones_go_first():
     older = sent("a" * 400, "b" * 400, "c" * 400)
-    assert authorship.within(older, [], 1200) == (older, 0)
-    assert authorship.within(older, [], 1199) == (older[1:], 1)
+    assert authorship.within(older, [], 1200) == older
+    assert authorship.within(older, [], 1199) == older[1:]
     # what is in the latest exchange stays there, and uses up the limit too
-    assert authorship.within(older, sent("d" * 400), 1200) == (older[1:], 1)
+    assert authorship.within(older, sent("d" * 400), 1200) == older[1:]
 
 
 def test_the_newest_request_is_whole_however_long_it_is():
     older = sent("old", "n" * 5000)
-    assert authorship.within(older, [], 1000) == (older[1:], 1)
-    assert authorship.within(older, sent("newer still"), 1000)[0][0] == older[0], "then it is not the newest"
+    assert authorship.within(older, [], 1000) == older[1:]
+    assert authorship.within(older, sent("newer still"), 1000)[0] == older[0], "then it is not the newest"
 
 
 def test_a_request_too_long_for_the_room_left_is_shortened_and_stays_so():
     """A run's long request and a short message after it: the long one keeps its start and its end."""
     older = sent("old", "START" + "s" * 9000 + "END", "short")
-    kept, left_out = authorship.within(older, [], 5000)
-    assert left_out == 0 and contents(kept)[0] == "old" and contents(kept)[2] == "short"
+    kept = authorship.within(older, [], 5000)
+    assert contents(kept)[0] == "old" and contents(kept)[2] == "short"
     cut = contents(kept)[1]
     assert cut.startswith("START") and cut.endswith("END") and "left out to save room" in cut
     assert sum(len(t) for t in contents(kept)) <= 5000
-    assert authorship.within(kept, [], 5000) == (kept, 0), "a second reset changes nothing"
+    assert authorship.within(kept, [], 5000) == kept, "a second reset changes nothing"
 
 
 def test_a_shortened_request_is_whole_again_when_there_is_room():
     older = sent("s" * 9000, "short")
-    kept, _ = authorship.within(older, [], 5000)
+    kept = authorship.within(older, [], 5000)
     assert len(kept[0]["content"]) < 5000
-    assert authorship.within(kept, [], 20_000) == (older, 0)
+    assert authorship.within(kept, [], 20_000) == older
 
 
 def test_room_in_the_window_bounds_the_older_requests_too():
     older = sent("a" * 400, "b" * 400, "c" * 400)
-    assert authorship.within(older, [], 5000, room=900) == (older[1:], 1)
-    assert authorship.within(older, [], 5000, room=-50) == (older[2:], 2), "the newest stays whole"
+    assert authorship.within(older, [], 5000, room=900) == older[1:]
+    assert authorship.within(older, [], 5000, room=-50) == older[2:], "the newest stays whole"
 
 
 def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it():
     older = sent("old", "START" + "n" * 5000 + "END")
-    assert authorship.within(older, [], 9000, room=2000) == (older[1:], 1)
-    cut, left_out = authorship.within(older, [], 9000, room=2500, squeeze=authorship.NEWEST_MIN_CHARS)
-    assert left_out == 1 and len(cut) == 1 and len(cut[0]["content"]) == 2500
+    assert authorship.within(older, [], 9000, room=2000) == older[1:]
+    cut = authorship.within(older, [], 9000, room=2500, squeeze=True)
+    assert len(cut) == 1 and len(cut[0]["content"]) == 2500
     assert cut[0]["content"].startswith("START") and cut[0]["content"].endswith("END")
-    assert authorship.within(cut, [], 9000, room=2500) == (cut, 0), "it stays so at the next reset"
-    assert authorship.within(cut, [], 9000, room=6000) == (older[1:], 0), "and is whole again when there is room"
-    for least in (authorship.NEWEST_MIN_CHARS, authorship.NEWEST_LAST_CHARS):
-        none, _ = authorship.within(older, [], 9000, room=-50, squeeze=least)
-        assert len(none[0]["content"]) == least
-        assert authorship.within(none, [], 9000, room=-50) == (none, 0)
-    assert authorship.within(none, [], 9000, room=-50, squeeze=authorship.NEWEST_MIN_CHARS) == (none, 0), "never longer"
+    assert authorship.within(cut, [], 9000, room=2500) == cut, "it stays so at the next reset"
+    assert authorship.within(cut, [], 9000, room=6000) == older[1:], "and is whole again when there is room"
+    least = authorship.within(older, [], 9000, room=-50, squeeze=True)
+    assert len(least[0]["content"]) == authorship.NEWEST_MIN_CHARS
+    assert authorship.within(least, [], 9000, room=-50, squeeze=True) == least
+    ordinary = sent("o" * authorship.NEWEST_MIN_CHARS)
+    assert authorship.within(ordinary, [], 9000, room=-50, squeeze=True) == ordinary, "never cut"
+
+
+def test_what_is_left_out_can_be_a_limit_and_the_model_is_told_so():
+    cut = authorship.within(sent("n" * 5000), [], 9000, room=2500, squeeze=True)[0]["content"]
+    assert "It can hold a limit or a condition: ask or go carefully, don't guess." in cut
 
 
 def test_information_stands_before_the_note_on_requests_under_a_note_of_its_own():
     kept = sent("one", ("block", authorship.INFORMATION), "two")
-    assert contents(authorship.standing(kept, 0)) == [
+    assert contents(authorship.standing(kept)) == [
         authorship.INFORMATION_NOTE.format(count=1), "block", authorship.REQUESTS_NOTE.format(count=2), "one", "two"]
-    assert authorship.standing([], 0) == []
+    assert authorship.standing([]) == []
 
 
 def test_information_from_an_app_never_takes_the_room_of_a_request():
     older = sent("old request", "the request", ("i" * 6000, authorship.INFORMATION))
-    assert authorship.within(older, [], 6000) == (older[:2], 1)
-    assert authorship.within(older, [], 7000) == (older, 0)
+    assert authorship.within(older, [], 6000) == older[:2]
+    assert authorship.within(older, [], 7000) == older
 
 
 def test_information_in_the_latest_exchange_takes_no_room_of_a_request_either():
     older = sent("a" * 500, ("j" * 300, authorship.INFORMATION), "b" * 300)
     blocks = sent(("i" * 6000, authorship.INFORMATION))
-    assert authorship.within(older, blocks, 1000) == ([older[0], older[2]], 1)
-    assert authorship.within(older, sent("c" * 300), 1000) == (older[1:], 1), "a request there does"
+    assert authorship.within(older, blocks, 1000) == [older[0], older[2]]
+    assert authorship.within(older, sent("c" * 300), 1000) == older[1:], "a request there does"
 
 
-def test_the_count_of_what_is_left_out_goes_on_through_a_second_reset():
+def test_what_is_left_out_stays_so_through_a_second_reset():
     context = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"}]
     for n in range(3):
         context += [*sent(f"{n}" * 600), {"role": "assistant", "content": "ok"}]
     once = compaction.apply_round_reset(context, {}, 1000)
-    assert texts(once)[3:] == [f"{authorship.REQUESTS_NOTE.format(count=1)} {authorship.LEFT_OUT_NOTE.format(count=2)}", "2" * 600]
+    assert texts(once)[3:] == [authorship.REQUESTS_NOTE.format(count=1), "2" * 600]
     twice = compaction.apply_round_reset([*once, {"role": "assistant", "content": "ok"}], {}, 1000)
     assert texts(twice) == texts(once)
 
@@ -123,10 +128,10 @@ def test_the_count_of_what_is_left_out_goes_on_through_a_second_reset():
 def test_a_request_to_the_model_server_has_no_private_keys():
     fake = ModelConfig(name="fake", base_url="http://unused", context_tokens=1000)
     context = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"},
-               authorship.harness_message("note", left_out=2, carried=sent("x"))]
+               authorship.harness_message("note", carried=sent("x"))]
     assert llm._payload(fake, context, None, None, None, None)["messages"] == [
         {"role": "system", "content": "s"}, {"role": "user", "content": "t"}, {"role": "user", "content": "note"}]
-    assert context[2][authorship.LEFT_OUT] == 2, "the stored messages keep them"
+    assert context[2][authorship.CARRIED] == sent("x"), "the stored messages keep them"
 
 
 # what is a request, and what isn't
@@ -177,7 +182,7 @@ def test_an_apps_context_blocks_do_not_push_the_request_out(tmp_path, while_runn
     for request in model.requests[4:]:
         got = texts(request)
         assert LICENCE in got and blocks not in got
-        assert authorship.LEFT_OUT_NOTE.format(count=1) in got[3]
+        assert "can be missing to save room" in got[3]
 
 
 def test_blocks_that_fill_the_context_cost_no_request_in_the_reset_they_cause(tmp_path):
@@ -289,7 +294,8 @@ def test_a_request_too_large_to_stand_beside_a_summary_is_back_after_the_next_re
 
     async def too_long():
         raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
-    model = Model(SAVE, says("done"), RESET, write("a.txt"), too_long, write("b.txt"), RESET, write("c.txt"), says("ok"))
+    model = Model(SAVE, says("done"), RESET, write("a.txt", "a" * 50_000), too_long, write("b.txt"), RESET,
+                  write("c.txt"), says("ok"))
 
     async def body():
         async with daemon(make_cfg(tmp_path), model) as m:
@@ -297,9 +303,9 @@ def test_a_request_too_large_to_stand_beside_a_summary_is_back_after_the_next_re
             await wait_status(m, sid, "done")
             await ask(m, sid, huge)
             tiers = [e["tier"] for e in events(m, sid, "compaction")]
-            assert [t for t in tiers if t != "elide"] == ["round_reset"] * 3
+            assert [t for t in tiers if t != "elide"] == ["round_reset"] * 4
     asyncio.run(body())
-    assert [texts(r).count(huge) for r in model.requests[2:]] == [1, 1, 1, 0, 0, 1, 1]
+    assert [texts(r).count(huge) for r in model.requests[2:]] == [1, 1, 1, 0, 1, 1, 1]
 
 
 @needs_host_git

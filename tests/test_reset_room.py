@@ -4,13 +4,14 @@ The model server here has a window: it refuses a longer prompt, as llama-server 
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import compaction, llm
+from harness import cli, compaction, llm, transcript
 from harness.api import create_app
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
@@ -123,16 +124,59 @@ def test_results_that_are_masked_away_do_not_count_as_room_the_request_took(tmp_
     assert all(asked in texts(r) for r in model.requests[2:])
 
 
-def test_an_ordinary_request_is_shortened_only_when_the_run_would_end(tmp_path):
-    """The window cuts one reply after the other. The first reset keeps 1,500 characters whole, the second can't."""
-    asked = "START of it: " + "h" * 1500
+def refusal(tokens: int):
+    async def too_long():
+        raise LLMError(f"HTTP 400: request ({tokens} tokens) {llm.CONTEXT_OVERFLOW} ({WINDOW} tokens)")
+    return too_long
 
-    def cut(tokens):
-        return Completion(finish_reason="length", prompt_tokens=WINDOW - tokens, completion_tokens=tokens)
-    model = Model(SAVE, says("one"), write("a.txt"), cut(300), cut(200), write("b.txt", idx=1), says("two"))
-    ends, _ = session(tmp_path, model, "Long task: " + "f" * 1000, asked)
-    assert ends == ["final_message"] * 2
-    assert [asked in texts(r) for r in model.requests[2:]] == [True, True, True, False, False]
+
+def cut_reply(tokens: int) -> Completion:
+    return Completion(finish_reason="length", prompt_tokens=WINDOW - tokens, completion_tokens=tokens)
+
+
+@pytest.mark.parametrize("trouble", [[refusal(900_000)], [cut_reply(300), cut_reply(200)]], ids=["refused", "cut-twice"])
+def test_an_ordinary_request_is_never_cut(tmp_path, trouble):
+    """However little room there is: a limit in its middle can be what matters most."""
+    order = f"Tidy the folder old. {'Sort it by year. ' * 20}But don't delete anything in old/keep. {'Zip it. ' * 40}"
+    model = Model(SAVE, says("one"), write("a.txt"), *trouble, *[write(f"{n}.txt", idx=n) for n in range(3)], says("two"))
+    ends, tiers = session(tmp_path, model, "Write a readme.", order)
+    assert 600 < len(order) < 2000 and ends == ["final_message"] * 2 and "round_reset" in tiers
+    assert all(order in texts(r) for r in model.requests[2:])
+
+
+def test_a_cut_request_is_whole_again_as_soon_as_it_fits(tmp_path, capsys):
+    """The refused prompt ends with a large exchange that a reset can't drop. One call later it can, and does, far below
+    the threshold. The person reads in the event and the transcript that the message was shortened."""
+    asked = "START of it: " + "h" * 50_000
+    model = Model(SAVE, says("one"), write("big.txt", "b" * 50_000), refusal(80_000), write("a.txt", idx=1),
+                  write("b.txt", idx=2), says("two"))
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.85, 0.9, 0.95  # only the refusal acts
+
+    async def body():
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, asked)
+            return events(m, sid, "compaction"), transcript.render(m.db, sid)
+    done, written = asyncio.run(body())
+    assert [asked in texts(r) for r in model.requests[2:]] == [True, True, False, True, True]
+    assert [(e["tier"], e.get("newest_message_shortened")) for e in done] == [("round_reset", True), ("round_reset", None)]
+    told = [line for line in written.splitlines() if "Round reset" in line]
+    assert ["newest message was shortened for the model" in line for line in told] == [True, False]
+    for e in done:
+        cli._print_event("compaction", e, argparse.Namespace(full=False))
+    told = [line for line in capsys.readouterr().out.splitlines() if "round reset" in line]
+    assert ["newest message was shortened for the model" in line for line in told] == [True, False]
+
+
+def test_a_cut_request_is_not_put_back_while_the_server_has_no_room_for_it(tmp_path):
+    """More than one token a character, which the harness's own estimate doesn't reach: by it the request would fit."""
+    asked = "START of it: " + "h" * 46_000
+    work = [write(f"{n}.txt", "t" * 900, idx=n) for n in range(12)]
+    model = Server(SAVE, says("one"), *work, says("two"), ratio=0.9, reply=1500)
+    ends, tiers = session(tmp_path, model, "Write a readme.", asked)
+    assert ends == ["final_message"] * 2 and tiers.count("round_reset") == model.refused + model.cut == 2
 
 
 @pytest.mark.parametrize("usage", [0, 9000], ids=["no-usage", "a-smaller-output-limit"])
