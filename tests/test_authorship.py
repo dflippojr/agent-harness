@@ -62,6 +62,38 @@ def test_a_request_too_long_for_the_room_left_is_shortened_and_stays_so():
     assert authorship.within(kept, [], 5000) == (kept, 0), "a second reset changes nothing"
 
 
+def test_a_shortened_request_is_whole_again_when_there_is_room():
+    older = sent("s" * 9000, "short")
+    kept, _ = authorship.within(older, [], 5000)
+    assert len(kept[0]["content"]) < 5000
+    assert authorship.within(kept, [], 20_000) == (older, 0)
+
+
+def test_room_in_the_window_bounds_the_older_requests_too():
+    older = sent("a" * 400, "b" * 400, "c" * 400)
+    assert authorship.within(older, [], 5000, room=900) == (older[1:], 1)
+    assert authorship.within(older, [], 5000, room=-50) == (older[2:], 2), "the newest stays whole"
+
+
+def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it():
+    older = sent("old", "START" + "n" * 5000 + "END")
+    assert authorship.within(older, [], 9000, room=2000) == (older[1:], 1)
+    cut, left_out = authorship.within(older, [], 9000, room=2000, squeeze=True)
+    assert left_out == 1 and len(cut) == 1 and len(cut[0]["content"]) == 2000
+    assert cut[0]["content"].startswith("START") and cut[0]["content"].endswith("END")
+    assert authorship.within(cut, [], 9000, room=2000) == (cut, 0), "it stays so at the next reset"
+    assert authorship.within(cut, [], 9000, room=6000) == (older[1:], 0), "and is whole again when there is room"
+    none, _ = authorship.within(older, [], 9000, room=-50, squeeze=True)
+    assert len(none[0]["content"]) == authorship.NEWEST_MIN_CHARS
+
+
+def test_information_stands_before_the_note_on_requests_under_a_note_of_its_own():
+    kept = sent("one", ("block", authorship.INFORMATION), "two")
+    assert contents(authorship.standing(kept, 0)) == [
+        authorship.INFORMATION_NOTE.format(count=1), "block", authorship.REQUESTS_NOTE.format(count=2), "one", "two"]
+    assert authorship.standing([], 0) == []
+
+
 def test_information_from_an_app_never_takes_the_room_of_a_request():
     older = sent("old request", "the request", ("i" * 6000, authorship.INFORMATION))
     assert authorship.within(older, [], 6000) == (older[:2], 1)
@@ -76,18 +108,18 @@ def test_information_in_the_latest_exchange_takes_no_room_of_a_request_either():
 
 
 def test_the_count_of_what_is_left_out_goes_on_through_a_second_reset():
-    context = [{"role": "system", "content": "s", authorship.ORIGIN: authorship.HARNESS}, {"role": "user", "content": "t"}]
+    context = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"}]
     for n in range(3):
-        context += [authorship.message(f"{n}" * 600), {"role": "assistant", "content": "ok"}]
+        context += [*sent(f"{n}" * 600), {"role": "assistant", "content": "ok"}]
     once = compaction.apply_round_reset(context, {}, 1000)
-    assert texts(once)[3:] == [f"{authorship.KEPT_NOTE} {authorship.LEFT_OUT_NOTE.format(count=2)}", "2" * 600]
+    assert texts(once)[3:] == [f"{authorship.REQUESTS_NOTE.format(count=1)} {authorship.LEFT_OUT_NOTE.format(count=2)}", "2" * 600]
     twice = compaction.apply_round_reset([*once, {"role": "assistant", "content": "ok"}], {}, 1000)
     assert texts(twice) == texts(once)
 
 
 def test_a_request_to_the_model_server_has_no_private_keys():
     fake = ModelConfig(name="fake", base_url="http://unused", context_tokens=1000)
-    context = [{"role": "system", "content": "s", authorship.ORIGIN: authorship.HARNESS}, {"role": "user", "content": "t"},
+    context = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"},
                authorship.harness_message("note", left_out=2, carried=sent("x"))]
     assert llm._payload(fake, context, None, None, None, None)["messages"] == [
         {"role": "system", "content": "s"}, {"role": "user", "content": "t"}, {"role": "user", "content": "note"}]
@@ -112,7 +144,7 @@ def test_what_the_harness_adds_is_no_request_but_the_same_words_from_the_user_ar
     for request in (model.requests[5], *model.requests[7:]):
         got = texts(request)
         assert got[1].startswith(compaction.STATE_TAG)
-        assert got[2:] == [compaction.ROUND_CONTINUE, authorship.KEPT_NOTE, *typed]
+        assert got[2:] == [compaction.ROUND_CONTINUE, authorship.REQUESTS_NOTE.format(count=2), *typed]
 
 
 @pytest.mark.parametrize("while_running", [False, True])
@@ -183,7 +215,7 @@ def test_a_fork_of_a_conversation_from_before_the_marks_goes_by_its_parents_log_
     asyncio.run(body())
     assert CONTINUE_NUDGE in texts(model.requests[6])
     for request in model.requests[7:]:
-        assert texts(request)[2:] == [compaction.ROUND_CONTINUE, authorship.KEPT_NOTE, LICENCE, TABS]
+        assert texts(request)[2:] == [compaction.ROUND_CONTINUE, authorship.REQUESTS_NOTE.format(count=2), LICENCE, TABS]
 
 
 def test_a_conversation_from_before_the_marks_goes_by_its_event_log(tmp_path):
@@ -203,13 +235,12 @@ def test_a_conversation_from_before_the_marks_goes_by_its_event_log(tmp_path):
     asyncio.run(body())
     assert CONTINUE_NUDGE in texts(model.requests[4])
     for request in (model.requests[5], *model.requests[7:]):
-        assert texts(request)[2:] == [compaction.ROUND_CONTINUE, authorship.KEPT_NOTE, LICENCE, TABS]
+        assert texts(request)[2:] == [compaction.ROUND_CONTINUE, authorship.REQUESTS_NOTE.format(count=2), LICENCE, TABS]
 
 
 # summaries, rewinds and the size of the context
-@pytest.mark.parametrize("request_text", [LICENCE, "Build what this says: " + "b" * 25_000], ids=["short", "over-the-limit"])
-def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path, request_text):
-    """The server calls the prompt too long although the estimate is small, which summarizes at any size."""
+def test_a_refused_prompt_is_reset_and_keeps_the_request(tmp_path):
+    """The server calls the prompt too long although the estimate is small. A saved state makes a summary needless."""
     async def too_long():
         raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
     model = Model(SAVE, says("done"), RESET, write("a.txt", "a" * 70_000), write("b.txt"), too_long, write("c.txt"),
@@ -219,30 +250,11 @@ def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path, request_
         async with daemon(make_cfg(tmp_path), model) as m:
             sid = m.create("Write a readme.")["id"]
             await wait_status(m, sid, "done")
-            await ask(m, sid, request_text)
-            assert [e["tier"] for e in events(m, sid, "compaction")] == ["round_reset", "summary"]
+            await ask(m, sid, LICENCE)
+            done = events(m, sid, "compaction")
+            assert [(e["tier"], e.get("reason")) for e in done] == [("round_reset", None), ("round_reset", "overflow")]
     asyncio.run(body())
-    assert [texts(r).count(request_text) for r in model.requests[2:]] == [1] * 6
-    assert any(t.startswith(compaction.SUMMARY_TAG) for t in texts(model.requests[-1]))
-
-
-def test_a_request_too_large_to_stand_beside_a_summary_is_back_after_the_next_reset(tmp_path):
-    """It is most of the context that the server refused: with it standing, the one retry would fail as well."""
-    huge = "Do all of this: " + "h" * 100_000
-
-    async def too_long():
-        raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
-    model = Model(SAVE, says("done"), RESET, write("a.txt"), too_long, write("b.txt"), RESET, write("c.txt"), says("ok"))
-
-    async def body():
-        async with daemon(make_cfg(tmp_path), model) as m:
-            sid = m.create("Write a readme.")["id"]
-            await wait_status(m, sid, "done")
-            await ask(m, sid, huge)
-            tiers = [e["tier"] for e in events(m, sid, "compaction")]
-            assert [t for t in tiers if t != "elide"] == ["round_reset", "summary", "round_reset"]
-    asyncio.run(body())
-    assert [texts(r).count(huge) for r in model.requests[2:]] == [1, 1, 1, 0, 0, 1, 1]
+    assert [texts(r).count(LICENCE) for r in model.requests[2:]] == [1] * 6
 
 
 @needs_host_git

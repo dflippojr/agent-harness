@@ -538,63 +538,48 @@ def summary_request(messages: list[dict], start: int, end: int, max_chars: int, 
     ]
 
 
-def _sent_before(messages: list[dict], end: int, limit: int, known: dict | None) -> tuple[list[dict], int]:
+def _sent_before(messages: list[dict], end: int, known: dict | None, **bounds) -> tuple[list[dict], int]:
     """What stays of the messages sent to the session between the pinned head and messages[end] when those go, and how
-    many don't, the ones an earlier pass left out included (authorship.within)."""
-    head_n = _head_len(messages)
-    older = authorship.sent(messages, head_n, end, known)
-    kept, left_out = authorship.within(older, authorship.sent(messages, end, len(messages), known), limit)
-    return kept, left_out + sum(m.get(authorship.LEFT_OUT, 0) for m in messages[head_n:end])
+    many don't, the ones an earlier pass left out included. `bounds` and `known`: see authorship.within and senders."""
+    gone = messages[_head_len(messages):end]
+    kept, left_out = authorship.within(authorship.sent(gone, known), authorship.sent(messages[end:], known), **bounds)
+    return kept, left_out + sum(m.get(authorship.LEFT_OUT, 0) for m in gone)
 
 
 def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "", limit: int = 0,
-                  known: dict | None = None, room: float = 0) -> list[dict]:
-    """The summary stands for the messages sent in its span too, and carries them for a later round reset (`limit` and
-    `known`: see there). Once the conversation has been reset they stay in the context itself, but a newest request over
-    the limit only if the context is then at most `room` characters: a summary has to get it under the window again."""
-    head_n = _head_len(messages)
-    head = [m for m in messages[:head_n] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
-    kept, left_out = _sent_before(messages, end, limit, known)
-    text = summary_content(summary, notes)
-    if any(_is_saved_state(m) or authorship.is_note(m) for m in messages[head_n:end]):
-        standing = [*head, authorship.harness_message(text), *authorship.standing(kept, left_out), *messages[end:]]
-        if sum(len(m["content"]) for m in kept) <= limit or sum(message_chars(m) for m in standing) <= room:
-            return standing
+                  known: dict | None = None) -> list[dict]:
+    """The summary also carries the messages sent in its span, unseen by the model, for a later round reset."""
+    head = [m for m in messages[:_head_len(messages)] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
+    kept, left_out = _sent_before(messages, end, known, limit=limit)
     carried = {authorship.CARRIED: kept, authorship.LEFT_OUT: left_out} if kept or left_out else {}
-    return [*head, authorship.harness_message(text, **carried), *messages[end:]]
+    return [*head, authorship.harness_message(summary_content(summary, notes), **carried), *messages[end:]]
 
 
-def _is_saved_state(message: dict) -> bool:
-    return message.get(authorship.ORIGIN) == authorship.HARNESS and (message.get("content") or "").startswith(STATE_TAG)
+RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits while there is room for a reply, or
+                        # requests that fill the context would reset it before every model call
 
 
 def _reset_tail(messages: list[dict]) -> int:
     return max(last_turn_start(messages), _head_len(messages))
 
 
-RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits, or requests that fill the context would
-                        # reset it before every model call
+def reset_again(messages: list[dict]) -> bool:
+    """Whether a reset has been here since the last summary."""
+    return any(m.get(authorship.ORIGIN) == authorship.HARNESS and (m.get("content") or "").startswith(STATE_TAG)
+               for m in messages[_head_len(messages):_reset_tail(messages)])
 
 
-def reset_worthwhile(messages: list[dict], minimum: float, limit: int, known: dict | None = None) -> bool:
-    """Whether a reset for a full context is due: always the first one, and after it only one that frees at least
-    `minimum` characters. What a reset writes again (the state, the kept requests) is not free."""
-    tail_i = _reset_tail(messages)
-    dropped = messages[_head_len(messages):tail_i]
-    if not any(_is_saved_state(m) for m in dropped):
-        return True
-    kept, _ = _sent_before(messages, tail_i, limit, known)
-    freed = sum(message_chars(m) for m in dropped if m.get(authorship.ORIGIN) != authorship.HARNESS)
-    return freed - sum(message_chars(m) for m in kept) >= minimum
-
-
-def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None) -> list[dict]:
+def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None,
+                      room: float = float("inf"), squeeze: bool = False) -> list[dict]:
     """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
-    stand the messages sent to the session since the first one, in order and up to `limit` characters in all
-    (authorship.within). `known` is authorship.senders for a conversation that isn't authorship.recorded."""
+    stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
+    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:
+    authorship.senders."""
     tail_i = _reset_tail(messages)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    state_msg = authorship.harness_message(
-        f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}")
-    return [*messages[:_head_len(messages)], state_msg, authorship.harness_message(ROUND_CONTINUE),
-            *authorship.standing(*_sent_before(messages, tail_i, limit, known)), *messages[tail_i:]]
+    front = [*messages[:_head_len(messages)], authorship.harness_message(
+        f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
+        authorship.harness_message(ROUND_CONTINUE)]
+    room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
+    kept, left_out = _sent_before(messages, tail_i, known, limit=limit, room=room, squeeze=squeeze)
+    return [*front, *authorship.standing(kept, left_out), *messages[tail_i:]]

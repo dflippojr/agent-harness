@@ -741,8 +741,7 @@ class Manager:
             "effort": effort or "", "tool_profile": opts.tool_profile,
             "title": title or (first_line[:80] + ("…" if len(first_line) > 80 else "")),
             "status": "queued", "workspace": str(workspace), "created_at": now, "updated_at": now,
-            "context": [{"role": "system", "content": system, authorship.ORIGIN: authorship.HARNESS},
-                        authorship.message(prompt)],
+            "context": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             "run": run, "totals": {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0,
                                              "total_cost_usd": 0.0},
             "inbox": [], "branch": branch,
@@ -1260,9 +1259,7 @@ class Manager:
             self.bus.emit(sid, kind, {"content": content})
             if current["status"] in ACTIVE:
                 # Delivered before the agent's next model call.
-                local = current.get("backend", "local") == "local"
-                self.db.sessions.update_session(sid, inbox=current["inbox"] + [
-                    authorship.for_inbox(model_content, kind) if local else model_content])
+                self.db.sessions.update_session(sid, inbox=current["inbox"] + [model_content])
             else:
                 if s["status"] in ACTIVE and session_user_id(current) != OWNER_USER_ID:
                     self._require_member_start(self.db.accounts.account_by_id(session_user_id(current)), "session",
@@ -1276,8 +1273,7 @@ class Manager:
                     run["max_completion_tokens"] = tokens
                 # What the last run left in the inbox was sent first (#1195). A hosted run sends its inbox to the CLI.
                 waiting = current["inbox"] if current.get("backend", "local") == "local" else []
-                context_ = [*current["context"], *authorship.from_inbox(waiting),
-                            authorship.message(model_content, kind)]
+                context_ = current["context"] + [{"role": "user", "content": c} for c in [*waiting, model_content]]
                 self.db.sessions.update_session(sid, context=context_, inbox=current["inbox"][len(waiting):], run=run,
                                                 status="queued", stop_reason="", answer="")
                 self.bus.emit(sid, "status", {"status": "queued"})
@@ -1594,7 +1590,7 @@ class Manager:
                     cp.summary, parent, int(turn))
                 context, base_context = self._digest_context(parent, saved_context, log_digest, prompt)
             else:
-                base_context = saved_context
+                base_context = authorship.marked(saved_context, self.runner.log_senders(parent))
                 context = base_context + [{"role": "user", "content": prompt}]
             # The fork may run on another backend than its parent: its prompt follows the session it becomes (#641).
             backend = choice["backend"] if choice is not None else parent.get("backend", "local")
