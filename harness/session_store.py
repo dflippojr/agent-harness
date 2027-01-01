@@ -510,6 +510,14 @@ class SessionStore(CoreStore):
         return _rows(rows)
 
     @_reads
+    def sent_events(self, sid: str) -> list[dict]:
+        """A session's events that hold what was sent to it, oldest first."""
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM events WHERE session_id = ? AND type IN ('user_message', "
+                                     "'app_context') ORDER BY seq", (sid,)).fetchall()
+        return _rows(rows)
+
+    @_reads
     def has_tool_result(self, sid: str) -> bool:
         return bool(_data_of(self, sid, "tool_result", 1))
 

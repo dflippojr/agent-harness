@@ -1690,7 +1690,7 @@ class Runner(HostedRuns):
                 self.bus.emit(sid, "status", {"status": "done", "stop_reason": "final_message",
                                               "answer": completion.content})
                 return True
-            self._nudge(sid, context, run, completion, quotes, model.max_tokens)
+            self._nudge(sid, context, run, completion, quotes, model)
             self._write_run_changes(sid, before, run)
             self.db.sessions.update_session(sid, context=context, totals=totals)
             self.bus.emit(sid, "assistant", event)
@@ -1715,7 +1715,7 @@ class Runner(HostedRuns):
         if changed:
             self.db.sessions.patch_run(sid, **changed)
 
-    def _nudge(self, sid: str, context: list, run: dict, completion, quotes: list[str], max_tokens: int) -> None:
+    def _nudge(self, sid: str, context: list, run: dict, completion, quotes: list[str], model: ModelConfig) -> None:
         """Steer a reply that isn't a final answer: fix ungrounded quotes, or keep going with the tools."""
         if quotes:
             context.append(authorship.harness_message(grounding.nudge(quotes)))
@@ -1723,8 +1723,10 @@ class Runner(HostedRuns):
         elif not completion.tool_calls:
             run["idle"] += 1
             nudge = CUT_OFF_NUDGE if completion.finish_reason == "length" else CONTINUE_NUDGE
-            if completion.finish_reason == "length" and completion.completion_tokens < max_tokens:
-                run["no_room"] = True  # the window ended the reply, not the output limit: `_maybe_compact` makes room
+            if completion.finish_reason == "length" and completion.completion_tokens < model.max_tokens \
+                    and completion.prompt_tokens + model.max_tokens > model.context_tokens:
+                # The window ended the reply, not the output limit: `_maybe_compact` makes room, by this count.
+                run["no_room"] = completion.prompt_tokens + completion.completion_tokens
             context.append(authorship.harness_message(nudge))
         else:
             run["idle"] = 0
@@ -2898,34 +2900,33 @@ class Runner(HostedRuns):
         logged: list[dict] = []
         source: dict | None = s
         while source is not None:
-            logged += self.db.sessions.events(source["id"])
+            logged += self.db.sessions.sent_events(source["id"])
             source = self.db.sessions.get_session(source["parent_id"]) if source.get("parent_id") else None
         return authorship.senders(logged)
 
-    def _reset_context(self, s: dict, context: list, payload: dict, cpt: float, overhead: int, *, squeeze: bool = False,
-                       refused: int = 0) -> list:
-        """`context` after a round reset that leaves room for a reply. `squeeze`: the last prompt (of `refused` tokens,
-        where the server said so) or reply didn't fit, whatever the estimate says."""
+    def _reset_context(self, s: dict, context: list, payload: dict, before: int, cpt: float, overhead: int,
+                       counted: int = 0) -> list:
+        """`context` after a round reset that leaves room for a reply. `counted`: the last prompt or reply didn't fit,
+        and took so many tokens by the server's count where the estimate, before masking, said `before`."""
         model = self.cfg.models[s["model"]]
         schemas = overhead * cpt
-        if squeeze:
-            used = max(refused, model.context_tokens)
-            cpt = min(cpt, (sum(compaction.message_chars(m) for m in context) + schemas) / used)
+        if counted:
+            cpt = min(cpt, before * cpt / counted)
         room = (model.context_tokens - self._reply_tokens(model)) * cpt - schemas
         return compaction.apply_round_reset(context, payload, authorship.limit_chars(model.context_tokens),
-                                            self.log_senders(s), room, squeeze)
+                                            self.log_senders(s), room, squeeze=bool(counted))
 
     @staticmethod
     def _reply_tokens(model: ModelConfig) -> int:
         return min(model.max_tokens, model.context_tokens // 2)
 
-    def _round_reset(self, s: dict, context: list, before: int, cpt: float, overhead: int, *, squeeze: bool = False,
-                     refused: int = 0, reason: str = "") -> dict:
+    def _round_reset(self, s: dict, context: list, before: int, cpt: float, overhead: int, counted: int = 0,
+                     reason: str = "") -> dict:
         sid = s["id"]
         model = self.cfg.models[s["model"]]
         payload = agent_state.inject_payload(s["run"].get("state"), self._files_modified(s),
                                              self.cfg.state_max_chars)
-        new_context = self._reset_context(s, context, payload, cpt, overhead, squeeze=squeeze, refused=refused)
+        new_context = self._reset_context(s, context, payload, before, cpt, overhead, counted)
         if self._guidance_eligible(s):  # the one place the guidance and map are refreshed after the start
             new_context = self._with_workspace_context(s, new_context)
         after = compaction.estimate_tokens(new_context, cpt) + overhead
@@ -2947,7 +2948,7 @@ class Runner(HostedRuns):
         model = self.cfg.models[s["model"]]
         touched = list(s["run"].get("files_touched") or [])[:agent_state.FILES_MODIFIED_MAX]  # an estimate: no git
         payload = agent_state.inject_payload(s["run"].get("state"), touched, self.cfg.state_max_chars)
-        after = self._reset_context(s, context, payload, cpt, overhead)
+        after = self._reset_context(s, context, payload, pressure, cpt, overhead)
         freed = compaction.estimate_tokens(context, cpt) - compaction.estimate_tokens(after, cpt)
         full = pressure + self._reply_tokens(model) > model.context_tokens
         return freed < (1 if full else compaction.RESET_MIN_SHARE * model.context_tokens)
@@ -2975,14 +2976,14 @@ class Runner(HostedRuns):
         pressure = compaction.estimate_tokens(context, cpt) + overhead if self.cfg.mask_batch_at else before
         explicit = bool(s["run"].get("pending_round_reset"))
         valid = self.has_valid_saved_state(s)
-        squeeze = bool(s["run"].get("no_room"))
-        if (explicit or squeeze or pressure >= self.cfg.reset_at * n) and valid:
-            if not explicit and not squeeze and self._reset_waits(s, context, pressure, cpt, overhead):
+        no_room = int(s["run"].get("no_room", 0))
+        if (explicit or no_room or pressure >= self.cfg.reset_at * n) and valid:
+            if not explicit and not no_room and self._reset_waits(s, context, pressure, cpt, overhead):
                 return s  # what is left is mostly what the user wrote: no summary in place of that either
             with telemetry.span("compaction", {"harness.compaction_tier": "round_reset",
                                                "harness.tokens_before": before}):
-                return self._round_reset(s, context, before, cpt, overhead, squeeze=squeeze)
-        if explicit or squeeze:
+                return self._round_reset(s, context, before, cpt, overhead, no_room)
+        if explicit or no_room:
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             s = self.db.sessions.get_session(sid)
         if pressure < self.cfg.elide_at * n:
@@ -3015,11 +3016,10 @@ class Runner(HostedRuns):
                 s, self._tool_outcomes(s["id"], s["context"]))
             await self._store_masked(s["id"], context, artifacts, masked_chars, cpt)
         if self.has_valid_saved_state(s):
-            size = sum(compaction.message_chars(m) for m in context) + overhead * cpt
-            s = self._round_reset(s, context, before, cpt, overhead, squeeze=True, refused=refused, reason="overflow")
+            counted = refused or n + 1
+            s = self._round_reset(s, context, before, cpt, overhead, counted, reason="overflow")
             context = s["context"]
-            share = (sum(compaction.message_chars(m) for m in context) + overhead * cpt) / size
-            if share * max(refused, n + 1) <= n:
+            if (compaction.estimate_tokens(context, cpt) + overhead) * counted <= n * before:
                 return s
         return await self._elide_and_summarize(s, context, before, cpt, overhead, overflow=True)
 

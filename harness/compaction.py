@@ -538,21 +538,27 @@ def summary_request(messages: list[dict], start: int, end: int, max_chars: int, 
     ]
 
 
-def _sent_before(messages: list[dict], end: int, known: dict | None, **bounds) -> tuple[list[dict], int]:
-    """What stays of the messages sent to the session between the pinned head and messages[end] when those go, and how
-    many don't, the ones an earlier pass left out included. `bounds` and `known`: see authorship.within and senders."""
-    gone = messages[_head_len(messages):end]
-    kept, left_out = authorship.within(authorship.sent(gone, known), authorship.sent(messages[end:], known), **bounds)
+def _sent_in(gone: list[dict], rest: list[dict], known: dict | None, **bounds) -> tuple[list[dict], int]:
+    """What stays of the messages sent to the session in `gone` when those go and `rest` stays, and how many don't, the
+    ones an earlier pass left out included. `bounds` and `known`: see authorship.within and senders."""
+    kept, left_out = authorship.within(authorship.sent(gone, known), authorship.sent(rest, known), **bounds)
     return kept, left_out + sum(m.get(authorship.LEFT_OUT, 0) for m in gone)
 
 
 def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "", limit: int = 0,
                   known: dict | None = None) -> list[dict]:
-    """The summary also carries the messages sent in its span, unseen by the model, for a later round reset."""
-    head = [m for m in messages[:_head_len(messages)] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
-    kept, left_out = _sent_before(messages, end, known, limit=limit)
+    """The summary also carries the messages sent in its span, unseen by the model, for a later round reset. The newest
+    request stays in sight, as it is, when a reset has kept it before."""
+    head_n = _head_len(messages)
+    head = [m for m in messages[:head_n] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
+    gone, rest = authorship.marked(messages[head_n:end], known or {}), messages[end:]
+    requests = [i for i, m in enumerate(gone) if m.get(authorship.ORIGIN) == authorship.REQUEST]
+    if requests and messages[head_n + requests[-1]].get(authorship.ORIGIN) \
+            and not any(m[authorship.ORIGIN] == authorship.REQUEST for m in authorship.sent(rest, known)):
+        rest = [gone.pop(requests[-1]), *rest]
+    kept, left_out = _sent_in(gone, rest, known, limit=limit)
     carried = {authorship.CARRIED: kept, authorship.LEFT_OUT: left_out} if kept or left_out else {}
-    return [*head, authorship.harness_message(summary_content(summary, notes), **carried), *messages[end:]]
+    return [*head, authorship.harness_message(summary_content(summary, notes), **carried), *rest]
 
 
 RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits while there is room for a reply, or
@@ -581,5 +587,6 @@ def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known
         f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
         authorship.harness_message(ROUND_CONTINUE)]
     room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
-    kept, left_out = _sent_before(messages, tail_i, known, limit=limit, room=room, squeeze=squeeze)
+    kept, left_out = _sent_in(messages[_head_len(messages):tail_i], messages[tail_i:], known, limit=limit, room=room,
+                              squeeze=squeeze)
     return [*front, *authorship.standing(kept, left_out), *messages[tail_i:]]
