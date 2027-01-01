@@ -23,6 +23,7 @@ class BackupResponse(TypedDict):
     app_stores: NotRequired[int]
     transcript_archives: NotRequired[int]
     warnings: NotRequired[list[str]]
+    missing: NotRequired[list[str]]
     files: NotRequired[int]
 
 

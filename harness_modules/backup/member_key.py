@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from harness.modules import check_member_key_dir
+from harness.modules import check_member_key_dir, store_uri
 
 KEY_FILE = "member-keys.key"
 WARNING = ("The member key and a database backup together decrypt every member's stored API key; "
@@ -86,6 +86,13 @@ def write_private(directory: Path, name: str, content: bytes) -> Path:
     return target
 
 
+def keys_stored(database: Path) -> bool:
+    """Whether any member's key is stored in `database`, a copy of the main store."""
+    with closing(open_copy(database)) as conn:
+        return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'member_api_keys'").fetchone()
+                    and conn.execute("SELECT 1 FROM member_api_keys LIMIT 1").fetchone())
+
+
 def snapshot_key(cfg, root: Path, database: Path, warnings: list[str]) -> Path | None:
     source = Path(cfg.data_dir) / KEY_FILE
     with closing(sqlite3.connect(database)) as conn:
@@ -93,6 +100,9 @@ def snapshot_key(cfg, root: Path, database: Path, warnings: list[str]) -> Path |
         conn.commit()
     directory = key_dir(cfg, root)
     if not source.exists():
+        if keys_stored(database):
+            warnings.append(f"Member key backup skipped: {source} is missing, though members' keys are stored. See \"The member "
+                            "key file\" in docs/INSTALL.md")
         return None
     try:
         content = source.read_bytes()
@@ -110,8 +120,14 @@ def snapshot_key(cfg, root: Path, database: Path, warnings: list[str]) -> Path |
     return dest
 
 
+def open_copy(database: Path) -> sqlite3.Connection:
+    """Open a backup copy without writing anything next to it: `immutable` skips the -wal/-shm files a read-only
+    open of a WAL database would otherwise create."""
+    return sqlite3.connect(store_uri(database.absolute(), "mode=ro&immutable=1"), uri=True)
+
+
 def expected_fingerprint(database: Path) -> str:
-    conn = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    conn = open_copy(database)
     try:
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='backup_member_key'").fetchone():
             return ""

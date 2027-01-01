@@ -192,9 +192,9 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   sessions only (Web's store); App sessions are counted only in the per-App metadata above.
 - **Backups.** The nightly backup copies each App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
   one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. It leaves out a store
-  that is missing or waits for a restart ([Admin API](admin-api.md)). A session you
+  that is missing, can't be read or waits for a restart, and tells the owner so ([Admin API](admin-api.md)). A session you
   delete, or that retention or a revoke erases, stays in the older backups that hold it until they rotate out
-  (`backup.keep_days`, 14 days by default). Transcripts are included: the owner's in `transcripts.zip`, each known
+  (`backup.keep_days`, 14 days by default; an older one can stay longer when a later backup isn't complete or can't be read). Transcripts are included: the owner's in `transcripts.zip`, each known
   member's in `transcripts/users/<user_id>.zip`, and each App's in `transcripts/apps/<app_id>.zip`. Member and App
   archives contain relative file paths and are omitted when missing or empty. Links and Windows reparse points
   are skipped with warnings. Deleted or erased transcripts remain in older backups until those backups rotate
@@ -213,8 +213,10 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
 - **Retention.** A session is erased, exactly as [`DELETE`](#delete-apiv1sessionsid) erases it, once it has been
   idle for its `retention_days` (set at [create](#post-apiv1sessions--scope-sessions)), or else your App's default
   retention, which the owner sets. Idle means since its last event, or since it was created. Without either it is
-  kept until you delete it. The daemon's maintenance sweep (every `cleanup.interval_minutes`, hourly by default)
-  does this whether or not your App is online.
+  kept until you delete it. A session whose status is `running` isn't erased while the server works on it. A run that
+  only waits, for example in the queue, for an approval or for a target that is offline, doesn't keep its session. A
+  message does: from then on the time counts anew. The daemon's maintenance sweep (every `cleanup.interval_minutes`,
+  hourly by default) does this whether or not your App is online.
 - **Revoking an App.** The owner's revoke kills your token at once, cancels your sessions that run, queue or wait
   (status `cancelled`), and schedules the erasure of your whole store and folder 7 days later. The same holds for a
   device. During those 7 days the owner can undo the revoke: your store and files are kept, and the
@@ -1201,6 +1203,18 @@ has the command that finds it while it is there. A `204` says that
 the working directory is gone from the server's workspaces folder. Files of the session in other places can stay, and
 they may be the only ones: for example on another disk, when the working directory was a link to it, or where the server's
 data was before it was moved.
+
+On Linux, a sandbox can leave files that belong to another user, which the server may not remove. It then gives the
+session's working directory back to its own user, in a container without network, and erases once more. That can take
+minutes, and no other delete waits for it. Until the delete is over, messages to the session get a `409`. When the files
+can't be given back, for example because Docker is down, or when the server is doing this for three other sessions already,
+the answer is `503 erase_incomplete`. A retry goes on once that has changed. Where the folder with the App's working
+directories is itself a link, nothing is given back, and the answer stays the same until the server's owner has dealt with
+the files. After a `503`, some of the session's files, and a hosted CLI's own copy of the conversation, can be gone
+already, although the session still takes messages.
+
+A delete can get a `409` while something else holds the session, for example another delete of it that has begun, the
+server's clean-up or a review action. Retry it later.
 
 An erase that a known error ended blocks no other delete, and the same delete can be sent again. Two cases do block every
 later delete in the App, and the erase of the App: `erase_unconfirmed` (above), and an erase whose end isn't known, for
