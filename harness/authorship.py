@@ -117,7 +117,7 @@ def within(older: list[dict], newer: list[dict], limit: float, room: float = flo
     if requests and not size(REQUEST):
         newest = requests.pop(0)
         most = max(room, NEWEST_MIN_CHARS) if squeeze or WHOLE in older[newest] else float("inf")
-        fits = len(_text(older[newest])) <= most
+        fits = len(_text(older[newest])) <= most + len(SHORTENED)  # a cut that frees less than its own mark is none
         kept[newest] = _whole(older[newest]) if fits else _shortened(older[newest], int(most))
         left -= len(kept[newest]["content"])
 

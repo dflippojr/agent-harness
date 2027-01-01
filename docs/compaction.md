@@ -480,7 +480,8 @@ limit too. Above the limit:
   if the run then ends because the window is full. A longer one is shortened to
   its start and its end, at least 2,000 characters in all, when the server
   refused a prompt or the window cut off a reply, and the request doesn't fit the
-  window beside the rest and the room for a reply. The text says that the missing
+  window beside the rest and the room for a reply. It stays whole if the cut would
+  free less than its own mark takes. The text says that the missing
   part can hold a limit or a condition, and to ask or go carefully. Before each
   call the harness checks, by the server's own counts, whether a reset would now
   make it whole. If so it resets, which also drops the exchanges before the latest
