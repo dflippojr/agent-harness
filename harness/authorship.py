@@ -106,9 +106,10 @@ def within(older: list[dict], newer: list[dict], limit: float, room: float = flo
     requests = [i for i in reversed(range(len(older))) if older[i][ORIGIN] == REQUEST]
     if requests and not size(REQUEST):
         newest = requests.pop(0)
-        before = min(len(older[newest]["content"]), NEWEST_MIN_CHARS) if WHOLE in older[newest] else 0
-        size_left = max(room, squeeze or before)
-        whole = len(_text(older[newest])) <= size_left or not (squeeze or before)
+        # what an earlier reset had to shorten doesn't grow because there is no room again
+        least = [size for size in (squeeze, WHOLE in older[newest] and len(older[newest]["content"])) if size]
+        size_left = max(room, min([*least, NEWEST_MIN_CHARS]))
+        whole = not least or len(_text(older[newest])) <= size_left
         kept[newest] = _whole(older[newest]) if whole else _shortened(older[newest], int(size_left))
         left -= len(kept[newest]["content"])
 

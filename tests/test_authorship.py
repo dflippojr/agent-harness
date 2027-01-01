@@ -87,6 +87,7 @@ def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it
         none, _ = authorship.within(older, [], 9000, room=-50, squeeze=least)
         assert len(none[0]["content"]) == least
         assert authorship.within(none, [], 9000, room=-50) == (none, 0)
+    assert authorship.within(none, [], 9000, room=-50, squeeze=authorship.NEWEST_MIN_CHARS) == (none, 0), "never longer"
 
 
 def test_information_stands_before_the_note_on_requests_under_a_note_of_its_own():
