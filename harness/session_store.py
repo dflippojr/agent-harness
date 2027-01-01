@@ -674,14 +674,14 @@ class SessionStore(CoreStore):
         return [dict(r) for r in rows]
 
     @_reads
-    def session_activity(self) -> list[dict]:
+    def session_activity(self, *, only: str = "") -> list[dict]:
         """Every session's own retention and when it was last active (its newest event, or its creation), for the
-        retention sweep."""
+        retention sweep. With `only`, of the session with that id."""
         with self.lock:
             rows = self.conn.execute(
                 "SELECT s.id, s.app_id, s.status, s.retention_days, MAX(s.created_at, COALESCE("
                 "(SELECT MAX(e.ts) FROM events e WHERE e.session_id = s.id), 0)) AS active_at FROM sessions s"
-            ).fetchall()
+                + (" WHERE s.id = ?" if only else ""), (only,) if only else ()).fetchall()
         return [dict(r) for r in rows]
 
     # approval decisions and smart approval reviews
