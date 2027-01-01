@@ -388,6 +388,7 @@ def _checkpointer(session, ckpt, store):
     checkpointer.db = SimpleNamespace(sessions=SimpleNamespace(get_session=lambda sid: session))
     checkpointer.checkpoint = lambda sid, turn: ckpt
     checkpointer.store = lambda s: store
+    checkpointer.begun = set()
     return checkpointer
 
 
