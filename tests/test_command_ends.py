@@ -260,6 +260,84 @@ def test_a_line_that_names_no_test_is_no_failure(line):
     assert parse_pytest(line) == []
 
 
+def nodeids(log: str) -> list[str]:
+    return [found["nodeid"] for found in parse_pytest(log)]
+
+
+START, FAILURES, SUMMARY = ("=" * 28 + f" {title} " + "=" * 28 + "\n"
+                            for title in ("test session starts", "FAILURES", "short test summary info"))
+HARD, PLAIN = "test_l.py::test_p[a b - c]", "test_l.py::test_f"
+FAILED = f"FAILED {HARD} - assert 0\nFAILED {PLAIN} - assert 0\n"
+ENDS = ["=" * 25 + " 2 failed, 1 passed in 0.02s " + "=" * 25 + "\n", "2 failed, 1 passed in 61.02s (0:01:01)\n"]
+CUT = "\n... [output cut] ...\n"
+SAID = ["ERROR retry for tests/test_l.py::test_ok - gave up", "ERROR see test_l.py::test_ok",  # a log format of the project
+        "ERROR while in test_l.py::test_ok - slow", "FAILED once, again: test_l.py::test_ok",
+        "ERROR tests/test_l.py::test_ok - gave up", "FAILED test_l.py::test_ok[a b] - gave up"]
+
+
+@pytest.mark.parametrize("end", ENDS, ids=["framed", "quiet"])
+@pytest.mark.parametrize("said", SAID)
+def test_a_passed_test_that_a_log_line_names_is_not_listed(said, end):
+    log = START + "test_l.py F.F\n" + FAILURES + f"___ test_f ___\n--- Captured stdout call ---\n{said}\n"
+    assert nodeids(log + SUMMARY + FAILED + end) == [HARD, PLAIN]
+    # also where the test prints pytest's own heading, or a line of `==`
+    for printed in (SUMMARY, "=====\n", "== x ==\n"):
+        assert nodeids(log + printed + SUMMARY + FAILED + end) == [HARD, PLAIN]
+
+
+@pytest.mark.parametrize("log", [
+    f"{SAID[0]}\n.F.F\n" + FAILURES + "___ test_f ___\n" + SUMMARY + FAILED + ENDS[1],       # -q -s
+    f"{SAID[0]}\n...\n3 passed in 0.02s\n" + FAILURES + SUMMARY + FAILED + ENDS[1],          # a run that passed before it
+    START + FAILURES + SUMMARY + FAILED + ENDS[0] + f"{SAID[0]}\n",                          # what came on stderr
+    START + f"{SAID[0]}\n" + CUT + "more\n" + SUMMARY + FAILED + ENDS[0],
+    START + "more\n" + CUT + f"{SAID[0]}\n" + SUMMARY + FAILED + ENDS[0],
+], ids=["printed at once", "an earlier run", "after the result", "before the cut", "after the cut"])
+def test_a_line_outside_the_summary_is_not_listed(log):
+    assert nodeids(log) == [HARD, PLAIN]
+
+
+@pytest.mark.parametrize("options", ["-rN", "stopped"])
+def test_a_log_without_a_summary_lists_no_passed_test(options):
+    log = START + FAILURES + f"--- Captured stdout call ---\n{SAID[0]}\n"
+    assert nodeids(log + (ENDS[0] if options == "-rN" else "")) == []
+
+
+@pytest.mark.parametrize("log", [
+    FAILED,                                                                     # pytest | grep FAILED
+    FAILED + ENDS[1],                                                           # pytest | tail
+    START + FAILURES + "x\n" + CUT + FAILED + ENDS[0],                          # the heading is in what was cut
+    START + FAILURES + "x\n" + CUT + FAILED,                                    # and the result line with -qq
+    FAILURES + "x\n" + SUMMARY + FAILED,                                        # -qq
+    FAILURES + "x\n" + SUMMARY + FAILED + "make: *** [test] Error 1\n",
+    START + FAILURES + SUMMARY + FAILED.replace("\n", "\n== b ==\n==\n- x\n", 1) + ENDS[0],    # whole messages, with CI set
+    START + FAILURES + SUMMARY + FAILED.replace("\n", "\n1 failed in 0.10s\n", 1) + ENDS[0],
+    START + FAILURES + SUMMARY + FAILED + "!!! stopping after 2 failures !!!\n" + ENDS[0],
+    "= FAILURES =\n= short test summary info =\n" + FAILED + "= 2 failed in 0.1s =\n",           # a narrow terminal
+    START + FAILURES + SUMMARY + FAILED + "== warnings summary ==\nx\n" + ENDS[0],
+], ids=["grep", "tail", "cut", "cut, no result", "no result", "no result, more", "== in a message", "a result in a message",
+        "-x", "narrow", "warnings last"])
+def test_no_failure_is_lost_where_the_summary_is_not_plain_to_see(log):
+    assert nodeids(log) == [HARD, PLAIN]
+
+
+def test_a_summary_that_was_cut_keeps_both_its_parts():
+    assert nodeids(START + FAILURES + SUMMARY + FAILED + CUT + FAILED + ENDS[0]) == [HARD, PLAIN] * 2
+
+
+@pytest.mark.parametrize("first", [*ENDS, ""], ids=["framed", "quiet", "no result"])
+def test_two_runs_in_one_check_are_both_read(first):
+    one = f"{FAILURES}{SAID[0]}\n{SUMMARY}{FAILED}"
+    assert nodeids(one + first + one + ENDS[0]) == [HARD, PLAIN] * 2
+    # a second run without a section of failures: what the first listed by a plain name is never lost
+    assert nodeids(one + first + SUMMARY + "SKIPPED [1] test_m.py:3: no\n3 passed, 1 skipped in 0.1s\n").count(PLAIN) == 1
+
+
+@pytest.mark.parametrize("folder", ["a - b", "x y - z", "my tests", "a.b - c"])
+def test_a_failed_test_in_a_folder_with_any_name(folder):
+    (found,) = parse_pytest(SUMMARY + f"FAILED {folder}/test_b.py::test_f - AssertionError: here\n" + ENDS[0])
+    assert (found["file"], found["message"]) == (f"{folder}/test_b.py", "AssertionError: here")
+
+
 def test_reading_a_long_line_takes_time_in_proportion_to_its_length():
     def seconds(line: str) -> float:
         best = float("inf")
