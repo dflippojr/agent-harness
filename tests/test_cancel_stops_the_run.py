@@ -24,7 +24,7 @@ import pytest
 from harness import cli_backends, namespace_audit
 from harness.config import BackendConfig
 from harness.llm import Completion
-from harness.manager import Manager
+from harness.manager import HarnessError, Manager
 from harness.runner import ACTIVE, END_PENDING
 from host_git import needs_host_git
 from test_checkpoints import started
@@ -38,7 +38,7 @@ class Model:
     """Answers every call, and keeps what it was asked. Also the factory of the hosted CLI, which it refuses to start."""
 
     def __init__(self):
-        self.requests, self.clis = [], []
+        self.requests, self.clis, self.docker = [], [], []
 
     async def __call__(self, model, messages, tools, *_args, **_kwargs):
         self.requests.append([m["content"] for m in messages if m["role"] == "user"])
@@ -76,10 +76,13 @@ class Held:
 
 @pytest.fixture
 def model(monkeypatch):
+    model = Model()
+
     async def docker(cmd, **_kwargs):
+        model.docker.append(cmd)
         return 0, "", ""
     monkeypatch.setattr(cli_backends, "run_cmd", docker)
-    return Model()
+    return model
 
 
 def config(tmp_path):
@@ -340,6 +343,46 @@ def test_the_answer_names_the_end_also_when_a_message_comes_before_it(tmp_path, 
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("run", ["works", "has no task"])
+def test_a_message_during_a_cancel_has_a_run_of_its_own(tmp_path, monkeypatch, model, run):
+    """Also while the session is still active: the run that the message would join is the one that ends."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            works, cancelling, go_on = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            if run == "works":
+                async def never(*_args, **_kwargs):
+                    works.set()
+                    await asyncio.Event().wait()
+                with monkeypatch.context() as patch:
+                    patch.setattr(m.runner, "chat", never)
+                    sid = m.create("order two")["id"]
+                    await asyncio.wait_for(works.wait(), scaled(30))
+            else:
+                sid = recorded(m, monkeypatch, "native", "queued")
+            m.runner.chat, real = model, m.runner._record_cancel
+
+            async def hold(sid):
+                cancelling.set()
+                await go_on.wait()
+                await real(sid)
+            monkeypatch.setattr(m.runner, "_record_cancel", hold)
+            cancel = asyncio.create_task(m.cancel(sid))
+            await cancelling.wait()
+            looked, look = threading.Event(), m._refuse_ended
+            monkeypatch.setattr(m, "_refuse_ended", lambda s: (looked.set(), look(s))[1])     # in the write of a message
+            sending = asyncio.create_task(m.send(sid, "don't order"))
+            await asyncio.to_thread(looked.wait, scaled(30))
+            await m.db.for_session(sid).awrite(lambda: None)        # the message's write is over
+            inbox = m.db.sessions.get_session(sid)["inbox"]
+            go_on.set()
+            assert inbox == []
+            assert (await cancel)["status"] == "cancelled"
+            await sending
+            s = await wait_status(m, sid, "done")
+            assert (s["answer"], s["inbox"]) == ("answered", []) and model.asked() == 1
+    asyncio.run(body())
+
+
 @pytest.mark.parametrize("status", ["cancelled", "waiting_app", "waiting_approval"])
 def test_no_late_call_of_a_hosted_cli_replaces_cancelled(tmp_path, monkeypatch, model, status):
     """The CLI's calls come in requests of their own, so one can write while the cancel is being written. Each late write
@@ -432,4 +475,55 @@ def test_a_cancel_that_can_not_be_written_is_no_success(tmp_path, monkeypatch, m
                     await m.cancel(sid)
             assert m.db.sessions.get_session(sid)["status"] == "queued" and sid not in m.runner.user_cancelled
             await stays_cancelled(m, sid, await m.cancel(sid), model)
+    asyncio.run(body())
+
+
+def test_a_cancel_has_one_entry_in_the_audit_also_when_its_client_goes_away(tmp_path, monkeypatch, model):
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            sid = recorded(m, monkeypatch, "native", "queued")
+            written = []
+            monkeypatch.setattr(namespace_audit, "record", lambda _db, _s, _context, action, *, outcome="ok", **_more:
+                                written.append((action, outcome)))
+            held = Held(m, sid, monkeypatch)
+            request = asyncio.create_task(m.cancel(sid))
+            await held.until_asked(request)
+            request.cancel()
+            await asyncio.sleep(0)
+            held.go_on()
+            await asyncio.wait([request], timeout=scaled(30))
+            assert request.cancelled() and m.db.sessions.get_session(sid)["status"] == "cancelled"
+            assert written == [("session.cancel", "ok")]
+            with pytest.raises(HarnessError):       # nothing is left to cancel
+                await m.cancel(sid)
+            assert written == [("session.cancel", "ok"), ("session.cancel", "failure")]
+    asyncio.run(body())
+
+
+# --- what an earlier process may have left ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ran_before", [True, False])
+def test_a_cancel_looks_for_the_cli_of_an_earlier_run_only_if_there_was_one(tmp_path, monkeypatch, model, ran_before):
+    """A message waits for its run, and the server starts anew. The run before may have left a CLI that could not be
+    stopped, which only the session's end still looks for."""
+    cfg = config(tmp_path)
+
+    async def body():
+        async with server(cfg, model) as m:
+            if ran_before:
+                sid = m.create("order two", backend="codex")["id"]
+                await wait_status(m, sid, "failed")
+                await over(m, sid)
+                with monkeypatch.context() as patch:
+                    patch.setattr(m, "_spawn", lambda *args, **kwargs: None)
+                    await m.send(sid, "order three")
+            else:
+                sid = recorded(m, monkeypatch, "hosted", "queued")
+        model.docker.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(Manager, "_spawn", lambda *args, **kwargs: None)
+            async with server(cfg, model) as m:
+                assert (await m.cancel(sid))["status"] == "cancelled"
+                await over(m, sid)
+        assert (f"harness-{sid}-codex" in [cmd[-1] for cmd in model.docker]) == ran_before
     asyncio.run(body())
