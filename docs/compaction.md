@@ -495,10 +495,11 @@ A shortened request comes back whole at the next reset that has room for it, for
 an older one within the limit above. When no other reset is due, the harness
 resets for that alone, at most once for each request. It estimates the room
 before each call from the server's count of the last prompt, so it can be a call
-late, or too early when the request takes more tokens a character than the rest.
-A request that was put back and then shortened again waits for a reset that
-happens for another reason. Like every reset, the one that puts a request back
-drops the exchanges before the latest one.
+late. It can be too early when the request takes more tokens a character than the
+rest, or when the whole prompt has fewer than 1.5 characters a token: the estimate
+doesn't go lower. A request that was put back and then shortened again waits for a
+reset that happens for another reason. Like every reset, the one that puts a
+request back drops the exchanges before the latest one.
 
 When the newest message is shortened, the `compaction` event has
 `newest_message_shortened: true`, and the transcript and the command line say so
@@ -522,7 +523,9 @@ been deleted since.
 A **summary** keeps the messages it stands for beside it, unseen by the model,
 and the next reset puts them back under the same limit. Until then the model has
 the summary's words for them. Only the newest request stays in sight beside the
-summary, when a reset has kept it before.
+summary, when a reset has kept it before. A shortened request that a summary takes
+in counts as put back: if the next reset shortens it again, no reset comes for it
+alone.
 
 ## Workspace guidance and repo map
 
