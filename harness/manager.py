@@ -624,6 +624,8 @@ class Manager:
         `asyncio.gather` would cancel it too, also in its last steps, where it gives back the GPU."""
         if (task := self.tasks.get(sid)) is not None:
             await asyncio.wait([task])
+            if not task.cancelled():
+                task.exception()        # read it, or asyncio logs it as an error that nobody looked at
 
     def resolve_id(self, ref: str, user_id: str | None = None, kind: str | None = None,
                    app: str = EVERY_APP, app_only: bool = False) -> str:
@@ -893,11 +895,12 @@ class Manager:
         try:
             self.end_user_logins.check(backend, end_user)
             async with self._erase_lock(app_id), namespace_audit.login_operation(
-                    self.db, app_id, end_user, context, "login.unlink", backend=backend):
+                    self.db, app_id, end_user, context, "login.unlink", backend=backend), \
+                    contextlib.AsyncExitStack() as held:
                 for sid in self.db.app_session_ids(app_id):
                     s = self.db.sessions.get_session(sid)
                     if s and s.get("end_user") == end_user and s["backend"] == backend and s["status"] in ACTIVE:
-                        await self._stop_run(sid)
+                        await self._stop_and_hold(sid, held)
                 await self.end_user_logins.unlink(app_id, end_user, backend)
         except LoginError as e:
             raise self._login_error(e) from e
@@ -950,10 +953,10 @@ class Manager:
         the member's erase lock (their sessions' erase namespace is their user id), so it waits for an erase of one
         of their sessions in progress and runs whole before the next one."""
         end_user = member_keys.end_user_id(user_id)
-        async with self._erase_lock(user_id):
+        async with self._erase_lock(user_id), contextlib.AsyncExitStack() as held:
             for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
                 if s.get("end_user") == end_user and s["backend"] in backends:
-                    await self._stop_run(s["id"])
+                    await self._stop_and_hold(s["id"], held)
             try:
                 await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
             except (RuntimeError, OSError):     # OSError: there is no docker program
@@ -1368,7 +1371,7 @@ class Manager:
                 "parent_id": s.get("parent_id", ""), "fork_turn": s.get("fork_turn", 0)}
 
     OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure",
-                        "cleanup": "a workspace cleanup", "delete": "a deletion"}
+                        "cleanup": "a workspace cleanup", "delete": "a deletion", "stop": "a stop"}
 
     def _refuse_during_operation(self, sid: str) -> None:
         op = self.operations.get(sid)
@@ -2710,10 +2713,16 @@ class Manager:
             self.runner._sandboxes.setdefault(sid, sandbox)
             raise
 
+    async def _stop_and_hold(self, sid: str, held: contextlib.AsyncExitStack) -> None:
+        """Stop session `sid`, which takes no message until `held` closes: that would start a run with what is being taken
+        away."""
+        await held.enter_async_context(self._claim(sid, "stop", lambda: self._refuse_during_operation(sid)))
+        await self._stop_run(sid)
+
     async def _stop_run(self, sid: str) -> None:
         """Stop session `sid` if it runs, and wait for its run task to be over, its end included: the status is
         final before the run's end (sandbox stop, branch save, transcript) is, and nothing may be written after an
-        erase."""
+        erase. Call it while the session is held (`_claim`): otherwise a message starts a new run, and this waits for it."""
         await self._compare_stop(sid)
         task = self.tasks.get(sid)
         if task is not None and task is not asyncio.current_task():

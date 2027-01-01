@@ -629,7 +629,7 @@ async def signed_in(m, monkeypatch, who: str) -> tuple:
 
 @pytest.mark.parametrize("sent", ["while the run ends", "while the run ends, the audit is slow", "after the run"])
 @pytest.mark.parametrize("who", ["an end user", "a member"])
-def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monkeypatch, no_docker, who, sent):
+def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monkeypatch, no_docker, who, sent):  # noqa: F811 - the fixture
     """Such a run would work with what is being removed, and the one who removes it would wait for the run's end. The
     message is refused and can be sent again."""
     async def body():
@@ -669,7 +669,7 @@ def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monke
                 await asyncio.wait_for(sends[0], scaled(10))
             assert refused.value.status == 409
             assert m.db.sessions.get_session(sid)["status"] == "cancelled" and sid not in m.tasks and len(clis) == 1
-            assert "order three" not in [e["data"].get("content") for e in events(m, sid, "user_message")]
+            assert "order three" not in [e.get("content") for e in events(m, sid, "user_message")]
             m.taken.set()
             await asyncio.wait_for(removal, scaled(10))
             await m.send(sid, "order four")     # nothing holds the session any more
