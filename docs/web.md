@@ -75,8 +75,8 @@ installed app the bar sits above the home indicator (`env(safe-area-inset-bottom
 form a left rail that stays on every page. Scheduled work is called **Jobs** everywhere; the old `#/tasks` links redirect to `#/jobs`.
 
 The Jobs list groups jobs as **Needs attention** (the last run ended ATTENTION, failed or waits on an approval),
-**Scheduled** and **Paused**. A later message in a job's session starts an ordinary run, which changes neither the job's
-result nor its group. Each row has an **Enabled** switch that saves at once, through the same
+**Scheduled** and **Paused**. A message sent after that run has ended starts an ordinary run, which changes
+neither the job's result nor its group. Each row has an **Enabled** switch that saves at once, through the same
 `PUT /api/admin/v1/jobs/{id}` the form uses, and offers Undo in the toast. Tapping the row opens the full form.
 
 Confirmations and short inputs (delete, revoke, cancel, rewind, fork, renames, quotas, the update offer) open an

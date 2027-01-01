@@ -557,7 +557,8 @@ on a new card.". One that a later request of the run can still match stays open.
   "The turn is over, so nothing waits for this decision any more.". No request can match a card in the former form, so it
   closes as soon as its call is asked again, a declined request included.
 - **When a card is answered that nothing waits for.** The CLI may go on without asking again. The session then reads as
-  `running`, unless another card is open, and its running time counts again. The answer still holds if the call comes back.
+  `running`, unless another card is open, and its running time counts again. If the call comes back after all, the rules
+  above say whether the answer holds for it.
 - **The deadline of a card** (`budgets.approval_timeout_seconds`). A card that a request waits for is denied and the run
   ends (`approval_expired`). A card that nothing waits for is closed with the note "Nobody decided it in time and nothing
   waits for it, so the run goes on without it.", and the run goes on. The session then no longer reads as
