@@ -492,10 +492,10 @@ not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
 before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
-tools should be read-only or idempotent, or the App must reconcile its own side effects. A call whose run has ended is
-closed, so `attach()` to a later run doesn't run it. A tool function that is already running when its run ends isn't
-stopped: its result gets 409, which `run()` and `attach()` pass over in silence
-([when a call closes](#when-a-tool-call-closes)).
+tools should be read-only or idempotent, or the App must reconcile its own side effects. A call that is
+[closed](#when-a-tool-call-closes) when `attach()` reads the open calls isn't run. One that closes after that can still be
+run: `run()` and `attach()` don't look again right before each tool function. Nor do they stop a function that is already
+running. Its result gets 409, which both pass over in silence.
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
@@ -905,18 +905,20 @@ A call that you haven't answered closes, and answering it then gets 409:
 - **When its run ends**, whatever ended it: a cancel, a deadline, a failure, or the end of the agent's turn. This goes for
   each open call of the session, and a later run doesn't open it again. No event of its own says so: `run_finished` does.
 - **When its `timeout_seconds` are over** while the run waits for it.
-- **After a restart of the Server**, in a session on the local model: when the run goes on, the agent is told that the call
-  was cut off, and the call closes with that. Until then it is open and an answer gets 200, but the agent doesn't get that
-  answer. If the agent makes the same call again, you get a new call.
+- **When the Server restarts**, in a session on the local model. The run goes on, which can take a while if it has to wait
+  for the GPU, and the agent is told that the call was cut off. If the agent makes the same call again, you get a new call.
 
 A hosted CLI that goes on with its run after a restart asks for the same call again under the same id. That is still the
-call you have, or have answered, so it stays open and you don't get it twice.
+call you have, or have answered since the restart, so it stays open and you don't get it twice.
 
 When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
 
-- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends before
-  the agent has the answer, the agent doesn't get it; on the local model it is told that you had answered.
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends, or the
+  Server restarts, before the agent has the answer, the agent doesn't get it. On the local model it is told that you had
+  answered.
 - **409**: the call was closed first. Nobody gets your answer.
+
+An answer that comes just as `timeout_seconds` are over can get 200 although the agent is told that there was none.
 
 **Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
 does: an order that you place after the cancel is placed. You see it in the 409 to your answer, so undo the action then, or

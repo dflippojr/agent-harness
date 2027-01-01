@@ -359,7 +359,7 @@ class AppToolBroker:
         tells the agent that it was. The end of the run closes the call (SessionStore.update_session), not the cut here,
         which also comes when the Server stops."""
         from .runner import ACTIVE
-        sid = s["id"]
+        sid, asked = s["id"], call_id
         tool = next(t for t in s["app_tools"] if t["name"] == name)
         row = self.db.sessions.get_app_tool_call(sid, call_id)
         if row is not None and f"{sid}:{call_id}" in self._events:  # another call waits for that answer
@@ -372,13 +372,17 @@ class AppToolBroker:
                 call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
         if row is None:
             def publish() -> bool:
-                """In one write with the look at the run, whose end closes the calls that are open by then."""
+                """In one write with the look at the run, whose end closes the calls that are open by then, and with the
+                App's id of the call in what the harness's own loop keeps of the call it executes (`cut_off`)."""
                 current = self.db.sessions.get_session(sid)
                 if current is None or current["status"] not in ACTIVE:
                     return False
                 self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
                 self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
                                                      "timeout_seconds": tool["timeout_seconds"]})
+                executing = current["run"].get("executing") or {}
+                if executing.get("id") == asked:  # never of a hosted CLI, which makes its calls itself
+                    self.db.sessions.patch_run(sid, executing={**executing, "app_call_id": call_id})
                 return True
             if not self.db.for_session(sid).write(publish):
                 raise ToolError(f"the run has ended, so the app was not asked for {name}")
@@ -418,12 +422,13 @@ class AppToolBroker:
         return row["output"]
 
     def cut_off(self, sid: str) -> bool:
-        """Inside the write that tells the agent that its running call of an App's tool was cut off, in the harness's own
-        loop: close the call. Whether the App had answered it, which then stands. The loop makes one call at a time, so it
-        is the newest one, whatever id the App has it under."""
+        """Inside the write that tells the agent that its running call was cut off, in the harness's own loop, and before
+        `run` forgets that call: close it, if it is one of an App's tool. Whether the App had answered it, which then
+        stands. False too for a call that the App never got."""
         close_open_app_calls(self.db.sessions, sid)
-        calls = self.db.sessions.app_tool_calls(sid)
-        return bool(calls) and calls[-1]["status"] == "done"
+        executing = self.db.sessions.get_session(sid)["run"].get("executing") or {}
+        row = self.db.sessions.get_app_tool_call(sid, executing.get("app_call_id") or "")
+        return row is not None and row["status"] == "done"
 
     def submit(self, sid: str, call_id: str, output: str, ok: bool, *, context=None) -> bool:
         def commit():

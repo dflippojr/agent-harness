@@ -21,6 +21,7 @@ from harness.api import create_app
 from harness.apps import AppTool
 from harness.backends.events import Result
 from harness.config import BackendConfig
+from harness.efficiency import seeds_failure
 from harness.fileops import ToolError
 from harness.llm import Completion
 from harness.manager import Manager
@@ -437,6 +438,7 @@ def test_an_answer_that_a_restart_kept_from_the_agent_is_told(tmp_path, then):
                 await wait_status(m, sid, "done")
             [told] = _told(m, sid)
             assert "already answered" in told and _calls(m, sid) == [(PLACE["id"], "done")]
+            assert not seeds_failure({"ok": False, "output": told}, None)  # cut off, like INTERRUPTED: no failed try
         finally:
             await m.stop()
             m.db.close()
