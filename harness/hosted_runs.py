@@ -320,8 +320,9 @@ class HostedRuns:
                          api_key: str, backend_session_id: str, recovered: bool):
         """Start (or resume) the hosted CLI for this attempt and record its billing mode."""
         s = self._live(sid)
-        if s["status"] != "waiting_approval":
-            await self.aset_status(sid, "running")
+        status = self._hosted_status(sid)       # after a restart a card may still be open, or be answered by now
+        if status != "waiting_approval" or s["status"] != status:
+            await self.aset_status(sid, status)
         source = (credential["source"] if use_api_key or credential["source"] == "end_user_login"
                   else "subscription")
         run = self.db.sessions.patch_run(sid, billing_mode="api_key" if use_api_key else backend.billing,
@@ -489,12 +490,22 @@ class HostedRuns:
         longer reads as waiting for it, so its time counts again. Nothing is allowed by this: if its call comes back, a
         person decides it (`_earlier_cards`). A blocking write: no request may take the card between look and close."""
         def close() -> None:
-            if not self._close_open(sid, [approval], LEFT_OVER):
-                return
-            status = self._hosted_status(sid)
-            if self._live(sid)["status"] == "waiting_approval" and status != "waiting_approval":
-                self._status_writer(sid, status, {})()
+            if self._close_open(sid, [approval], LEFT_OVER):
+                self._wait_no_longer(sid)
         self.db.for_session(sid).write(close)
+
+    def card_decided(self, sid: str, aid: str) -> None:
+        """Inside the write of a person's decision: a card of an earlier process that no request waits for changes the
+        status itself, once the CLI has its slot. Before that `_start_cli` looks at the cards, and a request that waits
+        for the card goes on by itself."""
+        if sid in self._held_slots and aid not in self.approval_events:
+            self._wait_no_longer(sid)
+
+    def _wait_no_longer(self, sid: str) -> None:
+        """Inside a write that closed a card: the session reads as waiting only while another one is open."""
+        status = self._hosted_status(sid)
+        if self._live(sid)["status"] == "waiting_approval" and status != "waiting_approval":
+            self._status_writer(sid, status, {})()
 
     async def _cli_limit_reached(self, sid: str, backend_name: str, limit: CliLimitError,
                                  use_api_key: bool) -> None:
@@ -708,7 +719,7 @@ class HostedRuns:
         if existing is not None and (existing["used_at"] is not None or existing["status"] == "cancelled"
                                      or not self._reads(existing, card)):
             existing = None  # it let this call run, closed undecided, or showed something else: this one is another
-        if existing is None and recovered and s["status"] == "waiting_approval":
+        if existing is None and recovered:
             existing = self._recovery_approval(sid, name, args, card)
             if existing is not None and existing["status"] == "cancelled":
                 # Closed at its deadline: it decides nothing, but `_earlier_cards` still has to find it.

@@ -78,7 +78,7 @@ def test_a_later_answer_does_not_replace_the_result_of_the_job(tmp_path, answer)
             assert not any(key.startswith("job_") for e in later for key in e)
             scheduled, *notes = built(m, sid)
             assert scheduled["title"] == "OK: checks"
-            assert [(n["title"], n["message"]) for n in notes] == [(f"Done: {s['title']}", answer)] * 2
+            assert [(n["title"], n["message"]) for n in notes] == [(f"Done: {s['title']}", " ".join(answer.split()))] * 2
     asyncio.run(body())
 
 

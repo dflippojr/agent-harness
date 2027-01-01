@@ -29,12 +29,12 @@ from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
 from .db import Database, finish_then_cancel, raise_pending_cancel
-from .session_store import link_may_approve
+from .session_store import JOB_ANSWER_CHARS, link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
                      base_unconfirmed, pull_request_branch,
-                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
+                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SCHEDULED_RUN, SYSTEM_PROMPT, Runner, new_run,
                      remote_source, when_repository_is_free)
 from .github_auth import MemberOps
 from .scheduler import GpuScheduler
@@ -1305,6 +1305,10 @@ class Manager:
                                                caps=False)
                 self._enforce_queue_caps(current)
                 run = new_run(carry=current["run"])
+                if current.get("job_id"):
+                    run[SCHEDULED_RUN] = current["run"].get(SCHEDULED_RUN) or {
+                        "status": current["status"], "stop_reason": current["stop_reason"],
+                        "answer": current["answer"][:JOB_ANSWER_CHARS]}
                 app_key = self.db.credentials.get_api_key(current["app_id"]) if current.get("app_id") else None
                 if getattr(self, "settings", None):
                     turns, tokens = self.settings.session_budgets(app_key, session=current)
@@ -1716,7 +1720,8 @@ class Manager:
         if backend != before and tool_profiles.refusal(backend, self.cfg.backends.get(backend), profile):
             profile = tool_profiles.DEFAULT             # the new backend can't run the profile; it starts with its own
         result = self.create(self.original_prompt(s["id"]), project=s["project"], target=s["target"],
-                           model=model, backend=backend, title=s["title"], owner_id=s.get("owner_id", "owner"),
+                           model=model, backend=backend, effort=s.get("effort") if backend == before else None,
+                           title=s["title"], owner_id=s.get("owner_id", "owner"),
                            skills=[item["slug"] for item in (s.get("skills") or []) if item.get("slug")],
                            skill_missing="skip", context=context,
                            app=app,
@@ -2484,6 +2489,7 @@ class Manager:
             if not self.db.sessions.decide_approval(approval_id, status, note):
                 raise HarnessError(409, f"approval is already {self.db.sessions.get_approval(approval_id)['status']}")
             self.bus.emit(sid, "approval_decided", {"id": approval_id, "status": status, "note": note})
+            self.runner.card_decided(sid, approval_id)
             namespace_audit.record(self.db, self.db.sessions.get_session(sid), context, "approval.decide",
                                    target=approval_id, kind="approval", metadata={"decision": status})
         with operation_audit.operation(self.db, context, approval_id, "approval.decide",
@@ -3115,7 +3121,8 @@ class Manager:
 
     @staticmethod
     def _failure(s: dict) -> dict | None:
-        failure = (s.get("run") or {}).get("failure") or (s.get("run") or {}).get("provider_failure")
+        run = s.get("run") or {}        # a row of a list has no `run`, and its `failure` instead
+        failure = s["failure"] if "failure" in s else run.get("failure") or run.get("provider_failure")
         if str(s.get("status")) != "failed" or failure:
             return failure
         reason = str(s.get("stop_reason") or "failed")

@@ -59,7 +59,20 @@ def _like_prefix(prefix: str) -> str:
 
 _SESSION_LIST_COLUMNS = (
     "SELECT id, project, target, model, backend, title, status, stop_reason, created_at, updated_at, totals, "
-    "branch, review, workspace_removed, app_id, job_id, job_status, owner_id FROM sessions")
+    "branch, review, workspace_removed, app_id, job_id, job_status, owner_id, "
+    "COALESCE(json_extract(run, '$.failure'), json_extract(run, '$.provider_failure')) AS failure FROM sessions")
+
+
+JOB_ANSWER_CHARS = 300
+
+
+# A job's runs, newest first: each as its scheduled run ended, also when the session has run again since
+# (runner.SCHEDULED_RUN).
+_JOB_RUNS = (
+    "SELECT id, title, COALESCE(json_extract(run, '$.scheduled_run.status'), status) AS status, "
+    "COALESCE(json_extract(run, '$.scheduled_run.stop_reason'), stop_reason) AS stop_reason, job_status, created_at, "
+    f"updated_at, substr(COALESCE(json_extract(run, '$.scheduled_run.answer'), answer), 1, {JOB_ANSWER_CHARS}) AS answer "
+    "FROM sessions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?")
 
 
 def _session_filter(owner_id: str | None, kind: str, target: str | None) -> tuple[str, list]:
@@ -668,9 +681,7 @@ class SessionStore(CoreStore):
     @_reads
     def job_sessions(self, jid: str, limit: int = 10) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute("SELECT id, title, status, stop_reason, job_status, created_at, updated_at, "
-                                     "substr(answer, 1, 300) AS answer FROM sessions WHERE job_id = ? "
-                                     "ORDER BY created_at DESC LIMIT ?", (jid, limit)).fetchall()
+            rows = self.conn.execute(_JOB_RUNS, (jid, limit)).fetchall()
         return [dict(r) for r in rows]
 
     @_reads
