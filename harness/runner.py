@@ -719,7 +719,8 @@ class Runner(HostedRuns):
             return f"Error: unknown tool {name!r}", False
         try:
             with telemetry.span("mcp_tool_call", {"gen_ai.tool.name": name, "harness.backend": s["backend"]}):
-                output = await self._dispatch_mcp(s, grant["approval_call_id"], name, args, grant["approval_id"])
+                output = await self._dispatch_mcp(s, grant["approval_call_id"], name, args, grant["approval_id"],
+                                                  grant["call_id"])
         except (ToolError, OSError, UnicodeError) as e:
             return self._error_result(s, name, args, e), False
         self._taint_from_result(s, name, args, output)  # MCP results are untrusted content like the native tools' (#262)
@@ -788,7 +789,8 @@ class Runner(HostedRuns):
         else:
             self._app_waits.pop(sid, None)
 
-    async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict, approval_id: str | None = None):
+    async def _dispatch_mcp(self, s: dict, call_id: str, name: str, args: dict, approval_id: str | None = None,
+                            cli_call_id: str = ""):
         if name in SPLIT_TOOLS and self.split_mode(s):
             return await self._split_call(s, name, args, call_id, approval_id)
         if self.app_tools is not None and name in self.app_tools.names(s):
@@ -809,7 +811,8 @@ class Runner(HostedRuns):
                 await self._resume_from_app(sid)
             # Parked on the App's reply: its time does not count toward the run's budget (#524).
             try:
-                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume)
+                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume,
+                                                 cli_call_id=cli_call_id)
             finally:
                 if parked["waiting"]:  # cancelled while it waited (a provider limit, a deadline): no reply to resume
                     self._drop_app_wait(sid)
