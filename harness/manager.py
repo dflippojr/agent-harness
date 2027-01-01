@@ -448,6 +448,7 @@ class Manager:
         App's that can't be taken up waits (`not_resumed`) and holds up none of the others."""
         def left(rows: list[dict]) -> list[dict]:
             return [s for s in rows if not app_id or s["id"] not in self.tasks and (only is None or s["id"] in only)]
+        self.db.close_left_app_tool_calls(app_id, self.tasks)  # an App's other sessions may be at work by now (#1363)
         db = self.db.for_app(app_id) if app_id else self.db
         for s in left(db.sessions.sessions_with_run_flag(END_PENDING)):
             if s["status"] not in ACTIVE:
