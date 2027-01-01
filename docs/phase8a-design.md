@@ -628,7 +628,8 @@ match the same call.
     `billing_warning` event.
   - While usage counts toward the subscription (today), no warning is shown.
 - **Limits:**
-  - At a `rejected` status or a hard rate-limit error, the session pauses as `waiting_limit` with the reset time.
+  - At a `rejected` status or a hard rate-limit error, the session pauses as `waiting_limit` until the window that is
+    full resets ("How long a session waits at a usage limit" in `cli-backends.md`).
   - With `fallback: api_key` configured, it resumes on the API key instead and notes that in the transcript and
     tally.
   - Configurable soft stop: `stop_at_utilization` (off by default).
