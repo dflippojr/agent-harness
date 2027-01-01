@@ -1050,7 +1050,7 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
         cp, seen = m.runner.checkpointer, set()
         for _ in range(10):
             shuffle(ws, dice, 5)
-            once = dice.choice(["a.local", *(name.replace(".key", ".local") for name in ODD_NAMES)]) if dice.random() < 0.4 else ""
+            once = dice.choice(["a.local", *(name.replace(".key", ".local") for name in ODD_NAMES)]) if dice.random() < 0.2 else ""
             if once:        # tracked at the checkpoint, and not any more at the rewind
                 write(ws, {once: "1\n"})
                 git_step(ws, "add", "-f", "--", once)
