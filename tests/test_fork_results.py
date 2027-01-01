@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -277,6 +278,37 @@ def test_a_fork_that_cannot_be_recorded_leaves_no_copies(tmp_path, monkeypatch):
         assert made and made[0] != sid
         assert m.db.sessions.get_session(made[0]) is None and stored(m, made[0]) == set()
         assert not list((Path(m.cfg.data_dir) / "checkpoints").glob(made[0]))
+        await m.stop()
+    asyncio.run(body())
+
+
+def test_a_fork_whose_parents_log_cannot_be_read_leaves_nothing(tmp_path, monkeypatch):
+    def folders(m: Manager) -> set[str]:
+        root = Path(m.cfg.data_dir)
+        return {f"{kind}/{p.name}" for kind in ("workspaces", "checkpoints") for p in (root / kind).glob("*")}
+
+    async def body():
+        m = await manager(tmp_path)
+        sid = await idle(m)
+        await add_result(m, sid, 1, FIRST, "mcp__notes__read")
+        turn, before = checkpoint(m, sid), folders(m)
+        rows = {s["id"] for s in m.db.sessions.list_sessions()}
+        assert any(name.endswith(sid) for name in before)
+        fork_made, log = [], app_stores.SessionStore.events
+
+        def fails(self, sid_, *args, **kwargs):
+            fork_made.extend(folders(m) - before)
+            if sid_ == sid and fork_made:
+                raise sqlite3.OperationalError("disk I/O error")
+            return log(self, sid_, *args, **kwargs)
+        with monkeypatch.context() as patched:
+            patched.setattr(app_stores.SessionStore, "events", fails)
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+                await m.fork(sid, turn, "carry on")
+        assert {name.split("/")[0] for name in fork_made} == {"workspaces", "checkpoints"}
+        assert folders(m) == before and {s["id"] for s in m.db.sessions.list_sessions()} == rows
+        fid = await fork(m, sid, turn)  # the next one works
+        assert await read(m, fid, FIRST) == (taint.banner("MCP tool result") + "\n" + FIRST[:40], True)
         await m.stop()
     asyncio.run(body())
 
