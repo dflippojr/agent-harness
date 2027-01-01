@@ -1041,7 +1041,7 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
             shuffle(ws, dice, 5)
             turn = checkpoint(m, sid)
             if dice.random() < 0.3:
-                hosts_own_ignore(tmp_path, monkeypatch, dice.choice([HOSTS, "", "*.txt\n*.local\n"]))
+                hosts_own_ignore(tmp_path, monkeypatch, dice.choice([HOSTS, "", "keep.txt\n*.local\n"]))
             shuffle(ws, dice, 5)
             before, git, commit_before = files(ws), everything(ws), sh(ws, "rev-parse", "HEAD")
             ignored = listed(ws, "ls-files", "-o", "-i", "-z", "--exclude-standard")
