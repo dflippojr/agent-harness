@@ -265,8 +265,8 @@ class Checkpointer:
                 raise Refusal("nothing was rewound: files another program has open (close them and retry): "
                               + several(locked, "; "), 409)
             before = git_state(workspace, ckpt["branch"]) if host_git else None
-            self.begun.add(sid)
             store.hold(sid, plan.current)
+            self.begun.add(sid)
             try:
                 end_open_state(workspace, before)
                 reset_branch(workspace, ckpt["head"], ckpt["branch"])

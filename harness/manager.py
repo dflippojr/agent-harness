@@ -1420,7 +1420,8 @@ class Manager:
             # ends, so the next send never runs the later conversation against the earlier files.
             def record() -> None:
                 cp.commit_rewind(sid, turn, done.saved)
-                self.db.after_commit(lambda: (self.unsettled.discard(sid), self.unread.discard(sid)))
+                self.db.after_commit(lambda: self.unsettled.discard(sid))
+                self.db.after_commit(lambda: self.unread.discard(sid))
             try:
                 await self.db.for_session(sid).awrite(record)
             except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
