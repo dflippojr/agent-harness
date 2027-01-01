@@ -3198,12 +3198,12 @@ class Runner(HostedRuns):
         data.update(prompt_tokens=summary.prompt_tokens, completion_tokens=summary.completion_tokens,
                     totals=totals)
         if summary.content.strip():
-            context = compaction.apply_summary(context, start, end, summary.content,
-                                               notes=s["run"].get("notes", ""),
-                                               limit=authorship.limit_chars(n), known=self.log_senders(s))
+            whole, context = context, compaction.apply_summary(
+                context, start, end, summary.content, notes=s["run"].get("notes", ""),
+                limit=authorship.limit_chars(n), known=self.log_senders(s))
             after = compaction.estimate_tokens(context, cpt) + overhead
             data.update(tier="summary", tokens_after=after, summarized_messages=end - start,
-                        summary=summary.content)
+                        summary=summary.content, **self._left_out(whole, context))
         return context
 
     def _quote_check(self, s: dict, run: dict, answer: str) -> list[str]:
