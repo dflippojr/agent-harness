@@ -286,6 +286,33 @@ def test_an_undone_rewind_puts_orig_head_back(tmp_path, monkeypatch):
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("kind", ["link", "pipe", "folder"])
+@pytest.mark.parametrize("name", ["MERGE_MSG", "MERGE_HEAD"])
+def test_an_undone_rewind_writes_through_nothing_that_came_in_the_notes_place(tmp_path, monkeypatch, name, kind):
+    """It comes between the rewind's end of the merge and the undo. No merge is open then, and Merge is refused."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        open_merge(ws)
+        note, outside = ws / ".git" / name, tmp_path / "outside"
+
+        def plant(*_args):
+            assert notes(ws) == {}
+            put(ws / ".git", name, kind, outside)
+            raise OSError("disk full")
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpointer, "reset_branch", plant)
+            with pytest.raises(HarnessError, match="could not be put back"):
+                await m.rewind(sid, 1)
+        if kind == "link":
+            assert note.is_symlink() and outside.read_text().strip() == sh(ws, "rev-parse", "origin/main")
+        assert name == "MERGE_HEAD" or not os.path.lexists(ws / ".git" / "MERGE_HEAD")
+        with pytest.raises(HarnessError, match="rewind to a checkpoint"):
+            await m.review(sid, "merge")
+        await m.stop()
+
+    asyncio.run(body())
+
+
 @pytest.mark.parametrize("step", ["reset_branch", "put_git_state", "put_open_state"])
 def test_a_merge_stays_ended_when_its_rewind_is_not_undone(tmp_path, monkeypatch, step):
     """Merge and Push are refused then, as a message is, until a rewind succeeds."""
@@ -402,7 +429,7 @@ def test_a_checkpoint_store_that_cant_be_read_doesnt_refuse_merge_and_push(tmp_p
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("unread", ["store", "row"])
+@pytest.mark.parametrize("unread", ["store", "row", "store, after it was recorded"])
 def test_a_cut_off_rewind_refuses_merge_also_when_its_store_or_row_cant_be_read(tmp_path, monkeypatch, unread):
     """It was on its way forward to a finished merge: the branch has main's work already, and the files don't."""
     class Cut(BaseException):
@@ -415,6 +442,9 @@ def test_a_cut_off_rewind_refuses_merge_also_when_its_store_or_row_cant_be_read(
     def no_row(*_args):
         raise sqlite3.DatabaseError("database disk image is malformed")
 
+    def unreadable(*_args):
+        raise PermissionError(13, "Permission denied")
+
     async def body():
         m, sid, ws, src = await session(tmp_path)
         finish_merge(ws)
@@ -426,7 +456,13 @@ def test_a_cut_off_rewind_refuses_merge_also_when_its_store_or_row_cant_be_read(
                 m.runner.checkpointer.restore(sid, turn)
         assert says_it_has_main(ws) and not (ws / "others.txt").exists()
         await m.stop()
-        if unread == "store":
+        if unread == "store, after it was recorded":
+            m = restart(m)
+            await m.start(maintenance=False)
+            assert checkpoints.UNSETTLED in m.db.sessions.get_session(sid)["run"]
+            await m.stop()
+            monkeypatch.setattr(checkpoints.Store, "holds", unreadable)
+        if unread != "row":
             spoil(m, sid)
         m = restart(m)
         with monkeypatch.context() as broken:

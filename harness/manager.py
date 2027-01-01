@@ -304,6 +304,9 @@ class Manager:
         # Sessions whose rewind restored the files but could neither record itself nor put them back (the run field
         # `checkpoints.UNSETTLED` keeps it across a restart, when its write succeeds): a send is refused meanwhile.
         self.unsettled: set[str] = set()
+        # Those of `unsettled` whose checkpoint store can't be read, and of which no failed rewind is known: sends are
+        # refused there too, Merge and Push aren't.
+        self.unread: set[str] = set()
         self.compare_busy: set[tuple[str, str]] = set()  # (owner, group) with a pick or discard in progress
         # Add-on modules (harness/modules.py): built here so a module's backup participant joins Maintenance.
         from .modules import ModuleHost
@@ -1417,7 +1420,7 @@ class Manager:
             # ends, so the next send never runs the later conversation against the earlier files.
             def record() -> None:
                 cp.commit_rewind(sid, turn, done.saved)
-                self.db.after_commit(lambda: self.unsettled.discard(sid))
+                self.db.after_commit(lambda: (self.unsettled.discard(sid), self.unread.discard(sid)))
             try:
                 await self.db.for_session(sid).awrite(record)
             except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
@@ -1444,7 +1447,8 @@ class Manager:
         except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
             log.exception("could not look for rewinds that the last daemon left unfinished")
             return
-        self.unsettled.update(unread)  # in memory only: the next start looks at them again
+        for sid in unread:  # in memory only: the next start looks at them again
+            self._unsettle_unread(cp, sid)
         for s, store in unfinished:
             sid = s["id"]
             if sid in self.operations:      # an App's store that is read later: this rewind is only not over yet
@@ -1457,23 +1461,35 @@ class Manager:
                     if not await self._unsettle(sid):
                         continue  # still held: the next start finds it again
                 await asyncio.to_thread(store.release, sid)
+                cp.begun.discard(sid)
             except Exception:  # noqa: BLE001 - one session's trouble must not keep the daemon from starting
                 self.unsettled.add(sid)
                 log.exception("could not settle the unfinished rewind of %s", sid)
 
     async def _unsettle_if_held(self, cp, s: dict) -> None:
         """After a rewind that failed: a workspace that is still held was not put back, so the session is unsettled.
-        So it is when the hold cannot be read, and then whatever is held stays for the next start."""
+        So it is when the hold cannot be read, and then whatever is held stays for the next start. But a rewind that
+        changed nothing yet is no failed one."""
         sid = s["id"]
         try:
             store = cp.store(s)
             held = await self._settled_thread(store.holds, sid)
         except Exception:  # noqa: BLE001 - not known to be put back
             log.exception("could not tell whether the failed rewind of %s was undone", sid)
-            await self._unsettle(sid)
+            if sid in cp.begun:
+                await self._unsettle(sid)
+            else:
+                self._unsettle_unread(cp, sid)
             return
         if held and await self._unsettle(sid):
             await self._settled_thread(store.release, sid)
+
+    def _unsettle_unread(self, cp, sid: str) -> None:
+        """A checkpoint store that can't be read: refuse sends, and Merge and Push too if a rewind is known to have
+        changed the workspace, now or before."""
+        if sid not in cp.begun and sid not in self.unsettled:
+            self.unread.add(sid)
+        self.unsettled.add(sid)
 
     async def _unsettle(self, sid: str) -> bool:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends
@@ -1481,6 +1497,7 @@ class Manager:
         Returns whether it is recorded too; if not, the caller keeps the workspace held, for the next start to
         find."""
         self.unsettled.add(sid)
+        self.unread.discard(sid)
 
         def mark() -> None:
             self.db.sessions.patch_run(sid, **{checkpoints.UNSETTLED: time.time()})
@@ -2234,8 +2251,8 @@ class Manager:
             raise HarnessError(409, "the session's workspace is gone")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
-        if action != "discard":     # the branch can have main's work where the files don't
-            self._refuse_unsettled(s)
+        if action != "discard" and (sid not in self.unread or s["run"].get(checkpoints.UNSETTLED)):
+            self._refuse_unsettled(s)       # the branch can have main's work where the files don't
         if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
             raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
                                     "whether its base branch is the project's own. To merge it yourself: ask the agent to "

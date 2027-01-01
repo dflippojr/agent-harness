@@ -52,6 +52,9 @@ class Checkpointer:
     def __init__(self, cfg, db, bus):
         self.cfg, self.db, self.bus = cfg, db, bus
         self._unreclaimed: dict[str, int] = {}      # checkpoints taken per session since its last reclaim
+        # Sessions with a rewind that got as far as its hold, after which it changes the workspace, and that isn't over;
+        # also one that the last daemon left. So that is known when the store can't be read afterwards.
+        self.begun: set[str] = set()
 
     def store(self, s: dict) -> Store:
         from .principal import session_user_id
@@ -262,6 +265,7 @@ class Checkpointer:
                 raise Refusal("nothing was rewound: files another program has open (close them and retry): "
                               + several(locked, "; "), 409)
             before = git_state(workspace, ckpt["branch"]) if host_git else None
+            self.begun.add(sid)
             store.hold(sid, plan.current)
             try:
                 end_open_state(workspace, before)
@@ -274,6 +278,7 @@ class Checkpointer:
                 error, undone = self._undo(sid, store, workspace, plan.current, before, e, status)
                 if undone:                  # else it stays held, so the next start finds the session unsettled
                     store.release(sid)
+                    self.begun.discard(sid)
                 raise error from e
         return Restored(sid, saved, store, workspace, plan.current, before)
 
@@ -286,10 +291,10 @@ class Checkpointer:
             self.release(done)
         return error, undone
 
-    @staticmethod
-    def release(done: Restored) -> None:
+    def release(self, done: Restored) -> None:
         """End a rewind that is recorded or marked unsettled: the workspace as it was before may now be reclaimed."""
         done.store.release(done.sid)
+        self.begun.discard(done.sid)
 
     def unfinished_rewinds(self, roots: list[Path] | None = None) -> tuple[list[tuple[dict, Store]], list[str]]:
         """The sessions whose last rewind never reached its `release` (the daemon ended first), each with its store;
@@ -306,6 +311,7 @@ class Checkpointer:
                 try:
                     store = Store(base)
                     if store.holds(base.name):
+                        self.begun.add(base.name)
                         s = self.db.sessions.get_session(base.name)
                         if s is not None and self.store(s).base == base:
                             found.append((s, store))
