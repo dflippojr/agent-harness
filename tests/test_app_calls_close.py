@@ -21,7 +21,6 @@ from harness.api import create_app
 from harness.apps import AppTool
 from harness.backends.events import Result
 from harness.config import BackendConfig
-from harness.efficiency import seeds_failure
 from harness.fileops import ToolError
 from harness.llm import Completion
 from harness.manager import Manager
@@ -242,8 +241,8 @@ class _Counted:
 
 @pytest.mark.parametrize("at", range(4))
 def test_a_result_between_two_writes_of_a_cancel_wins_or_loses_whole(tmp_path, monkeypatch, at):
-    """The result comes just before the `at`-th write of the cancel. 200: the call is done, and the agent isn't told that
-    the cancel stopped it. 409: the call is closed, and the agent is told so."""
+    """The result comes just before the `at`-th write of the cancel. 200: the call is done, and the agent has the result.
+    409: the call is closed, and the agent is told so."""
     async def body():
         async with shop(tmp_path, [Completion(tool_calls=[PLACE]), Completion(content="ok")]) as app:
             m, answers = app.m, []
@@ -259,7 +258,7 @@ def test_a_result_between_two_writes_of_a_cancel_wins_or_loses_whole(tmp_path, m
             assert answers == [200 if at == 0 else 409]
             [(_, state)], [told] = _calls(m, sid), _told(m, sid)
             if answers == [200]:
-                assert state == "done" and "already answered" in told and told != CANCELLED
+                assert (state, told) == ("done", "ordered")
             else:
                 assert (state, told) == ("expired", CANCELLED)
     asyncio.run(body())
@@ -274,8 +273,7 @@ def test_a_result_just_before_a_cancel_wins(tmp_path):
             await app.m.cancel(sid)  # nothing ran in between
             assert app.m.db.sessions.get_session(sid)["status"] == "cancelled"
             assert _calls(app.m, sid) == [(PLACE["id"], "done")]
-            [told] = _told(app.m, sid)
-            assert told != CANCELLED and "already answered" in told
+            assert _told(app.m, sid) == ["ordered"]
             assert await app.answer(sid, PLACE["id"]) == 409  # a second answer, as ever
     asyncio.run(body())
 
@@ -320,7 +318,7 @@ def test_a_call_that_could_not_be_written_is_not_called_answered(tmp_path, monke
             await wait_status(app.m, sid, "failed")
             assert _calls(app.m, sid) == [(PLACE["id"], "done")]
             first, second = _told(app.m, sid)
-            assert first == "ordered" and "already answered" not in second
+            assert first == "ordered" and second.startswith("Stopped: the run failed while this ran")
     asyncio.run(body())
 
 
@@ -436,9 +434,7 @@ def test_an_answer_that_a_restart_kept_from_the_agent_is_told(tmp_path, then):
             else:
                 free.set()
                 await wait_status(m, sid, "done")
-            [told] = _told(m, sid)
-            assert "already answered" in told and _calls(m, sid) == [(PLACE["id"], "done")]
-            assert not seeds_failure({"ok": False, "output": told}, None)  # cut off, like INTERRUPTED: no failed try
+            assert _told(m, sid) == ["ordered"] and _calls(m, sid) == [(PLACE["id"], "done")]
         finally:
             await m.stop()
             m.db.close()

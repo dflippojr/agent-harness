@@ -924,17 +924,24 @@ A call that you haven't answered closes, and answering it then gets 409:
 - **When the Server restarts**, in a session on the local model. The run goes on, which can take a while if it has to wait
   for the GPU, and the agent is told that the call was cut off. If the agent makes the same call again, you get a new call.
 
-A hosted CLI that goes on with its run after a restart asks for the same call again under the same id. That is still the
-call you have, or have answered since the restart, so it stays open and you don't get it twice.
+A hosted CLI that goes on with its run after a restart makes the call again that it was waiting for. The Server takes a call
+of the same tool with the same arguments for that call, also under a new id. So if you haven't answered it, it is still the
+open call that you have; if you have, before the restart or since, the CLI gets that answer. You don't get it twice.
+
+That holds until the Server has read the CLI's report of the result, which mostly follows at once. If the Server stops before
+that, it can't know whether the CLI has the answer, and hands it over again rather than have you do the same thing twice. So
+if the agent then makes an equal call on purpose, later in the same run, the first of those gets the earlier answer and
+doesn't reach you. Once the report has been read, an equal call is a new one.
 
 When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
 
-- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends, or the
-  Server restarts, before the agent has the answer, the agent doesn't get it. On the local model it is told that you had
-  answered.
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. On the local model the
+  agent gets the answer even if the run ends, or the Server restarts, before it had it. After the end of a run it reads the
+  answer in the next one. A hosted CLI doesn't get it any more once the run has ended.
 - **409**: the call was closed first. Nobody gets your answer.
 
-An answer that comes just as `timeout_seconds` are over can get 200 although the agent is told that there was none.
+The same goes for an answer that comes just as `timeout_seconds` are over: 200 and the agent gets it, or 409 and the agent is
+told that the time is over.
 
 **Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
 does: an order that you place after the cancel is placed. You see it in the 409 to your answer, or with the Python SDK in
