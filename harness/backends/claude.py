@@ -28,8 +28,8 @@ from ..cli_backends import (EMPTY_MCP_CONFIG, HARDENING, WORKSPACE, CliBackendEr
 from ..mcp_server import TOKEN_ENV, mcp_config
 from ..workspace_guidance import GUIDANCE_LIMIT, cap, read_workspace_file
 from .card_text import as_json, field, path_field, quoted, statement, tool_card, with_direction
-from .events import (Assistant, Delta, Event, PermissionRequest, RateLimits, Session, ToolCall, ToolResult, obj,
-                     result_of, text_of)
+from .events import (Assistant, Delta, Event, PermissionRequest, RateLimits, Session, ToolCall, ToolResult, at_least,
+                     epoch, obj, result_of, text_of)
 
 REASONING_DELTAS = ("thinking_delta", "reasoning_delta")
 
@@ -115,12 +115,33 @@ def project_memory(workspace: Path) -> str:
     return "\n\n" + body if body else ""
 
 
+def window_seconds(name: str) -> float:
+    """The length of a usage window by its name (`five_hour`, `seven_day`, `seven_day_opus`, ...), 0.0 for another."""
+    return 5 * 3600.0 if name == "five_hour" else 7 * 86400.0 if name.startswith("seven_day") else 0.0
+
+
+def limit_end(info: dict) -> tuple[float, float]:
+    """When a reached limit is over, and the length of its window: of the windows that are full, the one that ends last.
+    A `rejected` report names one itself (`rateLimitType`, `resetsAt`, or else its time in `unifiedWindows`), which
+    counts unless `unifiedWindows` says that it has room and another has none. (0, 0) when no window is known to be full,
+    or none of them says when it ends."""
+    windows = obj(info, "unifiedWindows")
+    full = {name: (epoch(window.get("resetsAt")), window_seconds(name)) for name, window in windows.items()
+            if isinstance(window, dict) and at_least(window.get("utilization"), 1)}
+    ends, named = list(full.values()), str(info.get("rateLimitType") or "")
+    if info.get("status") == "rejected" and (not full or named in full or named not in windows):
+        ends.append((epoch(info.get("resetsAt") or obj(windows, named).get("resetsAt")), window_seconds(named)))
+    return max(ends, default=(0.0, 0.0))
+
+
 class ClaudeTranslator:
     """One Claude Code process's stream-json records as neutral events. A tool result names only its call id, so the
-    tool names that assistant messages and permission requests announced are kept by id."""
+    tool names that assistant messages and permission requests announced are kept by id. The latest usage report is kept
+    for a turn that fails on a limit."""
 
     def __init__(self) -> None:
         self.tool_names: dict[str, str] = {}
+        self.limits: dict = {}
 
     def translate(self, record: object) -> list[Event]:
         if not isinstance(record, dict):
@@ -138,12 +159,17 @@ class ClaudeTranslator:
         if type_ == "control_request":
             return self._permission(record)
         if type_ == "rate_limit_event":
-            info = obj(record, "rate_limit_info")
-            return [RateLimits(info, limit_reached=info.get("status") == "rejected",
-                               resets_at=float(info.get("resetsAt") or 0), billing=True)]
+            info = self.limits = obj(record, "rate_limit_info")
+            reached = info.get("status") == "rejected"
+            resets_at, window = limit_end(info) if reached else (
+                epoch(info.get("resetsAt")), window_seconds(str(info.get("rateLimitType") or "")))
+            return [RateLimits(info, limit_reached=reached, resets_at=resets_at, window=window, billing=True)]
         if type_ == "result":
             result = result_of(record)
-            return [replace(result, limit_reached=result.is_error and "rate limit" in result.answer.lower())]
+            if not result.is_error or "rate limit" not in result.answer.lower():
+                return [result]
+            resets_at, window = limit_end(self.limits)
+            return [replace(result, limit_reached=True, resets_at=resets_at, window=window)]
         return []
 
     @staticmethod

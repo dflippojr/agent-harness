@@ -56,6 +56,10 @@ HAND_BACK_TIMEOUT = 600  # seconds for the `chown -R` container: a large node_mo
 HAND_BACK_RM_TIMEOUT = 60  # seconds for removing that container afterwards
 
 
+def hand_back_name() -> str:
+    return f"harness-handback-{uuid.uuid4().hex}"
+
+
 def _daemon_ids() -> tuple[int, int] | None:
     """The daemon user's uid and gid where the root sandbox can leave files it can't remove: Linux. Windows and macOS
     run Docker Desktop, which maps a bind mount's ownership to the host user, so they need no hand-back (None)."""
@@ -65,7 +69,7 @@ def _daemon_ids() -> tuple[int, int] | None:
 
 
 def _docker(args: list[str], timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False,
+    return subprocess.run(["docker", *args], capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
@@ -475,29 +479,30 @@ class Maintenance:
 
     def remove_workspace(self, sid: str, *, hand_back: bool = True) -> bool:
         """Delete session `sid`'s workspace and checkpoints. False when its path escapes the account root or is another
-        folder than the session's own, so nothing was deleted. An OSError from the removal propagates, and the session
-        keeps `workspace_removed=0` and its checkpoint rows (#1066). A caller on the event loop passes
-        `hand_back=False`: the hand-back's container can take minutes, and the scheduled cleanup hands the tree back
-        later."""
+        folder than the session's own, so nothing was deleted: no caller may say then that it was. An OSError from the
+        removal propagates, and the session keeps `workspace_removed=0` and its checkpoint rows (#1066). A caller on the
+        event loop passes `hand_back=False`: the hand-back's container can take minutes, and the scheduled cleanup hands
+        the tree back later."""
         s = self.db.sessions.get_session(sid)
-        path = Path(s["workspace"])
-        dirs = storage.session_dirs(self.cfg, s)
-        root = dirs["workspaces"]
+        path, root = Path(s["workspace"]), storage.session_dirs(self.cfg, s)["workspaces"]
         try:
-            storage.require_contained(path, root)
-        except storage.ContainmentError:
-            log.warning("refusing to delete workspace for %s: path escapes the account root", sid)
-            return False
-        if not storage.is_own_workspace(path, root, sid):
-            log.warning("refusing to delete workspace for %s: its record names another folder", sid)
+            storage.require_own_workspace(path, root, sid)
+        except storage.ContainmentError as e:
+            log.warning("refusing to delete workspace for %s: %s", sid, storage.readable(str(e)))
             return False
         self._remove_contained(path, root, hand_back=hand_back)
-        # Checkpoints are host-side and never mounted into a sandbox, so no sandbox left them root-owned, and their
-        # folder is outside the workspace root the hand-back is confined to: never hand it back.
-        self._remove_contained(dirs["checkpoints"] / sid, dirs["checkpoints"], hand_back=False)
-        self.db.sessions.delete_checkpoints(sid, [c["turn"] for c in self.db.sessions.checkpoints(sid, hidden=None)])
+        self.remove_checkpoints(s)
         self.db.sessions.update_session(sid, workspace_removed=1)
         return True
+
+    def remove_checkpoints(self, s: dict) -> None:
+        """Delete the own checkpoints of session `s`, `<checkpoints>/<session id>`, wherever its recorded workspace is, and
+        then their rows. OSError when they stay, also for a link there."""
+        root = storage.session_dirs(self.cfg, s)["checkpoints"]
+        # Checkpoints are host-side and never mounted into a sandbox, so no sandbox left them root-owned, and their
+        # folder is outside the workspace root the hand-back is confined to: never hand it back.
+        self._remove_contained(storage.own_workspace(root, s["id"]), root, hand_back=False)
+        self.db.sessions.delete_checkpoints(s["id"], [c["turn"] for c in self.db.sessions.checkpoints(s["id"], hidden=None)])
 
     def _remove_contained(self, path: Path, root: Path, *, hand_back: bool = True) -> None:
         """remove_tree(path), handing a tree the root sandbox left behind back to the daemon user first when the
@@ -509,12 +514,20 @@ class Maintenance:
                 raise
             remove_tree(path)
 
-    def _hand_back(self, path: Path, root: Path, only: str = "") -> bool:
+    @staticmethod
+    def end_hand_back(name: str, over: Callable[[], bool]) -> None:
+        """Remove the container `name` of a hand-back until that is `over`: it may only just be starting."""
+        while not over():
+            _remove_helper(name)
+            time.sleep(0.2)
+
+    def _hand_back(self, path: Path, root: Path, only: str = "", name: str = "") -> bool:
         """`chown -R` the tree at `path` (or `only` that entry of it) to the daemon user in a throwaway sandbox
         container, as bakeoff's `give_back` does. The mount is `path` either way: the sandbox can't swap that for a
         link, but it can swap `only`, which then leads nowhere outside the container. False when there is nothing to
-        hand back: not a Linux host, a tree the daemon already owns, or a path that isn't inside `root` (which never
-        reaches Docker). Raises PermissionError when the hand-back itself fails, Docker missing included."""
+        hand back: not a Linux host, a tree the daemon already owns, or a path that isn't a folder right in `root` itself,
+        such as a link to another session's (which never reaches Docker). Raises PermissionError when the hand-back itself
+        fails, Docker missing included."""
         ids = _daemon_ids()
         if ids is None or storage.is_reparse_point(root):
             return False
@@ -523,15 +536,16 @@ class Maintenance:
         except storage.ContainmentError:
             log.warning("refusing to hand back %s: path escapes the account root", path.name)
             return False
-        if resolved == storage.resolve_path(root) or "," in str(resolved) or not _owned_by_other(resolved / only, ids[0]):
-            return False  # never the root itself; a comma would end --mount's source= field
+        if resolved != storage.resolve_path(root) / path.name or "," in str(resolved) \
+                or not _owned_by_other(resolved / only, ids[0]):
+            return False  # never the root itself, nor where a link leads; a comma would end --mount's source= field
         uid, gid = ids
         sb = self.cfg.sandbox
         # A timeout kills only the docker CLI, and the container would chown on. So it has a name of its own to remove
         # it by afterwards, the limits of a sandbox, and, should that removal fail too, this install's label and a
         # session label that names no session, which the next sweep's container pass (_containers) removes as an
         # orphan.
-        name = f"harness-handback-{uuid.uuid4().hex}"
+        name = name or hand_back_name()
         args = ["run", "--rm", "--name", name, "--label", "agent-harness.handback=1",
                 "--label", f"agent-harness.session={name}", "--label", f"{INSTALL_LABEL}={install_identity(self.cfg.data_dir)}",
                 "--network", "none",

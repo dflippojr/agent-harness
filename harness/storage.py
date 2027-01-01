@@ -244,6 +244,14 @@ def is_own_workspace(path: Path, root: Path, sid: str) -> bool:
         return False
 
 
+def require_own_workspace(path: Path, root: Path, sid: str) -> None:
+    """Refuse to remove `path`, the workspace in the record of session `sid`, unless it is the session's own and no link out
+    of `root`. The ContainmentError says why, for the log."""
+    if not is_own_workspace(path, root, sid):
+        raise ContainmentError("its record names another folder")
+    require_contained(path, root)
+
+
 def is_there(path: Path) -> bool:
     """Whether something is at `path`, a link that leads nowhere included. Nothing is where a name in it is one that no
     file there can have. OSError when it can't be told."""

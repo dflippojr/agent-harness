@@ -67,10 +67,10 @@ def _start_from_template(path: Path) -> None:
 
 
 @functools.wraps(real_init)
-def _init(self, path, migrations=None):
-    if migrations is None and _what_migrates() == _unpatched:
+def _init(self, path, migrations=None, *, must_exist=False):
+    if migrations is None and not must_exist and _what_migrates() == _unpatched:
         _start_from_template(path)
-    real_init(self, path, migrations)
+    real_init(self, path, migrations, must_exist=must_exist)
 
 
 # YAML -------------------------------------------------------------------------------------------------------------------

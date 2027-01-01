@@ -39,6 +39,7 @@ STORES: dict[str, type[CoreStore]] = {"credentials": CredentialStore, "sessions"
 INFRASTRUCTURE = frozenset({
     "conn", "lock", "reading", "read", "aread", "write", "awrite", "in_transaction", "after_commit", "after_rollback",
     "close", "for_session", "for_app", "get_meta", "set_meta",
+    "check_place", "copy_to",   # the file itself: whether it is in its place, and a copy of it for a backup
 })
 # The six names the shim forwarded last (credentials, #992 stage 6 part 4).
 LAST_FORWARDED = ("create_api_key", "api_key_by_secret", "get_api_key", "list_api_keys", "get_api_key_listing",
