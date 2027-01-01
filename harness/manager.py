@@ -28,14 +28,15 @@ from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, nests_deeper, show
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
+from .compaction import named_digests
 from .db import Database, finish_then_cancel, raise_pending_cancel
 from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
                      base_unconfirmed, pull_request_branch, TARGET_REQUEST,
-                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
-                     remote_source, when_repository_is_free)
+                     INHERITED_BANNERS, MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
+                     on_branch, remote_source, when_repository_is_free)
 from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
@@ -1250,6 +1251,13 @@ class Manager:
         content = planning.with_prompt(context[0]["content"], self._plan_prompt(backend, kind))
         return context if content == context[0]["content"] else [{**context[0], "content": content}, *context[1:]]
 
+    def _fork_prompt(self, context: list, parent: dict, branch: str, backend: str) -> list:
+        """A fork's `context` with the system prompt of the session it becomes (#641): with its own branch, '' when it
+        has no repository (#1373), and the plan sentence as its backend has it."""
+        if parent.get("branch") and context and context[0].get("role") == "system":
+            context = [{**context[0], "content": on_branch(context[0]["content"], branch)}, *context[1:]]
+        return self._with_plan_prompt(context, backend, parent.get("kind", "agent"))
+
     def _optional_prompts(self, spec, defaults: dict, app: dict | None) -> str:
         """Homelab, memory, web and search sections a non-chat session gets when its project and app allow them."""
         extra = ""
@@ -1676,11 +1684,9 @@ class Manager:
             else:
                 base_context = authorship.marked(saved_context, self.runner.log_senders(parent))
                 context = base_context + [{"role": "user", "content": prompt}]
-            # The fork may run on another backend than its parent: its prompt follows the session it becomes (#641).
             backend = choice["backend"] if choice is not None else parent.get("backend", "local")
-            kind = parent.get("kind", "agent")
-            context = self._with_plan_prompt(context, backend, kind)
-            base_context = self._with_plan_prompt(base_context, backend, kind)
+            context, base_context = (self._fork_prompt(c, parent, git_fields.get("branch", ""), backend)
+                                     for c in (context, base_context))
         except (projects.GitError, OSError) as e:
             remove_tree(workspace)
             remove_tree(cp.store({**parent, "id": new_sid}).base)
@@ -1688,13 +1694,15 @@ class Manager:
         now = time.time()
         moved = choice is not None and not choice["same"]
         # A fork is a new session: it gets its own trace, as `create` makes one, never its parent's (#1107).
-        dropped = {"backend_session_id", "trace"} | ({"backend_auth"} if moved else set())
+        dropped = {"backend_session_id", "trace", INHERITED_BANNERS} | ({"backend_auth"} if moved else set())
         run = new_run(carry={k: v for k, v in parent["run"].items()
                              if k not in dropped and k not in checkpoints.TURN_RUN_KEYS})
         trace = telemetry.tracer().new_trace()
         if trace:
             run["trace"] = {**trace, "started_at": now}
         run.update(carried)                                 # the agent's state and notes as of the checkpoint
+        # What the checkpoint's context names, never what the new prompt does: that could be from after the checkpoint.
+        named = named_digests(base_context)
         for key in ("max_turns", "max_completion_tokens"):
             if key in parent["run"]:
                 run[key] = parent["run"][key]
@@ -1725,8 +1733,15 @@ class Manager:
             self._insert_created(session, None, [], "", prompt)
             ckpt = cp.checkpoint(sid, int(turn))
             self.db.sessions.add_checkpoint(new_sid, int(turn), ckpt["sha"], ckpt["head"], session["branch"])
+            for digest in named:       # looked up as the parent's: another session's is not found, whatever names it
+                content = self.db.sessions.full_artifact(sid, digest)
+                if content is not None:
+                    self.db.sessions.put_artifact(new_sid, digest, content)
             self.bus.emit(new_sid, "forked", forked)
         try:
+            banners = self.runner.artifact_banners(parent, named)
+            if banners:
+                run[INHERITED_BANNERS] = banners        # `run` is the session's own
             await self._settled_thread(cp.store(session).save_context, int(turn), base_context, carried)
             await self.db.for_session(sid).awrite(insert_fork)
         except Exception:              # nothing recorded (the write is one transaction): leave no half-made fork

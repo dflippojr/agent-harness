@@ -121,7 +121,9 @@ def test_a_digest_fork_uses_the_checkpoints_system_prompt(tmp_path):
         saved = s["context"][0]
         m.db.sessions.update_session(s["id"], context=[{"role": "system", "content": "newer guidance"}, *s["context"][1:]])
         moved = m.db.sessions.get_session((await m.fork(s["id"], 1, "on codex", backend="codex"))["id"])
-        assert moved["context"][0] == saved
+        # the same but for the fork's own branch (#1373)
+        assert moved["context"][0] == {**saved, "content": saved["content"].replace(s["branch"], moved["branch"])}
+        assert moved["branch"] != s["branch"]
         await finished(m, moved["id"])
 
     asyncio.run(body())

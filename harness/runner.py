@@ -81,12 +81,27 @@ When the task is complete, reply with your final answer (or call `finish`). Don'
 
 MAC_REPO_PROMPT = """Project repository: `{repo_name}` is checked out in the workspace (a separate clone of the user's repository, so their own checkout is never touched) on branch `{branch}`, created from `{base_branch}`. Commit your work to this branch with clear messages. Don't switch branches, don't change git config, and don't push: when the run ends the harness saves the branch (committing anything left uncommitted), and the user reviews and merges it. `origin/{base_branch}` is refreshed from the source at the start of every run; if the user asks you to catch up, merge it into your branch."""
 
+REPO_PARAGRAPH = re.compile(r"\n\nProject repository: `[^\n]*")  # as both prompts above begin; each is one line
+
+
+def on_branch(system: str, branch: str) -> str:
+    """The system prompt `system` of a session with a repository, for a fork of it on `branch`; without a branch the fork
+    has no repository, and nothing is said of one. Only the harness's own paragraph changes: it is the first of its kind,
+    as all that a project, an App or the workspace adds comes after it."""
+    def own(paragraph: re.Match) -> str:
+        return re.sub(r"on branch `[^`]*`", lambda _: f"on branch `{branch}`", paragraph[0], count=1) if branch else ""
+    return REPO_PARAGRAPH.sub(own, system, count=1)
+
+
 WAITING = ("waiting_approval", "waiting_target", "waiting_app", "waiting_limit")  # parked: count toward caps (#524)
 ACTIVE = ("queued", "running", *WAITING)
 # Set on `run` when the run first goes `running`: it holds a place under its member's or App's running cap until the
 # run ends, parked or queued again meanwhile (and across a daemon restart). new_run() does not carry it (#524).
 HOLDS_PLACE = "holds_place"
 RUN_SECONDS = "run_seconds"  # on `run`: its time spent running so far, kept for a restart (#524)
+# On a fork's `run`: digest -> the untrusted-content banner of a stored result it took over from its parent, whose log
+# says where the result came from and can be gone by then (#1373).
+INHERITED_BANNERS = "inherited_banners"
 # `run` counters a model turn adds to: it writes back what it added, not the total its copy holds (#1189).
 RUN_COUNTERS = frozenset({"turns", "prompt_tokens", "completion_tokens", "invalid_tool_calls"})
 # How to make a file change too long for one approval card (card_diff) in smaller steps, by the tool that asks.
@@ -139,7 +154,8 @@ def new_run(carry: dict | None = None) -> dict:
            "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time(),
            "run_id": uuid.uuid4().hex}  # the run its approvals belong to (approval_for_exact_call)
     for key in ("notes", "summary", "summary_notes", "chars_per_token", "backend_session_id", "rate_limits",
-                "state", "trace", BASE_IS_THE_PROJECTS, TARGET_REQUEST, "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
+                "state", "trace", BASE_IS_THE_PROJECTS, TARGET_REQUEST, INHERITED_BANNERS,
+                "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
         if carry and key in carry:
             run[key] = carry[key]
     return run
@@ -2365,13 +2381,22 @@ class Runner(HostedRuns):
     def _result_banner(self, s: dict, name: str, args: dict, tainted: bool = False) -> str:
         """The context-only banner for a result (taint.context_banner); `tainted` when it carried taint sources. A
         read_artifact range gets the banner of any result its artifact was stored from (identical outputs share one),
-        so a masked MCP result, transcript or tainted session_search stays marked when recovered."""
+        so a masked MCP result, transcript or tainted session_search stays marked when recovered, also in a fork."""
         if name != "read_artifact":
             return self._context_banner(s, name, tainted)
-        digest = args.get("artifact_id")
-        sources = {(e["data"].get("name", ""), bool(e["data"].get("tainted"))) for e in self.db.sessions.events(s["id"])
-                   if e["type"] == "tool_result" and e["data"].get("artifact_id") == digest}
-        return next((b for b in sorted(self._context_banner(s, n, t) for n, t in sources) if b), "")
+        digest = str(args.get("artifact_id") or "")
+        return self.artifact_banners(s, [digest]).get(digest, "")
+
+    def artifact_banners(self, s: dict, digests: list) -> dict[str, str]:
+        """Digest -> the banner that a range of that stored result of the session gets, for those of `digests` with one."""
+        sources: dict[str, set] = {digest: set() for digest in digests}
+        for e in self.db.sessions.events(s["id"]):
+            if e["type"] == "tool_result" and e["data"].get("artifact_id") in sources:
+                sources[e["data"]["artifact_id"]].add((e["data"].get("name", ""), bool(e["data"].get("tainted"))))
+        inherited = s["run"].get(INHERITED_BANNERS) or {}
+        banners = {digest: next((b for b in sorted(self._context_banner(s, n, t) for n, t in found) if b),
+                                inherited.get(digest, "")) for digest, found in sources.items()}
+        return {digest: banner for digest, banner in banners.items() if banner}
 
     def _taint_from_result(self, s: dict, name: str, args: dict, output: object = None) -> None:
         policy = self.policy(s) if name.startswith("mcp__") else None
