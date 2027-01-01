@@ -256,6 +256,27 @@ def test_an_earlier_answer_is_not_taken_for_one_to_the_call_that_was_cut_off(tmp
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("at", [0, 1, None])
+def test_a_hosted_call_closes_in_the_write_that_ends_its_run_and_not_before(hosted, monkeypatch, at):
+    """The CLI would go on with the same call if the Server stopped before that write. Nothing tells its agent how the
+    call ended, so there is nothing that could contradict the App's answer."""
+    m, answers = hosted, []
+    m.db.sessions.insert_app_tool_call("s1", "c1", "order", {"n": 1})
+
+    async def before(n):
+        assert _calls(m, "s1") == [("c1", "done" if answers else "pending")]
+        if n == at:
+            answers.append(m.app_tools.submit("s1", "c1", "ordered", True))
+    counted = _Counted(m.db.for_session("s1"), before)
+    monkeypatch.setattr(m.db, "for_session", lambda _sid: counted)
+    asyncio.run(m.runner._record_cancel("s1"))
+    assert m.db.sessions.get_session("s1")["status"] == "cancelled" and _told(m, "s1") == []
+    if at is None:
+        assert _calls(m, "s1") == [("c1", "expired")] and not m.app_tools.submit("s1", "c1", "ordered", True)
+    else:
+        assert answers == [True] and _calls(m, "s1") == [("c1", "done")]
+
+
 # A restart of the Server
 
 def test_a_restart_that_tells_the_agent_of_the_cut_off_call_closes_it(tmp_path):

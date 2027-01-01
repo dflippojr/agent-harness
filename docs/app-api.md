@@ -914,8 +914,8 @@ call you have, or have answered, so it stays open and you don't get it twice.
 
 When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
 
-- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. The agent then doesn't
-  get the answer; on the local model it is told that you had answered.
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends before
+  the agent has the answer, the agent doesn't get it; on the local model it is told that you had answered.
 - **409**: the call was closed first. Nobody gets your answer.
 
 **Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
