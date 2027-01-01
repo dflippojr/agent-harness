@@ -444,8 +444,9 @@ context stays as it is, without elide or summary, and grows past `reset_at`. So 
 newest request that alone holds the context over `reset_at` doesn't cause a reset
 before every model call, unless it also takes the room for the reply. An explicit
 `reset_round` always resets. So does the next turn after a reply that the window
-cut off, and the next turn on which a reset makes a shortened request whole
-([Later requests](#later-requests)). All of this needs a valid saved state.
+cut off, and the next turn on which a reset is estimated to have room for a
+shortened request that wasn't put back before ([Later requests](#later-requests)).
+All of this needs a valid saved state.
 
 ### Later requests
 
@@ -481,17 +482,23 @@ limit too. Above the limit:
   its start and its end, at least 2,000 characters in all, when the server
   refused a prompt or the window cut off a reply, and the request doesn't fit the
   window beside the rest and the room for a reply. It stays whole if the cut would
-  free less than its own mark takes. The text says that the missing
-  part can hold a limit or a condition, and to ask or go carefully. Before each
-  call the harness checks, by the server's own counts, whether a reset would now
-  make it whole. If so it resets, which also drops the exchanges before the latest
-  one.
+  free less than its own mark takes. The text says that the missing part can hold
+  a limit or a condition, and to ask or go carefully.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
 - Context blocks come last, and are left out when they don't fit.
 - The note on requests says that others can be missing. Where no older request is
   kept, a note says that some earlier messages are left out.
+
+A shortened request comes back whole at the next reset that has room for it, for
+an older one within the limit above. Below `reset_at` the harness resets for that
+alone, at most once for each request. It
+estimates the room before each call from the server's count of the last prompt,
+so it can be a call late, or too early when the request takes more tokens a
+character than the rest. A request that was put back and then shortened again
+waits for a reset that happens for another reason. Like every reset, the one that
+puts a request back drops the exchanges before the latest one.
 
 When the newest message is shortened, the `compaction` event has
 `newest_message_shortened: true`, and the transcript and the command line say so

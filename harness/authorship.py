@@ -13,12 +13,14 @@ The keys go with the context through checkpoints, rewinds and forks. `llm` takes
 
 from __future__ import annotations
 
+from collections import Counter
+
 ORIGIN = "origin"
 HARNESS, REQUEST, INFORMATION = "harness", "request", "information"
 CARRIED = "carried"    # on a summary: the messages sent to the session that it stands for
 WHOLE = "whole"        # on a shortened message: its whole text, for when there is room again
-RATIO = "ratio"        # on a shortened message: its characters a token, by the last call that had it whole
-PRIVATE = frozenset({ORIGIN, CARRIED, WHOLE, RATIO})
+AGAIN = "again"        # on a message that was shortened and put back: no second reset only to put it back
+PRIVATE = frozenset({ORIGIN, CARRIED, WHOLE, AGAIN})
 EVENT_ORIGINS = {"user_message": REQUEST, "app_context": INFORMATION}
 
 LIMIT_CHARS_PER_TOKEN = 0.3  # a tenth of the window at 3 characters a token. Not the measured ratio: a limit that moved
@@ -77,9 +79,12 @@ def newest_shortened(messages: list[dict], known: dict[str, str]) -> bool:
 
 
 def restored(before: list[dict], after: list[dict]) -> bool:
-    """Whether a message that is shortened in `before` is whole in `after`."""
-    cut = {m[WHOLE] for m in before if WHOLE in m}
-    return any(m.get("content") in cut for m in after)
+    """Whether a message that is shortened in `before`, and wasn't put back before, is whole in `after`. The same text
+    can be there twice, so that one whole copy says nothing: there has to be one more."""
+    def copies(messages: list[dict]) -> Counter:
+        return Counter(m["content"] for m in messages if m.get("role") == "user")
+    more = copies(after) - copies(before)
+    return any(m[WHOLE] in more for m in before if WHOLE in m and AGAIN not in m)
 
 
 def limit_chars(context_tokens: int) -> int:
@@ -91,13 +96,15 @@ def _text(message: dict) -> str:
 
 
 def _whole(message: dict) -> dict:
-    return {"role": "user", "content": _text(message), ORIGIN: message[ORIGIN]}
+    again = {AGAIN: True} if WHOLE in message or AGAIN in message else {}
+    return {"role": "user", "content": _text(message), ORIGIN: message[ORIGIN], **again}
 
 
 def _shortened(message: dict, size: int) -> dict:
     text, keep = _text(message), size - len(SHORTENED)
     short = text[:keep - keep // 2] + SHORTENED + text[len(text) - keep // 2:]
-    return {**_whole(message), "content": short, WHOLE: text}
+    again = {AGAIN: True} if AGAIN in message else {}
+    return {"role": "user", "content": short, ORIGIN: message[ORIGIN], WHOLE: text, **again}
 
 
 def within(older: list[dict], newer: list[dict], limit: float, room: float = float("inf"),
