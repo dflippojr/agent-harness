@@ -242,7 +242,8 @@ class Checkpointer:
         `commit_rewind` then records the rewind, and the caller ends it with `release`, or with `undo_rewind`
         if the record fails. The caller has checked that the session is idle and local.
 
-        All or nothing: every file the restore must remove or replace is probed first, and a step that still
+        All or nothing: a rewind that would remove a file that git ignores, or take away the rule that names it, is refused
+        first. Every file the restore must remove or replace is probed, and a step that still
         fails puts the branch, index and files, ignored ones too, back as they were before raising (409, naming the files)."""
         s = self.db.sessions.get_session(sid)
         ckpt = self.checkpoint(sid, turn)
@@ -259,7 +260,7 @@ class Checkpointer:
                           "back with the files. Rewind to another checkpoint", 409)
         saved = store.load_turn(turn)
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
-            plan = store.plan(workspace, ckpt["sha"], Path(tmp))
+            plan = store.plan(workspace, ckpt["sha"], Path(tmp), True)
             locked = store.busy(workspace, plan)
             if locked:
                 raise Refusal("nothing was rewound: files another program has open (close them and retry): "

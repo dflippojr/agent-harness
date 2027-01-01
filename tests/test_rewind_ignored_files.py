@@ -182,7 +182,7 @@ def folders_with_rules_of_their_own(ws, take):
 
 
 def rules_that_name_themselves(ws, take):
-    """They stay in force, also over a file that the rewind writes."""
+    """They stay in force, also over a file that the rewind writes, and over `extra.txt`, which the checkpoint has as it is."""
     write(ws, {"env.txt": "A\n"})
     turn = take()
     write(ws, {"env.txt": None, ".gitignore": ".gitignore\n*.txt\n", "k.txt": "1\n"})
@@ -252,7 +252,7 @@ def test_a_rewind_that_would_take_a_rule_away_is_refused(tmp_path, monkeypatch, 
         with pytest.raises(HarnessError, match="nothing was rewound: git ignores .* now and would not after this rewind") as error:
             await m.rewind(sid, turn)
         assert error.value.status == 409 and any(f"'{name}'" in str(error.value) for name in loses)
-        assert "Delete or move" in str(error.value)
+        assert "Delete them or move them out of the workspace" in str(error.value)
         assert files(ws) == before and everything(ws) == git
         assert held == [] and sid not in m.unsettled
         for name in loses:
@@ -306,6 +306,33 @@ def test_a_rewind_to_a_checkpoint_with_the_rule_goes_through(tmp_path):
     asyncio.run(body())
 
 
+@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root can read every folder")
+def test_an_ignored_folder_that_cant_be_read_refuses_the_rewind(tmp_path):
+    """Only where somebody has to look into it: a folder that stays ignored as a whole doesn't matter."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        one = checkpoint(m, sid)
+        write(ws, {".gitignore": "data/\n"})
+        two = checkpoint(m, sid)
+        write(ws, {".gitignore": "data/\n*.tmp\n", "data/x": "1\n"})
+        before = files(ws)
+        (ws / "data").chmod(0)
+        try:
+            with pytest.raises(HarnessError, match="nothing was rewound: could not look through the files that git ignores: .*ermission") as error:
+                await m.rewind(sid, one)
+            assert error.value.status == 409 and sid not in m.unsettled
+            (ws / "data").chmod(0o700)
+            assert files(ws) == before
+            (ws / "data").chmod(0)
+            await m.rewind(sid, two)
+        finally:
+            (ws / "data").chmod(0o700)
+        assert (ws / "data" / "x").read_text() == "1\n"
+        await m.stop()
+
+    asyncio.run(body())
+
+
 def test_the_look_at_ignored_files_has_a_limit(tmp_path, monkeypatch):
     """A folder that stays ignored as a whole counts as one. Where the limit ends the look, the rewind is refused."""
     async def body():
@@ -315,7 +342,7 @@ def test_the_look_at_ignored_files_has_a_limit(tmp_path, monkeypatch):
         one = checkpoint(m, sid)
         write(ws, {".gitignore": "node/\n*.tmp\n"})
         two = checkpoint(m, sid)
-        monkeypatch.setattr(checkpoints, "_LOOK_MOST", 12)
+        monkeypatch.setattr(checkpoints, "_LOOK_MOST", 30)
         await m.rewind(sid, one)
         write(ws, {".gitignore": "node/\nbuild/\n"})
         monkeypatch.setattr(checkpoints, "_LOOK_MOST", 5)
@@ -600,6 +627,8 @@ def test_a_failed_undo_still_refuses_messages_and_merge(tmp_path, monkeypatch):
         def full(self, workspace, index, *args, **options):
             if args[0] == "checkout-index" and "want" in index.name:
                 real.append(args)
+                if len(real) == 1:      # so that there is something to take back
+                    git(self, workspace, index, *args, **options)
                 raise OSError(28, "No space left on device")
             return git(self, workspace, index, *args, **options)
         write(ws, {"app.py": "VALUE = 5\n"})
