@@ -835,7 +835,7 @@ an App token with the `sessions` scope; end users belong to the calling App alon
 | `POST /api/v1/end-users/{id}/logins/{backend}` | Starts the CLI's own login in a throwaway container on that person's volume. `201` with `{attempt_id, verification_url, user_code?, needs_code, state, expires_in}`. Starting again replaces the person's last attempt |
 | `POST /api/v1/end-users/{id}/logins/{backend}/{attempt_id}/code` | Claude only. Body `{"code": "..."}`: the one-time code the person pasted. `200`. Once per attempt (`409 code_already_submitted` after) |
 | `GET /api/v1/end-users/{id}/logins/{backend}` | `{backend, linked, attempt}`: `linked` is whether the person is signed in now; `attempt` is `null` or `{attempt_id, state, needs_code, expires_in}` (`waiting`, `submitted`, `completed`, `failed`, `expired`, `cancelled`), for the popup to poll |
-| `DELETE /api/v1/end-users/{id}/logins/{backend}` | Unlink: stops the person's running sessions on that backend, runs the CLI's own logout and deletes their volume. `204`; harmless to repeat. Until it is done, a message to one of the sessions it stops gets `409` and is not kept: send it again afterwards |
+| `DELETE /api/v1/end-users/{id}/logins/{backend}` | Unlink: stops the person's running sessions on that backend, runs the CLI's own logout and deletes their volume. `204`; harmless to repeat. Until it is done, a message to one of the sessions it stops gets `409` and is not kept. The person has to sign in again before the session can go on |
 
 **The popup contract.**
 

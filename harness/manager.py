@@ -955,7 +955,8 @@ class Manager:
         end_user = member_keys.end_user_id(user_id)
         async with self._erase_lock(user_id), contextlib.AsyncExitStack() as held:
             for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
-                if s.get("end_user") == end_user and s["backend"] in backends:
+                # Asked again: it can have ended while another one was being stopped, and be under review.
+                if s.get("end_user") == end_user and s["backend"] in backends and self._is_active(s["id"]):
                     await self._stop_and_hold(s["id"], held)
             try:
                 await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
