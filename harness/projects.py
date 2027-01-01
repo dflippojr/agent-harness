@@ -111,6 +111,12 @@ NO_LAZY_FETCH = {"GIT_NO_LAZY_FETCH": "1"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
+# What git notes of a merge, cherry-pick or revert that has no commit yet, and forgets with `git reset`. MERGE_HEAD comes
+# first: the next commit takes its second parent from it, whatever the files hold. A cherry-pick or revert of several
+# commits and a rebase keep the rest of their list in folders, which `git reset` leaves there as well.
+# MERGE_AUTOSTASH names work that a merge put aside: `git reset` makes a stash of it, `put_open_state` drops it.
+_OPEN_STATE = ("MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "AUTO_MERGE", "MERGE_AUTOSTASH", "SQUASH_MSG",
+               "CHERRY_PICK_HEAD", "REVERT_HEAD")
 _COPY_TRIES = 3  # copies of that state in one host call, while the container keeps changing HEAD
 # How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
 # 1 s for packed-refs).
@@ -993,14 +999,14 @@ class _StateDir:
 
         self._replace(name, fill, 0o600)
 
-    def write_bytes(self, name: str, data: bytes) -> None:
+    def write_bytes(self, name: str, data: bytes, mode: int | None = None) -> None:
         """Write `data` to `name` the same way as `write`. The temp file is owner-only while the content goes in;
         then it takes the permission bits of the regular file it replaces, so a mode is kept and never widened. A
-        new file stays owner-only."""
+        new file gets `mode`, and stays owner-only without one."""
         try:
             existing = os.stat(self._at(name), dir_fd=self.fd, follow_symlinks=False).st_mode
         except FileNotFoundError:
-            existing = 0
+            existing = 0 if mode is None else stat.S_IFREG | mode
 
         def fill(out: int) -> None:
             _write_all(out, data)
@@ -1880,6 +1886,7 @@ _NAMED = 20_000             # commits that worktrees' reflogs and files such as 
 _FOLDER_ENTRIES = 100_000   # names in one folder of a git dir
 _REF_BYTES = 8 << 10        # a ref, or a file with a path: git takes a path of 4 KB at most
 _SHALLOW_BYTES = 8 << 20    # commits where the history was cut off, each on a line
+_MESSAGE_BYTES = 8 << 20    # the message of an open merge: it lists the files in conflict, or the commits it squashes
 # The settings that git gets through its environment (`_inject_config`). Linux takes 2 MB of that and a Mac 1 MB, with
 # the arguments; 128 KB in one text, and each has a name and a place besides. That is enough for the upstreams of 7,000
 # branches, or 3,000.
@@ -1926,7 +1933,8 @@ class StateLimit(ObjectsLimit):
 def _most_of(path: str) -> int:
     """The bytes that file `path` of a workspace's git dir may have for the host to read it."""
     return {"index": _STATE_INDEX, "packed-refs": _STATE_TEXT, "FETCH_HEAD": _STATE_TEXT, "shallow": _SHALLOW_BYTES,
-            "config": _CONFIG_BYTES}.get(path, _REF_BYTES)
+            "config": _CONFIG_BYTES, **dict.fromkeys(("MERGE_MSG", "MERGE_RR", "SQUASH_MSG"), _MESSAGE_BYTES)
+            }.get(path, _REF_BYTES)
 
 
 _WHAT_HELPS = {
@@ -2553,6 +2561,43 @@ def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
         raise
     except OSError as e:  # a link or a type change on the path (ELOOP, ENOTDIR, ...), or a failed write
         raise _os_error(f"could not write git state {named(name)}", e) from e
+
+
+def read_open_state(git_dir: Path) -> dict[str, tuple[bytes, int]]:
+    """The files in canonical git dir `git_dir` that note an open merge, cherry-pick or revert, each with its content and
+    its permission bits. Anything but a regular file at one of these names is refused (GitError), and so is one that is
+    larger than `_most_of` gives: `put_open_state` couldn't remove the first or put back the second."""
+    found = {}
+    try:
+        with _StateDir.open(git_dir) as d:
+            for name in _OPEN_STATE:
+                kind = d.kind(name)
+                if kind not in (_FILE, _MISSING):
+                    raise Refusal(f"refusing symlinked or special git state {named(name)}")
+                if kind == _FILE:
+                    mode = os.stat(d._at(name), dir_fd=d.fd, follow_symlinks=False).st_mode
+                    found[name] = d.read_whole(name, _most_of(name)), stat.S_IMODE(mode) & 0o777
+    except OSError as e:
+        raise _os_error("could not read what git notes of an open merge", e) from e
+    return found
+
+
+def put_open_state(git_dir: Path, state: dict[str, tuple[bytes, int]]) -> None:
+    """Make these files what `read_open_state` gave; `{}` ends whatever is open, as `git reset` does. Through the same
+    link-safe access as `put_state_file`. MERGE_HEAD goes first and comes back last, so wherever this ends, a commit
+    made after it says that it has the other side's work only if everything else is in place."""
+    try:
+        with _StateDir.open(git_dir) as d:
+            for name in _OPEN_STATE:
+                if name not in state:
+                    d.unlink_file(name)
+            for name in reversed(_OPEN_STATE):
+                if name in state:
+                    if d.kind(name) not in (_FILE, _MISSING):
+                        raise Refusal(f"refusing symlinked or special git state {named(name)}")
+                    d.write_bytes(name, *state[name])
+    except OSError as e:
+        raise _os_error("could not write what git notes of an open merge", e) from e
 
 
 def _write_isolated_config(dest: Path, hooks: Path) -> None:

@@ -28,14 +28,15 @@ from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, nests_deeper, show
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
+from .compaction import named_digests
 from .db import Database, finish_then_cancel, raise_pending_cancel
 from .session_store import JOB_ANSWER_CHARS, link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
                      base_unconfirmed, pull_request_branch,
-                     MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SCHEDULED_RUN, SYSTEM_PROMPT, Runner, new_run,
-                     remote_source, when_repository_is_free)
+                     INHERITED_BANNERS, MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SCHEDULED_RUN, SYSTEM_PROMPT, Runner,
+                     new_run, on_branch, remote_source, when_repository_is_free)
 from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
@@ -53,7 +54,7 @@ MAX_DISMISS_REASON = 500
 WORKSPACE_REMOVED_SEND = "this session's workspace was cleaned up or discarded; run it again as a new session"
 CHECKPOINT_IDLE = "stop the session first; rewind and fork need it to be idle"
 UNSETTLED_SEND = ("the last rewind of this session failed and its files could not be put back, so they may not "
-                  "match the conversation; rewind to a checkpoint (or fork from one) before sending")
+                  "match the conversation; rewind to a checkpoint (or fork from one) first")
 REVIEW_BUSY = "the agent is still working; wait for the run to end or cancel it"
 ACCOUNT_DISABLED = "this household account is disabled"
 APP_TOKEN_REVOKED = "this app token was revoked"
@@ -329,6 +330,9 @@ class Manager:
         # Sessions whose rewind restored the files but could neither record itself nor put them back (the run field
         # `checkpoints.UNSETTLED` keeps it across a restart, when its write succeeds): a send is refused meanwhile.
         self.unsettled: set[str] = set()
+        # Those of `unsettled` whose checkpoint store can't be read, and of which no failed rewind is known: sends are
+        # refused there too, Merge and Push aren't.
+        self.unread: set[str] = set()
         self.compare_busy: set[tuple[str, str]] = set()  # (owner, group) with a pick or discard in progress
         # Add-on modules (harness/modules.py): built here so a module's backup participant joins Maintenance.
         from .modules import ModuleHost
@@ -1230,6 +1234,13 @@ class Manager:
         content = planning.with_prompt(context[0]["content"], self._plan_prompt(backend, kind))
         return context if content == context[0]["content"] else [{**context[0], "content": content}, *context[1:]]
 
+    def _fork_prompt(self, context: list, parent: dict, branch: str, backend: str) -> list:
+        """A fork's `context` with the system prompt of the session it becomes (#641): with its own branch, '' when it
+        has no repository (#1373), and the plan sentence as its backend has it."""
+        if parent.get("branch") and context and context[0].get("role") == "system":
+            context = [{**context[0], "content": on_branch(context[0]["content"], branch)}, *context[1:]]
+        return self._with_plan_prompt(context, backend, parent.get("kind", "agent"))
+
     def _optional_prompts(self, spec, defaults: dict, app: dict | None) -> str:
         """Homelab, memory, web and search sections a non-chat session gets when its project and app allow them."""
         extra = ""
@@ -1473,6 +1484,7 @@ class Manager:
             def record() -> None:
                 cp.commit_rewind(sid, turn, done.saved)
                 self.db.after_commit(lambda: self.unsettled.discard(sid))
+                self.db.after_commit(lambda: self.unread.discard(sid))
             try:
                 await self.db.for_session(sid).awrite(record)
             except Exception as e:  # noqa: BLE001 - any failure to record is undone, then raised
@@ -1499,7 +1511,8 @@ class Manager:
         except Exception:  # noqa: BLE001 - the daemon starts anyway; what is held stays for the next start
             log.exception("could not look for rewinds that the last daemon left unfinished")
             return
-        self.unsettled.update(unread)  # in memory only: the next start looks at them again
+        for sid in unread:  # in memory only: the next start looks at them again
+            self._unsettle_unread(cp, sid)
         for s, store in unfinished:
             sid = s["id"]
             if sid in self.operations:      # an App's store that is read later: this rewind is only not over yet
@@ -1512,23 +1525,35 @@ class Manager:
                     if not await self._unsettle(sid):
                         continue  # still held: the next start finds it again
                 await asyncio.to_thread(store.release, sid)
+                cp.begun.discard(sid)
             except Exception:  # noqa: BLE001 - one session's trouble must not keep the daemon from starting
                 self.unsettled.add(sid)
                 log.exception("could not settle the unfinished rewind of %s", sid)
 
     async def _unsettle_if_held(self, cp, s: dict) -> None:
         """After a rewind that failed: a workspace that is still held was not put back, so the session is unsettled.
-        So it is when the hold cannot be read, and then whatever is held stays for the next start."""
+        So it is when the hold cannot be read, and then whatever is held stays for the next start. But a rewind that
+        changed nothing yet is no failed one."""
         sid = s["id"]
         try:
             store = cp.store(s)
             held = await self._settled_thread(store.holds, sid)
         except Exception:  # noqa: BLE001 - not known to be put back
             log.exception("could not tell whether the failed rewind of %s was undone", sid)
-            await self._unsettle(sid)
+            if sid in cp.begun:
+                await self._unsettle(sid)
+            else:
+                self._unsettle_unread(cp, sid)
             return
         if held and await self._unsettle(sid):
             await self._settled_thread(store.release, sid)
+
+    def _unsettle_unread(self, cp, sid: str) -> None:
+        """A checkpoint store that can't be read: refuse sends, and Merge and Push too if a rewind is known to have
+        changed the workspace, now or before."""
+        if sid not in cp.begun and sid not in self.unsettled:
+            self.unread.add(sid)
+        self.unsettled.add(sid)
 
     async def _unsettle(self, sid: str) -> bool:
         """A rewind left files that match neither the recorded conversation nor the checkpoint: refuse sends
@@ -1536,6 +1561,7 @@ class Manager:
         Returns whether it is recorded too; if not, the caller keeps the workspace held, for the next start to
         find."""
         self.unsettled.add(sid)
+        self.unread.discard(sid)
 
         def mark() -> None:
             self.db.sessions.patch_run(sid, **{checkpoints.UNSETTLED: time.time()})
@@ -1646,11 +1672,9 @@ class Manager:
             else:
                 base_context = authorship.marked(saved_context, self.runner.log_senders(parent))
                 context = base_context + [{"role": "user", "content": prompt}]
-            # The fork may run on another backend than its parent: its prompt follows the session it becomes (#641).
             backend = choice["backend"] if choice is not None else parent.get("backend", "local")
-            kind = parent.get("kind", "agent")
-            context = self._with_plan_prompt(context, backend, kind)
-            base_context = self._with_plan_prompt(base_context, backend, kind)
+            context, base_context = (self._fork_prompt(c, parent, git_fields.get("branch", ""), backend)
+                                     for c in (context, base_context))
         except (projects.GitError, OSError) as e:
             remove_tree(workspace)
             remove_tree(cp.store({**parent, "id": new_sid}).base)
@@ -1658,13 +1682,15 @@ class Manager:
         now = time.time()
         moved = choice is not None and not choice["same"]
         # A fork is a new session: it gets its own trace, as `create` makes one, never its parent's (#1107).
-        dropped = {"backend_session_id", "trace"} | ({"backend_auth"} if moved else set())
+        dropped = {"backend_session_id", "trace", INHERITED_BANNERS} | ({"backend_auth"} if moved else set())
         run = new_run(carry={k: v for k, v in parent["run"].items()
                              if k not in dropped and k not in checkpoints.TURN_RUN_KEYS})
         trace = telemetry.tracer().new_trace()
         if trace:
             run["trace"] = {**trace, "started_at": now}
         run.update(carried)                                 # the agent's state and notes as of the checkpoint
+        # What the checkpoint's context names, never what the new prompt does: that could be from after the checkpoint.
+        named = named_digests(base_context)
         for key in ("max_turns", "max_completion_tokens"):
             if key in parent["run"]:
                 run[key] = parent["run"][key]
@@ -1695,8 +1721,15 @@ class Manager:
             self._insert_created(session, None, [], "", prompt)
             ckpt = cp.checkpoint(sid, int(turn))
             self.db.sessions.add_checkpoint(new_sid, int(turn), ckpt["sha"], ckpt["head"], session["branch"])
+            for digest in named:       # looked up as the parent's: another session's is not found, whatever names it
+                content = self.db.sessions.full_artifact(sid, digest)
+                if content is not None:
+                    self.db.sessions.put_artifact(new_sid, digest, content)
             self.bus.emit(new_sid, "forked", forked)
         try:
+            banners = self.runner.artifact_banners(parent, named)
+            if banners:
+                run[INHERITED_BANNERS] = banners        # `run` is the session's own
             await self._settled_thread(cp.store(session).save_context, int(turn), base_context, carried)
             await self.db.for_session(sid).awrite(insert_fork)
         except Exception:              # nothing recorded (the write is one transaction): leave no half-made fork
@@ -2285,6 +2318,8 @@ class Manager:
                                else "this session was discarded already")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
+        if action != "discard" and (sid not in self.unread or s["run"].get(checkpoints.UNSETTLED)):
+            self._refuse_unsettled(s)       # the branch can have main's work where the files don't
         if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
             raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
                                     "whether its base branch is the project's own. To merge it yourself: ask the agent to "

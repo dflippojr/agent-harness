@@ -16,7 +16,7 @@ from .fileops import (FILE_TOOLS, SKIP_DIRS, FileOps, ToolError, dir_size, norma
                       resolve_path, truncate_middle)
 from .sandbox import CLIENT_DRAIN, Sandbox, run_cmd
 from .config import ToolOutputConfig
-from .verify import ARTIFACT_FOOTER, ToolOutput, run_verify
+from .verify import ARTIFACT_FOOTER, ToolOutput, over_harness_limit, run_verify
 
 SHELL_DESCRIPTIONS = {
     "tower": ("Run a shell command in the Linux sandbox at /workspace and return exit code and output. "
@@ -362,7 +362,8 @@ class Workspace:
 
     async def verify(self) -> ToolOutput:
         async def exec_cmd(command: str, timeout: int):
-            return await self.sandbox.exec(command, timeout=timeout, network=False)
+            code, output = await self.sandbox.exec(command, timeout=timeout, network=False)
+            return code, output, over_harness_limit(code, output)
         return await run_verify(self.verify_checks, exec_cmd, self.tool_output.verify_summary_chars)
 
     async def call(self, name: str, args: dict) -> str:

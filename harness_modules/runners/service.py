@@ -28,7 +28,7 @@ from typing import Callable
 
 from harness.modules import (
     RunnerConfig, ToolOutputConfig, runner_compatibility, PROTOCOLS,
-    FILE_TOOLS, MAX_PUT_BYTES, ToolError, shell_result, tool_schemas, ToolOutput, run_verify,
+    FILE_TOOLS, MAX_PUT_BYTES, ToolError, shell_result, tool_schemas, ToolOutput, over_harness_limit, run_verify,
     RunnerError, RunnerOffline, RemoteWorkspaceContract, without_login, log_safe,
 )
 
@@ -324,7 +324,7 @@ class RemoteWorkspace(RemoteWorkspaceContract):
         async def exec_cmd(command: str, timeout: int):
             out = await self._call("shell", {"command": command, "timeout": timeout, "network": False},
                                    timeout=timeout + 90)
-            return out["code"], out["output"]
+            return out["code"], out["output"], over_harness_limit(out["code"], out["output"])
         return await run_verify(self.verify_checks, exec_cmd, self.tool_output.verify_summary_chars)
 
     async def put_file(self, path: str, data: bytes) -> str:

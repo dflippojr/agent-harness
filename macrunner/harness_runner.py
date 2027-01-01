@@ -18,7 +18,9 @@ The sandbox can neither read nor write anything under ~/.agent-harness except th
 from __future__ import annotations
 
 import base64
+import codecs
 import functools
+import io
 import json
 import logging
 import os
@@ -37,6 +39,7 @@ import urllib.request
 import uuid
 from collections import OrderedDict
 from pathlib import Path
+from typing import cast
 
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR))
@@ -45,7 +48,7 @@ from harness import projects  # noqa: E402
 from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
                              workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION, RUNNER_RESULT_BYTES  # noqa: E402
-from harness.fileops import (FILE_TOOLS, FileOps, ProcessLineSearch, ToolError, cap_command_output,  # noqa: E402
+from harness.fileops import (FILE_TOOLS, CappedStream, FileOps, ProcessLineSearch, ToolError,  # noqa: E402
                              SizeUnknown, dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, owed_handoff, schedule_launchd_handoff, update_status  # noqa: E402
 
@@ -389,13 +392,15 @@ class Executor:
             proc = subprocess.Popen(argv, cwd=str(ws), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
             self.procs[rid] = proc
-        chunks, size = [], [0]
+        stdout = cast(io.BufferedReader, proc.stdout)
+        kept = CappedStream(OUTPUT_CAP)     # the start and the real end, however much comes between
 
         def pump() -> None:
-            for block in iter(lambda: proc.stdout.read(65536), b""):
-                if size[0] < OUTPUT_CAP * 4:
-                    chunks.append(block)
-                    size[0] += len(block)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            # read1 takes what has come: read would wait for a full block, and a child that holds the pipe never ends it.
+            for block in iter(lambda: stdout.read1(65536), b""):
+                kept.feed(decoder.decode(block))
+            kept.feed(decoder.decode(b"", final=True))
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -408,8 +413,7 @@ class Executor:
         finally:
             self.end_group(proc)
         reader.join(timeout=10)
-        output = b"".join(chunks).decode("utf-8", errors="replace")
-        output = cap_command_output(output, OUTPUT_CAP)
+        output = kept.get()
         code = proc.returncode
         if timed_out:
             code = 124

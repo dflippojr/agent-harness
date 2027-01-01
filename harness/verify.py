@@ -11,10 +11,19 @@ import hashlib
 import re
 from collections import OrderedDict
 
-from .fileops import ToolError
+from .fileops import CUT_MARK, TIME_OUT_NOTE, ToolError
 
 PYTEST_CMD = re.compile(r"\bpytest\b")
 PYTEST_LOCATION = re.compile(r"^(\S+?):(\d+):\s+in\s+(\S+)", re.M)
+# With one space, as pytest writes it: a captured log record pads its level, and can name a test further on.
+PYTEST_WORD = re.compile(r"(FAILED|ERROR) (?=\S)")
+PYTEST_FILE = re.compile(r"\.\w+$")       # the end of a file's name
+# The line that ends a run of pytest, without its frame of `=`: the numbers in a fixed order, and the time.
+PYTEST_RESULT = re.compile(r"(?:no tests ran|\d+ (?:failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun|"
+                           r"subtests)\b).* in \d[\d.]*s(?: \([^()]*\))?$")
+PYTEST_FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b")
+SUMMARY = "short test summary info"
+PYTEST_SECTIONS = ("test session starts", "ERRORS", "FAILURES", "XFAILURES", "PASSES", "XPASSES")
 GENERIC_LINE = re.compile(r"(?i)(error|fail)")
 # Timings ("1.23s", "45ms"), PIDs, and hex addresses must not split otherwise-identical failures.
 TIME_RE = re.compile(r"\b\d+\.\d+s\b|\b\d+\s*ms\b", re.I)
@@ -41,6 +50,12 @@ def infer_parser(check) -> str:
     if parser in ("pytest", "generic"):
         return parser
     return "pytest" if PYTEST_CMD.search(getattr(check, "command", "") or "") else "generic"
+
+
+def over_harness_limit(code: int, output: str) -> bool:
+    """Whether the harness's own limit ended a command, by the note that the sandbox and the Mac runner add then: a
+    command with a limit of its own can end with 124 too."""
+    return code == 124 and output.rpartition("\n")[2].startswith(TIME_OUT_NOTE)
 
 
 def _is_word(ch: str) -> bool:
@@ -77,8 +92,78 @@ def _replace_pids(text: str) -> str:
     return "".join(out)
 
 
-def _parse_pytest_summary_line(line: str) -> tuple[str, str, str] | None:
-    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length."""
+def _split_node_id(text: str, error: bool) -> tuple[str, str]:
+    """(node id, message) of a summary line after its first word, where that names a test; else ('', '').
+    A file, a test and its parameters can hold spaces and ` - `, which is also what comes before the message. Parameters
+    end at the first `] - `, or with the line, as pytest leaves out a message that has no room."""
+    def after_a_file(end: int) -> bool:
+        return PYTEST_FILE.search(text, max(0, end - 20), end) is not None
+    name = text.find("::")
+    first = text.find(" - ", 0, max(0, name))
+    # `ERROR` for a file or a folder that could not be read: it is its message that names a test.
+    if error and first >= 0 and (after_a_file(first) or " " not in text[:first]):
+        return text[:first], text[first + 3:].strip()
+    if name < 0 or not after_a_file(name):
+        return "", ""
+    dash, bracket = text.find(" - ", name), text.find("[", name)
+    if bracket < 0 or 0 <= dash < bracket:
+        return (text, "") if dash < 0 else (text[:dash], text[dash + 3:].strip())
+    end = text.find("] - ", bracket)
+    if end >= 0:
+        return text[:end + 1], text[end + 4:].strip()
+    return (text, "") if text.endswith("]") else ("", "")
+
+
+def _marker(line: str) -> str:
+    """What a line says about the parts of a log: SUMMARY, "section", "cut", a run's result ("failed" or "passed"), or ""."""
+    if line == CUT_MARK:
+        return "cut"
+    title = line.strip("=").strip() if line[:1] == line[-1:] == "=" else line
+    if title is not line and (title == SUMMARY or title in PYTEST_SECTIONS):
+        return SUMMARY if title == SUMMARY else "section"
+    if PYTEST_RESULT.match(title):
+        return "failed" if PYTEST_FAILED.search(title) else "passed"
+    return ""
+
+
+def _summary_lines(lines: list[str]) -> list[bool | None]:
+    """For each line of a log: True in pytest's list of failures, None where pytest never lists one, False where that can't
+    be told, so that a plain name still counts. Captured output can hold anything, pytest's own headings too, and a log can lack the heading of its list (cut,
+    `| tail`, `| grep`) or the result (`-qq`, a run that was stopped). What a test printed comes before the list, so the last
+    heading before a result is the real one. Within the list a message can have many lines, when CI is set."""
+    marks = [(n, mark) for n, line in enumerate(lines) if (mark := _marker(line))]
+    marks.append((len(lines), "end"))
+    out: list[bool | None] = [False] * len(lines)
+    begin, before, run = 0, "", []              # the run's first line, what ended the one before it, its headings
+    for n, mark in marks:
+        if mark in (SUMMARY, "section"):
+            run.append((n, mark))
+            continue
+        has_result = mark in ("failed", "passed")
+        lists = [at for at, heading in run if heading == SUMMARY]
+        if not run and (mark == "failed" or mark == "end" and before in ("", "cut")):
+            out[begin:n] = [True] * (n - begin)         # nothing but the rest of a list, for all that can be seen
+        for (at, heading), (until, following) in zip(run, [*run, (n, mark)][1:], strict=True):
+            if heading == SUMMARY:
+                # one heading right after another: printed by a test, or a run with -qq before this one
+                value = not (has_result and following == SUMMARY)
+            else:       # before the first list of a finished run nothing is listed; later it can be two runs at once
+                value = None if has_result and lists and at < lists[0] else False
+            if has_result and lists and lists[-1] < at:
+                value = True
+            out[at:until] = [value] * (until - at)
+        begin, before, run = n + 1, mark, []
+    return out
+
+
+def _parse_pytest_summary_line(line: str, in_summary: bool = True) -> tuple[str, str, str] | None:
+    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length. Without `in_summary` only a name without
+    spaces counts, since a line from elsewhere can name a test further on."""
+    word = PYTEST_WORD.match(line) if in_summary else None
+    if word is not None:
+        nodeid, message = _split_node_id(line[word.end():].rstrip(), word[1] == "ERROR")
+        if nodeid:
+            return word[1].lower(), nodeid, message
     if line.startswith("FAILED"):
         kind, start = "failed", 6
     elif line.startswith("ERROR"):
@@ -120,13 +205,16 @@ def normalize_message(message: str) -> str:
 def parse_pytest(log: str) -> list[dict]:
     locations = [(m.group(1), int(m.group(2)), m.group(3)) for m in PYTEST_LOCATION.finditer(log)]
     found: list[dict] = []
-    for raw in log.splitlines():
-        parsed = _parse_pytest_summary_line(raw)
+    lines = log.splitlines()
+    for raw, in_summary in zip(lines, _summary_lines(lines), strict=True):
+        parsed = None if in_summary is None else _parse_pytest_summary_line(raw, in_summary)
         if parsed is None:
             continue
         kind, nodeid, message = parsed
         path = nodeid.split("::", 1)[0]
-        test = nodeid.rsplit("::", 1)[-1] if "::" in nodeid else ""
+        bracket = nodeid.find("[", len(path))       # its parameters can hold `::` too
+        name = nodeid.rfind("::", 0, bracket if bracket >= 0 else len(nodeid))
+        test = nodeid[name + 2:] if name >= 0 else ""
         line = None
         for loc_path, loc_line, where in locations:
             if path in loc_path or loc_path in path:
@@ -213,7 +301,8 @@ def bound_rendered(text: str, limit: int, raw_log: str, *, artifact_available: b
 
 
 async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
-    """Run every configured check serially. `exec_cmd(command, timeout) -> (code, output)`."""
+    """Run every configured check serially. `exec_cmd(command, timeout)` gives (code, output), and where it can tell,
+    whether the harness's limit ended the command; else an exit code of 124 says so."""
     if not checks:
         raise ToolError("no configured checks")
     logs: list[str] = []
@@ -221,8 +310,8 @@ async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
     failures: list[dict] = []
     for check in checks:
         timeout = min(int(getattr(check, "timeout", 120) or 120), 1800)
-        code, output = await exec_cmd(check.command, timeout)
-        timed_out = code == 124
+        code, output, *known = await exec_cmd(check.command, timeout)
+        timed_out = known[0] if known else code == 124
         logs.append(f"=== {check.name} (exit {code}) ===\n{output}")
         row = {"name": check.name, "code": code, "timed_out": timed_out, "timeout": timeout,
                "parser": infer_parser(check)}
