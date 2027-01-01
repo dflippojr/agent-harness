@@ -212,8 +212,10 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
 - **Retention.** A session is erased, exactly as [`DELETE`](#delete-apiv1sessionsid) erases it, once it has been
   idle for its `retention_days` (set at [create](#post-apiv1sessions--scope-sessions)), or else your App's default
   retention, which the owner sets. Idle means since its last event, or since it was created. Without either it is
-  kept until you delete it. The daemon's maintenance sweep (every `cleanup.interval_minutes`, hourly by default)
-  does this whether or not your App is online.
+  kept until you delete it. A session whose status is `running` isn't erased while the server works on it. A run that
+  only waits, for example in the queue, for an approval or for a target that is offline, doesn't keep its session. A
+  message does: from then on the time counts anew. The daemon's maintenance sweep (every `cleanup.interval_minutes`,
+  hourly by default) does this whether or not your App is online.
 - **Revoking an App.** The owner's revoke kills your token at once, cancels your sessions that run, queue or wait
   (status `cancelled`), and schedules the erasure of your whole store and folder 7 days later. The same holds for a
   device. During those 7 days the owner can undo the revoke: your store and files are kept, and the
@@ -491,8 +493,11 @@ call `send()` first for a follow-up. Replayed calls that were already answered a
 not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
-before its result reaches the server, the call is still pending and runs again after attachment, so tools should be
-read-only or idempotent, or the App must reconcile its own side effects.
+before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
+tools should be read-only or idempotent, or the App must reconcile its own side effects. A call that is
+[closed](#when-a-tool-call-closes) when `attach()` reads the open calls isn't run. One that closes after that can still be
+run: `run()` and `attach()` don't look again right before each tool function. Nor do they stop a function that is already
+running. Its result gets 409, which both pass over in silence.
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
@@ -879,7 +884,8 @@ usual durable order is `session_created` / `user_message`, status changes, assis
 `status`, then `run_finished`. A follow-up begins another status-to-`run_finished` run in the same session.
 
 ### `GET /api/v1/sessions/{id}/tool_calls?status=pending`
-Calls waiting for your app. Use it after a reconnect instead of relying on events alone.
+Calls waiting for your app. Use it after a reconnect instead of relying on events alone. A call leaves this list once it
+is answered or [closes](#when-a-tool-call-closes); `?status=` (empty) lists all, with `done` or `expired` for those.
 
 ### `POST /api/v1/sessions/{id}/tool_calls/{call_id}`  (only the app that registered the tool)
 
@@ -892,9 +898,34 @@ answers within 3 s keeps the session on the GPU; slower answers let other sessio
 call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
 of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
 answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
-When the agent makes the same call again after the first was cut off (its run was cancelled, say), you get a new call and
-the old one is no longer pending: answering it gets 409. A hosted CLI that goes on with its run after a restart asks for
-the same call again under the same id. That is still the call you have, or have answered, so you don't get it twice.
+
+<a id="when-a-tool-call-closes"></a>
+#### When a tool call closes
+
+A call that you haven't answered closes, and answering it then gets 409:
+
+- **When its run ends**, whatever ended it: a cancel, a deadline, a failure, or the end of the agent's turn. This goes for
+  each open call of the session, and a later run doesn't open it again. No event of its own says so: `run_finished` does.
+- **When its `timeout_seconds` are over** while the run waits for it.
+- **When the Server restarts**, in a session on the local model. The run goes on, which can take a while if it has to wait
+  for the GPU, and the agent is told that the call was cut off. If the agent makes the same call again, you get a new call.
+
+A hosted CLI that goes on with its run after a restart asks for the same call again under the same id. That is still the
+call you have, or have answered since the restart, so it stays open and you don't get it twice.
+
+When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
+
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends, or the
+  Server restarts, before the agent has the answer, the agent doesn't get it. On the local model it is told that you had
+  answered.
+- **409**: the call was closed first. Nobody gets your answer.
+
+An answer that comes just as `timeout_seconds` are over can get 200 although the agent is told that there was none.
+
+**Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
+does: an order that you place after the cancel is placed. You see it in the 409 to your answer, so undo the action then, or
+tell the person. To notice a cancel sooner, follow the session's events, or look at the list above just before a step that
+can't be undone. A cancel can still come between that look and the step.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
@@ -1098,6 +1129,18 @@ has the command that finds it while it is there. A `204` says that
 the working directory is gone from the server's workspaces folder. Files of the session in other places can stay, and
 they may be the only ones: for example on another disk, when the working directory was a link to it, or where the server's
 data was before it was moved.
+
+On Linux, a sandbox can leave files that belong to another user, which the server may not remove. It then gives the
+session's working directory back to its own user, in a container without network, and erases once more. That can take
+minutes, and no other delete waits for it. Until the delete is over, messages to the session get a `409`. When the files
+can't be given back, for example because Docker is down, or when the server is doing this for three other sessions already,
+the answer is `503 erase_incomplete`. A retry goes on once that has changed. Where the folder with the App's working
+directories is itself a link, nothing is given back, and the answer stays the same until the server's owner has dealt with
+the files. After a `503`, some of the session's files, and a hosted CLI's own copy of the conversation, can be gone
+already, although the session still takes messages.
+
+A delete can get a `409` while something else holds the session, for example another delete of it that has begun, the
+server's clean-up or a review action. Retry it later.
 
 An erase that a known error ended blocks no other delete, and the same delete can be sent again. Two cases do block every
 later delete in the App, and the erase of the App: `erase_unconfirmed` (above), and an erase whose end isn't known, for
