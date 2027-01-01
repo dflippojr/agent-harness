@@ -1292,8 +1292,10 @@ class Manager:
             if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
                 raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
-            if current["status"] not in ACTIVE and (ending is not None and not ending.done() or sid in self._cancels):
-                raise _RunStillEnding()  # nothing written: the ended run's results stay as they are until it is over
+            if sid in self._cancels or (current["status"] not in ACTIVE and ending is not None and not ending.done()):
+                # Nothing written: the ended run's results stay as they are until it is over, and no run that is being
+                # cancelled takes the message into its inbox, where it would lie unanswered.
+                raise _RunStillEnding()
             self._refuse_unsettled(current)
             self.bus.emit(sid, kind, {"content": content})
             if current["status"] in ACTIVE:
@@ -2515,10 +2517,13 @@ class Manager:
             self.db.for_session(sid).write(clear_taint)
         return self.db.sessions.get_session(sid)
 
-    @namespace_audit.failures("session.cancel")
     async def cancel(self, ref: str, *, context=None) -> dict:
         """End the run of a session and return the session as the run left it: never with a status that is still active.
-        A caller that goes away meanwhile doesn't stop that."""
+        A caller that goes away meanwhile doesn't stop that, nor the one entry in the audit that says how it went."""
+        return await finish_then_cancel(self._cancel_and_record(ref, context=context))
+
+    @namespace_audit.failures("session.cancel")
+    async def _cancel_and_record(self, ref: str, *, context=None) -> dict:
         sid = self.resolve_id(ref)
         s = self.db.sessions.get_session(sid)
         if s["status"] not in ACTIVE:
@@ -2527,12 +2532,9 @@ class Manager:
         if ending is None:      # one for all who cancel at once
             ending = self._cancels[sid] = asyncio.create_task(self._cancel_run(sid), name=f"cancel-{sid}")
             ending.add_done_callback(lambda _ending: self._cancels.pop(sid, None))
-
-        async def end_and_record() -> dict:
-            ended = await asyncio.shield(ending)
-            await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
-            return ended
-        return await finish_then_cancel(end_and_record())
+        ended = await asyncio.shield(ending)
+        await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
+        return ended
 
     async def _cancel_run(self, sid: str) -> dict:
         """End the run of session `sid` and return the session. The run may have no task yet, or one that took no step:

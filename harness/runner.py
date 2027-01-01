@@ -3268,8 +3268,7 @@ class Runner(HostedRuns):
     async def cancel_idle(self, sid: str) -> None:
         """Cancel an active session that no run works on, and end it as a run's cancel would."""
         self._unended.add(sid)
-        s = self.db.sessions.get_session(sid)
-        if s is None or s["status"] != "queued" or s["run"].get(HOLDS_PLACE):     # else it never ran: it left nothing
+        if self._has_run(sid):      # else it left nothing
             self._note_recovered(sid)
         try:
             try:
@@ -3281,6 +3280,13 @@ class Runner(HostedRuns):
             self.admitted.pop(sid, None)
             self.user_cancelled.discard(sid)
             self._unended.discard(sid)
+
+    def _has_run(self, sid: str) -> bool:
+        """Whether any run of the session may have begun, this one or one before it: a message's queued run looks like a
+        new session's, though the run before may have left a CLI that could not be stopped."""
+        s = self.db.sessions.get_session(sid)
+        return (s is None or s["status"] != "queued" or bool(s["run"].get(HOLDS_PLACE))
+                or any(e["type"] == "status" and e["data"].get("status") == "running" for e in self.db.sessions.events(sid)))
 
     async def not_ended(self, theirs: Callable[[dict], bool],
                         row: Callable[[str], dict | None] | None = None) -> list[str]:
