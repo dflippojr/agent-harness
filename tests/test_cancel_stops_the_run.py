@@ -340,29 +340,29 @@ def test_the_answer_names_the_end_also_when_a_message_comes_before_it(tmp_path, 
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("status", ["cancelled", "waiting_app"])
+@pytest.mark.parametrize("status", ["cancelled", "waiting_app", "waiting_approval"])
 def test_no_late_call_of_a_hosted_cli_replaces_cancelled(tmp_path, monkeypatch, model, status):
-    """The CLI's calls come in requests of their own, so one can look at the session while the cancel is being written."""
+    """The CLI's calls come in requests of their own, so one can write while the cancel is being written. Each late write
+    here is asked for after the cancel's, so it comes after it."""
     async def body():
         async with server(config(tmp_path), model) as m:
             sid = recorded(m, monkeypatch, "hosted", "running")
             s = m.db.sessions.get_session(sid)
-            held, real = Held(m, sid, monkeypatch), m.runner.set_status
+            held = Held(m, sid, monkeypatch)
 
             async def call(_s, _call_id, _name, _args, on_wait, on_resume):
                 on_wait()
                 return "late"
-
-            def set_status(*args, **kwargs):
-                held.go_on()                    # asked for after the cancel's write, so it comes after it
-                real(*args, **kwargs)
-            monkeypatch.setattr(m.runner, "app_tools", SimpleNamespace(names=lambda _s: {"order"}, call=call))
-            monkeypatch.setattr(m.runner, "set_status", set_status)
+            monkeypatch.setattr(m.runner, "app_tools", SimpleNamespace(
+                names=lambda _s: {"order"}, call=call, cut_off=lambda _sid: False))
             cancel = asyncio.create_task(m.cancel(sid))
             await held.until_asked(cancel)
+            held.go_on()
             if status == "waiting_app":
                 assert await m.runner._dispatch_mcp(s, "c1", "order", {}) == "late"
-            held.go_on()
+            elif status == "waiting_approval":
+                m.runner._persist_ask(sid, {"id": "late", "session_id": sid, "tool_call_id": "c1", "tool": "Bash",
+                                            "args": {"command": "x"}, "reason": "", "detail": ""}, {})
             answer = await cancel
             await stays_cancelled(m, sid, answer, model)
     asyncio.run(body())
