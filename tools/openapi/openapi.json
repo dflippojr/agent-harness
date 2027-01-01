@@ -12498,7 +12498,7 @@
     },
     "/api/admin/v1/chats/{ref}": {
       "delete": {
-        "description": "Deletes an idle chat and its workspace; 409 while a reply or snippet is running.",
+        "description": "Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running.",
         "operationId": "admin_delete_chat_chats__ref__delete",
         "parameters": [
           {
@@ -21359,7 +21359,7 @@
     },
     "/chats/{ref}": {
       "delete": {
-        "description": "Deletes an idle chat and its workspace; 409 while a reply or snippet is running.",
+        "description": "Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running.",
         "operationId": "delete_chat_chats__ref__delete",
         "parameters": [
           {

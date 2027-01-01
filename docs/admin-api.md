@@ -94,7 +94,7 @@ Generated from the route registrations and the owner routes listed in `ADMIN_PAT
 | POST | `/api/admin/v1/chats` | owner (`admin` scope) | Starts a chat and returns before its first reply finishes; backend, model and effort are optional. A retried Idempotency-Key returns the first one's chat (200). | `harness/api.py` `create_chat` |
 | GET | `/api/admin/v1/chats/options` | owner (`admin` scope) | Backends, models and efforts a new chat can start with, and the default backend. | `harness/api.py` `chat_options` |
 | GET | `/api/admin/v1/chats/snippet-languages` | owner (`admin` scope) | Languages the snippet runner supports, with their aliases and size limits. | `harness/api.py` `snippet_languages` |
-| DELETE | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Deletes an idle chat and its workspace; 409 while a reply or snippet is running. | `harness/api.py` `delete_chat` |
+| DELETE | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running. | `harness/api.py` `delete_chat` |
 | GET | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Current state of one chat. | `harness/api.py` `get_chat` |
 | PATCH | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `rename_chat` |
 | PUT | `/api/admin/v1/chats/{ref}` | owner (`admin` scope) | Renames the conversation; its whitespace is collapsed and the title must be 1 to 120 characters. | `harness/api.py` `rename_chat` |
