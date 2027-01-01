@@ -7,6 +7,9 @@ from __future__ import annotations
 import asyncio
 import io
 import itertools
+import os
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -339,6 +342,94 @@ def test_two_runs_in_one_check_are_both_read(first):
     assert nodeids(one + first + one + ENDS[0]) == [HARD, PLAIN] * 2
     # a second run without a section of failures: what the first listed by a plain name is never lost
     assert nodeids(one + first + SUMMARY + "SKIPPED [1] test_m.py:3: no\n3 passed, 1 skipped in 0.1s\n").count(PLAIN) == 1
+
+
+# files and folders that could not be collected: no `::` in the line
+UNREAD = [("my tests/test_b.py", "NameError: name 'x' is not defined"), ("my tests/test_b.py", ""),
+          ("my tests", "ImportError: no conftest"), ("my tests", ""), ("x y - z/test_b.py", "NameError: x - y"),
+          ("my tests/notes.txt", "ValueError: no")]
+
+
+def unread_line(name: str, message: str) -> str:
+    return f"ERROR {name}" + (f" - {message}" if message else "") + "\n"
+
+
+@pytest.mark.parametrize("end", [*ENDS, ""], ids=["framed", "quiet", "no result"])
+@pytest.mark.parametrize("name,message", UNREAD)
+def test_a_file_or_folder_with_a_space_that_cannot_be_read_is_listed(name, message, end):
+    log = START + "== ERRORS ==\n" + SUMMARY + "SKIPPED [1] a.py:3: no\n" + unread_line(name, message) + FAILED + end
+    (found, *rest) = parse_pytest(log)
+    assert (found["kind"], found["file"], found["nodeid"], found["message"]) == ("error", name, name, message or "error")
+    assert [item["nodeid"] for item in rest] == [HARD, PLAIN]
+
+
+@pytest.mark.parametrize("name,message", [
+    *UNREAD, ("s - t/test_c.py", ""), ("s - t/test_c.py", "NameError: x"), ("s - t", "ImportError: no b.py::c[x] - y"),
+    ("my tests", "ImportError: no b.py::c[x] - y"), ("foo_ bar_", "ImportError: a.py - gone"), ("plain", "x - y")])
+def test_the_title_over_its_traceback_tells_the_whole_name_of_a_file_that_cannot_be_read(name, message):
+    title, line = f"== ERRORS ==\n__ ERROR collecting {name} __\nx\n", unread_line(name, message)
+    for log in (title + SUMMARY + line + ENDS[0],
+                title + SUMMARY + "ERROR a.py - one\ntwo\n" + line + ENDS[0],     # a message of two lines, with CI set
+                title + CUT + line + ENDS[0], title + line + ENDS[0]):           # the heading was cut, or went with a filter
+        found = parse_pytest(log)[-1]
+        assert (found["file"], found["nodeid"], found["message"]) == (name, name, message or "error")
+
+
+PROSE = ["ERROR could not open a.py", "ERROR could not open a.py - gone", "ERROR no answer - gone", "ERROR no answer"]
+
+
+@pytest.mark.parametrize("line", PROSE)
+def test_a_line_of_prose_is_no_file_outside_the_list(line):
+    assert parse_pytest(line) == parse_pytest(line + "\n" + ENDS[1]) == []
+    for log in (START + FAILURES + f"{line}\n" + SUMMARY + FAILED + ENDS[0],
+                START + FAILURES + SUMMARY + FAILED + ENDS[0] + line,
+                FAILURES + SUMMARY + FAILED + f"make: done\n{line}\n",                      # -qq, and another tool after it
+                START + FAILURES + SUMMARY + FAILED + f"and more\n{line}\n" + ENDS[0]):     # a message of many lines
+        assert nodeids(log) == [HARD, PLAIN]
+
+
+def real_run(folder, *args: str, ci: bool = False) -> str:
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", "BUILD_NUMBER", "PYTEST_ADDOPTS", "PYTHONPATH")}
+    env |= {"CI": "1"} if ci else {}
+    return subprocess.run([sys.executable, "-m", "pytest", "--tb=short", "-ra", "-p", "no:cacheprovider", "-p", "no:xdist", *args],
+                          cwd=folder, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=100).stdout
+
+
+@pytest.fixture(scope="module")
+def project(tmp_path_factory):
+    root = tmp_path_factory.mktemp("unread")
+    for name, text in {
+            "pytest.ini": "[pytest]\n", "my tests/test_b.py": "x = nope\n", "s - t/test_c.py": "x = nope\n",
+            "ok/test_d.py": "def test_ok(): pass\n", "ok/test_e.py": "raise RuntimeError('one\\ntwo - ok/test_d.py')\n",
+            "conf dir/conftest.py": "raise ImportError('no\\n== x ==')\n", "conf dir/test_f.py": "def test_ok(): pass\n",
+            "c - d/conftest.py": "raise ImportError('no')\n", "c - d/test_g.py": "def test_ok(): pass\n",
+            "broken.py": "def pytest_collection_modifyitems(): raise RuntimeError('ok/test_d.py::test_ok - x y')\n"}.items():
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("ci", [False, True], ids=["no CI", "CI"])
+def test_real_runs_with_files_that_cannot_be_read(project, ci):
+    every = ["c - d", "conf dir", "my tests/test_b.py", "ok/test_e.py", "s - t/test_c.py"]
+    for args in ([], ["-q"], ["-qq"], ["--continue-on-collection-errors"]):
+        assert sorted(nodeids(real_run(project, ".", *args, ci=ci))) == every, args
+    assert nodeids(real_run(project, "-x", "my tests", "ok", ci=ci)) == ["my tests/test_b.py"]
+    assert nodeids(real_run(project, "--tb=no", "my tests", ci=ci)) == ["my tests/test_b.py"]
+
+
+@pytest.mark.parametrize("args", [["my tests/gone.py"], ["ok/test_d.py::test_gone x"], ["conf dir"],
+                                  ["-p", "broken", "ok/test_d.py"]],
+                         ids=["a missing file", "a missing test", "conftest of a named folder", "internal error"])
+def test_a_run_that_pytest_gives_up_lists_no_test(project, args):
+    """pytest has no list then. The check still counts as failed, with its exit code."""
+    log = real_run(project, *(["-o", "pythonpath=."] if "-p" in args else []), *args)
+    assert nodeids(log) == []
+
+    async def exec_cmd(_command, _timeout):
+        return 4, log
+    text = asyncio.run(run_verify([VerifyCheck("tests", "pytest")], exec_cmd, 4000)).text
+    assert text.splitlines() == ["verify: checks did not pass (1 checks)", "[tests] exit 4"]
 
 
 @pytest.mark.parametrize("folder", ["a - b", "x y - z", "my tests", "a.b - c"])
