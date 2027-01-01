@@ -181,6 +181,13 @@ _PUBLIC = {
     "app_dir": ("harness.app_stores", "app_dir"),
     "remove_tree": ("harness.maintenance", "remove_tree"),
     "backup_sqlite": ("harness.sqlite_backup", "backup_sqlite"),
+    "store_uri": ("harness.sqlite_backup", "store_uri"),
+    "open_existing": ("harness.sqlite_backup", "open_existing"),
+    "keep_wal": ("harness.sqlite_backup", "keep_wal"),
+    "NoCopy": ("harness.sqlite_backup", "NoCopy"),  # there is no copy of a store, because of the store
+    "StoreMoved": ("harness.db", "StoreMoved"),
+    "StoreUnread": ("harness.app_stores", "StoreUnread"),
+    "STORE_MOVED": ("harness.app_stores", "MOVED"),  # what the owner does about a store that isn't in its place
     "OWNER_USER_ID": ("harness.principal", "OWNER_USER_ID"),
     # No ROOT: an installed Server has no checkout. Modules reach repository files through repo_file below.
     "resolve_config_dir": ("harness.config", "resolve_config_dir"),

@@ -71,6 +71,7 @@ def check_schema_version(r: Report, cfg) -> None:
     from contextlib import closing
 
     from . import migrations
+    from .sqlite_backup import store_uri
 
     path = Path(cfg.db_path)
     if not path.is_file():
@@ -86,7 +87,7 @@ def check_schema_version(r: Report, cfg) -> None:
     def version(store: Path, name: str) -> int | None:
         """The store's version; None once its problem is reported."""
         try:
-            with closing(sqlite3.connect(f"{store.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            with closing(sqlite3.connect(store_uri(store.resolve(), "mode=ro"), uri=True)) as conn:
                 return migrations.check_store(conn, steps)
         except (migrations.SchemaTooNewError, migrations.SchemaMismatchError) as e:
             r.fail(SCHEMA_CHECK, f"{name}{e}")

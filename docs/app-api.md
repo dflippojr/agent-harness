@@ -191,9 +191,9 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   sessions only (Web's store); App sessions are counted only in the per-App metadata above.
 - **Backups.** The nightly backup copies each App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
   one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. It leaves out a store
-  that is missing or waits for a restart ([Admin API](admin-api.md)). A session you
+  that is missing, can't be read or waits for a restart, and tells the owner so ([Admin API](admin-api.md)). A session you
   delete, or that retention or a revoke erases, stays in the older backups that hold it until they rotate out
-  (`backup.keep_days`, 14 days by default). Transcripts are included: the owner's in `transcripts.zip`, each known
+  (`backup.keep_days`, 14 days by default; an older one can stay longer when a later backup isn't complete or can't be read). Transcripts are included: the owner's in `transcripts.zip`, each known
   member's in `transcripts/users/<user_id>.zip`, and each App's in `transcripts/apps/<app_id>.zip`. Member and App
   archives contain relative file paths and are omitted when missing or empty. Links and Windows reparse points
   are skipped with warnings. Deleted or erased transcripts remain in older backups until those backups rotate
@@ -494,10 +494,24 @@ not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
 before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
-tools should be read-only or idempotent, or the App must reconcile its own side effects. A call that is
-[closed](#when-a-tool-call-closes) when `attach()` reads the open calls isn't run. One that closes after that can still be
-run: `run()` and `attach()` don't look again right before each tool function. Nor do they stop a function that is already
-running. Its result gets 409, which both pass over in silence.
+tools should be read-only or idempotent, or the App must reconcile its own side effects.
+
+**Closed calls.** Right before each tool function, `run()` and `attach()` look whether the call is still in the list of open
+calls, and skip it if it isn't: it has [closed](#when-a-tool-call-closes), or was answered. A cancel can still come between
+that look and the function, and neither stops a function that is already running. Then the function ran for a call that is
+closed, and its result gets 409. That is no error, and the run goes on without it. `RunResult.refused` lists those calls
+with what your function returned, so that the App can undo what it did, or tell the person:
+
+```python
+result = h.run("Order what is missing", tools=[place_order])
+for call in result.refused:
+    print("carried out, but the call had closed:", call.name, call.args, call.output)
+```
+
+Each entry has `session_id`, `call_id`, `name`, `args`, `output` and `ok`. The list is empty when nothing of that kind
+happened. If `run()` or `attach()` ends with an error before it returns, the next `attach()` to the session with the same
+`Harness` object has the list. A call that somebody else answered while your function ran is in it too. A Server from before
+App calls closed with their run still lists the call of a cancelled run as open, so there the SDK runs it.
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
@@ -930,9 +944,10 @@ The same goes for an answer that comes just as `timeout_seconds` are over: 200 a
 told that the time is over.
 
 **Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
-does: an order that you place after the cancel is placed. You see it in the 409 to your answer, so undo the action then, or
-tell the person. To notice a cancel sooner, follow the session's events, or look at the list above just before a step that
-can't be undone. A cancel can still come between that look and the step.
+does: an order that you place after the cancel is placed. You see it in the 409 to your answer, or with the Python SDK in
+[`RunResult.refused`](#attach-to-an-existing-session), so undo the action then, or tell the person. To notice a cancel
+sooner, follow the session's events, or look at the list above just before a step that can't be undone. The SDK looks there
+before it starts your function, not while the function runs. A cancel can still come between that look and the step.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
