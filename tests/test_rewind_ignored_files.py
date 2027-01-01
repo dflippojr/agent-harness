@@ -10,6 +10,8 @@ import os
 import random
 import sqlite3
 import stat
+import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -39,6 +41,12 @@ def files(ws: Path) -> dict[str, tuple[str, bytes]]:
         else:
             found[rel.as_posix()] = ("run" if path.stat().st_mode & stat.S_IXUSR else "file", path.read_bytes())
     return found
+
+
+def listed(ws: Path, *args: str) -> set[str]:
+    """What plain git lists with `-z`, each name with exactly its bytes."""
+    done = subprocess.run(["git", "-C", str(ws), *args], capture_output=True, check=True, timeout=60)
+    return set(os.fsdecode(done.stdout).split("\0")) - {""}
 
 
 @contextmanager
@@ -285,7 +293,7 @@ def test_a_rewind_that_would_take_a_rule_away_is_refused(tmp_path, monkeypatch, 
 def saved_since(ws: Path, commit_before: str) -> set[str]:
     """The files that the harness's save commits now."""
     projects.save_work(ws, "a save")
-    return set(sh(ws, "diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z", commit_before, "HEAD").split("\0")) - {""}
+    return listed(ws, "diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z", commit_before, "HEAD")
 
 
 @pytest.mark.parametrize("how", ["as it is", "fails"])
@@ -309,7 +317,8 @@ def test_a_password_in_an_ignored_file_is_not_on_main_after_a_rewind(tmp_path, m
 
 @pytest.mark.parametrize("now", ["password = made-up-horse\n", "as committed\n"], ids=["changed", "as committed"])
 def test_a_rewind_to_a_commit_that_tracks_an_ignored_file_is_refused(tmp_path, now):
-    """No rule changes, but git ignores no file that is in the index, and the rewind puts that commit's index back."""
+    """No rule changes, but git ignores no file that is in the index, and the rewind puts that commit's index back. A save would
+    commit the next change to the file, also when it is as in that commit now."""
     async def body():
         m, sid, ws, src = await session(tmp_path)
         finish_merge(ws)
@@ -321,17 +330,89 @@ def test_a_rewind_to_a_commit_that_tracks_an_ignored_file_is_refused(tmp_path, n
         sh(ws, "commit", "-qm", "not tracked any more")
         write(ws, {"local.txt": now})
         before, git = files(ws), everything(ws)
-        if now == "as committed\n":
+        with pytest.raises(HarnessError, match="nothing was rewound: git ignores 'local.txt' now, but the commit of that checkpoint "
+                                               "tracks it, so a later save would commit what is in it") as error:
             await m.rewind(sid, turn)
-        else:
-            with pytest.raises(HarnessError, match="nothing was rewound: git ignores 'local.txt' now.*commit of that checkpoint"):
-                await m.rewind(sid, turn)
-            assert everything(ws) == git
-        assert files(ws) == before and sid not in m.unsettled
-        write(ws, {"own.txt": "x\n"})
+        assert error.value.status == 409 and "elete" not in str(error.value)
+        assert everything(ws) == git and files(ws) == before and sid not in m.unsettled
+        write(ws, {"own.txt": "x\n", "local.txt": "password = made-up-horse\n"})
         assert saved_since(ws, sh(ws, "rev-parse", "HEAD")) == {"own.txt"}
         await merged(m, sid)
-        assert "password" not in on_main(src, "local.txt")
+        assert on_main(src, "own.txt") == "x" and "password" not in on_main(src, "local.txt")
+        await m.stop()
+
+    asyncio.run(body())
+
+
+# Git goes by bytes. macOS takes no such name as the first one, and makes the second one itself.
+ODD_NAMES = [*(["caf\udce9.key"] if sys.platform != "darwin" else []), "Icon\r.key", "two\r\nlines.key"]
+
+
+@pytest.mark.parametrize("name", ODD_NAMES, ids=ascii)
+def test_a_name_that_isnt_utf8_or_has_a_carriage_return_is_read_as_it_is(tmp_path, name):
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        finish_merge(ws)
+        write(ws, {".gitignore": "*.key\n", name: "1\n"})
+        sh(ws, "add", "-f", "--", ".gitignore", name)
+        sh(ws, "commit", "-qm", "tracked and named by a rule")
+        tracks = checkpoint(m, sid)
+        sh(ws, "rm", "-q", "--cached", "--", name)
+        sh(ws, "commit", "-qm", "not tracked any more")
+        write(ws, {name: "password = made-up-horse\n"})
+        before = files(ws)
+        with pytest.raises(HarnessError, match="nothing was rewound: git ignores .* now, but the commit") as error:
+            await m.rewind(sid, tracks)
+        str(error.value).encode()                   # it can be shown
+        assert files(ws) == before
+        assert saved_since(ws, sh(ws, "rev-parse", "HEAD")) == set()
+        # The same name in a file that git sees, and in one that a rule names with the same bytes and that stays ignored.
+        seen, kept = name.replace(".key", ".txt"), name.replace(".key", ".own")
+        rules = b"*.key\n" + os.fsencode(kept.replace("\r\n", "??")) + b"\n"
+        write(ws, {seen: "A\n", ".gitignore": rules})
+        turn = checkpoint(m, sid)
+        write(ws, {seen: "B\n", f"new/{seen}": "1\n", kept: "ignored\n", ".gitignore": rules + b"*.tmp\n"})
+        await m.rewind(sid, turn)
+        assert files(ws) == {**before, seen: ("file", b"A\n"), kept: ("file", b"ignored\n"), ".gitignore": ("file", rules)}
+        write(ws, {".gitignore": rules + b"*.tmp\n", "x.tmp": "1\n", name.replace(".key", ".tmp"): "2\n"})
+        before = files(ws)
+        with pytest.raises(HarnessError, match="would not after this rewind"):
+            await m.rewind(sid, turn)
+        assert files(ws) == before
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def hosts_own_ignore(tmp_path, monkeypatch, rules: str) -> None:
+    """`~/.config/git/ignore` of the user that the Server runs as."""
+    write(tmp_path / "xdg", {"git/ignore": rules})
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+
+def test_tracked_files_that_the_hosts_own_ignore_names_dont_refuse_a_rewind(tmp_path, monkeypatch):
+    """Git ignores no tracked file, whoever's rule names it. One that isn't tracked any more is ignored."""
+    async def body():
+        hosts_own_ignore(tmp_path, monkeypatch, ".vscode/\n*.local\n")
+        m, sid, ws, _ = await session(tmp_path)
+        finish_merge(ws)
+        write(ws, {".vscode/settings.json": "1\n", "a.local": "1\n"})
+        sh(ws, "add", "-f", ".")
+        sh(ws, "commit", "-qm", "both tracked")
+        turns = []
+        for n in range(6):
+            write(ws, {"app.py": f"VALUE = {n}\n", "a.local": f"{n // 3}\n"})
+            sh(ws, "commit", "-qam", "a step")
+            turns.append(checkpoint(m, sid))
+        for n in reversed(range(6)):
+            await m.rewind(sid, turns[n])
+            assert (ws / "app.py").read_text() == f"VALUE = {n}\n"
+        sh(ws, "rm", "-q", "--cached", "a.local")
+        sh(ws, "commit", "-qm", "not tracked any more")
+        before = files(ws)
+        with pytest.raises(HarnessError, match="nothing was rewound: git ignores 'a.local' now, but the commit"):
+            await m.rewind(sid, turns[1])
+        assert files(ws) == before
         await m.stop()
 
     asyncio.run(body())
@@ -531,6 +612,112 @@ def test_a_newer_clone_that_cant_be_moved_aside_is_removed(tmp_path, monkeypatch
     asyncio.run(body())
 
 
+def no_room(*_args, **_options):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@pytest.mark.parametrize("fault", [
+    pytest.param("read-only", marks=pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder without write permission")),
+    "no room for the folder", "no room for the move"])
+@pytest.mark.parametrize("place", ["a file", "nothing"])
+def test_after_a_clone_that_cant_be_moved_aside_nothing_is_written(tmp_path, monkeypatch, fault, place):
+    """What the checkpoint has in its place would be written over it, with its history. The clone has no file at its top, which
+    the look for files that are open would stop at already."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        write(ws, {"lib": "a file\n"} if place == "a file" else {"other.txt": "1\n"})
+        turn = checkpoint(m, sid)
+        write(ws, {"lib": None} if place == "a file" else {})
+        clone(ws / "lib", {"c.txt": None, "src/.gitignore": "k\n", "src/k": "ignored\n", "src/own.txt": "1\n"})
+        write(ws, {"app.py": "VALUE = 5\n", "late.txt": "late\n"})
+
+        def times():
+            return {name: os.lstat(ws / name).st_mtime_ns for name in files(ws)}
+        before, git, then = files(ws), everything(ws), times()
+        with monkeypatch.context() as broken:
+            if fault == "read-only":
+                (ws / "lib").chmod(0o555)
+            elif fault == "no room for the folder":
+                mkdir = Path.mkdir
+                broken.setattr(Path, "mkdir", lambda at, *args, **more: (no_room if at.name == "aside" else mkdir)(at, *args, **more))
+            else:
+                rename = os.rename
+                broken.setattr(os, "rename", lambda a, b, **more: (no_room if Path(b).parent.name == "aside" else rename)(a, b, **more))
+            try:
+                with pytest.raises(HarnessError, match="nothing was rewound: 'lib', .*could not be moved") as error:
+                    await m.rewind(sid, turn)
+            finally:
+                (ws / "lib").chmod(0o755)
+        assert error.value.status == 409 and sid not in m.unsettled
+        assert files(ws) == before and everything(ws) == git and times() == then
+        await m.rewind(sid, turn)
+        assert not (ws / "lib").is_dir() and not (ws / "late.txt").exists()
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_a_workspace_with_a_clone_in_a_clone_can_be_rewound(tmp_path, monkeypatch):
+    """As a submodule is, and here with two more repositories that are newer than the checkpoint."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        clone(ws / "lib", {"own.txt": "1\n"})
+        clone(ws / "lib" / "dep", {"own.txt": "2\n", "in/k.txt": "3\n"})
+        turn = checkpoint(m, sid)
+        then = files(ws)
+        write(ws, {"app.py": "VALUE = 5\n", "lib/dep/own.txt": "4\n"})
+        clone(ws / "lib" / "new", {"own.txt": "5\n"})
+        clone(ws / "lib" / "dep" / "new", {"own.txt": "6\n"})
+        before = files(ws)
+        with failing(monkeypatch, "files"), pytest.raises(HarnessError, match="nothing was rewound: disk full"):
+            await m.rewind(sid, turn)
+        assert files(ws) == before
+        await m.rewind(sid, turn)
+        assert files(ws) == then
+        await m.stop()
+
+    asyncio.run(body())
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder without write permission")
+def test_an_undo_writes_no_file_that_the_rewind_left_alone(tmp_path, monkeypatch):
+    """A tracked one that a newer rule names is hidden from the undo's look, but there. Its folder may take no file."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        commit(ws, {"sub/env.txt": "A\n"}, "a file")
+        turn = checkpoint(m, sid)
+        write(ws, {".gitignore": ".gitignore\n*.txt\n", "app.py": "VALUE = 5\n"})
+        before = files(ws)
+        (ws / "sub").chmod(0o555)
+        try:
+            with failing(monkeypatch, "record"), pytest.raises(HarnessError, match="nothing was rewound"):
+                await m.rewind(sid, turn)
+        finally:
+            (ws / "sub").chmod(0o755)
+        assert files(ws) == before and sid not in m.unsettled
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_an_undone_rewind_names_what_still_differs(tmp_path):
+    """The rules file in `sub` is tracked and named by a newer rule, so it goes, and with it the rule for `.env`."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        turn = checkpoint(m, sid)
+        commit(ws, {"sub/.gitignore": ".env\n"}, "a rule")
+        commit(ws, {"sub/.env": "x\n", ".gitignore": "sub/\n"}, "one for the folder")
+        before = files(ws)
+        with pytest.raises(HarnessError, match="nothing was rewound: the workspace still differs from the checkpoint after restoring: 'sub/.env'"):
+            await m.rewind(sid, turn)
+        assert files(ws) == before and sid not in m.unsettled
+        write(ws, {"sub/.env": None})
+        await m.rewind(sid, turn)
+        await m.stop()
+
+    asyncio.run(body())
+
+
 def test_the_next_start_removes_a_clone_that_a_cut_off_rewind_moved_aside(tmp_path, monkeypatch):
     class Cut(BaseException):
         """The Server ends here: nothing after it runs."""
@@ -721,8 +908,10 @@ def test_a_failed_undo_still_refuses_messages_and_merge(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------------------------------------ at random
 
-RULES = ["*.log\n", ".env\n", "build/\n", "a\n", "/a/b\n", "*\n!keep*\n!.gitignore\n", "*.log\n!b.log\n", "lib/\n", ".gitignore\n.env\n"]
-NAMES = ["a", "a/b", "a/b/c.log", "a/keep.txt", ".env", "b.log", "build/out", "keep.txt", "sub/.env", "sub/b.log", "sub/build/x", "lib/k"]
+RULES = ["*.log\n", ".env\n", "build/\n", "a\n", "/a/b\n", "*\n!keep*\n!.gitignore\n", "*.log\n!b.log\n", "lib/\n", ".gitignore\n.env\n", "*.key\n"]
+HOSTS = ".vscode/\n*.local\n"           # the rules of the host user's own git
+NAMES = ["a", "a/b", "a/b/c.log", "a/keep.txt", ".env", "b.log", "build/out", "keep.txt", "sub/.env", "sub/b.log", "sub/build/x", "lib/k", "lib",
+         "lib/dep/k", "a.local", ".vscode/s", *ODD_NAMES, *(f"sub/{name}" for name in ODD_NAMES)]
 
 
 def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
@@ -736,12 +925,16 @@ def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
             at = ws / dice.choice(NAMES)
             text = None if what < 0.45 else f"{dice.randrange(100)}\n"
         if 0.8 < what < 0.9:        # what git tracks changes too
-            name = dice.choice(NAMES)
+            name = dice.choice([*NAMES, "a.local", ".vscode/s", *ODD_NAMES])
             step = dice.choice([["rm", "-q", "--cached", "--", name], ["add", "-f", "--", name], ["add", "-A"], ["commit", "-qm", "a step"]])
-            sh(ws, *step, check=False)
+            subprocess.run(["git", "-C", str(ws), *step], capture_output=True, check=False, timeout=60)     # its words can have a name
             continue
-        if what > 0.95 and not os.path.lexists(ws / "lib"):
-            clone(ws / "lib", {"own.txt": "1\n"})
+        if what > 0.92:     # a clone, in the place of a file if there is one, or one in the clone that is there
+            at = ws / "lib" / "dep" if (ws / "lib" / ".git").exists() else ws / "lib"
+            if at.is_file():
+                at.unlink()
+            if not at.exists():
+                clone(at, {"own.txt": "1\n"} if dice.random() < 0.5 else {"c.txt": None, "src/own.txt": "1\n"})
             continue
         in_the_way = next((p for p in reversed(at.relative_to(ws).parents[:-1]) if (ws / p).is_file()), None)
         if in_the_way is not None:
@@ -758,9 +951,11 @@ def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
 
 
 @contextmanager
-def one_fault(monkeypatch, dice: random.Random):
-    """One of the store's git calls or removals after the hold fails; if the rewind has fewer, its record does."""
-    left, git, remove = [], checkpoints.Store._git, checkpoints.Store._remove
+def one_fault(monkeypatch, dice: random.Random, already: bool):
+    """One of the store's git calls or removals after the hold fails, or its first move of a clone; if the rewind has fewer, its
+    record does. That one only, when there is a fault `already`."""
+    left, git, remove, rename = [], checkpoints.Store._git, checkpoints.Store._remove, os.rename
+    moves = dice.random() < 0.2
     hold, reset = checkpoints.Store.hold, checkpointer.reset_branch
 
     def count() -> None:
@@ -772,7 +967,13 @@ def one_fault(monkeypatch, dice: random.Random):
 
     def armed(*args):
         hold(*args)
-        left.append(dice.randrange(14))
+        left.append(1000 if moves or already else dice.randrange(14))
+
+    def moved(a, b, **options):
+        if moves and left and Path(b).parent.name == "aside":
+            left.clear()
+            no_room()
+        return rename(a, b, **options)
 
     def record(*_args):
         left.clear()
@@ -788,8 +989,24 @@ def one_fault(monkeypatch, dice: random.Random):
         broken.setattr(checkpoints.Store, "_git", counted(git))
         broken.setattr(checkpoints.Store, "_remove", staticmethod(counted(remove)))
         broken.setattr(checkpointer, "reset_branch", counted(reset))
+        broken.setattr(os, "rename", moved)
         broken.setattr(checkpointer.Checkpointer, "commit_rewind", record)
         yield
+
+
+@contextmanager
+def one_read_only(ws: Path, dice: random.Random):
+    """Sometimes the agent has left a folder without write permission."""
+    at = ws / dice.choice(["lib", "lib", "lib/src", "sub", "a"])
+    shut = dice.random() < 0.3 and at.is_dir() and os.name != "nt" and os.geteuid() != 0
+    mode = at.stat().st_mode if shut else 0
+    if shut:
+        at.chmod(0o555)
+    try:
+        yield shut
+    finally:
+        if shut:
+            at.chmod(stat.S_IMODE(mode))
 
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("REWIND_SEEDS", "4"))))
@@ -797,6 +1014,7 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
     """One that goes through keeps each file that was ignored, unless it is in a clone that the checkpoint hasn't. And after any
     rewind the harness's save commits none of them."""
     async def body():
+        hosts_own_ignore(tmp_path, monkeypatch, HOSTS)
         dice = random.Random(seed)
         m, sid, ws, _ = await session(tmp_path)
         cp, seen = m.runner.checkpointer, set()
@@ -805,12 +1023,13 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
             turn = checkpoint(m, sid)
             shuffle(ws, dice, 5)
             before, git, commit_before = files(ws), everything(ws), sh(ws, "rev-parse", "HEAD")
-            ignored = {name for name in sh(ws, "ls-files", "-o", "-i", "-z", "--exclude-per-directory=.gitignore").split("\0") if name}
-            with one_fault(monkeypatch, dice), pytest.raises(HarnessError, match="nothing was rewound") as error:
+            ignored = listed(ws, "ls-files", "-o", "-i", "-z", "--exclude-standard")
+            with one_read_only(ws, dice) as shut, one_fault(monkeypatch, dice, shut), pytest.raises(HarnessError, match="nothing was rewound") as error:
                 await m.rewind(sid, turn)
             assert files(ws) == before and everything(ws) == git and sid not in m.unsettled
             refused = "ignores" in str(error.value)
-            assert ignored or not refused or "'lib/" in str(error.value)        # the clone has an index and rules of its own
+            # The answer names one that is ignored. A clone has an index and rules of its own.
+            assert not refused or "'lib/" in str(error.value) or any(projects.named(name) in str(error.value) for name in ignored)
             fails = refused or dice.random() < 0.4
             if not fails:
                 await m.rewind(sid, turn)
