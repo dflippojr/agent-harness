@@ -434,8 +434,9 @@ in the same way before the next call, in a reset if the state is valid.
   A session without a saved state can reach `summarize_at` because of a block: the
   summary then covers older requests, and the next reset puts back what fits those
   limits.
-- The model reads a note with the number of blocks that are left out. They don't
-  come back: the App has to send them again if they still matter.
+- The model reads a note with the number of blocks that are left out, also after a
+  later reset or summary. They don't come back: the App has to send them again if
+  they still matter.
 - The `compaction` event has `app_context_left_out` with the number of blocks that
   this pass left out, also when an ordinary reset had no room for them or a
   summary none to carry them to the next reset. The transcript and the command
@@ -446,7 +447,8 @@ in the same way before the next call, in a reset if the state is valid.
 When the server still refuses and no block is left, the run fails with
 `model_error`. The error has the server's message, says that the window is full,
 and tells the person to start a new session or to rewind this one to an earlier
-checkpoint if it has one.
+checkpoint if it has one. A run whose replies the window keeps cutting off, with no
+block left, isn't refused: it ends with `empty_replies` and without that error.
 
 ## Round reset
 
