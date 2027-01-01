@@ -397,20 +397,42 @@ with `permission_mode: never` the harness tools are listed but never run.
 | `exec_command`, `write_stdin` ([L1079](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1079)), `apply_patch` ([L1255](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1255)), `view_image` ([L1269](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1269)), `request_permissions` ([L1202](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1202)) | No environment: `environments: []` on `thread/start` and on every `turn/start` ("Empty disables environment access", [S/app-server-protocol/src/protocol/v2/turn.rs#L181](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L181)). It is an experimental field, so `initialize` sends `capabilities.experimentalApi: true` for these sessions only. `apply_patch` has no config switch (the model catalog decides), so this is the only way to drop it. `features.shell_tool` and `features.view_image` are off as well |
 | Hosted `web_search` ([L596](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L596)) and the standalone `web.run` extension ([S/ext/web-search/src/extension.rs#L48](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/ext/web-search/src/extension.rs#L48)) | `web_search="disabled"` |
 | Image generation ([L699](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L699)) | `features.image_generation=false` |
-| Sub-agents ([L1285](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1285)) | `features.multi_agent=false` |
+| Sub-agents ([L1285](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1285)) | `agents.enabled=false`, `features.multi_agent_v2=false` and `features.multi_agent=false` ([S/core/src/config/mod.rs#L1544](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/config/mod.rs#L1544)). They hold for every model, in a new thread and in a resumed one. Only requirements that an organisation's administrator manages in Codex's cloud come before them |
 | Apps (ChatGPT connectors as the `codex_apps` server), plugins and their tool suggestions ([L633](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L633)) | `features.apps=false`, `features.plugins=false`, `features.tool_suggest=false` |
 | `update_plan` ([L1142](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1142)), `request_user_input` ([L1158](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1158)), `sleep` ([L1220](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1220)), goals ([S/ext/goal/src/runtime.rs#L122](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/ext/goal/src/runtime.rs#L122)), memories | `tools.update_plan.enabled=false`, `tools.experimental_request_user_input.enabled=false`, `features.sleep_tool=false`, `features.goals=false`, `features.memories=false` |
-| Code mode, browser and computer use, skill MCP installs | `features.code_mode=false`, `features.browser_use=false`, `features.computer_use=false`, `features.skill_mcp_dependency_install=false` |
+| Browser and computer use, skill MCP installs | `features.browser_use=false`, `features.computer_use=false`, `features.skill_mcp_dependency_install=false` |
+| Code mode, for a model whose entry names no `tool_mode` ([S/core/src/tools/mod.rs#L68](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/mod.rs#L68)) | `features.code_mode=false`. For the others see "Scripts" below |
 
-The full list is `CODEX_TOOLS_ONLY_OVERRIDES` in `harness/cli_backends.py`. Two things stay:
+The full list is `CODEX_TOOLS_ONLY_OVERRIDES` in `harness/backends/codex.py`. What stays:
+- **Scripts.** Codex's model list, which with a ChatGPT login comes from OpenAI's service
+  ([S/models-manager/src/manager.rs#L446](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/models-manager/src/manager.rs#L446)), says how a model
+  calls its tools. With `tool_mode: code_mode_only` it gets `exec` and `wait`, and calls nearly every other tool, the
+  App's too, from a JavaScript that it writes. Such a script has no files, network, processes, environment variables or
+  imports ([S/code-mode-runtime/src/runtime/globals.rs#L15](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/code-mode-runtime/src/runtime/globals.rs#L15)).
+  It can only compute and call the tools that the session has anyway. Each call of a harness tool is an `mcpToolCall`
+  item with an approval and a grant of its own, as a direct call is.
 - **MCP resource tools** (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`;
   [L1128](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1128)). Codex adds
   them whenever an MCP server is configured. They only reach the harness server, which serves no resources (-32601).
+- **The skills tools** (`skills.list`, `skills.read`;
+  [S/ext/skills/src/extension.rs#L275](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/ext/skills/src/extension.rs#L275)) and
+  **`tool_search`**. The first two read only skills that Codex lists, and such a session has none. The last finds tools
+  that the session has.
+- **Tools that the model's entry in that list names.** They tell the time
+  ([L1212](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1212)), write a message or a question of the agent into the session
+  ([L1176](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1176),
+  [L1197](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1197)), or wait, for Codex's own tests
+  ([L1264](https://github.com/openai/codex/blob/rust-v0.154.0/codex-rs/core/src/tools/spec_plan.rs#L1264)).
 - **The approval policy.** It is always `on-request` with sandbox `read-only`, and `baseInstructions` replaces
   Codex's coding-agent prompt with the App's, as `--system-prompt` does for Claude Code.
 
 As a backstop, the runner stops a tools-only run as soon as app-server reports any item but a message, reasoning,
 plan, context compaction or a harness `mcpToolCall`.
+
+`test_a_codex_session_without_an_environment_offers_only_these_tools` in `tests/test_cli_domains.py` compares what the
+pinned CLI offers with this list, in a new thread and in a resumed one: to the model, to its scripts, and through the
+tool search for a set of words. It uses the model list that is built into the CLI. It needs Docker and the CLI image, so
+run it when the pin moves.
 
 **(d) Requests for more permissions: off in every session.** Two features let the model ask for more access:
 
