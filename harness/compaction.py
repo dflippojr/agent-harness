@@ -551,9 +551,9 @@ def apply_summary(messages: list[dict], _start: int, end: int, summary: str, not
         rest = [gone.pop(requests[-1]), *rest]
     older = authorship.sent(gone, known)
     kept = authorship.within(older, authorship.sent(rest, known), limit)
-    if lost := authorship.lost_information(older, kept):
-        kept.append(authorship.information_note(0, lost))
-    return [*head, authorship.harness_message(summary_content(summary, notes), **{authorship.CARRIED: kept}), *rest]
+    lost = authorship.lost_information(older, kept)
+    return [*head, authorship.harness_message(summary_content(summary, notes), **{authorship.CARRIED: kept}),
+            *([authorship.information_note(0, lost)] if lost else []), *rest]
 
 
 RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits while there is room for a reply, or

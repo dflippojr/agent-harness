@@ -78,7 +78,7 @@ def sent(messages: list[dict], known: dict[str, str] | None = None) -> list[dict
 
 def left_out(messages: list[dict]) -> int:
     """How many messages of an app's information the notes in `messages` say are left out."""
-    return sum(m.get(GONE, 0) + left_out(m.get(CARRIED) or []) for m in messages)
+    return sum(m.get(GONE, 0) for m in messages)
 
 
 def information_note(shown: int, gone: int) -> dict:

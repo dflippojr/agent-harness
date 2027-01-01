@@ -2965,7 +2965,7 @@ class Runner(HostedRuns):
 
         def give_up() -> None:
             self.db.sessions.update_session(sid, context=new)
-            self.db.sessions.unset_run(sid, "no_room")
+            self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             self.bus.emit(sid, "compaction", {"tier": "elide", "tokens_before": counted,
                                               "tokens_after": int((after + tools) / ratio),
                                               "context_tokens": model.context_tokens, "reason": "overflow",
