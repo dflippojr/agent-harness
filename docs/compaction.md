@@ -425,26 +425,40 @@ retried.
 What an App sends as context blocks can fill the window, also after the model's
 last reply, where a reset keeps everything. So when the server refuses a prompt,
 blocks are left out, oldest first, until the context has room for a reply by the
-server's count (#1394). If the server refuses the retry too, at least one more
-block goes before each further try. A reply that the window cut off costs blocks
-in the same way before the next call, in a reset if the state is valid.
+server's count (#1394). If masking, a reset or a summary already made that room,
+they stay. All the blocks of one call to the App's context route are one message,
+and go together.
+
+If the server refuses the retry too, at least one more of these messages goes
+before each further try, whatever number of tokens the server names. So one turn
+asks the model server at most two times more than there are messages with blocks,
+not counting a summary's own call and tries after another error. A server whose
+window is smaller than `context_tokens` gets a shorter prompt in the same way.
+
+A reply that the window cut off costs blocks too, before the next call: in a reset
+if the state is valid, otherwise only the blocks if they are enough. If they
+aren't, the elide-and-summary pass runs as its thresholds say, and blocks go as far
+as there is still no room.
 
 - A reset never leaves out or shortens what the person sent because a block needs
   the room. The limits under [Later requests](#later-requests) still apply to it.
   A session without a saved state can reach `summarize_at` because of a block: the
-  summary then covers older requests, and the next reset puts back what fits those
-  limits.
-- The model reads a note with the number of blocks that are left out, also after a
-  later reset or summary. They don't come back: the App has to send them again if
-  they still matter.
-- The `compaction` event has `app_context_left_out` with the number of blocks that
-  this pass left out, also when an ordinary reset had no room for them or a
-  summary none to carry them to the next reset. The transcript and the command
-  line say so on the compaction's line. The transcript still has the blocks
-  themselves.
+  summary then covers requests, in some cases the newest one too, and the next reset
+  puts back what fits those limits.
+- The model reads a note with the number of messages that are left out, also after a
+  later reset or summary. They don't come back: the App has to send the blocks again
+  if they still matter.
+- The `compaction` event has `app_context_left_out` with the number of messages with
+  blocks that this pass left out, also when an ordinary reset had no room for them or
+  a summary none to carry them to the next reset. The transcript and the command
+  line say so on the compaction's line ("app context messages left out for the
+  model"). The transcript still has the blocks themselves.
 - Blocks sent with the start of a session are part of its system prompt and stay.
+- Only a refusal in llama-server's words counts as one. With a server that refuses in
+  other words the run fails with that server's message and no block is left out, also
+  where a reset kept older requests beside blocks that fill the window.
 
-When the server still refuses and no block is left, the run fails with
+When the server still refuses a retry and no block is left, the run fails with
 `model_error`. The error has the server's message, says that the window is full,
 and tells the person to start a new session or to rewind this one to an earlier
 checkpoint if it has one. A run whose replies the window keeps cutting off, with no
@@ -519,7 +533,7 @@ App's context blocks there take no room from older requests. Above the limit:
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
 - Older context blocks come last, and are left out when they don't fit. A note says
-  how many are left out.
+  how many messages with blocks are left out.
 - The note on requests says that others can be missing. Where no older request is
   kept, a note says that some earlier messages are left out.
 

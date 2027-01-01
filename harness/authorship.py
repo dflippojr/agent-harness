@@ -14,6 +14,7 @@ The keys go with the context through checkpoints, rewinds and forks. `llm` takes
 from __future__ import annotations
 
 from collections import Counter
+from itertools import takewhile
 
 ORIGIN = "origin"
 HARNESS, REQUEST, INFORMATION = "harness", "request", "information"
@@ -112,7 +113,8 @@ def without_information(messages: list[dict], known: dict[str, str], size: float
     if not went:
         return messages
     notes = {i for i, m in enumerate(messages) if GONE in m}
-    shown = sum(m.get(ORIGIN) == INFORMATION for m in messages[went[-1] + 1:])
+    # only those right behind the note: what comes after a request or a reply isn't what "follows" it
+    shown = len(list(takewhile(lambda m: m.get(ORIGIN) == INFORMATION, messages[went[-1] + 1:])))
     note = information_note(shown, left_out([messages[i] for i in notes]) + len(went))
     return [note if i == went[-1] else m for i, m in enumerate(messages)
             if i == went[-1] or i not in notes and i not in went]

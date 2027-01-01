@@ -291,19 +291,21 @@ def test_a_block_that_is_not_enough_does_not_cost_the_run_its_summary(tmp_path, 
 
 
 def test_blocks_go_in_the_same_pass_when_neither_they_nor_the_summary_are_enough_alone(tmp_path):
-    """The newest part of the conversation stays in a summary. With the block it is still too long for a reply."""
-    block = "0dense, block: " + "0" * 20_000
+    """The long first message stays in any case. What a summary stands for is as short here as the block."""
+    block, work = "0dense, block: " + "0" * 5_000, "Work: " + "w" * 12_000
     model = Dense(says("read"), says("licensed"), reply=7900)
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at, cfg.keep_recent = 0.80, 0.85, 0.90, 0.12
 
     async def body():
-        async with daemon(make_cfg(tmp_path), model) as m:
-            sid = m.create("0dense: " + "0" * 20_000)["id"]
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme. " + "r" * 120_000)["id"]
             await wait_status(m, sid, "done")
-            add(m, sid, ("assistant", "0dense: " + "0" * 9_000), ("assistant", "ok"), ("app_context", block))
-            return (await ask(m, sid, "0dense: " + "0" * 9_000))["stop_reason"], compactions(m, sid)
+            add(m, sid, ("assistant", work), ("assistant", "ok"), ("app_context", block))
+            return (await ask(m, sid, "0dense: " + "0" * 11_500))["stop_reason"], compactions(m, sid)
     end, done = asyncio.run(body())
     assert (end, model.cut, model.refused) == ("final_message", 1, 0)
-    assert [tier for tier, _ in done][-2:] == ["summary", "elide"] and done[-1][1] == 1
+    assert done[-2:] == [("summary", None), ("elide", 1)]
     assert block not in texts(model.requests[-1]) and len(told(model.requests[-1])) == 1
 
 

@@ -355,7 +355,7 @@ def _print_event(t: str, d: dict, args) -> None:
     elif t == "compaction":
         told = "; the newest message was shortened for the model" if d.get("newest_message_shortened") else ""
         if d.get("app_context_left_out"):
-            told += f"; app context blocks left out for the model: {d['app_context_left_out']}"
+            told += f"; app context messages left out for the model: {d['app_context_left_out']}"
         if d.get("tier") == "mask":
             saved = int(d.get("tokens_saved") or 0)
             print(f"{DIM}Replaced old tool outputs with recoverable receipts (~{saved} tokens saved){RESET}")

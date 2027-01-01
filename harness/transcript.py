@@ -106,7 +106,7 @@ def _r_compaction(at: str, d: dict, last_content: str) -> list[str]:
         return [f"#### {at} · Removed repeated, stale and noisy tool output (~{saved} tokens saved)", ""]
     told = "; the newest message was shortened for the model" if d.get("newest_message_shortened") else ""
     if d.get("app_context_left_out"):
-        told += f"; app context blocks left out for the model: {d['app_context_left_out']}"
+        told += f"; app context messages left out for the model: {d['app_context_left_out']}"
     if d.get("tier") == "round_reset":
         return [f"#### {at} · Round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{told}", ""]
     lines = [f"#### {at} · Context compaction ({d['tier']}): ~{d['tokens_before']} → "

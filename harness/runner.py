@@ -1572,8 +1572,8 @@ class Runner(HostedRuns):
         except llm.LLMError as e:
             if not llm.is_context_overflow(e):
                 raise
-            # The size estimate was short: compact now and try again. Each further refusal costs at least one of an
-            # app's context blocks, and the run ends when none is left.
+            # The size estimate was short: compact now and try again. Each further refusal costs at least one message
+            # with an app's context blocks, and the run ends when none is left.
             known, completion = self.log_senders(s), None
             s = await self._compact_on_overflow(s, llm.refused_tokens(e), known)
             while completion is None:
@@ -2994,14 +2994,17 @@ class Runner(HostedRuns):
 
     def _give_up_information(self, s: dict, context: list, counted: int, known: dict,
                              enough: bool = False) -> dict | None:
-        """`context` stored without the oldest context blocks of an app, so that it leaves room for a reply. `s` took
-        `counted` tokens by the server's count. None if there is none to give up, or not `enough` of it."""
+        """`context` stored without the oldest context blocks of an app, so that it leaves room for a reply. `s`, as it
+        was sent, took `counted` tokens by the server's count and was too long, so the window is no larger than that.
+        None if there is none to give up, no need to, or not `enough` of it."""
         sid, model = s["id"], self.cfg.models[s["model"]]
         tools = len(json.dumps(self.tool_schemas(s, self.workspace(s))))
         ratio = (sum(compaction.message_chars(m) for m in s["context"]) + tools) / counted
-        room = (model.context_tokens - self._reply_tokens(model)) * ratio - tools
+        window = min(model.context_tokens, counted)
+        room = (window - min(model.max_tokens, window // 2)) * ratio - tools
         size = sum(compaction.message_chars(m) for m in context)
-        new = authorship.without_information(context, known, size - room)
+        # What was too long as it is can't stay as it is, whatever number the server gave.
+        new = authorship.without_information(context, known, max(size - room, context is s["context"]))
         after = sum(compaction.message_chars(m) for m in new)
         if new is context or enough and after > room:
             return None
@@ -3009,7 +3012,7 @@ class Runner(HostedRuns):
         def give_up() -> None:
             self.db.sessions.update_session(sid, context=new)
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
-            self.bus.emit(sid, "compaction", {"tier": "elide", "tokens_before": counted,
+            self.bus.emit(sid, "compaction", {"tier": "elide", "tokens_before": round((size + tools) / ratio),
                                               "tokens_after": int((after + tools) / ratio),
                                               "context_tokens": model.context_tokens, "reason": "overflow",
                                               **self._left_out(context, new)})
@@ -3083,7 +3086,7 @@ class Runner(HostedRuns):
                 if compaction.mask_batch_worthwhile(saved / cpt, before, n, self.cfg.mask_batch_at, self.cfg.elide_at):
                     context, artifacts, masked_chars = masked, found, saved
         await self._store_masked(sid, context, artifacts, masked_chars, cpt)
-        s = self.db.sessions.get_session(sid)
+        measured, s = s, self.db.sessions.get_session(sid)  # `no_room` counts the context from before masking
         # Per-turn masking keeps `before` close to the masked size. A batch can be most of it, and what it frees is
         # no reason to reset or elide.
         pressure = compaction.estimate_tokens(context, cpt) + overhead if self.cfg.mask_batch_at else before
@@ -3097,14 +3100,16 @@ class Runner(HostedRuns):
                 return self._round_reset(s, context, before, cpt, overhead, no_room, known=senders())
         if valid and pressure >= self.cfg.reset_at * n:
             return s  # what is left is mostly what the user wrote: no summary in place of that either
-        if no_room and (given := self._give_up_information(s, context, no_room, senders())):
+        if no_room and (given := self._give_up_information(measured, context, no_room, senders(), enough=True)):
             return given
         if explicit or no_room:
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             s = self.db.sessions.get_session(sid)
-        if pressure < self.cfg.elide_at * n:
-            return s
-        return await self._elide_and_summarize(s, context, before, cpt, overhead, outcomes=outcomes)
+        if pressure >= self.cfg.elide_at * n:
+            s = await self._elide_and_summarize(s, context, before, cpt, overhead, outcomes=outcomes)
+        if no_room:  # the blocks alone weren't enough, and maybe what the pass freed isn't either: then both
+            s = self._give_up_information(measured, s["context"], no_room, senders()) or s
+        return s
 
     async def _store_masked(self, sid: str, context: list, artifacts: dict, masked_chars: int, cpt: float) -> None:
         if not artifacts:
