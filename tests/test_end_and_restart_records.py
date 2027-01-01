@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from harness import cli_backends, projects, runner
 from harness.api import create_app
-from harness.backends.events import PermissionRequest, Result
+from harness.backends.events import PermissionRequest, RateLimits, Result
 from harness.config import BackendConfig
 from harness.llm import Completion, LLMError
 from harness.manager import Manager
@@ -433,6 +433,124 @@ def test_an_approval_and_a_second_restart(tmp_path, no_docker, approved):
                 m.decide(sid, card, approve=True)
             assert await asked_for(m, sid, cli, asks("r-3")) == (
                 "allow" if approved == "after the second restart" else "a new card")
+    asyncio.run(body())
+
+
+async def started_again(m, sid: str, cli: Cli, way: str, tmp_path, meanwhile=lambda: None) -> Cli:
+    """The CLI comes to its usage limit, and this server starts it again: after the wait, or at once with the API key.
+    `meanwhile` is called before that. The new CLI, once the server reads it."""
+    again, gate, waited = Cli(), m.runner._memory_gate, []
+
+    async def no_wait(*_args) -> None:
+        waited.append(m.db.sessions.get_session(sid)["status"])
+
+    async def on_its_way(*args) -> None:
+        meanwhile()
+        await gate(*args)
+    m.runner._wait_for_limit, m.runner._memory_gate = no_wait, on_its_way
+    m.runner.cli_factory = lambda **_kwargs: again
+    if way == "with the API key":
+        key = tmp_path / "made-up-key"
+        key.write_text("made-up", encoding="utf-8")
+        backend = m.cfg.backends["claude"]
+        backend.auth, backend.api_key_file = "subscription_then_api_key", str(key)
+    cli.says.put_nowait(RateLimits({"status": "rejected"}, limit_reached=True))
+    await _until(lambda: m.runner._read_clis.get(sid) is again, 30)
+    m.runner._memory_gate = gate
+    assert cli.stopped and waited == (["waiting_limit"] if way == "after the wait" else [])
+    assert m.db.sessions.get_session(sid)["run"]["billing_mode"] == ("api_key" if way == "with the API key" else "subscription")
+    return again
+
+
+LIMIT = pytest.mark.parametrize("way", ["after the wait", "with the API key"])
+
+
+@pytest.mark.parametrize("denied_by_now", [False, True], ids=["", "a rule denies it by now"])
+@pytest.mark.parametrize("approved", ["before the CLI starts again", "after it"])
+@pytest.mark.parametrize("other", [False, True], ids=["nothing else", "another request before"])
+@LIMIT
+def test_an_approval_from_before_ends_with_a_usage_limit(tmp_path, no_docker, way, other, approved, denied_by_now):
+    """A CLI that this server starts again after a limit is no CLI that the restart of the server cut off. The policy is
+    asked about its call, and a person."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            if other:
+                assert await asked_for(m, sid, cli, OTHER["a card"][0]) == "a new card"
+
+            def approve(moment: str) -> None:
+                if moment == approved:
+                    m.decide(sid, card, approve=True)
+            cli = await started_again(m, sid, cli, way, tmp_path, lambda: approve("before the CLI starts again"))
+            approve("after it")
+            if denied_by_now:
+                no_longer(m, "make test")
+            assert await asked_for(m, sid, cli, asks("r-3")) == ("deny" if denied_by_now else "a new card")
+            assert m.db.sessions.get_approval(card)["used_at"] is None
+            assert m.db.sessions.get_session(sid)["status"] == "running"
+    asyncio.run(body())
+
+
+def test_an_approval_does_not_hold_after_a_second_usage_limit_either(tmp_path, no_docker):
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            for _ in range(2):
+                cli = await started_again(m, sid, cli, "after the wait", tmp_path)
+            m.decide(sid, card, approve=True)
+            assert await asked_for(m, sid, cli, asks("r-3")) == "a new card"
+    asyncio.run(body())
+
+
+@LIMIT
+def test_an_approval_from_before_the_limit_does_not_hold_after_it(tmp_path, no_docker, way):
+    """Given while the CLI worked, before its limit."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            m.decide(sid, card, approve=True)
+            cli = await started_again(m, sid, cli, way, tmp_path)
+            assert await asked_for(m, sid, cli, asks("r-3")) == "a new card"
+    asyncio.run(body())
+
+
+@LIMIT
+def test_an_open_card_is_taken_by_its_call_after_a_usage_limit(tmp_path, no_docker, way):
+    """The person decides it then, on the card that is there."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            cli = await started_again(m, sid, cli, way, tmp_path)
+            assert m.db.sessions.get_session(sid)["status"] == "waiting_approval"
+            cli.says.put_nowait(asks("r-3"))
+            await _until(lambda: card in m.runner.approval_events, 30)
+            m.decide(sid, card, approve=True)
+            await _until(lambda: dict(cli.answers).get("r-3") == "allow", 30)
+            assert len(m.db.sessions.approvals(sid)) == 1
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("denied", ["before the CLI starts again", "after it"])
+@LIMIT
+def test_a_denial_from_before_holds_past_a_usage_limit(tmp_path, no_docker, way, denied):
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            def deny(moment: str) -> None:
+                if moment == denied:
+                    m.decide(sid, card, approve=False)
+            cli = await started_again(m, sid, cli, way, tmp_path, lambda: deny("before the CLI starts again"))
+            deny("after it")
+            assert await asked_for(m, sid, cli, asks("r-3")) == "deny"
+            assert len(m.db.sessions.approvals(sid)) == 1
+    asyncio.run(body())
+
+
+def test_an_open_card_after_a_usage_limit_and_another_restart(tmp_path, no_docker):
+    """The restart of the server is the newest start then, so the approval given after it holds."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            await started_again(m, sid, cli, "after the wait", tmp_path)
+        cli = Cli()
+        async with hosted(tmp_path, cli) as m:
+            await _until(lambda: works(m, sid), 30)
+            m.decide(sid, card, approve=True)
+            assert await asked_for(m, sid, cli, asks("r-3")) == "allow"
     asyncio.run(body())
 
 
