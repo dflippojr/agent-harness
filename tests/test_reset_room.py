@@ -33,9 +33,13 @@ class Server(Model):
         super().__init__(*steps)
         self.ratio, self.reply, self.at, self.refused, self.cut = ratio, reply, 0, 0, 0
 
+    @staticmethod
+    def size(messages, tools) -> int:
+        return sum(compaction.message_chars(m) for m in messages) + len(json.dumps(tools or []))
+
     async def __call__(self, model, messages, tools, *_args, **_kwargs):
         sent = llm._payload(model, messages, tools, None, None, None)["messages"]
-        prompt = int((sum(compaction.message_chars(m) for m in sent) + len(json.dumps(tools or []))) / self.ratio)
+        prompt = int(self.size(sent, tools) / self.ratio)
         if prompt > WINDOW:
             self.refused += 1
             raise LLMError(f"HTTP 400: request ({prompt} tokens) {llm.CONTEXT_OVERFLOW} ({WINDOW} tokens)")
@@ -168,6 +172,46 @@ def test_a_cut_request_is_whole_again_as_soon_as_it_fits(tmp_path, capsys):
         cli._print_event("compaction", e, argparse.Namespace(full=False))
     told = [line for line in capsys.readouterr().out.splitlines() if "round reset" in line]
     assert ["newest message was shortened for the model" in line for line in told] == [True, False]
+
+
+def test_what_made_the_prompt_too_long_does_not_keep_the_request_cut(tmp_path):
+    """A dense text, here one token a character, was refused beside a request of three characters a token. Once a reset
+    can drop it, the request fits."""
+    class Dense(Server):
+        async def __call__(self, model, messages, tools, *args, **kwargs):
+            dense = sum(compaction.message_chars(m) for m in messages if "0dense" in str(m))
+            self.ratio = 3 * self.size(messages, tools) / (self.size(messages, tools) + 2 * dense)
+            return await super().__call__(model, messages, tools, *args, **kwargs)
+    asked = "START of it: " + "h" * 110_000
+    model = Dense(SAVE, says("one"), write("dense.txt", "0dense" + "0" * 35_000), write("a.txt", idx=1),
+                  write("b.txt", idx=2), says("two"), reply=1000)
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.85, 0.9, 0.95  # only the refusal acts
+    ends, _ = session(tmp_path, model, "Write a readme.", asked, cfg=cfg)
+    assert ends == ["final_message"] * 2 and model.refused == 1
+    assert [asked in texts(r) for r in model.requests[2:]] == [True, False, True, True]
+
+
+def test_the_model_is_told_when_no_older_request_is_kept(tmp_path):
+    """The newest message is in the latest exchange and takes the whole limit."""
+    model = Model(SAVE, says("one"), says("two"), RESET, write("a.txt"), says("three"))
+    long = "Build this: " + "b" * 20_000
+
+    async def sent_meanwhile():
+        await box["m"].send(box["sid"], long)
+        return RESET
+    model.steps[3], box = sent_meanwhile, {}
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            box.update(m=m, sid=m.create("Write a readme.")["id"])
+            await wait_status(m, box["sid"], "done")
+            await ask(m, box["sid"], LICENCE)
+            await ask(m, box["sid"], TABS)
+    asyncio.run(body())
+    got = texts(model.requests[4])
+    assert long in got and LICENCE not in got and TABS not in got
+    assert "Some earlier messages are left out to save room." in got
 
 
 def test_a_cut_request_is_not_put_back_while_the_server_has_no_room_for_it(tmp_path):
