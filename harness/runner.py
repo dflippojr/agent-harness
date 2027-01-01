@@ -3030,7 +3030,7 @@ class Runner(HostedRuns):
         room = (window - min(model.max_tokens, window // 2)) * ratio - tools
         size = sum(compaction.message_chars(m) for m in context)
         # What was too long as it is can't stay as it is, whatever number the server gave.
-        new = authorship.without_information(context, known, max(size - room, context is s["context"]))
+        new = authorship.without_information(context, known, size - room, at_least_one=context is s["context"])
         after = sum(compaction.message_chars(m) for m in new)
         if new is context or enough and after > room:
             return None

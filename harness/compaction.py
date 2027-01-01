@@ -67,7 +67,7 @@ def message_chars(m: dict) -> int:
     size = len(m.get("content") or "") + len(m.get("reasoning_content") or "")
     for call in m.get("tool_calls") or []:
         size += len(call["function"].get("name", "")) + len(call["function"].get("arguments", ""))
-    return size + 16
+    return size + authorship.MESSAGE_CHARS
 
 
 def estimate_tokens(messages: list[dict], chars_per_token: float) -> int:

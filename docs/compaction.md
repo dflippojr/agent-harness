@@ -434,7 +434,8 @@ blocks are left out, oldest first, until the context has room for a reply by the
 estimate (#1394). The estimate spreads the server's count for the whole prompt evenly
 over its characters. If masking, a reset or a summary already made that room by the
 estimate, they stay. All the blocks of one call to the App's context route are one
-message, and go together.
+message, and go together. No more of these messages go than are needed: what each one
+frees is counted together with the note that comes in its place.
 
 So a block can go although there was room without that: when masking took a result
 with many tokens a character, what is left counts as larger than it is. And when the

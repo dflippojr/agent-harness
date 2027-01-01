@@ -14,10 +14,10 @@ The keys go with the context through checkpoints, rewinds and forks. `llm` takes
 from __future__ import annotations
 
 from collections import Counter
-from itertools import takewhile
 
 ORIGIN = "origin"
 HARNESS, REQUEST, INFORMATION = "harness", "request", "information"
+MESSAGE_CHARS = 16     # what a message takes besides its text, as compaction.message_chars counts it
 CARRIED = "carried"    # on a summary: the messages sent to the session that it stands for
 WHOLE = "whole"        # on a shortened message: its whole text, for when there is room again
 AGAIN = "again"        # on a message that was shortened and put back: no second reset only to put it back
@@ -102,22 +102,31 @@ def restored(before: list[dict], after: list[dict]) -> bool:
     return any(m[WHOLE] in more for m in before if WHOLE in m and AGAIN not in m)
 
 
-def without_information(messages: list[dict], known: dict[str, str], size: float) -> list[dict]:
-    """`messages` without the oldest information from an app, until `size` characters are free or none is left. One note
-    says how much is gone, where the last of it was: a reply can't be the end of a prompt."""
-    went: list[int] = []
-    for i, m in enumerate(marked(messages, known)):
-        if size > 0 and m.get("role") == "user" and m.get(ORIGIN) == INFORMATION:
-            went.append(i)
-            size -= len(m["content"])
-    if not went:
+def without_information(messages: list[dict], known: dict[str, str], size: float,
+                        at_least_one: bool = False) -> list[dict]:
+    """`messages` without the oldest information from an app: as few messages of it as free `size` characters by
+    `compaction.message_chars`, or all where that isn't enough. One note says how much is gone, where the last of it was: a
+    reply can't be the end of a prompt. It takes room too, and those from before that it replaces give theirs back.
+    `at_least_one`: one goes also when `size` says that there is room."""
+    blocks = [i for i, m in enumerate(marked(messages, known))
+              if m.get("role") == "user" and m.get(ORIGIN) == INFORMATION]
+    if not blocks or size <= 0 and not at_least_one:
         return messages
+    row = [0] * (len(messages) + 1)     # how many messages of information stand in one row from here on
+    for i in reversed(range(len(messages))):
+        row[i] = row[i + 1] + 1 if messages[i].get(ORIGIN) == INFORMATION else 0
     notes = {i for i, m in enumerate(messages) if GONE in m}
-    # only those right behind the note: what comes after a request or a reply isn't what "follows" it
-    shown = len(list(takewhile(lambda m: m.get(ORIGIN) == INFORMATION, messages[went[-1] + 1:])))
-    note = information_note(shown, left_out([messages[i] for i in notes]) + len(went))
-    return [note if i == went[-1] else m for i, m in enumerate(messages)
-            if i == went[-1] or i not in notes and i not in went]
+    before, freed = left_out(messages), sum(MESSAGE_CHARS + len(messages[i]["content"]) for i in notes)
+    went, note = set(), {}
+    for i in blocks:
+        went.add(i)
+        freed += MESSAGE_CHARS + len(messages[i]["content"])
+        # it speaks only of what stands right behind it: what comes after a request or a reply isn't what "follows"
+        note = information_note(row[i + 1], before + len(went))
+        if freed - MESSAGE_CHARS - len(note["content"]) >= size or size <= 0:
+            break
+    last = max(went)
+    return [note if i == last else m for i, m in enumerate(messages) if i == last or i not in notes and i not in went]
 
 
 def limit_chars(context_tokens: int) -> int:
