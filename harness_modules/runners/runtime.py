@@ -11,7 +11,8 @@ from .store import RunnerPairingStore
 class RunnersRuntime(ModuleRuntime):
     def init(self):
         if self.effective():
-            self.service = RunnerHub(self.cfg.runners, keep_awake=self.manager._keep_awake)
+            self.service = RunnerHub(self.cfg.runners, keep_awake=self.manager._keep_awake,
+                                     on_change=self.manager.target_back)
             self.manager.hub = self.service
             self.manager.runner.hub = self.service
 

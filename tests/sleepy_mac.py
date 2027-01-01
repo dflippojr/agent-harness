@@ -48,16 +48,24 @@ class SleepyMac:
 
     # sleep
     def sleep_at(self, op: str, when: str = "before") -> None:
-        """Fall asleep once, when the Mac has taken the next `op`: `before` its work or `after` it, with the answer not
-        sent yet."""
+        """Fall asleep once, at the next `op`: `before` its work, `after` it with the answer not sent yet, or `unheard`,
+        when the Server has sent it over a connection that is dead by then."""
         self.fell_asleep.clear()
         self._sleep_at = (op, when)
 
     def wake(self) -> None:
         self._awake.set()
 
+    def forget(self) -> None:
+        """As after many more requests, or a restart of the runner."""
+        self.runner.results.clear()
+
     def _stand_still(self) -> None:
         self._awake.wait()
+
+    def nap(self) -> None:
+        """Fall asleep now."""
+        self._awake.clear()
 
     def _maybe_sleep(self, op: str, when: str) -> None:
         if self._sleep_at == (op, when):
@@ -91,6 +99,10 @@ class SleepyMac:
             sent = json.loads(json.dumps(answer.result(timeout)))
         except RuntimeError as e:       # the test's loop is closed
             raise OSError(str(e)) from e
+        for request in sent.get("requests", []):
+            if self._sleep_at == (request["op"], "unheard"):
+                self._maybe_sleep(request["op"], "unheard")
+                raise OSError("the connection is gone")
         self._stand_still()
         return sent
 
