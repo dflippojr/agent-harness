@@ -16,6 +16,7 @@ from harness import checkpointer, checkpoints, projects
 from harness.config import Project
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
+from harness.session_store import SessionStore
 
 from host_git import needs_host_git
 from test_checkpoints import two_edits
@@ -357,6 +358,88 @@ def test_a_rewind_cut_off_by_the_end_of_the_server_keeps_the_others_work(tmp_pat
         assert_others_kept(left["src"])
         await m.stop()
     asyncio.run(after())
+
+
+def restart(left: Manager) -> Manager:
+    left.db.close()
+    return Manager(left.cfg, chat=Script([Completion(content="done")] * 4))
+
+
+def spoil(m: Manager, sid: str) -> None:
+    """No git command works in the session's checkpoint store from now on."""
+    store = m.runner.checkpointer.store(m.db.sessions.get_session(sid))
+    (store.repo / "packed-refs").write_text("x\n")
+
+
+@pytest.mark.parametrize("tried", [False, True], ids=["no rewind", "a rewind that is refused"])
+def test_a_checkpoint_store_that_cant_be_read_doesnt_refuse_merge_and_push(tmp_path, monkeypatch, tried):
+    """No rewind is known to have failed then, and none that is tried gets as far as the files. Messages are refused, as
+    before."""
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        finish_merge(ws)
+        await m.stop()
+        spoil(m, sid)
+        m = restart(m)
+
+        def unreadable(*_args):
+            raise PermissionError(13, "Permission denied")
+        monkeypatch.setattr(checkpoints.Store, "holds", unreadable)
+        await m.start(maintenance=False)
+        if tried:
+            before = everything(ws)
+            with pytest.raises(HarnessError):
+                await m.rewind(sid, 1)
+            assert everything(ws) == before
+        with pytest.raises(HarnessError, match="rewind to a checkpoint"):
+            await m.send(sid, "go on")
+        with pytest.raises(HarnessError, match="push is for URL projects"):
+            await m.review(sid, "push")
+        assert "squash-merged" in await merged(m, sid)
+        assert_others_kept(src)
+        await m.stop()
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("unread", ["store", "row"])
+def test_a_cut_off_rewind_refuses_merge_also_when_its_store_or_row_cant_be_read(tmp_path, monkeypatch, unread):
+    """It was on its way forward to a finished merge: the branch has main's work already, and the files don't."""
+    class Cut(BaseException):
+        """The process is gone: no handler runs."""
+
+    def cut(*args):
+        checkpoints.reset_branch(*args)
+        raise Cut
+
+    def no_row(*_args):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        finish_merge(ws)
+        turn = m.runner.checkpointer.take(sid)["turn"]
+        await m.rewind(sid, 1)
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpointer, "reset_branch", cut)
+            with pytest.raises(Cut):
+                m.runner.checkpointer.restore(sid, turn)
+        assert says_it_has_main(ws) and not (ws / "others.txt").exists()
+        await m.stop()
+        if unread == "store":
+            spoil(m, sid)
+        m = restart(m)
+        with monkeypatch.context() as broken:
+            if unread == "row":
+                broken.setattr(SessionStore, "get_session", no_row)
+            await m.start(maintenance=False)
+        for action in ("merge", "push"):
+            with pytest.raises(HarnessError, match="rewind to a checkpoint"):
+                await m.review(sid, action)
+        assert_others_kept(src)
+        await m.stop()
+
+    asyncio.run(body())
 
 
 def test_a_fork_from_a_checkpoint_of_an_open_merge_has_none(tmp_path):
