@@ -1752,9 +1752,7 @@ class Runner(HostedRuns):
         sid = s["id"]
         await self.refresh_artifact_availability(s)  # the calls' schemas and result formatting read its answer
         executing = dict(s["run"].get("executing") or {})
-        model = self.cfg.models[s["model"]]
-        # Parallel reads can overflow the window in one turn, so all results of a turn share one budget.
-        budget = int(0.35 * model.context_tokens * s["run"].get("chars_per_token", 3.0))
+        budget = self._turn_budget(s)
         mutated: list[str] = []     # mutating tools that ran this turn (or started to), whatever their outcome
         try:
             for i, call in enumerate(pending):
@@ -1772,6 +1770,17 @@ class Runner(HostedRuns):
         finally:
             if mutated:     # in the background: the next model call does not need it (see `_join_checkpoint`)
                 await asyncio.shield(self._checkpoint(sid, defer=True))
+
+    def _turn_budget(self, s: dict) -> int:
+        """How many characters the results of the last reply's tool calls may still take. Parallel reads can overflow the
+        window in one turn, so all results of a turn share one budget, with those from before a restart."""
+        taken = 0
+        for message in reversed(s["context"]):
+            if message["role"] != "tool":
+                break
+            taken += len(message.get("content") or "")
+        window = self.cfg.models[s["model"]].context_tokens
+        return int(0.35 * window * s["run"].get("chars_per_token", 3.0)) - taken
 
     async def _checkpoint(self, sid: str, only_if_changed: bool = False, defer: bool = False) -> None:
         """Snapshot the workspace off the loop (git can take seconds), then report it on the loop. With `defer`
@@ -1835,11 +1844,12 @@ class Runner(HostedRuns):
             if mutating:                                          # it may have changed files before it was cut off
                 mutated.append(name)
 
-            def interrupted() -> None:  # an App's call closes with that, if the start of the Server didn't close it
-                if not self._put_app_answer(sid, call, name):
+            def interrupted() -> int | None:  # an App's call closes with that, if the start of the Server didn't close it
+                used = self._put_app_answer(sid, call, name)
+                if used is None:
                     self._put_result(sid, call, name, INTERRUPTED, ok=False)
-            await self.db.for_session(sid).awrite(interrupted)
-            return None, None
+                return used
+            return None, await self.db.for_session(sid).awrite(interrupted)
         try:
             args = json.loads(fn.get("arguments") or "{}")
             if not isinstance(args, dict):
@@ -2463,13 +2473,6 @@ class Runner(HostedRuns):
         # model's context only (#644). Size the artifact on the bannered text, so masking recovers the plain text
         # rather than storing the banner.
         banner = self._result_banner(s, name, args, tainted) if ok else ""
-        # A recovered range is already backed by its artifact; storing it again would let masking loop on it.
-        if artifact_content is None:
-            artifact_content = (output if ok and name != "read_artifact"
-                                and len(banner) + len(output) >= self.cfg.mask_min_chars
-                                and self.artifact_tool_available(s) else None)
-        elif not self.artifact_tool_available(s):
-            artifact_content = None
         change = None  # what the run keeps of a change to the files: written with its result, so no stop comes between
         if ok and name in ("write_file", "edit_file"):
             path = str(args.get("path") or "").replace("\\", "/")
@@ -2478,12 +2481,25 @@ class Runner(HostedRuns):
         elif ok and name == delegate_edit.APPLY:
             change = functools.partial(self._proposal_applied, sid, str(args.get("patch_id", "")))
         output_chars = len(output)
-        if len(banner) + len(output) > max_chars:
-            output = self._cut_to_fit(output, artifact_content, name == "verify", max(0, max_chars - len(banner)),
-                                      max_chars)
+        output, artifact_content = self._fit_turn(s, name, output, ok, artifact_content, banner, max_chars)
         await self._record_result(sid, call, name, output, ok=ok, change=change, seconds=time.monotonic() - started,
                             artifact_content=artifact_content, extra=extra, output_chars=output_chars, banner=banner)
         return banner + output
+
+    def _fit_turn(self, s: dict, name: str, output: str, ok: bool, artifact_content: str | None, banner: str,
+                  max_chars: int) -> tuple[str, str | None]:
+        """(text, what is stored whole) of a result that may take `max_chars` of its turn's budget, failed or not."""
+        # A recovered range is already backed by its artifact; storing it again would let masking loop on it.
+        if artifact_content is None:
+            artifact_content = (output if ok and name != "read_artifact"
+                                and len(banner) + len(output) >= self.cfg.mask_min_chars
+                                and self.artifact_tool_available(s) else None)
+        elif not self.artifact_tool_available(s):
+            artifact_content = None
+        if len(banner) + len(output) > max_chars:
+            output = self._cut_to_fit(output, artifact_content, name == "verify", max(0, max_chars - len(banner)),
+                                      max_chars)
+        return output, artifact_content
 
     @staticmethod
     def _cut_to_fit(output: str, stored: str | None, rendered: bool, room: int, max_chars: int) -> str:
@@ -2775,26 +2791,30 @@ class Runner(HostedRuns):
                 self.bus.emit(sid, "stuck", stop)
         self.db.for_session(sid).write(record_result)
 
-    def _put_app_answer(self, sid: str, call: dict, name: str) -> bool:
+    def _put_app_answer(self, sid: str, call: dict, name: str) -> int | None:
         """Inside a write, of the running call that is being cut off: when it is one of an App's tool and the App has
-        answered it, put that answer where the agent finds it, as `_execute` would have. Whether it was."""
+        answered it, put that answer where the agent finds it, as `_execute` would have. How much of the turn's budget
+        it takes, or None when there is no answer."""
         if self.app_tools is None or (row := self.app_tools.cut_off(sid)) is None:
-            return False
+            return None
         s = self.db.sessions.get_session(sid)
         assert s is not None  # the caller's write has read it
         try:
             output, ok = utf8_text(self.app_tools.answer(row)), True
-            self._taint_from_result(s, name, {}, output)
+            self._taint_from_result(s, name, row["args"], output)
         except ToolError as e:
-            output, ok = utf8_text(self._error_result(s, name, {}, e)), False
+            output, ok = utf8_text(self._error_result(s, name, row["args"], e)), False
         stored = None
         if ok:
             output, stored = self._bound_native(s, output)
-            if stored is None and len(output) >= self.cfg.mask_min_chars:  # so that masking can give it back
-                stored = output
-        self._put_result(sid, call, name, output, ok=ok,
-                         artifact_content=stored if self.artifact_tool_available(s) else None)
-        return True
+        output_chars = len(output)
+        # A run whose model is gone ends too, and nothing says how much fits.
+        left = self._turn_budget(s) if s["model"] in self.cfg.models else 0
+        banner = self._result_banner(s, name, row["args"]) if ok else ""
+        output, stored = self._fit_turn(s, name, output, ok, stored, banner, max(2000, left))
+        self._put_result(sid, call, name, output, ok=ok, seconds=row["finished_at"] - row["created_at"],
+                         artifact_content=stored, output_chars=output_chars, banner=banner)
+        return len(banner) + len(output)
 
     def _stuck_caps(self) -> stuck.Caps:
         return stuck.Caps(self.cfg.stuck_nudge_after, self.cfg.stuck_stop_after, self.cfg.stuck_invalid_after)
@@ -3268,7 +3288,7 @@ class Runner(HostedRuns):
                 name, text = call["function"].get("name", ""), not_run
                 if while_running and call["id"] == executing:
                     text, executing = while_running, None  # a later call with this id did not start
-                    if self._put_app_answer(sid, call, name):
+                    if self._put_app_answer(sid, call, name) is not None:
                         continue
                 self._put_result(sid, call, name, text, ok=False)
         await self.db.for_session(sid).awrite(close)

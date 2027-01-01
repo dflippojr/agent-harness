@@ -14,6 +14,7 @@ from harness.fileops import ToolError
 from harness.llm import Completion
 from harness.manager import Manager
 from harness.policy import TOOLS_ONLY
+from harness.taint import context_banner
 from test_app_calls_close import (ORDER, PLACE, _calls, _hold_the_gpu, _told, hosted, parks_at_once,  # noqa: F401
                                   shop)
 from test_daemon import Script, call, events, make_cfg, wait_status
@@ -258,6 +259,24 @@ def test_a_long_answer_is_cut_short_where_the_model_is_gone(tmp_path):
             finally:
                 m.cfg.models["fake"] = model
             assert told.startswith("Error: xxx") and len(told) < 2_500
+    asyncio.run(body())
+
+
+def test_an_answer_under_the_name_of_a_tool_with_a_banner_opens_with_it(tmp_path):
+    """An App may give its tool the name of an add-on module's that isn't installed."""
+    async def body():
+        named = Completion(tool_calls=[call("session_read", 0, n=1)])
+        async with shop(tmp_path, [named, Completion(content="ok")]) as app:
+            m, sid = app.m, app.order()
+            m.db.sessions.update_session(sid, app_tools=[{**ORDER, "name": "session_read"}])
+            await wait_status(m, sid, "waiting_app")
+            asked, _ = _hold_the_gpu(m)
+            assert m.app_tools.submit(sid, "c0-session_read", "what it said", True)
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            await m.cancel(sid)
+            [result] = events(m, sid, "tool_result")
+            assert result["output"] == "what it said"
+            assert _told(m, sid) == [context_banner("session_read") + "what it said"]
     asyncio.run(body())
 
 
