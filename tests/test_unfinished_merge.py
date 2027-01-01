@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import checkpointer, checkpoints, projects
+from harness import changes, checkpointer, checkpoints, projects
 from harness.config import Project
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -193,7 +193,8 @@ def notes(ws: Path) -> dict[str, tuple[bytes, int]]:
 def everything(ws: Path) -> tuple:
     files = {path.relative_to(ws).as_posix(): path.read_bytes() for path in sorted(ws.rglob("*"))
              if path.is_file() and ".git" not in path.relative_to(ws).parts}
-    return files, sh(ws, "symbolic-ref", "HEAD"), sh(ws, "rev-parse", "HEAD"), sh(ws, "ls-files", "--stage"), notes(ws)
+    return (files, sh(ws, "symbolic-ref", "HEAD"), sh(ws, "rev-parse", "HEAD"), sh(ws, "ls-files", "--stage"),
+            sh(ws, "rev-parse", "-q", "--verify", "ORIG_HEAD", check=False), notes(ws))
 
 
 def test_a_rewind_ends_the_open_merge(tmp_path):
@@ -256,6 +257,55 @@ def test_a_rewind_that_fails_leaves_the_open_merge_as_it_was(tmp_path, monkeypat
         commit(ws, {"app.py": "VALUE = 11\n"}, "main merged")      # and the agent can finish it
         assert "squash-merged" in await merged(m, sid)
         assert on_main(src, "app.py") == "VALUE = 11"
+        assert_others_kept(src)
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def reset_then_fail(*args) -> None:
+    checkpoints.reset_branch(*args)
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("where", ["a new file", "the resolved file"])
+def test_a_secret_in_a_merge_that_the_harness_saves_is_found(tmp_path, where):
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        open_merge(ws)
+        key = "ghp_" + "".join(chr(97 + n * 7 % 26) + str(n % 10) for n in range(18))      # made up
+        write(ws, {"app.py": "VALUE = 11\n"})
+        write(ws, {"app.py" if where == "the resolved file" else "new.txt": f'VALUE = "{key}"\n'})
+        begun = sh(src, "rev-parse", "main")
+        with pytest.raises(HarnessError, match="possible secret") as refused:
+            await m.review(sid, "merge")
+        assert refused.value.status == 409 and key not in str(refused.value)
+        assert says_it_has_main(ws) and sh(src, "rev-parse", "main") == begun
+        await m.stop()
+
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("other", ["text", "binary"])
+def test_an_undone_rewind_doesnt_make_an_unresolved_file_look_resolved(tmp_path, monkeypatch, other):
+    """Two files are in conflict, a run ends, a rewind fails and is undone, and the next run resolves only one of them."""
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        name, ours, theirs = {"text": ("more.txt", "ours\n", "theirs\n"), "binary": ("more", b"\0ours", b"\0theirs")}[other]
+        commit(ws, {name: ours}, "ours")
+        commit(src, {name: theirs}, "theirs too")
+        open_merge(ws)
+        projects.save_work(ws, "the run ends")
+        before = everything(ws)
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpointer, "reset_branch", reset_then_fail)
+            with pytest.raises(HarnessError, match="nothing was rewound"):
+                await m.rewind(sid, 1)
+        assert everything(ws) == before
+        write(ws, {"app.py": "VALUE = 11\n"})
+        assert await merged(m, sid) == ""
+        assert not says_it_has_main(ws)
+        assert sh(src, "show", f"main:{name}") == (theirs if isinstance(theirs, str) else theirs.decode()).strip()
         assert_others_kept(src)
         await m.stop()
 
@@ -473,7 +523,7 @@ def test_a_conflict_resolved_in_the_files_is_saved_as_a_merge(tmp_path):
 
 
 NUL = b"\0"
-MORE = {"picture": NUL + b"0", "gone.txt": "text\n"}
+MORE = {"picture": NUL + b"0", "gone.txt": "text\n", "late.txt": LINES}
 
 
 def staged(name: str, content: str | bytes) -> Callable[[Work], None]:
@@ -524,6 +574,8 @@ FINISHED = {
                                    {"app.py": "VALUE = 11"}),
     "and a change of main's own line": (OURS, THEIRS, files(app_py="VALUE = 11\n", notes_txt=LINES.replace(
         "line 9", "line nine, and more")), {"app.py": "VALUE = 11"}),
+    "and a change of main's own line, staged": (OURS, THEIRS, then(files(app_py="VALUE = 11\n", notes_txt=LINES.replace(
+        "line 9", "line nine, and more")), run("add -A")), {"app.py": "VALUE = 11"}),
     "two files": ({**OURS, **TWO}, {**APP, **TWO_THEIRS, "others.txt": "from others\n"}, then(
         run("checkout --ours notes.txt", "add notes.txt"), files(app_py="VALUE = 11\n")),
         {"app.py": "VALUE = 11", "notes.txt": TWO["notes.txt"].strip()}),
@@ -585,8 +637,13 @@ OPEN_STILL = {
         notes_txt=LINES.replace("line 5", "line five")))),
     "every file is put back and main's own line is edited": (OURS, THEIRS, then(run("checkout HEAD -- ."), files(
         app_py="VALUE = 11\n", notes_txt=LINES.replace("line 9", "line 9, and more")))),
-    "main's own line is changed and staged": (OURS, THEIRS, then(files(
-        app_py="VALUE = 11\n", notes_txt=LINES.replace("line 9", "line nine, and more")), run("add notes.txt"))),
+    "a file is put back and main's own line is edited, in two runs": (
+        {**OURS, **TWO}, {**APP, "notes.txt": LINES.replace("line 1\n", "line uno\n"), "late.txt": LINES + "x\n"}, then(
+            again, lambda work: sh(work.ws, "checkout", "HEAD~2", "--", "late.txt"),
+            files(app_py="VALUE = 11\n", notes_txt="both\n", late_txt=LINES + "y\n"))),
+    "one of two changes in a file is put back": (OURS, {**APP, "notes.txt": LINES.replace("line 9", "line nine").replace(
+        "line 1\n", "line one\n")}, then(files(app_py="VALUE = 11\n", notes_txt=LINES.replace("line 9", "line 9, and more")),
+                                        run("add notes.txt"))),
     "the only file is put back": (OURS, APP, run("checkout HEAD -- .")),
     "a file of the others is removed": (OURS, THEIRS, then(files(app_py="VALUE = 11\n"), run("rm -qf others.txt"))),
 }
@@ -652,6 +709,17 @@ def test_a_save_goes_on_beside_a_note_that_it_cant_use(tmp_path, content):
     before = sh(work.ws, "rev-parse", "HEAD")
     assert work.save() == [before]
     assert os.path.lexists(note) and sh(work.ws, "show", "HEAD:app.py") == "VALUE = 11"
+
+
+def test_what_a_saved_merge_added_is_among_the_commits_that_are_scanned(tmp_path):
+    """Git's log shows no changes of a merge unless it is told to. A Push sends the commit also when a later one takes the
+    line out again."""
+    work = Work(tmp_path, OURS, THEIRS)
+    write(work.ws, {"app.py": "VALUE = 11\n", "new.txt": "a made-up secret\n"})
+    assert len(work.save()) == 2
+    commit(work.ws, {"new.txt": None}, "taken out")
+    shown = changes.repo_diffs(work.ws, work.start, strict=True)[0]["commits"]
+    assert any("+a made-up secret" in one["diff"] for one in shown)
 
 
 def test_an_old_git_saves_an_ordinary_commit(tmp_path, monkeypatch):

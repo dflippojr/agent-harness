@@ -13,7 +13,7 @@ back without their history, and rewinding to before the clone removes its direct
 projects the session branch is also reset to the HEAD recorded with the checkpoint; a HEAD that was detached then
 is detached again at that commit, and no branch moves. Anything outside the workspace (installed packages,
 processes, images already written to artifacts) is not rewound. A merge, cherry-pick or revert that was open is ended
-(`projects.put_open_state`), also when it was open at the checkpoint.
+(`projects.put_open_state`), also when it was open at the checkpoint; what `git merge --autostash` had put aside is dropped.
 """
 
 from __future__ import annotations
@@ -525,8 +525,8 @@ def put_open_state(workspace: Path, before: dict | None) -> None:
 
 
 def git_state(workspace: Path, branch: str) -> dict | None:
-    """What `reset_branch` changes, for `put_git_state` to undo: HEAD, the index, and the branch's tip, '' when there is
-    no such branch; and, as `open`, what `end_open_state` removes. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
+    """What `reset_branch` changes, for `put_git_state` to undo: HEAD, ORIG_HEAD, the index, and the branch's tip, '' when
+    there is no such branch; and, as `open`, what `end_open_state` removes. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
     missing: a rewind can still leave such a branch behind."""
     if not (workspace / ".git").exists():
         return None
@@ -541,12 +541,12 @@ def git_state(workspace: Path, branch: str) -> dict | None:
     head = projects.read_state_file(metadata, "HEAD") or b""
     projects.head_names(head)           # `put_git_state` writes back no other
     return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip,
-            "open": projects.read_open_state(index_dir)}
+            "orig_head": projects.read_state_file(metadata, "ORIG_HEAD"), "open": projects.read_open_state(index_dir)}
 
 
 def put_git_state(workspace: Path, state: dict | None) -> None:
-    """Put back what `git_state` saved. HEAD and the index are written through `projects.put_state_file`, which
-    refuses a link at either name or on the path to it (GitError). They are put back also when the branch can't be (its
+    """Put back what `git_state` saved. HEAD, ORIG_HEAD and the index are written through `projects.put_state_file`, which
+    refuses a link at each name or on the path to it (GitError). They are put back also when the branch can't be (its
     commit is missing, say), which then raises at the end."""
     if state is None:
         return
@@ -561,6 +561,7 @@ def put_git_state(workspace: Path, state: dict | None) -> None:
             problem = e
     projects.put_state_file(metadata, "HEAD", state["head"])     # refuses links, like the host state copy
     projects.put_state_file(index_dir, "index", state["index"])
+    projects.put_state_file(metadata, "ORIG_HEAD", state["orig_head"])      # `git reset` wrote it; see `_OpenMerge`
     if problem is not None:
         raise problem
 

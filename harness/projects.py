@@ -114,6 +114,7 @@ _STATE_DIRS = ("refs", "logs")
 # What git notes of a merge, cherry-pick or revert that has no commit yet, and forgets with `git reset`. MERGE_HEAD comes
 # first: the next commit takes its second parent from it, whatever the files hold. A cherry-pick or revert of several
 # commits and a rebase keep the rest of their list in folders, which `git reset` leaves there as well.
+# MERGE_AUTOSTASH names work that a merge put aside: `git reset` makes a stash of it, `put_open_state` drops it.
 _OPEN_MERGE = ("MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "AUTO_MERGE")
 _OPEN_STATE = (*_OPEN_MERGE, "MERGE_AUTOSTASH", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 _COPY_TRIES = 3  # copies of that state in one host call, while the container keeps changing HEAD
@@ -3486,9 +3487,13 @@ class _OpenMerge:
         if any(has.get(path) != again.get(path) for path in (has.keys() | again.keys()) - still):
             return False
         came = {path for path in had.keys() | made.keys() if had.get(path) != made.get(path)} - in_conflict
-        # A line of the other side's that the agent changed again. Or it put the whole file back first, which shows in the
-        # index: that still has the file as git merged it when the agent only wrote to the one in the folder.
-        if any(self.staged.get(path) != {made.get(path)} for path in came & still):
+        # A line of the other side's that the agent changed again, in a file that git had merged. The rest of what the
+        # other side did there has to be in it, and the index has to hold git's file or the agent's: an older one shows
+        # that the file was put back before that line was written.
+        changed = still - in_conflict
+        kept = self._merged(saved, env, "-X", "ours")[0] if changed else {}
+        if any(has.get(path) != kept.get(path) or not self.staged.get(path, set()) <= {made.get(path), has.get(path)}
+               for path in changed):
             return False
         # Until something is committed on it, the index shows what the agent staged; after that, also what a save did.
         fresh = self._git("rev-parse", "-q", "--verify", "ORIG_HEAD", codes=(0, 1)).strip() == ours
@@ -3519,7 +3524,7 @@ class _OpenMerge:
                 found[path] = (mode, oid)
         return found
 
-    def _merged(self, ours: str, env: dict) -> tuple[dict[str, tuple[str, str]], set[str]]:
+    def _merged(self, ours: str, env: dict, *options: str) -> tuple[dict[str, tuple[str, str]], set[str]]:
         """The files as git leaves them when it merges the other side into `ours`, and the paths in conflict. Without
         the owner's settings, which can name programs for a merge, and in an empty folder: in the workspace git would
         open its submodules."""
@@ -3527,7 +3532,7 @@ class _OpenMerge:
         empty.mkdir(exist_ok=True)
         plain = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_SOURCE": ours}
         tree, *paths = self._git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
-                                 "--allow-unrelated-histories", ours, self.theirs, env=plain, codes=(0, 1),
+                                 "--allow-unrelated-histories", *options, ours, self.theirs, env=plain, codes=(0, 1),
                                  flags=("--work-tree", str(empty), "-C", str(empty))).rstrip("\0").split("\0")
         return self._files(tree, env), set(paths)
 
