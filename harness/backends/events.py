@@ -54,13 +54,16 @@ class ToolResult:
 @dataclass(frozen=True)
 class RateLimits:
     """The provider's usage windows in the shared shape (`status`, `utilization` 0..1, `resetsAt`, `rateLimitType`,
-    `unifiedWindows`). `limit_reached`: the provider refuses more until `resets_at` (0 when it doesn't say).
+    `unifiedWindows`). `limit_reached`: the provider refuses more until `resets_at` (0 when it doesn't say), which is
+    when the window that is full ends, or the last of them. That need not be the window `info` shows. `window` is that
+    window's length in seconds (0 when it isn't known). While no limit is reached, both are about the window shown.
     `billing`: the record also says how usage is billed (Claude's overage flags), so the billing warning is checked
     on it again."""
     info: dict
     limit_reached: bool = False
     resets_at: float = 0.0
     billing: bool = False
+    window: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,8 @@ class PermissionRequest:
 @dataclass(frozen=True)
 class Result:
     """The end of the CLI's turn. `is_error`: the turn failed. `limit_reached`: it failed on a usage limit, so the run
-    waits for the reset or falls back to an API key instead of failing. `show_answer`: the answer has not been shown
+    waits for the reset or falls back to an API key instead of failing; `resets_at` and `window` say when that is, as in
+    `RateLimits`, by the last report of this CLI process. `show_answer`: the answer has not been shown
     as an assistant message yet (the turn-based CLIs only have it once the turn ends)."""
     answer: str = ""
     usage: dict = field(default_factory=dict)
@@ -100,6 +104,8 @@ class Result:
     subtype: str = ""
     limit_reached: bool = False
     show_answer: bool = False
+    resets_at: float = 0.0
+    window: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -108,7 +114,22 @@ class Error:
     message: str
 
 
-Event = Union[Session, Delta, Assistant, ToolResult, RateLimits, PermissionRequest, Result, Error]
+@dataclass(frozen=True)
+class Reconnecting:
+    """The CLI lost the connection to its provider and tries again by itself, so the run goes on. `attempt` counts the
+    tries since the loss. `discard_partial`: text was streamed of a message that now starts again."""
+    message: str
+    attempt: int = 1
+    discard_partial: bool = False
+
+
+@dataclass(frozen=True)
+class Reconnected:
+    """After `Reconnecting`: the provider answers again."""
+
+
+Event = Union[Session, Delta, Assistant, ToolResult, RateLimits, PermissionRequest, Result, Error, Reconnecting,
+              Reconnected]
 
 
 class Translator(Protocol):
@@ -124,6 +145,16 @@ def obj(value: object, key: str) -> dict:
     """`value[key]` when both are JSON objects, else {}: vendor records are untrusted shapes."""
     found = value.get(key) if isinstance(value, dict) else None
     return found if isinstance(found, dict) else {}
+
+
+def epoch(value: object) -> float:
+    """A time a CLI names, in epoch seconds (so it has no time zone); 0.0 when `value` is no such number."""
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return float(value) if number and 0 < value < 1e15 else 0.0  # type: ignore[arg-type, operator]
+
+
+def at_least(value: object, least: float) -> bool:
+    return isinstance(value, (int, float)) and value >= least
 
 
 def text_of(content: object) -> str:

@@ -355,6 +355,8 @@ class Runner(HostedRuns):
         # Per recovered session: the approvals a restart left unanswered, the only ones a regenerated request binds to.
         self._recovery_unanswered: dict[str, set[str]] = {}
         self._read_clis: dict[str, Any] = {}          # hosted session -> its CLI, while its records are read
+        # hosted session -> since when its CLI tries to reach its provider again (monotonic), and the last reason
+        self._lost_connections: dict[str, tuple[float, str]] = {}
         self.user_cancelled: set[str] = set()
         self._unended: set[str] = set()  # live runs whose _end_run has not started
         self._sandboxes: dict[str, Sandbox] = {}
