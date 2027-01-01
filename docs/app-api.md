@@ -115,7 +115,8 @@ indistinguishable 404. Errors are `{"detail": "..."}`, with 401
 include `error: {code, message, retryable}`; `detail` remains for compatibility. A `503 app_store_unavailable` (retryable)
 means that the server can't read your App's sessions at the moment, or can't go on with this one yet: they aren't gone, so try
 again later. The SDK exposes these as
-`HarnessError.code`, `.detail`, and `.retryable`.
+`HarnessError.code`, `.detail`, and `.retryable`. The last one is true for 429 and 5xx, unless the body says
+`retryable: false` or `may_have_completed: true`.
 
 A request that fails validation answers 422 with `detail` as a list of `{type, loc, msg, input}` entries. `input`
 echoes a small rejected value. One over 4 KiB as JSON, or nested more than 512 deep, is replaced by a short text. A
@@ -191,9 +192,9 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   sessions only (Web's store); App sessions are counted only in the per-App metadata above.
 - **Backups.** The nightly backup copies each App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
   one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. It leaves out a store
-  that is missing or waits for a restart ([Admin API](admin-api.md)). A session you
+  that is missing, can't be read or waits for a restart, and tells the owner so ([Admin API](admin-api.md)). A session you
   delete, or that retention or a revoke erases, stays in the older backups that hold it until they rotate out
-  (`backup.keep_days`, 14 days by default). Transcripts are included: the owner's in `transcripts.zip`, each known
+  (`backup.keep_days`, 14 days by default; an older one can stay longer when a later backup isn't complete or can't be read). Transcripts are included: the owner's in `transcripts.zip`, each known
   member's in `transcripts/users/<user_id>.zip`, and each App's in `transcripts/apps/<app_id>.zip`. Member and App
   archives contain relative file paths and are omitted when missing or empty. Links and Windows reparse points
   are skipped with warnings. Deleted or erased transcripts remain in older backups until those backups rotate
@@ -212,8 +213,10 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
 - **Retention.** A session is erased, exactly as [`DELETE`](#delete-apiv1sessionsid) erases it, once it has been
   idle for its `retention_days` (set at [create](#post-apiv1sessions--scope-sessions)), or else your App's default
   retention, which the owner sets. Idle means since its last event, or since it was created. Without either it is
-  kept until you delete it. The daemon's maintenance sweep (every `cleanup.interval_minutes`, hourly by default)
-  does this whether or not your App is online.
+  kept until you delete it. A session whose status is `running` isn't erased while the server works on it. A run that
+  only waits, for example in the queue, for an approval or for a target that is offline, doesn't keep its session. A
+  message does: from then on the time counts anew. The daemon's maintenance sweep (every `cleanup.interval_minutes`,
+  hourly by default) does this whether or not your App is online.
 - **Revoking an App.** The owner's revoke kills your token at once, cancels your sessions that run, queue or wait
   (status `cancelled`), and schedules the erasure of your whole store and folder 7 days later. The same holds for a
   device. During those 7 days the owner can undo the revoke: your store and files are kept, and the
@@ -484,15 +487,107 @@ result = Harness("http://127.0.0.1:8100", token="ha-...").attach(sid, tools=[sav
 print(result.status, result.answer)
 ```
 
-`attach(sid, tools=None, on_event=None)` sends and creates nothing. It reads `last_event_seq` as its cursor, answers
-the calls still pending, streams events after that cursor and stops at the current run's `run_finished`, so an earlier
-run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned immediately without running tools;
-call `send()` first for a follow-up. Replayed calls that were already answered are not executed. Supplying functions does
-not change the tool definitions the session froze at creation.
+`attach(sid, tools=None, on_event=None)` creates nothing and sends only results of tools. It reads `last_event_seq` as
+its cursor, answers the calls still pending, streams events after that cursor and stops at the current run's
+`run_finished`, so an earlier run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned
+immediately without running tools; call `send()` first for a follow-up. Replayed calls that were already answered are not
+executed. Supplying functions does not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
-before its result reaches the server, the call is still pending and runs again after attachment, so tools should be
-read-only or idempotent, or the App must reconcile its own side effects.
+before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
+tools should be read-only or idempotent, or the App must reconcile its own side effects.
+
+**Closed calls.** Right before each tool function, `run()` and `attach()` look whether the call is still in the list of open
+calls, and skip it if it isn't: it has [closed](#when-a-tool-call-closes), or was answered. A cancel can still come between
+that look and the function, and neither stops a function that is already running. Then the function ran for a call that is
+closed, and its result gets 409. That is no error, and the run goes on without it. `RunResult.refused` lists those calls
+with what your function returned, so that the App can undo what it did, or tell the person:
+
+```python
+result = h.run("Order what is missing", tools=[place_order])
+for call in result.refused:
+    print("carried out, but the call had closed:", call.name, call.args, call.output)
+```
+
+Each entry has `session_id`, `call_id`, `name`, `args`, `output` and `ok`. The list is empty when nothing of that kind
+happened. If `run()` or `attach()` ends with an error before it returns, the next `attach()` to the session with the same
+`Harness` object has the list. A call that somebody else answered while your function ran is in it too. A Server from before
+App calls closed with their run still lists the call of a cancelled run as open, so there the SDK runs it.
+
+<a id="when-the-server-is-away"></a>
+#### When the Server is away for a moment
+
+Once the session exists, a short outage, such as a restart of the Server, doesn't end `run()` or `attach()`, and a function that
+has run keeps its result. These are tried again: reading the session, its open calls and its pending approvals, the event
+stream, and sending a result.
+
+- **What is tried again.** Only what can pass: a refused or broken connection, a time-out, and 502, 503 and 504. Any other
+  answer, such as 401, 403, 404 or 422, ends it at once, and so does a 503 whose body says `retryable: false`.
+- **How long.** The waits are 1, 2, 4, 8 and 16 s and then 30 s each, for 10 minutes in total from the first failure; the
+  last try can add its own time-out. After that you get the error of the last try.
+  `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`; `math.inf` sets none,
+  and 0 turns it off.
+  `events()` keeps to the same limit; before, it went on without an end. `attach()` to an address where nothing answers
+  waits that long too.
+- **Each outage has the whole time for itself.** For a request, an outage is over with the first answer that isn't tried
+  again. For the event stream, it is over when a connection brings an event, or brings a first line and stays alive for
+  5 s, as it does while a run waits for an approval and the Server sends only keepalives. A connection that falls silent
+  was alive until its last line. One that opens but never gets that far counts as part of the same outage.
+- **What is never tried again.** Creating a session and sending a message, also within `run()`: for those there is the
+  [`Idempotency-Key`](#retrying-a-create-safely-idempotency-key). Any other method that you call yourself is tried once too.
+- **A result that had already arrived** although its answer was lost isn't an error, and isn't in `RunResult.refused`.
+
+**After the error, the result isn't lost.** `h.undelivered` lists the results that could not be sent, with the same fields as
+`RunResult.refused`. Call `attach()` with the same `Harness` object: it sends them and doesn't run those functions again. If
+the process has to end, save the list, and send the results before you attach:
+
+```python
+import dataclasses
+import httpx
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
+try:
+    result = h.run("Order what is missing", tools=[place_order])
+except (httpx.TransportError, HarnessError):
+    save([dataclasses.asdict(r) for r in h.undelivered])     # your own storage
+    raise
+```
+
+Later, in another process:
+
+```python
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
+for r in load():
+    try:
+        h.submit_tool_result(r["session_id"], r["call_id"], r["output"], r["ok"])
+    except HarnessError as e:
+        if e.status != 409:     # 409: it had arrived already, or the call has closed
+            raise
+```
+
+A result that the Server doesn't take, for example one over 200,000 characters (413), stays in the list, and each
+`attach()` with that object gets the error again while the call is open. Send a shorter one for the same call with
+`submit_tool_result()`, and it leaves the list. Once the call has closed, the next `attach()` moves it to
+`RunResult.refused`.
+
+**What the SDK promises:** no try that it makes again runs your function again. For one `call_id`, one `Harness` object runs
+it at most once, also over an error and a later `attach()`. The exception is a function that was itself broken off, by Ctrl+C
+say: it returned nothing, so it runs again.
+
+**What your App has to do itself:**
+
+- **If the process dies** after the function did its work and before the result arrived, nobody has the result, and the next
+  `attach()` runs the function again while the call is open. Make such tools repeatable, for example by storing the
+  `session_id` and your own order number before you order.
+- **The agent can ask again with a new call**, which has a `call_id` of its own and runs the function. This is likely after a
+  restart of the Server in a session on the local model: the Server [closes](#when-a-tool-call-closes) the open call, so the
+  result has nowhere to go and is in `RunResult.refused`, and the agent is told that the call was cut off. It also happens
+  with a hosted CLI if the Server stops right after it took your result and before the CLI has it. If a second time does
+  harm, let the function look whether the thing is already done.
+- **Only one program may serve a session.** Two of them can both run the function of an open call.
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
@@ -879,7 +974,8 @@ usual durable order is `session_created` / `user_message`, status changes, assis
 `status`, then `run_finished`. A follow-up begins another status-to-`run_finished` run in the same session.
 
 ### `GET /api/v1/sessions/{id}/tool_calls?status=pending`
-Calls waiting for your app. Use it after a reconnect instead of relying on events alone.
+Calls waiting for your app. Use it after a reconnect instead of relying on events alone. A call leaves this list once it
+is answered or [closes](#when-a-tool-call-closes); `?status=` (empty) lists all, with `done` or `expired` for those.
 
 ### `POST /api/v1/sessions/{id}/tool_calls/{call_id}`  (only the app that registered the tool)
 
@@ -892,9 +988,42 @@ answers within 3 s keeps the session on the GPU; slower answers let other sessio
 call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
 of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
 answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
-When the agent makes the same call again after the first was cut off (its run was cancelled, say), you get a new call and
-the old one is no longer pending: answering it gets 409. A hosted CLI that goes on with its run after a restart asks for
-the same call again under the same id. That is still the call you have, or have answered, so you don't get it twice.
+
+<a id="when-a-tool-call-closes"></a>
+#### When a tool call closes
+
+A call that you haven't answered closes, and answering it then gets 409:
+
+- **When its run ends**, whatever ended it: a cancel, a deadline, a failure, or the end of the agent's turn. This goes for
+  each open call of the session, and a later run doesn't open it again. No event of its own says so: `run_finished` does.
+- **When its `timeout_seconds` are over** while the run waits for it.
+- **When the Server restarts**, in a session on the local model. The run goes on, which can take a while if it has to wait
+  for the GPU, and the agent is told that the call was cut off. If the agent makes the same call again, you get a new call.
+
+A hosted CLI that goes on with its run after a restart makes the call again that it was waiting for. The Server takes a call
+of the same tool with the same arguments for that call, also under a new id. So if you haven't answered it, it is still the
+open call that you have; if you have, before the restart or since, the CLI gets that answer. You don't get it twice.
+
+That holds until the Server has read the CLI's report of the result, which mostly follows at once. If the Server stops before
+that, it can't know whether the CLI has the answer, and hands it over again rather than have you do the same thing twice. So
+if the agent then makes an equal call on purpose, later in the same run, the first of those gets the earlier answer and
+doesn't reach you. Once the report has been read, an equal call is a new one.
+
+When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
+
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. On the local model the
+  agent gets the answer even if the run ends, or the Server restarts, before it had it. After the end of a run it reads the
+  answer in the next one. A hosted CLI doesn't get it any more once the run has ended.
+- **409**: the call was closed first. Nobody gets your answer.
+
+The same goes for an answer that comes just as `timeout_seconds` are over: 200 and the agent gets it, or 409 and the agent is
+told that the time is over.
+
+**Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
+does: an order that you place after the cancel is placed. You see it in the 409 to your answer, or with the Python SDK in
+[`RunResult.refused`](#attach-to-an-existing-session), so undo the action then, or tell the person. To notice a cancel
+sooner, follow the session's events, or look at the list above just before a step that can't be undone. The SDK looks there
+before it starts your function, not while the function runs. A cancel can still come between that look and the step.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.
@@ -1098,6 +1227,18 @@ has the command that finds it while it is there. A `204` says that
 the working directory is gone from the server's workspaces folder. Files of the session in other places can stay, and
 they may be the only ones: for example on another disk, when the working directory was a link to it, or where the server's
 data was before it was moved.
+
+On Linux, a sandbox can leave files that belong to another user, which the server may not remove. It then gives the
+session's working directory back to its own user, in a container without network, and erases once more. That can take
+minutes, and no other delete waits for it. Until the delete is over, messages to the session get a `409`. When the files
+can't be given back, for example because Docker is down, or when the server is doing this for three other sessions already,
+the answer is `503 erase_incomplete`. A retry goes on once that has changed. Where the folder with the App's working
+directories is itself a link, nothing is given back, and the answer stays the same until the server's owner has dealt with
+the files. After a `503`, some of the session's files, and a hosted CLI's own copy of the conversation, can be gone
+already, although the session still takes messages.
+
+A delete can get a `409` while something else holds the session, for example another delete of it that has begun, the
+server's clean-up or a review action. Retry it later.
 
 An erase that a known error ended blocks no other delete, and the same delete can be sent again. Two cases do block every
 later delete in the App, and the erase of the App: `erase_unconfirmed` (above), and an erase whose end isn't known, for

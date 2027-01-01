@@ -30,11 +30,11 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from harness.modules import (APP_STORE_FILE, OWNER_USER_ID, WEB_APP_ID, app_dir, migrations, remove_tree,
-                            resolve_config_dir, storage)
+from harness.modules import (APP_STORE_FILE, OWNER_USER_ID, WEB_APP_ID, app_dir, keep_wal, migrations,
+                            open_existing, remove_tree, resolve_config_dir, storage)
 
-from . import audit
-from .member_key import KEY_FILE, expected_fingerprint, fingerprint, key_dir, write_private
+from . import audit, record
+from .member_key import KEY_FILE, expected_fingerprint, fingerprint, key_dir, keys_stored, open_copy, write_private
 
 CONFIG_FILES = ("harness.yaml", "harness.local.yaml", "projects.yaml")
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
@@ -70,15 +70,9 @@ class Plan:
 
 
 # verification
-def _open_copy(path: Path) -> sqlite3.Connection:
-    """Open a backup copy without writing anything next to it: `immutable` skips the -wal/-shm files a read-only
-    open of a WAL database would otherwise create."""
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
-
-
 def _sqlite_problem(path: Path, latest: int) -> str:
     try:
-        conn = _open_copy(path)
+        conn = open_copy(path)
     except sqlite3.Error as e:
         return f"does not open: {e}"
     try:
@@ -177,7 +171,7 @@ def verify(folder: Path) -> list[str]:
 # planning
 def _live_apps(main_store: Path) -> set[str] | None:
     """Ids of the Apps the backup's main store still registers (not erased); None if it has no App registry."""
-    conn = _open_copy(main_store)
+    conn = open_copy(main_store)
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
         if not columns:
@@ -193,6 +187,7 @@ def plan(cfg, folder: Path, *, include_config: bool = False, config_dir: Path | 
     folder = Path(folder)
     data = Path(cfg.data_dir)
     p = Plan(folder)
+    p.warnings += [f"this backup is incomplete: it lacks {item}" for item in record.read(folder)]
     p.items.append(Item("store", folder / "harness.sqlite3", Path(cfg.db_path), "main store"))
     _plan_member_key(cfg, folder, p)
     live = _live_apps(folder / "harness.sqlite3")
@@ -261,6 +256,8 @@ def _plan_audit(data: Path, folder: Path, p: Plan) -> None:
 
 def _plan_member_key(cfg, folder: Path, p: Plan) -> None:
     digest = expected_fingerprint(folder / "harness.sqlite3")
+    if not digest and not keys_stored(folder / "harness.sqlite3"):
+        return
     reason = "the database has no member-key fingerprint (older backup or no key copied)"
     if digest:
         # Only a SHA-256 digest may become a filename, even for an edited database.
@@ -310,7 +307,7 @@ def daemon_running(cfg) -> str:
         if not path.is_file():
             continue
         try:
-            conn = sqlite3.connect(str(path), timeout=0, isolation_level=None)
+            conn = open_existing(path, timeout=0, isolation_level=None)
         except sqlite3.Error:
             continue  # damaged or unreadable: what a restore is for, and no daemon can be using it either
         try:
@@ -322,6 +319,7 @@ def daemon_running(cfg) -> str:
         except sqlite3.Error:
             pass
         finally:
+            keep_wal(conn, path)
             conn.close()
     return ""
 
@@ -467,7 +465,10 @@ def main(argv: list[str] | None = None) -> int:
         problems = verify(args.folder)
         for problem in problems:
             print(f"FAIL  {problem}")
-        print(f"{args.folder}: " + ("failed verification" if problems else "OK"))
+        lacks = record.read(args.folder)
+        for item in lacks:
+            print(f"WARN  this backup is incomplete: it lacks {item}")
+        print(f"{args.folder}: " + ("failed verification" if problems else "OK, but incomplete" if lacks else "OK"))
         return 1 if problems else 0
 
     import harness.modules as core

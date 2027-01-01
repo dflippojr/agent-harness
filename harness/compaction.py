@@ -19,6 +19,8 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
+from . import authorship
+
 SUMMARY_TAG = "[Context summary]"
 STATE_TAG = "[Task state]"
 SUMMARY_HEADER = f"{SUMMARY_TAG} Earlier work in this session, condensed:\n\n"
@@ -551,18 +553,47 @@ def summary_request(messages: list[dict], start: int, end: int, max_chars: int, 
     ]
 
 
-def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "") -> list[dict]:
-    head = [m for m in messages[:_head_len(messages)] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
-    return head + [{"role": "user", "content": summary_content(summary, notes)}] + messages[end:]
-
-
-def apply_round_reset(messages: list[dict], payload: dict) -> list[dict]:
-    """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact."""
+def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "", limit: int = 0,
+                  known: dict | None = None) -> list[dict]:
+    """The summary also carries the messages sent in its span, unseen by the model, for a later round reset. The newest
+    request stays in sight, as it is, when a reset has kept it before."""
     head_n = _head_len(messages)
-    tail_i = max(last_turn_start(messages), head_n)
+    head = [m for m in messages[:head_n] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
+    gone, rest = authorship.marked(messages[head_n:end], known or {}), messages[end:]
+    requests = [i for i, m in enumerate(gone) if m.get(authorship.ORIGIN) == authorship.REQUEST]
+    if requests and messages[head_n + requests[-1]].get(authorship.ORIGIN) \
+            and not any(m[authorship.ORIGIN] == authorship.REQUEST for m in authorship.sent(rest, known)):
+        rest = [gone.pop(requests[-1]), *rest]
+    kept = authorship.within(authorship.sent(gone, known), authorship.sent(rest, known), limit)
+    return [*head, authorship.harness_message(summary_content(summary, notes), **{authorship.CARRIED: kept}), *rest]
+
+
+RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits while there is room for a reply, or
+                        # requests that fill the context would reset it before every model call
+
+
+def _reset_tail(messages: list[dict]) -> int:
+    return max(last_turn_start(messages), _head_len(messages))
+
+
+def reset_again(messages: list[dict]) -> bool:
+    """Whether a reset has been here since the last summary."""
+    return any(m.get(authorship.ORIGIN) == authorship.HARNESS and (m.get("content") or "").startswith(STATE_TAG)
+               for m in messages[_head_len(messages):_reset_tail(messages)])
+
+
+def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None,
+                      room: float = float("inf"), squeeze: bool = False) -> list[dict]:
+    """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
+    stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
+    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:
+    authorship.senders."""
+    head_n, tail_i = _head_len(messages), _reset_tail(messages)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    state_msg = {"role": "user", "content": (
-        f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"
-    )}
-    next_msg = {"role": "user", "content": ROUND_CONTINUE}
-    return list(messages[:head_n]) + [state_msg, next_msg] + list(messages[tail_i:])
+    front = [*messages[:head_n], authorship.harness_message(
+        f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
+        authorship.harness_message(ROUND_CONTINUE)]
+    room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
+    older = authorship.sent(messages[head_n:tail_i], known)
+    kept = authorship.within(older, authorship.sent(messages[tail_i:], known), limit, room, squeeze)
+    return [*front, *authorship.standing(kept, len(kept) == len(older)), *messages[tail_i:]]

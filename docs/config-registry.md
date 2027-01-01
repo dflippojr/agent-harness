@@ -114,7 +114,7 @@ budget are not increased):
 | `sessions.max_turns` | 1–500 |
 | `sessions.max_completion_tokens` | 1_000–2_000_000 |
 | `compaction.elide_at` | 0.10–0.90; must be `< reset_at` and `< summarize_at` |
-| `compaction.reset_at` | 0.15–0.95; must be `> elide_at` and `< summarize_at`. Round reset (explicit `reset_round` or this threshold with valid saved state) runs after masking and skips elide/summary. |
+| `compaction.reset_at` | 0.15–0.95; must be `> elide_at` and `< summarize_at`. Round reset (explicit `reset_round` or this threshold with valid saved state) runs after masking and skips elide/summary. After a first reset the context can grow past it (see [`compaction.md`](compaction.md#round-reset)). |
 | `compaction.summarize_at` | 0.15–0.95 |
 | `compaction.keep_recent` | 0.05–0.50; must be `< summarize_at` |
 | `compaction.state_max_chars` | 256–100_000; cap on the serialized `update_state` object |

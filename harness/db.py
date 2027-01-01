@@ -18,13 +18,13 @@ import sqlite3
 import threading
 import weakref
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence, cast
-from urllib.parse import quote
 
 from . import migrations as migrations_mod
 from .migrations.baseline import BASELINE_VERSION, LEGACY_COLUMNS
+from .sqlite_backup import NoCopy, keep_wal, open_existing, write_copy
 
 from .telemetry import TimedLock
 
@@ -680,18 +680,25 @@ def _place(path: Path) -> tuple[int, int] | None:     # on the disk: it tells an
     return now.st_dev, now.st_ino
 
 
+class StoreMoved(NoCopy):
+    """The file that a Database has open isn't at its path any more."""
+
+
 class Database:
     """The core's one SQLite file (#992): the writer thread, the pooled readers, transactions, migrations and the
     `meta` table, with each core store as an attribute (`db.credentials`, `db.sessions`, `db.accounts`, `db.apps`,
     `db.usage`). It forwards nothing: a query is called on its store (`tests/test_database_shim.py`)."""
 
-    def __init__(self, path: Path, migrations: Sequence[migrations_mod.Step] | None = None):
-        """Open (creating if needed) and migrate the database. `migrations` overrides the discovered steps."""
+    def __init__(self, path: Path, migrations: Sequence[migrations_mod.Step] | None = None, *, must_exist: bool = False):
+        """Open and migrate the database, creating it if needed unless it `must_exist` (then sqlite3.OperationalError).
+        `migrations` overrides the discovered steps."""
         steps = migrations_mod.discover() if migrations is None else migrations_mod.validate(migrations)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if not must_exist:
+            path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._closed = False
-        self._wconn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._wconn = open_existing(path, check_same_thread=False, isolation_level=None) if must_exist else \
+            sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.path, self._file = path, _place(path)
         try:
             # Refuse a database from a newer harness, or from one with other steps, before anything writes to it.
@@ -711,7 +718,7 @@ class Database:
                 raise sqlite3.OperationalError(f"{path} was exchanged while it was opened")
         except BaseException as e:
             if isinstance(e, (migrations_mod.SchemaTooNewError, migrations_mod.SchemaMismatchError)):
-                migrations_mod.keep_wal(self._wconn, path)  # refused: every byte stays
+                keep_wal(self._wconn, path)  # refused: every byte stays
             self._wconn.close()
             raise
         self._ensure_search_index_columns()
@@ -773,9 +780,7 @@ class Database:
         read another one with the last writes to this one, and write those into it at the end."""
         if _place(self.path) != self._file:
             return None
-        name = self.path.absolute().as_posix()      # on Windows it begins with a drive
-        uri = f"file://{'' if name.startswith('/') else '/'}{quote(os.fsencode(name))}?mode=rw"     # which never makes a file
-        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+        conn = open_existing(self.path, check_same_thread=False, isolation_level=None)
         try:
             if _place(self.path) != self._file:
                 conn.close()    # it has read the file's header at most, and no -wal file, so this writes nothing
@@ -787,6 +792,27 @@ class Database:
             conn.close()    # or its file handle stays until the writer's connection is closed
             raise
         return conn, TimedLock()
+
+    def check_place(self) -> None:
+        """StoreMoved unless the file that the writer has open is the one at the path."""
+        now = _place(self.path)
+        if now != self._file:
+            raise StoreMoved(f"{self.path} is " + ("another file now, not the one that the server has open" if now else "missing"))
+
+    def copy_to(self, dest: Path) -> None:
+        """Make a consistent copy of the store at `dest` while the daemon keeps writing. NoCopy when that can't be, StoreMoved
+        when the store isn't in its place, before or at the end: what `dest` holds counts for nothing then."""
+        self.check_place()
+        try:
+            reader = self._open_reader()    # its own: a long copy holds up no read
+        except sqlite3.Error as e:
+            self.check_place()
+            raise NoCopy(f"{self.path} can't be read: {type(e).__name__}: {e}") from e
+        if reader is None:
+            raise StoreMoved(f"{self.path} was exchanged while it was opened")
+        with closing(reader[0]) as conn:
+            write_copy(dest, conn.backup)
+        self.check_place()
 
     @contextmanager
     def reading(self):

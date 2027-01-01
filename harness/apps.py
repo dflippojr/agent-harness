@@ -37,6 +37,7 @@ from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
 from .principal import OWNER_USER_ID
+from .session_store import close_open_app_calls
 from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
@@ -327,6 +328,11 @@ def validate_tools(tools: list[AppTool], reserved: set[str]) -> list[dict]:
     return out
 
 
+# In the `run` of a hosted session: the App calls that were answered and whose result the CLI hasn't reported yet. Written
+# with the answer, so that a restart finds it; the next run begins without it (#1384).
+APP_UNREAD = "app_unread"
+
+
 class AppToolBroker:
     """Runs agent calls to app-registered tools: publish the call, wait for the app's result."""
 
@@ -334,7 +340,8 @@ class AppToolBroker:
         self.db = db
         self.bus = bus
         self._events: dict[str, asyncio.Event] = {}
-        self._unclaimed: set[str] = set()  # calls the App answered while nobody waited, after a restart say
+        # Of each session's running CLI: the App's id of each call whose answer it was handed -> its own id of that call.
+        self._handed: dict[str, dict[str, str]] = {}
 
     def schemas(self, s: dict) -> list[dict]:
         return [{"type": "function", "function": {
@@ -344,33 +351,62 @@ class AppToolBroker:
     def names(self, s: dict) -> set[str]:
         return {t["name"] for t in (s.get("app_tools") or [])}
 
-    def _same_call(self, s: dict, row: dict, tool: dict, args: dict) -> bool:
-        """Whether a hosted CLI's call is the one the App has in `row`: cut off while it waited, and made again in the
-        same run. The App may still answer it, or has answered it meanwhile and nobody got the answer."""
-        open_ = row["status"] == "pending" and time.time() < row["created_at"] + tool["timeout_seconds"]
-        return ((open_ or f"{s['id']}:{row['call_id']}" in self._unclaimed)
-                and row["created_at"] >= ((s.get("run") or {}).get("started_at") or 0)
-                and row["name"] == tool["name"] and canonical_args(row["args"]) == canonical_args(args))
+    def _left_call(self, sid: str, call_id: str, tool: dict, args: dict) -> dict | None:
+        """The call that a hosted CLI was cut off from in this run and makes again now, under the same id or a new one
+        (Claude Code, after --resume). The App may still answer it, or has answered it and the CLI hasn't reported the
+        result: it may not have it, and the App must not do the same thing twice. Not a call that somebody waits for, nor
+        one whose answer this CLI was handed: an equal call beside those is another one. An open one past its time closes,
+        as its answer would reach nobody."""
+        run = (self.db.sessions.get_session(sid) or {}).get("run") or {}
+        rows = [row for left in run.get(APP_UNREAD) or [] if (row := self.db.sessions.get_app_tool_call(sid, left))]
+        rows += [row for row in self.db.sessions.app_tool_calls(sid, "pending")
+                 if row["created_at"] >= (run.get("started_at") or 0)]
+        for row in sorted(rows, key=lambda row: (row["call_id"] != call_id, row["created_at"])):
+            left = row["call_id"]
+            if (row["name"] != tool["name"] or canonical_args(row["args"]) != canonical_args(args)
+                    or f"{sid}:{left}" in self._events or left in self._handed.get(sid, {})):
+                continue
+            if row["status"] == "done" or time.time() < row["created_at"] + tool["timeout_seconds"]:
+                return row
+            if not self.db.sessions.finish_app_tool_call(sid, left, "expired", "", False):
+                return self.db.sessions.get_app_tool_call(sid, left)
+        return None
 
-    async def call(self, s: dict, call_id: str, name: str, args: dict, on_wait=None, on_resume=None) -> str:
+    async def call(self, s: dict, call_id: str, name: str, args: dict, on_wait=None, on_resume=None,
+                   cli_call_id: str = "") -> str:
         """Have the App run a call, and wait for its answer. Each call is one the App gets under a call id of its own:
         model output can repeat an id. Only a hosted CLI goes back into a call that was cut off; the harness's own loop
-        tells the agent that it was."""
-        sid = s["id"]
+        tells the agent that it was. The end of the run closes the call (SessionStore.update_session), not the cut here,
+        which also comes when the Server stops. `cli_call_id`: the id that a hosted CLI reports the result under, if it
+        isn't `call_id`."""
+        from .runner import ACTIVE
+        sid, asked = s["id"], call_id
         tool = next(t for t in s["app_tools"] if t["name"] == name)
-        row = self.db.sessions.get_app_tool_call(sid, call_id)
-        if row is not None and f"{sid}:{call_id}" in self._events:  # another call waits for that answer
-            call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
-        elif row is not None:
-            same = s.get("backend", "local") != "local" and self._same_call(s, row, tool, args)
-            self._unclaimed.discard(f"{sid}:{call_id}")
-            if not same:  # nobody waits for the old one any more, so the App need not answer it
-                self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
-                call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
-        if row is None:
-            self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
-            self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
-                                                 "timeout_seconds": tool["timeout_seconds"]})
+        hosted = s.get("backend", "local") != "local"
+        row = self._left_call(sid, call_id, tool, args) if hosted else None
+        if row is not None:
+            call_id = row["call_id"]
+        else:
+            if self.db.sessions.get_app_tool_call(sid, call_id) is not None:
+                if f"{sid}:{call_id}" not in self._events:  # nobody waits for the old one, so the App need not answer it
+                    self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
+                call_id = f"{call_id}-{uuid.uuid4().hex[:12]}"
+
+            def publish() -> bool:
+                """In one write with the look at the run, whose end closes the calls that are open by then, and with the
+                App's id of the call in what the harness's own loop keeps of the call it executes (`cut_off`)."""
+                current = self.db.sessions.get_session(sid)
+                if current is None or current["status"] not in ACTIVE:
+                    return False
+                self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
+                self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
+                                                     "timeout_seconds": tool["timeout_seconds"]})
+                executing = current["run"].get("executing") or {}
+                if executing.get("id") == asked:  # never of a hosted CLI, which makes its calls itself
+                    self.db.sessions.patch_run(sid, executing={**executing, "app_call_id": call_id})
+                return True
+            if not self.db.for_session(sid).write(publish):
+                raise ToolError(f"the run has ended, so the app was not asked for {name}")
             row = self.db.sessions.get_app_tool_call(sid, call_id)
         key = f"{sid}:{call_id}"
         event = self._events.setdefault(key, asyncio.Event())
@@ -380,7 +416,10 @@ class AppToolBroker:
             while row["status"] == "pending":
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
+                    if not self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False):
+                        row = self.db.sessions.get_app_tool_call(sid, call_id) or row
+                        if row["status"] == "done":
+                            break  # the App was told that its answer is accepted, so it counts (#1380)
                     raise ToolError(f"the app didn't return a result for {name} within {tool['timeout_seconds']} s")
                 # Quick answers keep the GPU slot (and llama-server's prompt cache); slow ones give it up.
                 if held and not waited and on_wait:
@@ -395,6 +434,8 @@ class AppToolBroker:
                     held = timeout >= HOLD_SLOT_SECONDS
                 event.clear()
                 row = self.db.sessions.get_app_tool_call(sid, call_id)
+            if hosted and row["status"] == "done":
+                self._handed.setdefault(sid, {})[call_id] = cli_call_id or asked
         except asyncio.CancelledError:
             cancelled = True  # the run is ending (a cancel, a deadline): it does not wait for its GPU slot again
             raise
@@ -402,15 +443,47 @@ class AppToolBroker:
             self._events.pop(key, None)
             if waited and on_resume and not cancelled:
                 await on_resume()
+        if row["status"] != "done":  # its run ended, and nobody answered it
+            raise ToolError(f"the call of {name} was closed before the app returned a result")
+        return self.answer(row)
+
+    @staticmethod
+    def answer(row: dict) -> str:
+        """What the App answered to the call in `row`; a ToolError with its text if it said that the call failed."""
         if not row["ok"]:
-            raise ToolError(row["output"] or f"{name} failed in the app")
+            raise ToolError(row["output"] or f"{row['name']} failed in the app")
         return row["output"]
+
+    def cut_off(self, sid: str) -> dict | None:
+        """Inside the write that tells the agent that its running call was cut off, in the harness's own loop, and before
+        `run` forgets that call: close it, if it is one of an App's tool. The call, if the App had answered it: that answer
+        stands, and the agent gets it (#1380). None too for a call that the App never got."""
+        close_open_app_calls(self.db.sessions, sid)
+        executing = self.db.sessions.get_session(sid)["run"].get("executing") or {}
+        row = self.db.sessions.get_app_tool_call(sid, executing.get("app_call_id") or "")
+        return row if row is not None and row["status"] == "done" else None
+
+    def reported(self, sid: str, cli_call_id: str) -> None:
+        """Inside the write that records the result a hosted CLI reports for its call: it has the App's answer, so the same
+        call again is another one, also after a restart."""
+        had = {call_id for call_id, own in self._handed.get(sid, {}).items() if own == cli_call_id}
+        unread = ((self.db.sessions.get_session(sid) or {}).get("run") or {}).get(APP_UNREAD) or []
+        if had.intersection(unread):
+            self.db.sessions.patch_run(sid, **{APP_UNREAD: [call_id for call_id in unread if call_id not in had]})
+
+    def forget_handed(self, sid: str) -> None:
+        """As a CLI of this session's ends, and before the next one starts: what the last one was handed and didn't report,
+        the next one may ask for again."""
+        self._handed.pop(sid, None)
 
     def submit(self, sid: str, call_id: str, output: str, ok: bool, *, context=None) -> bool:
         def commit():
             if not self.db.sessions.finish_app_tool_call(sid, call_id, "done", output, ok):
                 return False
-            namespace_audit.record(self.db, self.db.sessions.get_session(sid), context, "tool_result.submit", target=call_id,
+            s = self.db.sessions.get_session(sid)
+            if s is not None and s["backend"] != "local":
+                self.db.sessions.patch_run(sid, **{APP_UNREAD: [*(s["run"].get(APP_UNREAD) or []), call_id]})
+            namespace_audit.record(self.db, s, context, "tool_result.submit", target=call_id,
                                    kind="call", metadata={"fields": ["output", "ok"]})
             return True
         if not self.db.for_session(sid).write(commit):
@@ -419,8 +492,6 @@ class AppToolBroker:
         event = self._events.get(f"{sid}:{call_id}")
         if event:
             event.set()
-        else:
-            self._unclaimed.add(f"{sid}:{call_id}")
         return True
 
 

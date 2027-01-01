@@ -2192,6 +2192,13 @@
             "title": "Files",
             "type": "integer"
           },
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
           "ok_at": {
             "anyOf": [
               {
@@ -2771,7 +2778,7 @@
       },
       "CompactionEventData": {
         "additionalProperties": false,
-        "description": "The context was compacted. `tier` is `mask`, `trim`, `elide`, `summary` or `round_reset`; each tier carries the\ncounts it has. A summary pass adds its own token counts and the session's `totals`.",
+        "description": "The context was compacted. `tier` is `mask`, `trim`, `elide`, `summary` or `round_reset`; each tier carries the\ncounts it has. A summary pass adds its own token counts and the session's `totals`. `newest_message_shortened` is\ntrue on a round reset after which the model sees only the start and the end of the newest message.",
         "properties": {
           "characters_saved": {
             "title": "Characters Saved",
@@ -2784,6 +2791,10 @@
           "context_tokens": {
             "title": "Context Tokens",
             "type": "integer"
+          },
+          "newest_message_shortened": {
+            "title": "Newest Message Shortened",
+            "type": "boolean"
           },
           "prompt_tokens": {
             "title": "Prompt Tokens",
@@ -12494,7 +12505,7 @@
     },
     "/api/admin/v1/chats/{ref}": {
       "delete": {
-        "description": "Deletes an idle chat and its workspace; 409 while a reply or snippet is running.",
+        "description": "Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running.",
         "operationId": "admin_delete_chat_chats__ref__delete",
         "parameters": [
           {
@@ -21355,7 +21366,7 @@
     },
     "/chats/{ref}": {
       "delete": {
-        "description": "Deletes an idle chat and its workspace; 409 while a reply or snippet is running.",
+        "description": "Deletes an idle chat and its workspace; `note` says so when the workspace was kept. 409 while a reply or snippet is running.",
         "operationId": "delete_chat_chats__ref__delete",
         "parameters": [
           {
