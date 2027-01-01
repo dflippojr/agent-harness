@@ -111,6 +111,11 @@ NO_LAZY_FETCH = {"GIT_NO_LAZY_FETCH": "1"}
 _SAFE_BRANCH_KEYS = {"remote", "merge", "pushremote", "rebase", "description"}
 _STATE_FILES = ("HEAD", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "shallow")
 _STATE_DIRS = ("refs", "logs")
+# What git notes of a merge, cherry-pick or revert that has no commit yet, and forgets with `git reset`. MERGE_HEAD comes
+# first: the next commit takes its second parent from it, whatever the files hold. A cherry-pick or revert of several
+# commits and a rebase keep the rest of their list in folders, which `git reset` leaves there as well.
+_OPEN_MERGE = ("MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "MERGE_RR", "AUTO_MERGE")
+_OPEN_STATE = (*_OPEN_MERGE, "MERGE_AUTOSTASH", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 _COPY_TRIES = 3  # copies of that state in one host call, while the container keeps changing HEAD
 # How long one host call waits, in all, for refs another git process holds locked (git itself waits 0.1 s for a ref and
 # 1 s for packed-refs).
@@ -501,7 +506,8 @@ _WORKSPACE_COMMANDS: dict[str, tuple[str, ...]] = {
     "merge": ("--ff-only",),    # a merge of two lines of work looks into submodules when it can't be done
     **dict.fromkeys((
         "add", "cat-file", "checkout-index", "commit-tree", "config", "diff-tree", "for-each-ref", "gc",
-        "hash-object", "init", "ls-files", "ls-remote", "ls-tree", "merge-base", "mktree", "pack-objects",
+        "hash-object", "init", "ls-files", "ls-remote", "ls-tree", "merge-base", "merge-tree", "mktree",
+        "pack-objects",
         "pack-refs", "reflog", "remote", "rev-list", "rev-parse", "symbolic-ref", "update-index", "update-ref",
         "write-tree"), ()),
 }
@@ -993,14 +999,14 @@ class _StateDir:
 
         self._replace(name, fill, 0o600)
 
-    def write_bytes(self, name: str, data: bytes) -> None:
+    def write_bytes(self, name: str, data: bytes, mode: int = 0o600) -> None:
         """Write `data` to `name` the same way as `write`. The temp file is owner-only while the content goes in;
         then it takes the permission bits of the regular file it replaces, so a mode is kept and never widened. A
-        new file stays owner-only."""
+        new file gets `mode`."""
         try:
             existing = os.stat(self._at(name), dir_fd=self.fd, follow_symlinks=False).st_mode
         except FileNotFoundError:
-            existing = 0
+            existing = stat.S_IFREG | mode
 
         def fill(out: int) -> None:
             _write_all(out, data)
@@ -1880,6 +1886,7 @@ _NAMED = 20_000             # commits that worktrees' reflogs and files such as 
 _FOLDER_ENTRIES = 100_000   # names in one folder of a git dir
 _REF_BYTES = 8 << 10        # a ref, or a file with a path: git takes a path of 4 KB at most
 _SHALLOW_BYTES = 8 << 20    # commits where the history was cut off, each on a line
+_MESSAGE_BYTES = 8 << 20    # the message of an open merge: it lists the files in conflict, or the commits it squashes
 # The settings that git gets through its environment (`_inject_config`). Linux takes 2 MB of that and a Mac 1 MB, with
 # the arguments; 128 KB in one text, and each has a name and a place besides. That is enough for the upstreams of 7,000
 # branches, or 3,000.
@@ -1926,7 +1933,8 @@ class StateLimit(ObjectsLimit):
 def _most_of(path: str) -> int:
     """The bytes that file `path` of a workspace's git dir may have for the host to read it."""
     return {"index": _STATE_INDEX, "packed-refs": _STATE_TEXT, "FETCH_HEAD": _STATE_TEXT, "shallow": _SHALLOW_BYTES,
-            "config": _CONFIG_BYTES}.get(path, _REF_BYTES)
+            "config": _CONFIG_BYTES, **dict.fromkeys(("MERGE_MSG", "MERGE_RR", "SQUASH_MSG"), _MESSAGE_BYTES)
+            }.get(path, _REF_BYTES)
 
 
 _WHAT_HELPS = {
@@ -2553,6 +2561,43 @@ def put_state_file(git_dir: Path, name: str, data: bytes | None) -> None:
         raise
     except OSError as e:  # a link or a type change on the path (ELOOP, ENOTDIR, ...), or a failed write
         raise _os_error(f"could not write git state {named(name)}", e) from e
+
+
+def read_open_state(git_dir: Path) -> dict[str, tuple[bytes, int]]:
+    """The files in canonical git dir `git_dir` that note an open merge, cherry-pick or revert, each with its content and
+    its permission bits. Anything but a regular file at one of these names is refused (GitError), and so is one that is
+    larger than `_most_of` gives: `put_open_state` couldn't remove the first or put back the second."""
+    found = {}
+    try:
+        with _StateDir.open(git_dir) as d:
+            for name in _OPEN_STATE:
+                kind = d.kind(name)
+                if kind not in (_FILE, _MISSING):
+                    raise Refusal(f"refusing symlinked or special git state {named(name)}")
+                if kind == _FILE:
+                    mode = os.stat(d._at(name), dir_fd=d.fd, follow_symlinks=False).st_mode
+                    found[name] = d.read_whole(name, _most_of(name)), stat.S_IMODE(mode) & 0o777
+    except OSError as e:
+        raise _os_error("could not read what git notes of an open merge", e) from e
+    return found
+
+
+def put_open_state(git_dir: Path, state: dict[str, tuple[bytes, int]]) -> None:
+    """Make these files what `read_open_state` gave; `{}` ends whatever is open, as `git reset` does. Through the same
+    link-safe access as `put_state_file`. MERGE_HEAD goes first and comes back last, so wherever this ends, a commit
+    made after it says that it has the other side's work only if everything else is in place."""
+    try:
+        with _StateDir.open(git_dir) as d:
+            for name in _OPEN_STATE:
+                if name not in state:
+                    d.unlink_file(name)
+            for name in reversed(_OPEN_STATE):
+                if name in state:
+                    if d.kind(name) not in (_FILE, _MISSING):
+                        raise Refusal(f"refusing symlinked or special git state {named(name)}")
+                    d.write_bytes(name, *state[name])
+    except OSError as e:
+        raise _os_error("could not write what git notes of an open merge", e) from e
 
 
 def _write_isolated_config(dest: Path, hooks: Path) -> None:
@@ -3320,10 +3365,14 @@ def _is_folder(path: Path) -> bool:
         return False
 
 
-def _commit_index(flags: list[str], env: dict, message: str) -> bool:
+def _commit_index(flags: list[str], env: dict, message: str, merge: _OpenMerge | None = None) -> bool:
     """Commit the index on HEAD's branch as `git commit --no-verify -m` does: its author, message, parent and reflog
     entry. False when the index holds what HEAD does, and then nothing is written. Built from commands that never look
-    at the work tree, so what changes there meanwhile makes no difference (see `_WORKSPACE_COMMANDS`)."""
+    at the work tree, so what changes there meanwhile makes no difference (see `_WORKSPACE_COMMANDS`).
+
+    With `merge`, the commit gets the other side as its second parent, as git gives it, when the index holds that merge
+    finished (`_OpenMerge.is_finished`). Otherwise it is an ordinary commit: a commit that names main as a parent and
+    lacks its files would take them out of main at the next Merge."""
     def run(*args: str, check: bool = True, input_: str | None = None) -> str:
         result = _run([*flags, "-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}", *args],
                       env=env, check=False, input_=input_)
@@ -3338,13 +3387,154 @@ def _commit_index(flags: list[str], env: dict, message: str) -> bool:
         before = run("rev-parse", f"{parent}^{{tree}}")
     else:       # the id of an empty tree, in the repository's own format
         before = run("hash-object", "-t", "tree", "--stdin", input_="")
-    if tree == before:
+    merged = merge is not None and bool(parent) and merge.is_finished(parent, tree)
+    if tree == before and not merged:
         return False
-    commit = run("commit-tree", *(("-p", parent) if parent else ()), tree, input_=f"{message}\n")
+    parents = [parent] * bool(parent) + ([merge.theirs] if merge is not None and merged else [])
+    commit = run("commit-tree", *(arg for one in parents for arg in ("-p", one)), tree, input_=f"{message}\n")
     # The value HEAD must still have: an empty one means that its branch must not exist yet.
-    entry = f"commit{'' if parent else ' (initial)'}: {message.splitlines()[0]}"
+    entry = f"commit{' (merge)' if merged else '' if parent else ' (initial)'}: {message.splitlines()[0]}"
     run("update-ref", "-m", entry, "HEAD", commit, parent)
     return True
+
+
+def _merge_head(git_dir: Path) -> str:
+    """The commit that an open merge in `git_dir` brings in. '' when there is no merge, when it brings in several (git
+    stops in none of those over a conflict), and when the file can't be read: then a save is an ordinary commit."""
+    try:
+        text = (read_state_file(git_dir, "MERGE_HEAD") or b"").decode("ascii", "replace").strip()
+    except GitError as e:
+        log.warning("a workspace's open merge is left as it is: %r", str(e))
+        return ""
+    return text if _COMMIT_ID.fullmatch(text) else ""
+
+
+def _end_merge(git_dir: Path, theirs: str) -> None:
+    """Remove git's notes of the merge of `theirs`, which the branch has now. MERGE_AUTOSTASH stays, as it did before: it
+    names work that git took out of the files when the merge began, and puts back after the agent's next commit."""
+    if _merge_head(git_dir) != theirs:
+        return
+    try:
+        for name in _OPEN_MERGE:
+            put_state_file(git_dir, name, None)
+    except GitError as e:       # the commit is made, and a second one of the same merge takes nothing away
+        log.warning("git's notes of a merge that is saved stay: %r", str(e))
+
+
+def _open_merge(flags: list[str], env: dict, folder: Path, theirs: str) -> _OpenMerge | None:
+    """The open merge of `theirs`, None when git can't read the index: the save then says so itself."""
+    try:
+        return _OpenMerge(flags, env, folder, theirs)
+    except (GitError, subprocess.TimeoutExpired) as e:
+        log.warning("a save doesn't record an open merge, which git could not read: %r", ending(str(e), most=500))
+        return None
+
+
+# A line that git writes around the two sides of a conflict. The one between them can be a heading's underline.
+_CONFLICT_LINE = "^(<{7,}|>{7,}|[|]{7,})( |$)"
+_COMPARE_SECONDS = 120
+
+
+class _OpenMerge:
+    """A merge that the agent began and didn't commit, as it was before the save stages everything.
+
+    Git itself takes the next commit for the end of the merge whatever the files hold. The harness doesn't: nobody has
+    told it that the merge is done, and the files can also be without the other side's work (`git checkout HEAD -- .`
+    leaves MERGE_HEAD there)."""
+
+    def __init__(self, flags: list[str], env: dict, folder: Path, theirs: str):
+        self.flags, self.env, self.folder, self.theirs = flags, env, folder, theirs
+        self.staged: dict[str, set[tuple[str, str]]] = {}       # what the index has for a path: (mode, id)
+        self.disputed: dict[str, set[tuple[str, str]]] = {}     # the same of each side, while it isn't staged
+        self.settled: dict[str, set[tuple[str, str]]] = {}      # and for one that was in conflict and is staged
+        for option in ("--stage", "--resolve-undo"):
+            for entry in self._git("ls-files", option, "-z").split("\0"):
+                if entry:
+                    fields, _, path = entry.partition("\t")
+                    mode, oid, stage = fields.split(" ")
+                    at = self.settled if option != "--stage" else self.disputed if stage != "0" else self.staged
+                    at.setdefault(path, set()).add((mode, oid))
+
+    def _git(self, *args: str, flags: Sequence[str] = (), env: dict | None = None, codes: tuple[int, ...] = (0,)) -> str:
+        done = _run([*self.flags, *flags, *args], env=env or self.env, check=False, lossless=True,
+                    timeout=_COMPARE_SECONDS)
+        if done.code not in codes:
+            raise _failed(args[:1], done)
+        return done.out
+
+    def is_finished(self, ours: str, tree: str) -> bool:
+        """Whether `tree`, the files of a commit on `ours`, is this merge with every conflict resolved and the rest of
+        what the other side changed in it. False when git can't tell, with a git before 2.38 for one."""
+        try:
+            return self._is_finished(ours, tree)
+        except (GitError, subprocess.TimeoutExpired, OSError) as e:
+            log.warning("a save doesn't record an open merge, which git could not check: %r", ending(str(e), most=500))
+            return False
+
+    def _is_finished(self, ours: str, tree: str) -> bool:
+        if _run([*self.flags, "merge-base", "--is-ancestor", self.theirs, ours], env=self.env, check=False).code == 0:
+            return False        # a commit says so already
+        # What is made only to compare goes into a folder of its own, not into the workspace.
+        objects = _own_objects(self.folder / "compare", [_quoted(os.fsencode(self.env["GIT_OBJECT_DIRECTORY"]))])
+        env = {**self.env, "GIT_OBJECT_DIRECTORY": str(objects)}
+        identity = ("-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}")
+        saved = self._git("commit-tree", "-p", ours, "-m", "compare", tree, flags=identity, env=env).strip()
+        had, has = self._files(ours, env), self._files(tree, env)
+        made, in_conflict = self._merged(ours, env)
+        again, still = self._merged(saved, env)
+        # Merged once more, what git can merge by itself has to change nothing: else it isn't in the files.
+        if any(has.get(path) != again.get(path) for path in (has.keys() | again.keys()) - still):
+            return False
+        came = {path for path in had.keys() | made.keys() if had.get(path) != made.get(path)} - in_conflict
+        # A line of the other side's that the agent changed again. Or it put the whole file back first, which shows in the
+        # index: that still has the file as git merged it when the agent only wrote to the one in the folder.
+        if any(self.staged.get(path) != {made.get(path)} for path in came & still):
+            return False
+        # Until something is committed on it, the index shows what the agent staged; after that, also what a save did.
+        fresh = self._git("rev-parse", "-q", "--verify", "ORIG_HEAD", codes=(0, 1)).strip() == ours
+        marked = self._with_conflict_lines(self.theirs, tree, env)
+        if fresh:       # a file that had such lines before the merge
+            marked &= self._with_conflict_lines(ours, tree, env)
+        # Where a file and a folder want one name, git makes one up for the file: `name~branch`.
+        made_up = {path for path in self.disputed.keys() | self.settled.keys() if "~" in path} - in_conflict
+        for path in in_conflict | made_up:
+            if path in marked:
+                return False
+            left = {made.get(path)} if path in in_conflict else self.disputed.get(path) or self.settled[path]
+            untouched = path in has and has[path] in left       # a binary file, or one that a side deleted
+            if untouched and not (fresh and path not in self.disputed):
+                return False
+        # Files that are as they were on `ours`, with nothing of the merge in them or in the index, are no merge.
+        return (not came and not in_conflict or bool(self.disputed)
+                or any(has.get(path) == made.get(path) or self.staged.get(path) == {made.get(path)} for path in came)
+                or any(path in self.settled and has.get(path) != had.get(path) for path in in_conflict))
+
+    def _files(self, tree: str, env: dict) -> dict[str, tuple[str, str]]:
+        """(mode, id) of each file of a commit or tree."""
+        found = {}
+        for entry in self._git("ls-tree", "-r", "-z", tree, env=env).split("\0"):
+            if entry:
+                fields, _, path = entry.partition("\t")
+                mode, _, oid = fields.split(" ")
+                found[path] = (mode, oid)
+        return found
+
+    def _merged(self, ours: str, env: dict) -> tuple[dict[str, tuple[str, str]], set[str]]:
+        """The files as git leaves them when it merges the other side into `ours`, and the paths in conflict. Without
+        the owner's settings, which can name programs for a merge, and in an empty folder: in the workspace git would
+        open its submodules."""
+        empty = self.folder / "empty"
+        empty.mkdir(exist_ok=True)
+        plain = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_SOURCE": ours}
+        tree, *paths = self._git("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+                                 "--allow-unrelated-histories", ours, self.theirs, env=plain, codes=(0, 1),
+                                 flags=("--work-tree", str(empty), "-C", str(empty))).rstrip("\0").split("\0")
+        return self._files(tree, env), set(paths)
+
+    def _with_conflict_lines(self, old: str, new: str, env: dict) -> set[str]:
+        """The files of `new` where a line that git writes around a conflict came since `old`, or went."""
+        return set(self._git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--text", "--no-ext-diff",
+                             "--no-textconv", f"-G{_CONFLICT_LINE}", old, new, env=env).split("\0")) - {""}
 
 
 def _with_index(env: dict, index: Path | None) -> dict:
@@ -4246,22 +4436,30 @@ def _uncommitted(workspace: Path) -> bool:
 
 def snapshot(workspace: Path, message: str) -> bool:
     """Commit anything the agent left uncommitted, so the branch holds all of its work. Returns True if it did.
-    Raises `NotSaved`, after the commit, when files had to be left out."""
+    Raises `NotSaved`, after the commit, when files had to be left out. A merge that the agent resolved and didn't commit
+    is saved as one; one that isn't finished stays open beside an ordinary commit."""
     if not (workspace / ".git").exists():
         return False
     for last in (False, False, True):
-        if not _uncommitted(workspace):
+        git_dir = _resolve_workspace_git(workspace)[0]
+        theirs, saved = _merge_head(git_dir), False
+        if not theirs and not _uncommitted(workspace):
             return False
         try:
-            with isolated_git_dir(workspace, _isolate_env()) as (flags, env, _tmp):
+            with isolated_git_dir(workspace, _isolate_env()) as (flags, env, tmp):
+                merge = _open_merge(flags, env, tmp, theirs) if theirs else None
                 staged, left_out = _add_all(workspace, flags, env, 600)
                 if staged.code != 0:
                     raise _failed(("add", "-A"), staged)
-                committed = _commit_index(flags, env, message)
+                committed = _commit_index(flags, env, message, None if left_out else merge)
+                if merge is not None:   # so it is too when the last save got no further than its commit
+                    saved = _run([*flags, "merge-base", "--is-ancestor", theirs, "HEAD"], env=env, check=False).code == 0
         except _IndexConflict:      # no ref has changed yet; even a `git status` of the agent's can write the index
             if last:
                 raise
             continue
+        if saved:
+            _end_merge(git_dir, theirs)
         if left_out:
             raise NotSaved(*left_out, committed)
         return committed

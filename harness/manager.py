@@ -52,7 +52,7 @@ MAX_DISMISS_REASON = 500
 WORKSPACE_REMOVED_SEND = "this session's workspace was cleaned up or discarded; run it again as a new session"
 CHECKPOINT_IDLE = "stop the session first; rewind and fork need it to be idle"
 UNSETTLED_SEND = ("the last rewind of this session failed and its files could not be put back, so they may not "
-                  "match the conversation; rewind to a checkpoint (or fork from one) before sending")
+                  "match the conversation; rewind to a checkpoint (or fork from one) first")
 REVIEW_BUSY = "the agent is still working; wait for the run to end or cancel it"
 ACCOUNT_DISABLED = "this household account is disabled"
 APP_TOKEN_REVOKED = "this app token was revoked"
@@ -2234,6 +2234,8 @@ class Manager:
             raise HarnessError(409, "the session's workspace is gone")
         if not s["base_commit"]:
             raise HarnessError(409, "the repository was never checked out")
+        if action != "discard":     # the branch can have main's work where the files don't
+            self._refuse_unsettled(s)
         if action == "merge" and base_unconfirmed(s, project) and not projects.is_url(project.repo):
             raise HarnessError(409, "merge refused: this session is from before an update, and the server can't tell "
                                     "whether its base branch is the project's own. To merge it yourself: ask the agent to "

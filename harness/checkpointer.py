@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects, storage
-from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Store, eligible, git_state, head_and_branch,
-                          put_git_state, ref_name, reset_branch)
+from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Store, eligible, end_open_state, git_state, head_and_branch,
+                          put_git_state, put_open_state, ref_name, reset_branch)
 from .projects import GitError, Refusal, git_could_not, several, tell
 
 log = logging.getLogger("harness.checkpointer")
@@ -250,6 +250,10 @@ class Checkpointer:
         if git_backed:
             projects.require_host_git()
         host_git = git_backed or not projects._REFUSE_HOST_GIT
+        if s.get("branch") and not ckpt["head"] and os.path.lexists(workspace / ".git"):
+            # The files would go back and the branch wouldn't: its next commit would undo what the branch has since.
+            raise Refusal(f"nothing was rewound: no commit is recorded with checkpoint {turn}, so the branch can't go "
+                          "back with the files. Rewind to another checkpoint", 409)
         saved = store.load_turn(turn)
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
             plan = store.plan(workspace, ckpt["sha"], Path(tmp))
@@ -260,6 +264,7 @@ class Checkpointer:
             before = git_state(workspace, ckpt["branch"]) if host_git else None
             store.hold(sid, plan.current)
             try:
+                end_open_state(workspace, before)
                 reset_branch(workspace, ckpt["head"], ckpt["branch"])
                 failures = store.restore(workspace, ckpt["sha"], plan)
                 if failures:
@@ -327,7 +332,8 @@ class Checkpointer:
     def _undo(sid: str, store: Store, workspace: Path, tree: str, before: dict | None, error: Exception,
               status: int) -> tuple[GitError, bool]:
         """Put the workspace back as it was before a failed rewind; returns the error to raise and whether the
-        workspace was put back. The files are, also when the branch, HEAD or the index can't be."""
+        workspace was put back. The files are, also when the branch, HEAD or the index can't be. A merge that was open is
+        opened again last, and only once all the rest is back: a commit on it says that the files have main's work."""
         failures, said = [], tell(f"the rewind of {sid} failed", error)
         try:
             put_git_state(workspace, before)
@@ -335,6 +341,8 @@ class Checkpointer:
             failures.append(tell(f"the undo of a rewind of {sid} failed", e))
         try:
             failures += store.restore(workspace, tree)
+            if not failures:
+                put_open_state(workspace, before)
         except (GitError, OSError, subprocess.SubprocessError) as e:
             failures.append(tell(f"the undo of a rewind of {sid} failed", e))
         if failures:

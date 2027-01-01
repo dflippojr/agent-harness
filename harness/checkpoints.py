@@ -12,7 +12,8 @@ is snapshotted as its plain files, never its own .git: restoring a checkpoint th
 back without their history, and rewinding to before the clone removes its directory, .git included. For git
 projects the session branch is also reset to the HEAD recorded with the checkpoint; a HEAD that was detached then
 is detached again at that commit, and no branch moves. Anything outside the workspace (installed packages,
-processes, images already written to artifacts) is not rewound.
+processes, images already written to artifacts) is not rewound. A merge, cherry-pick or revert that was open is ended
+(`projects.put_open_state`), also when it was open at the checkpoint.
 """
 
 from __future__ import annotations
@@ -509,9 +510,23 @@ def reset_branch(workspace: Path, head: str, branch: str) -> None:
     projects.git(workspace, "reset", "-q", head)         # moves the branch (or detached HEAD) and the index only
 
 
+def end_open_state(workspace: Path, before: dict | None) -> None:
+    """End an open merge, cherry-pick or revert, for a rewind: before it changes anything else, since git takes the next
+    commit for the end of an open merge. That commit would say that it has the other side's work, and the files of the
+    checkpoint don't. `before` is what `git_state` gave; `put_open_state` undoes this."""
+    if before is not None:
+        projects.put_open_state(projects._resolve_workspace_git(workspace)[0], {})
+
+
+def put_open_state(workspace: Path, before: dict | None) -> None:
+    """Open again what `end_open_state` ended. Only for a workspace that is otherwise as it was, files and all."""
+    if before is not None:
+        projects.put_open_state(projects._resolve_workspace_git(workspace)[0], before["open"])
+
+
 def git_state(workspace: Path, branch: str) -> dict | None:
     """What `reset_branch` changes, for `put_git_state` to undo: HEAD, the index, and the branch's tip, '' when there is
-    no such branch. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
+    no such branch; and, as `open`, what `end_open_state` removes. Raises GitError when git can't tell. The tip is the id the ref holds, also when that commit is
     missing: a rewind can still leave such a branch behind."""
     if not (workspace / ".git").exists():
         return None
@@ -525,7 +540,8 @@ def git_state(workspace: Path, branch: str) -> dict | None:
         tip = read.out.strip()
     head = projects.read_state_file(metadata, "HEAD") or b""
     projects.head_names(head)           # `put_git_state` writes back no other
-    return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip}
+    return {"head": head, "index": projects.read_state_file(index_dir, "index"), "branch": branch, "tip": tip,
+            "open": projects.read_open_state(index_dir)}
 
 
 def put_git_state(workspace: Path, state: dict | None) -> None:
