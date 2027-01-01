@@ -4,9 +4,12 @@ A run that goes on keeps its open call, unless the agent is told that the call w
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
+import sqlite3
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -32,6 +35,7 @@ ORDER = {"name": "order", "description": "Place an order", "timeout_seconds": 60
          "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}}
 PLACE = call("order", 0, n=1)
 CANCELLED = "Cancelled by the user while running."
+TWICE = [Completion(tool_calls=[PLACE])] * 2 + [Completion(content="ok")]
 
 
 @pytest.fixture(autouse=True)
@@ -188,6 +192,36 @@ def test_a_call_that_comes_after_the_end_of_its_run_does_not_reach_the_app(hoste
     assert _calls(m, "s1") == [] and events(m, "s1", "app_tool_call") == []
 
 
+def test_a_cancel_that_commits_as_a_hosted_call_parks_stays(hosted, monkeypatch):
+    """The call has waited long enough to park its run as `waiting_app`, and the cancel commits once it has looked at the
+    run's status. Written over the cancel, `waiting_app` would have the next start of the Server go on with the run."""
+    m, real, cancels = hosted, hosted.runner._hosted_status, []
+    store = m.db.for_session("s1")
+
+    async def body():
+        m.runner._grant_mcp("s1", "mcp__harness__order", {"n": 1}, "c1", "", "")
+        waiting = asyncio.create_task(m.runner.mcp_call("s1", "order", {"n": 1}, "c1"))
+        async with asyncio.timeout(scaled(20)):
+            while not (cancels and cancels[0].done()):
+                await asyncio.sleep(0.01)
+        waiting.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await waiting
+
+    with ThreadPoolExecutor(1) as pool:
+        def looked(sid):
+            status = real(sid)
+            if not cancels:
+                cancels.append(pool.submit(m.db.sessions.update_session, sid, status="cancelled"))
+                if not store.in_transaction():  # else the cancel's write has to wait for this one
+                    cancels[0].result(scaled(20))
+            return status
+        monkeypatch.setattr(m.runner, "_hosted_status", looked)
+        asyncio.run(body())
+    assert m.db.sessions.get_session("s1")["status"] == "cancelled"
+    assert _calls(m, "s1") == [("c1", "expired")]
+
+
 # A result and a cancel at the same moment
 
 class _Counted:
@@ -256,6 +290,39 @@ def test_an_earlier_answer_is_not_taken_for_one_to_the_call_that_was_cut_off(tmp
     asyncio.run(body())
 
 
+def test_a_clock_that_went_back_does_not_make_an_earlier_answer_the_one_to_the_call_that_was_cut_off(tmp_path):
+    async def body():
+        async with shop(tmp_path, TWICE) as app:
+            sid, second = await app.start_second()
+            _made_at(app.m, sid, PLACE["id"], time.time() + 3600)
+            await app.m.cancel(sid)
+            assert await app.answer(sid, second) == 409
+            assert _told(app.m, sid) == ["ordered", CANCELLED]
+    asyncio.run(body())
+
+
+def test_a_call_that_could_not_be_written_is_not_called_answered(tmp_path, monkeypatch):
+    """The agent's second call fails as it is written, so the App never gets it. The answer to the first isn't its."""
+    async def body():
+        async with shop(tmp_path, TWICE) as app:
+            store_type = type(app.m.db.web.sessions)
+            real, made = store_type.insert_app_tool_call, []
+
+            def second_fails(self, *args):
+                made.append(args)
+                if len(made) == 2:
+                    raise sqlite3.OperationalError("database or disk is full")
+                return real(self, *args)
+            monkeypatch.setattr(store_type, "insert_app_tool_call", second_fails)
+            sid = await app.start()
+            assert await app.answer(sid, PLACE["id"]) == 200
+            await wait_status(app.m, sid, "failed")
+            assert _calls(app.m, sid) == [(PLACE["id"], "done")]
+            first, second = _told(app.m, sid)
+            assert first == "ordered" and "already answered" not in second
+    asyncio.run(body())
+
+
 @pytest.mark.parametrize("at", [0, 1, None])
 def test_a_hosted_call_closes_in_the_write_that_ends_its_run_and_not_before(hosted, monkeypatch, at):
     """The CLI would go on with the same call if the Server stopped before that write. Nothing tells its agent how the
@@ -279,8 +346,10 @@ def test_a_hosted_call_closes_in_the_write_that_ends_its_run_and_not_before(host
 
 # A restart of the Server
 
-def test_a_restart_that_tells_the_agent_of_the_cut_off_call_closes_it(tmp_path):
-    """Also where the App has the call under another id than the agent, which had used that id before."""
+@pytest.mark.parametrize("at_the_start", [True, False])
+def test_a_restart_that_tells_the_agent_of_the_cut_off_call_closes_it(tmp_path, monkeypatch, at_the_start):
+    """Also where the App has the call under another id than the agent, which had used that id before; and where the start
+    could not close it."""
     seen = {}
 
     async def body():
@@ -295,6 +364,8 @@ def test_a_restart_that_tells_the_agent_of_the_cut_off_call_closes_it(tmp_path):
             return Completion(content="done")
         m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="unused")] * 2 + [after_the_restart]))
         assert _calls(m, sid)[1] == (second, "pending")
+        if not at_the_start:
+            monkeypatch.setattr(m.db, "close_left_app_tool_calls", lambda *_args: None)
         await m.start()
         try:
             await wait_status(m, sid, "done")
@@ -306,16 +377,99 @@ def test_a_restart_that_tells_the_agent_of_the_cut_off_call_closes_it(tmp_path):
     asyncio.run(body())
 
 
+def _hold_the_gpu(m: Manager) -> tuple[asyncio.Event, asyncio.Event]:
+    """No run of `m` gets the GPU until the second event is set; the first one is, once a run waits for it."""
+    asked, free, real = asyncio.Event(), asyncio.Event(), m.scheduler.acquire
+
+    async def acquire(*args, **kwargs):
+        asked.set()
+        await free.wait()
+        return await real(*args, **kwargs)
+    m.scheduler.acquire = acquire
+    return asked, free
+
+
+@pytest.mark.parametrize("then", ["goes on", "cancelled"])
+def test_a_local_run_that_waits_to_go_on_after_a_restart_has_no_open_call(tmp_path, then):
+    """The harness's own loop never goes back into the call, so an answer would reach nobody, however long the run waits."""
+    async def body():
+        async with shop(tmp_path, TWICE) as app:
+            sid = await app.start()
+        m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="unused"), Completion(content="done")]))
+        asked, free = _hold_the_gpu(m)
+        await m.start()
+        try:
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            assert _calls(m, sid) == [(PLACE["id"], "expired")] and _told(m, sid) == []
+            assert not m.app_tools.submit(sid, PLACE["id"], "ordered", True)
+            if then == "cancelled":
+                await m.cancel(sid)
+                assert _told(m, sid) == [CANCELLED]
+            else:
+                free.set()
+                await wait_status(m, sid, "done")
+                assert _told(m, sid) == [INTERRUPTED]
+            assert _calls(m, sid) == [(PLACE["id"], "expired")]
+        finally:
+            await m.stop()
+            m.db.close()
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("then", ["goes on", "cancelled"])
+def test_an_answer_that_a_restart_kept_from_the_agent_is_told(tmp_path, then):
+    """The App had its 200 and the run waited for the GPU again when the Server stopped."""
+    async def body():
+        async with shop(tmp_path, TWICE) as app:
+            sid = await app.start()
+            asked, _ = _hold_the_gpu(app.m)
+            assert await app.answer(sid, PLACE["id"]) == 200
+            await asyncio.wait_for(asked.wait(), scaled(20))
+        m = Manager(make_cfg(tmp_path), chat=Script([Completion(content="unused"), Completion(content="done")]))
+        asked, free = _hold_the_gpu(m)
+        await m.start()
+        try:
+            await asyncio.wait_for(asked.wait(), scaled(20))
+            if then == "cancelled":
+                await m.cancel(sid)
+            else:
+                free.set()
+                await wait_status(m, sid, "done")
+            [told] = _told(m, sid)
+            assert "already answered" in told and _calls(m, sid) == [(PLACE["id"], "done")]
+        finally:
+            await m.stop()
+            m.db.close()
+    asyncio.run(body())
+
+
+def test_a_look_at_an_app_again_leaves_the_calls_of_its_running_sessions_open(tmp_path):
+    """Once the Server runs, an App's sessions that could not go on are taken up later. Its others run meanwhile."""
+    async def body():
+        async with shop(tmp_path, TWICE) as app:
+            m, sid = app.m, await app.start()
+            _insert(m, "s-late", "waiting_app", app_id=app.key["id"])
+            _left_open(m, "s-late", "c1", time.time() + 60)
+            m.not_resumed["s-late"] = "could not be read"
+            m._spawn = lambda *_args, **_kwargs: None
+            await m.read_unread_apps()
+            assert m.not_resumed == {} and _calls(m, "s-late") == [("c1", "expired")]
+            assert await app.open_calls(sid) == [PLACE["id"]]
+            assert await app.answer(sid, PLACE["id"]) == 200
+    asyncio.run(body())
+
+
 # Calls that were left open before this change
 
-def _left_open(m: Manager, sid: str, call_id: str, made: float) -> None:
+def _made_at(m: Manager, sid: str, call_id: str, made: float) -> None:
     store = m.db.for_session(sid)
+    store.write(lambda: store.conn.execute("UPDATE app_tool_calls SET created_at = ? WHERE session_id = ? AND call_id = ?",
+                                           (made, sid, call_id)))
 
-    def insert() -> None:
-        m.db.sessions.insert_app_tool_call(sid, call_id, "order", {"n": 1})
-        store.conn.execute("UPDATE app_tool_calls SET created_at = ? WHERE session_id = ? AND call_id = ?",
-                           (made, sid, call_id))
-    store.write(insert)
+
+def _left_open(m: Manager, sid: str, call_id: str, made: float) -> None:
+    m.db.sessions.insert_app_tool_call(sid, call_id, "order", {"n": 1})
+    _made_at(m, sid, call_id, made)
 
 
 @pytest.mark.parametrize("whose", ["web", "app"])
@@ -332,8 +486,8 @@ def test_the_start_closes_what_earlier_runs_left_open_and_nothing_else(tmp_path,
             _insert(m, "s-" + backend, "waiting_app", app_id=app_id, backend=backend)
             _left_open(m, "s-" + backend, "old", now - 60)
             _left_open(m, "s-" + backend, "live", now + 60)
-        _insert(m, "s-nostart", "waiting_app", app_id=app_id, run={})  # nothing says when its run began
-        _left_open(m, "s-nostart", "c1", now - 60)
+            _insert(m, "s-nostart-" + backend, "waiting_app", app_id=app_id, backend=backend, run={})
+            _left_open(m, "s-nostart-" + backend, "c1", now - 60)  # nothing says when its run began
         m.db.close()
 
         m = Manager(cfg)
@@ -342,9 +496,9 @@ def test_the_start_closes_what_earlier_runs_left_open_and_nothing_else(tmp_path,
         try:
             for status in ("done", "failed", "cancelled"):
                 assert _calls(m, "s-" + status) == [("c1", "expired")]
-            for backend in ("local", "claude"):
-                assert _calls(m, "s-" + backend) == [("old", "expired"), ("live", "pending")]
-            assert _calls(m, "s-nostart") == [("c1", "pending")]
+            for backend, own in (("local", "expired"), ("claude", "pending")):  # only a hosted CLI goes back into its call
+                assert _calls(m, "s-" + backend) == [("old", "expired"), ("live", own)]
+                assert _calls(m, "s-nostart-" + backend) == [("c1", own)]
         finally:
             await m.stop()
             m.db.close()
