@@ -21,7 +21,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ from .policy_paths import unshown_change
 from .policy import (ALLOW, ASK, DENY, TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED, AppToolsPolicy,
                      ChatPolicy, Decision, Policy, canonical_args, mcp_harness_tool, harness_tool_names)
 from .smart_approvals import SmartReviewer, persist_review, sanitized_record
-from .runner_contract import RemoteWorkspace, RunnerError, NoRunnerHub
+from .runner_contract import RemoteWorkspace, RunnerError, RunnerOffline, NoRunnerHub
 from .disk_watch import SIZE_RETRY_SECONDS, AccountLimit, DiskLimits
 from .sandbox import NoDockerSandbox, Sandbox, SandboxUnavailable, install_identity
 from .scheduler import GpuScheduler, InferenceGate
@@ -128,6 +128,12 @@ WINDOW_FULL = ("The window is full, and the harness can't make more room. What y
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
+TARGET_CHECK_SECONDS = 5    # how often a wait for a runner's answer looks whether the runner is still online
+# On `run`: the id and the op of a clone, fetch or save that the session's Mac was asked for, until its answer is recorded
+# (`said`: the person was told that the save is owed).
+# A Mac that fell asleep may still carry it out, so the next one who needs something of the Mac asks for the same request
+# first (`_asked_once`). new_run() carries it, and it outlives the Server.
+TARGET_REQUEST = "target_request"
 ARTIFACT_PROBE = {"artifact_id": "0" * 64}  # the read_artifact call whose policy decision offers the tool
 ARTIFACT_ANSWERS = 64
 ARTIFACT_SESSION_ANSWERS = 256  # policy fingerprints whose read_artifact answer is kept
@@ -150,7 +156,7 @@ def new_run(carry: dict | None = None) -> dict:
            "completion_tokens": 0, "idle": 0, "executing": None, "started_at": time.time(),
            "run_id": uuid.uuid4().hex}  # the run its approvals belong to (approval_for_exact_call)
     for key in ("notes", "summary", "summary_notes", "chars_per_token", "backend_session_id", "rate_limits",
-                "state", "trace", BASE_IS_THE_PROJECTS, INHERITED_BANNERS,
+                "state", "trace", BASE_IS_THE_PROJECTS, TARGET_REQUEST, INHERITED_BANNERS,
                 "workspace_context_applied", "repo_map_applied"):  # the prompt's workspace text waits for a reset
         if carry and key in carry:
             run[key] = carry[key]
@@ -346,6 +352,12 @@ async def when_repository_is_free(step, /, *args, wait: float | None, thread=asy
                 raise
         await asyncio.sleep(pause)
         pause = min(2 * pause, 1.0)
+
+
+def _request_id(s: dict) -> dict:
+    """For `RunnerHub.call`: the id that is kept for what is asked of the session's Mac (`_asked_once`), if any."""
+    kept = (s.get("run") or {}).get(TARGET_REQUEST)
+    return {"request_id": kept["id"]} if kept else {}
 
 
 def remote_source(db, s: dict, project) -> dict:
@@ -1151,14 +1163,15 @@ class Runner(HostedRuns):
         direct = {"direct": True} if isinstance(policy, Policy) and policy.needs_direct_path(name, args) else {}
         return await self._remote_await(sid, ws, name, ws.call(name, args, **direct))
 
-    async def _remote_await(self, sid: str, ws: RemoteWorkspace, name: str, coro) -> str:
+    async def _remote_await(self, sid: str, ws: RemoteWorkspace, name: str, coro) -> Any:
         """A runner call that may outlive the runner's connection (the lid closed mid-command): once the runner
-        is offline the session gives up the GPU and shows as waiting; the call itself keeps waiting for its result."""
+        is offline the session gives up the GPU and shows as waiting; the call itself keeps waiting for its result.
+        `name` is the tool call that this interrupts, '' for none."""
         task = asyncio.ensure_future(coro)
-        waiting_since = None
+        waiting_since, cancelled = None, False
         try:
             while True:
-                done, _ = await asyncio.wait({task}, timeout=5)
+                done, _ = await asyncio.wait({task}, timeout=TARGET_CHECK_SECONDS)
                 if done:
                     return task.result()
                 offline = not self.hub.online(ws.target)
@@ -1168,13 +1181,16 @@ class Runner(HostedRuns):
 
                     def wait_for_target() -> None:  # one commit, so nobody sees the status without its target
                         self._status_writer(sid, "waiting_target", {})()
-                        self.bus.emit(sid, "target_waiting", {"target": ws.target, "during": name})
+                        self.bus.emit(sid, "target_waiting", {"target": ws.target, **({"during": name} if name else {})})
                     await self.db.for_session(sid).awrite(wait_for_target)
                 elif not offline and waiting_since is not None:
                     await self.bus.aemit(sid, "target_online", {"target": ws.target,
                                                          "seconds": round(time.monotonic() - waiting_since)})
                     waiting_since = None
                     await self._acquire(sid)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             if not task.done():
                 task.cancel()
@@ -1182,8 +1198,54 @@ class Runner(HostedRuns):
             if waiting_since is not None:
                 await self.bus.aemit(sid, "target_online", {"target": ws.target,
                                                      "seconds": round(time.monotonic() - waiting_since)})
-                if not task.cancelled():
+                if not cancelled:   # also when the answer came with the cancel, which must not wait for the GPU
                     await self._acquire(sid)
+
+    async def _while_online(self, target: str, asked):
+        """What `asked`, a request to `target`, answers. RunnerOffline once the target is offline: it is given up then, as
+        by a cancel."""
+        task = asyncio.ensure_future(asked)
+        try:
+            while not task.done():
+                if not self.hub.online(target):
+                    raise RunnerOffline(f"the {target} is offline or asleep")
+                await asyncio.wait({task}, timeout=TARGET_CHECK_SECONDS)
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _asked_once(self, s: dict, op: str, ask: Callable[[dict], Awaitable[Any]], anew: bool = True):
+        """`ask` of the session as it is now: a request to its Mac that must not be carried out twice. Its id is kept
+        (TARGET_REQUEST) from before it is sent until whoever records the answer removes it. When it was given up, because
+        the Mac slept and the run was cancelled or the Server stopped, the next one to ask gets the answer to the same
+        request. If that one failed, it is asked anew, unless `anew` is False. A clone that takes too long is still at
+        work: another one would remove what it writes, so its id stays."""
+        def over(e: RunnerError) -> bool:
+            return op != "prepare" or e.kind != "timeout"
+        sid = s["id"]
+        s = self.db.sessions.get_session(sid) or s
+        kept = (s.get("run") or {}).get(TARGET_REQUEST) or {}
+        said = {"said": True} if kept.get("op") == op and kept.get("said") else {}
+        if kept.get("op") == op:
+            try:
+                answer = await ask(s)
+                if op != "refresh_origin":      # what a fetch brought can be hours old by now
+                    return answer
+            except RunnerError as e:            # so can what it failed of: a connection that the sleep cut, say
+                if not anew and over(e):
+                    self.db.sessions.unset_run(sid, TARGET_REQUEST)
+                if not anew or not over(e):
+                    raise
+                log.info("session %s: the %s that its Mac was asked for before failed: %s", sid, op, e.kind)
+        run = self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {"id": uuid.uuid4().hex[:12], "op": op, **said}})
+        try:
+            return await ask({**s, "run": run or {}})
+        except RunnerError as e:    # an answer too
+            if over(e):
+                self.db.sessions.unset_run(sid, TARGET_REQUEST)
+            raise
 
     # main entry
     async def run(self, sid: str, recovered: bool = False) -> None:
@@ -1986,7 +2048,9 @@ class Runner(HostedRuns):
         self._quota_checked[sid] = now
         for again in (True, False):
             try:
-                mb = round(await self.workspace(s).size_bytes() / 2**20)
+                ws = self.workspace(s)
+                mb = round(await (self._remote_await(sid, ws, "", ws.size_bytes()) if isinstance(ws, RemoteWorkspace)
+                                  else ws.size_bytes()) / 2**20)
                 break
             except (ToolError, RunnerError) as e:
                 if not isinstance(e, SizeUnknown) and getattr(e, "kind", "") != "size_unknown":
@@ -2030,12 +2094,35 @@ class Runner(HostedRuns):
     async def _prepare_repo(self, s: dict) -> None:
         """Clone the project repo on the session's first run; refresh origin on later runs. A cancel that lands
         mid-clone waits for the clone and its record: the git work runs in a thread (or on a runner) the cancel
-        can't stop, so returning early would leave a workspace and branch nobody records or removes (#203)."""
+        can't stop, so returning early would leave a workspace and branch nobody records or removes (#203). Only a Mac
+        that is offline is not waited for after a cancel: the clone is recorded when it is back (`settle`)."""
+        sid, target = s["id"], s["target"]
+        while target != "tower" and not await self.settle_save(sid):
+            await self._wait_for_target(sid)
         setup = asyncio.ensure_future(self._setup_repo(s))
-        await ride_out(setup)
+        if target == "tower":
+            await ride_out(setup)
+        else:
+            await self._ride_out_on_target(sid, target, setup)
         setup.result()
+        # What is still kept now is of a run before this one, and the setup had no use for it. It must not pass for this
+        # run's (`save_branch`). Without a clone it stays: that may still come.
+        if ((self.db.sessions.get_session(sid) or s)["run"].get(TARGET_REQUEST) or {"op": "prepare"})["op"] != "prepare":
+            self.db.sessions.unset_run(sid, TARGET_REQUEST)
 
-    async def _setup_repo(self, s: dict) -> None:
+    async def _ride_out_on_target(self, sid: str, target: str, setup: asyncio.Future) -> None:
+        """`ride_out` for a setup on a Mac, as long as the Mac is online. Offline, the session shows as waiting for it,
+        and a cancel gives the setup up."""
+        try:
+            while not setup.done():
+                await self._wait_for_target(sid)    # not at all while it is online
+                await asyncio.wait({setup}, timeout=TARGET_CHECK_SECONDS)
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception, asyncio.CancelledError):    # the cancel wins over how the setup ended
+                await finish_then_cancel(self._while_online(target, setup))
+            raise
+
+    async def _setup_repo(self, s: dict, anew: bool = True) -> None:
         project = self.project_for(s)
         if s["workspace_removed"]:
             return
@@ -2049,13 +2136,18 @@ class Runner(HostedRuns):
         if member and remote:
             return
         if not s["base_commit"]:
-            info = await self._first_prepare(s, project, ws, remote, member)
-            s = self.db.sessions.get_session(s["id"])
-            context = s["context"]
-            context[0] = {**context[0], "content": context[0]["content"].replace("{base_branch}", info["base_branch"])}
+            info = await (self._asked_once(s, "prepare", lambda now: self._first_prepare(now, project, ws, remote, member),
+                                           anew) if remote else self._first_prepare(s, project, ws, remote, member))
 
-            def workspace_ready() -> None:
+            def workspace_ready() -> None:  # the context as it is now: a Mac's late answer can come beside a new message
+                now = self.db.sessions.get_session(s["id"])
+                if now is None:     # erased: nothing of it may be written again
+                    return
+                context = now["context"]
+                context[0] = {**context[0], "content": context[0]["content"].replace("{base_branch}", info["base_branch"])}
                 self.db.sessions.update_session(s["id"], context=context, **info)
+                if remote:
+                    self.db.sessions.unset_run(s["id"], TARGET_REQUEST)
                 if s.get("app_id"):
                     self.db.sessions.patch_run(s["id"], **{BASE_IS_THE_PROJECTS: True})
                 self.bus.emit(s["id"], "workspace_ready",
@@ -2076,7 +2168,8 @@ class Runner(HostedRuns):
         if remote:
             return await self.hub.call(s["target"], "prepare", {"session": s["id"], "repo": project.repo,
                                                                 "base_branch": project.base_branch,
-                                                                "base_only": base_only}, timeout=900)
+                                                                "base_only": base_only}, timeout=900,
+                                       **_request_id(s))
         await self._no_container_running(s)
         if member:
             from . import clone, storage
@@ -2126,7 +2219,9 @@ class Runner(HostedRuns):
     async def _fetch_origin(self, s: dict, project, ws: Path, remote: bool, member: bool, base: str):
         if remote:
             params = {"session": s["id"], **remote_source(self.db, s, project), "base_branch": base}
-            answer = await self.hub.call(s["target"], "refresh_origin", {**params, "shown": True}, timeout=400)
+            answer = await self._asked_once(s, "refresh_origin", lambda now: self.hub.call(
+                s["target"], "refresh_origin", {**params, "shown": True}, timeout=400, **_request_id(now)))
+            self.db.sessions.unset_run(s["id"], TARGET_REQUEST)
             if not answer:
                 return ""
             said = answer.get("shown") if isinstance(answer, dict) else None    # an older runner sends git's text alone
@@ -2372,8 +2467,11 @@ class Runner(HostedRuns):
             return await self._kit_details(s, name, args, reason)
         try:
             # The diff and the binding from one read of each file, on the host that writes it.
-            diff, binding = (await ws.approval_card(name, args) if name != delegate_edit.APPLY
-                             else await asyncio.to_thread(delegate_edit.preview_bound, ws.files, proposal))
+            if name == delegate_edit.APPLY:
+                card = asyncio.to_thread(delegate_edit.preview_bound, ws.files, proposal)
+            else:
+                card = ws.approval_card(name, args)
+            diff, binding = await (self._remote_await(s["id"], ws, name, card) if isinstance(ws, RemoteWorkspace) else card)
             if not diff:  # a card that shows nothing would not show what the write does
                 return "", reason, empty, {}
             card = card_diff(diff, FILE_SPLIT_HINTS[name])
@@ -3429,6 +3527,8 @@ class Runner(HostedRuns):
             if held is not None:        # nothing of the run uses the backend any more, and the save may wait for room
                 await held.give_up()
             await self._release_cli_turn(sid)
+        if s["target"] != "tower":
+            self.scheduler.release(sid)     # nothing of the run needs the GPU any more, and the Mac may fall asleep now
         await asyncio.shield(self.save_branch(sid))
         if s.get("kind") == TOOLS_ONLY:
             await asyncio.to_thread(self._clear_tools_only_workspace, s)
@@ -3477,7 +3577,7 @@ class Runner(HostedRuns):
                 self.db.sessions.patch_run(sid, ungrounded_quotes=quotes)
                 self.bus.emit(sid, "ungrounded_quotes", {"quotes": quotes})
             final = self.db.sessions.get_session(sid)
-            run = {k: v for k, v in final["run"].items() if k != END_PENDING}
+            run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, TARGET_REQUEST)}
             self.db.sessions.patch_run(sid, **{END_PENDING: RUN_FINISHED})
             self.bus.emit(sid, "run_finished", {"status": final["status"], "stop_reason": final["stop_reason"],
                                                 "answer": final["answer"], "run": run, **extra})
@@ -3497,11 +3597,59 @@ class Runner(HostedRuns):
         except OSError:
             log.exception("could not write transcript for %s", sid)
 
+    def _project_to_save(self, s: dict):
+        """The project of a session whose branch can be saved, else None."""
+        project = self.project_for(s)
+        return project if project and project.repo and s["base_commit"] and not s["workspace_removed"] else None
+
+    async def settle_save(self, sid: str) -> bool:
+        """Before anything else is asked of the session's Mac: get the answer to a save that it slept through. Until then
+        the save may still be at work there, and the Server doesn't know which commit it saved. False while it is owed."""
+        def owed_by() -> str:
+            s = self.db.sessions.get_session(sid)
+            if not s or (s["run"].get(TARGET_REQUEST) or {}).get("op") != "save_branch" or self._project_to_save(s) is None:
+                return ""
+            return s["target"]
+        if (target := owed_by()) and self.hub.online(target):
+            await self.save_branch(sid)
+        return not owed_by()
+
+    async def settle_clone(self, sid: str) -> bool:
+        """As `settle_save`, for a first clone: until the answer is there, it may still come, and nobody would remove it."""
+        def owed_by() -> str:
+            s = self.db.sessions.get_session(sid)
+            if not s or (s["run"].get(TARGET_REQUEST) or {}).get("op") != "prepare" or s["workspace_removed"]:
+                return ""
+            return s["target"]
+        if (target := owed_by()) and self.hub.online(target):
+            await self.settle(sid)
+        return not owed_by()
+
+    async def settle(self, sid: str) -> None:
+        """The session's Mac is back and no run of the session is there to ask: record the answer to the save or the first
+        clone that it slept through. The Mac remembers an answer only for a while."""
+        try:
+            s = self.db.sessions.get_session(sid)
+            op = (s["run"].get(TARGET_REQUEST) or {}).get("op") if s else None
+            if not s or op not in ("prepare", "save_branch"):   # a fetch is the next run's: nobody needs it before
+                return
+            try:
+                if op == "prepare":
+                    await self._while_online(s["target"], self._setup_repo(s, anew=False))
+                else:
+                    await self.settle_save(sid)
+            except (RunnerError, RunnerOffline) as e:       # the next run asks
+                log.info("session %s: its clone was not finished on the %s: %s", sid, s["target"], getattr(e, "kind", "offline"))
+            self.write_transcript(sid)
+        except Exception:  # noqa: BLE001 - whatever it is, a message that waits for this must go on
+            log.exception("session %s: could not take what its Mac answered late", sid)
+
     async def save_branch(self, sid: str) -> None:
-        """Commit leftovers on the session branch and copy it to a local source repo."""
+        """Commit leftovers on the session branch and copy it to a local source repo. A Mac that is offline, or falls
+        asleep meanwhile, isn't waited for: the branch is saved when it is back (`settle`)."""
         s = self.db.sessions.get_session(sid)
-        project = self.project_for(s) if s else None
-        if not s or not project or not project.repo or not s["base_commit"] or s["workspace_removed"]:
+        project = self._project_to_save(s) if s else None
+        if not s or project is None:
             return
         ws, last_saved = Path(s["workspace"]), projects.saved_head(self.db.sessions.events(sid))
 
@@ -3518,15 +3666,25 @@ class Runner(HostedRuns):
 
         try:
             if s["target"] != "tower":
-                if not self.hub.online(s["target"]):
-                    await self.bus.aemit(sid, "error", {"message": f"the {s['target']} is offline, so the branch "
-                                                             "wasn't saved yet; review saves it when it's back"})
-                    return
-                info = await self.hub.call(s["target"], "save_branch", {
-                    "session": sid, **remote_source(self.db, s, project), "branch": s["branch"],
-                    "base_commit": s["base_commit"], "saved": last_saved}, timeout=300)
+                if (s["run"].get(TARGET_REQUEST) or {"op": "save_branch"})["op"] != "save_branch":
+                    return  # cancelled in its setup, which the Mac may still be at: the run did nothing to save
+                info = await self._while_online(s["target"], self._asked_once(s, "save_branch", lambda now: self.hub.call(
+                    s["target"], "save_branch", {
+                        "session": sid, **remote_source(self.db, s, project), "branch": s["branch"],
+                        "base_commit": s["base_commit"], "saved": last_saved}, timeout=300, **_request_id(now))))
             else:
                 info = await work()
+        except RunnerOffline:
+            def not_saved_yet() -> None:
+                owed = ((self.db.sessions.get_session(sid) or s)["run"].get(TARGET_REQUEST)
+                        or {"id": uuid.uuid4().hex[:12], "op": "save_branch"})     # not even asked for
+                if owed.get("said"):    # once for one save, however often the Mac wakes and sleeps again
+                    return
+                self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {**owed, "said": True}})
+                self.bus.emit(sid, "error", {"message": f"the {s['target']} is offline, so the branch "
+                                                        "wasn't saved yet; review saves it when it's back"})
+            await self.db.for_session(sid).awrite(not_saved_yet)
+            return
         except (projects.GitError, RunnerError, subprocess.TimeoutExpired) as e:
             said = projects.tell(f"the branch of {sid} was not saved", e, project.repo)
             await self.bus.aemit(sid, "error", {"message": f"could not save the session branch: {said}"})
@@ -3543,5 +3701,7 @@ class Runner(HostedRuns):
             reviewed = next((e["data"] for e in reversed(self.db.sessions.events(sid)) if e["type"] == "review"), None)
             if s["review"] and reviewed and reviewed.get("head") != info["head"]:
                 self.db.sessions.update_session(sid, review="", review_detail="")  # new work since the last review action
+            if s["target"] != "tower":
+                self.db.sessions.unset_run(sid, TARGET_REQUEST)
             self.bus.emit(sid, "branch_saved", {"branch": s["branch"], **info})
         await self.db.for_session(sid).awrite(branch_saved)
