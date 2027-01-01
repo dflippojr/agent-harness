@@ -179,6 +179,26 @@ def test_a_block_that_an_ordinary_reset_has_no_room_for_is_named_too(tmp_path):
         assert long in texts(request) and TABS in texts(request)
 
 
+def test_a_block_that_a_summary_has_no_room_to_carry_is_named_once(tmp_path):
+    """A reset after a summary puts back what the summary carries. This block is past the limit for that."""
+    block, long = "Context from the app: " + "b" * 15_000, "Build this: " + "r" * 12_000
+    model = Model(says("one"), says("two"), says("three " + "t" * 60_000), refusal(900_000), says("A summary."),
+                  SAVE, RESET, write("a.txt"), says("four"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await inform(m, sid, block)
+            await ask(m, sid, long)
+            await ask(m, sid, TABS)
+            await ask(m, sid, LICENCE)
+            return [(e["tier"], e.get("app_context_left_out")) for e in events(m, sid, "compaction")]
+    assert asyncio.run(body()) == [("summary", 1), ("round_reset", None)]
+    last = texts(model.requests[-1])
+    assert block not in last and long in last and [t[:2] for t in told(model.requests[-1])] == ["1 "]
+
+
 def test_what_the_person_sent_is_no_block_whoever_else_sent_it():
     """Two blocks and a request after the last reply: only the blocks go, and the note stands where the last one was."""
     def user(text: str) -> dict:
