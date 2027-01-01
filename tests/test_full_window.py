@@ -210,8 +210,27 @@ def test_a_block_that_a_summary_has_no_room_to_carry_is_named_once(tmp_path):
             await ask(m, sid, LICENCE)
             return [(e["tier"], e.get("app_context_left_out")) for e in events(m, sid, "compaction")]
     assert asyncio.run(body()) == [("summary", 1), ("round_reset", None)]
-    last = texts(model.requests[-1])
-    assert block not in last and long in last and [t[:2] for t in told(model.requests[-1])] == ["1 "]
+    assert long in texts(model.requests[-1])
+    for request in model.requests[5:]:      # right after the summary, and after the reset
+        assert block not in texts(request) and [t[:2] for t in told(request)] == ["1 "]
+
+
+def test_a_later_summary_keeps_the_note_on_blocks_left_out_before(tmp_path):
+    block = "Context from the app: " + "b" * 30_000
+    model = Model(says("one"), refusal(80_000), says("two"), says("three " + "t" * 60_000), refusal(900_000),
+                  says("A summary."), says("four"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme. " + "r" * 30_000)["id"]
+            await wait_status(m, sid, "done")
+            await inform(m, sid, block)
+            await ask(m, sid, LICENCE)
+            await ask(m, sid, TABS)
+            return [(e["tier"], e.get("app_context_left_out")) for e in events(m, sid, "compaction")]
+    assert asyncio.run(body()) == [("elide", 1), ("summary", None)]
+    for request in (model.requests[2], model.requests[-1]):
+        assert block not in texts(request) and [t[:2] for t in told(request)] == ["1 "]
 
 
 def test_what_the_person_sent_is_no_block_whoever_else_sent_it():
