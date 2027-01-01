@@ -320,6 +320,15 @@ def test_no_failure_is_lost_where_the_summary_is_not_plain_to_see(log):
     assert nodeids(log) == [HARD, PLAIN]
 
 
+@pytest.mark.parametrize("log", [
+    FAILURES + FAILED + ENDS[0],                                                # pytest | grep -iE "fail|error"
+    START + FAILURES + FAILED + ENDS[1],
+    FAILURES + SUMMARY + FAILED + FAILURES + "x\n" + FAILED + SUMMARY + FAILED + ENDS[0],      # two runs at the same time
+], ids=["grep", "grep -v", "mixed"])
+def test_a_plain_name_is_never_lost(log):
+    assert nodeids(log).count(PLAIN) == log.count(f"FAILED {PLAIN} ")
+
+
 def test_a_summary_that_was_cut_keeps_both_its_parts():
     assert nodeids(START + FAILURES + SUMMARY + FAILED + CUT + FAILED + ENDS[0]) == [HARD, PLAIN] * 2
 
