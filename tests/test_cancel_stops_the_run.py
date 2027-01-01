@@ -678,6 +678,34 @@ def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monke
     asyncio.run(body())
 
 
+def test_a_session_that_ended_and_is_under_review_does_not_hold_up_the_removal_of_a_key(tmp_path, monkeypatch, no_docker):  # noqa: F811 - the fixture
+    """It ended by itself while another one was being stopped. Nothing of it is left to stop."""
+    async def body():
+        async with hosted(tmp_path, Cli()) as m:
+            m.runner.cli_factory = lambda **_kwargs: Cli()
+            first, take_away = await signed_in(m, monkeypatch, "a member")
+            await _until(lambda: works(m, first), 30)
+            with monkeypatch.context() as patch:
+                patch.setattr(m, "_spawn", lambda *_args, **_kwargs: None)
+                second = m.create("order three", backend="claude")["id"]
+            owner = m.db.sessions.get_session(first)
+            m.db.for_session(second).write(lambda: m.db.sessions.update_session(
+                second, owner_id=owner["owner_id"], end_user=owner["end_user"]))
+            stopped, stop = [], m._stop_run
+
+            async def meanwhile(sid):
+                stopped.append(sid)
+                [other] = {first, second} - {sid}
+                m.db.for_session(other).write(lambda: m.db.sessions.update_session(other, status="done"))
+                m.operations[other] = "review"
+                await stop(sid)
+            monkeypatch.setattr(m, "_stop_run", meanwhile)
+            m.taken.set()
+            await asyncio.wait_for(take_away(), scaled(10))
+            assert len(stopped) == 1 and m.taking.is_set()
+    asyncio.run(body())
+
+
 def test_a_run_that_fails_while_someone_waits_for_it_leaves_no_unread_error(tmp_path, model):
     """asyncio logs an error that nobody has read, once its task is gone."""
     async def body():
