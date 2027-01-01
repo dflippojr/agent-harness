@@ -409,11 +409,14 @@ Compaction normally runs before a model call, on an estimated size. When the
 estimate is short and llama-server rejects the prompt (HTTP 400 with
 `request (N tokens) exceeds the available context size (M tokens), try
 increasing it`, the message of the pinned b10950 build; the match is
-`llm.CONTEXT_OVERFLOW`), the runner runs one forced elide-and-summary pass,
-whatever `summarize_at` says, and retries the call once. The pass emits a
-`compaction` event like a threshold one plus `reason: "overflow"`; its `tier`
-is `summary`, or `elide` when there was too little to summarize or the
-summary call failed. If the retry is rejected too, the run fails as it did
+`llm.CONTEXT_OVERFLOW`), the runner makes room and retries the call once. With a
+valid saved state it [resets the round](#round-reset), and goes by the number of
+tokens in the server's message from then on instead of the estimate. Without
+one, or when the context is still too long after the reset, it runs one forced
+elide-and-summary pass, whatever `summarize_at` says. Each step emits a
+`compaction` event like a threshold one plus `reason: "overflow"`; its `tier` is
+`round_reset`, `summary`, or `elide` when there was too little to summarize or
+the summary call failed. If the retry is rejected too, the run fails as it did
 before. Other HTTP 400 errors are not retried.
 
 ## Round reset
@@ -435,22 +438,28 @@ next-step message and what was sent to the session after the first message
 last reply with everything after it.
 
 After a first reset, the threshold resets the context again only when that frees
-at least 10% of the window. Otherwise the context stays as it is, without elide
-or summary, and grows until a reset frees that much. So a newest request that
-alone holds the context over `reset_at` doesn't cause a reset before every model
-call. An explicit `reset_round` always resets.
+at least 10% of the window, or when the window has no room left for a reply of
+`max_tokens` (at most half the window is held free for it). Until then the
+context stays as it is, without elide or summary, and grows past `reset_at`. So a
+newest request that alone holds the context over `reset_at` doesn't cause a reset
+before every model call, unless it also takes the room for the reply. An explicit
+`reset_round` always resets. So does the next turn after a reply that the window
+cut off.
 
 ### Later requests
 
-The first message of a session is pinned. Later ones follow the next-step
-message, oldest first, each as a user message of its own and word for word
-(#1364). A note of the harness stands before them: the saved state may be older
-than they are, and where the two differ the messages count, the newest first.
+The first message of a session is pinned. Later requests follow the next-step
+message, oldest first, each as a user message of its own (#1364). A note of the
+harness stands before them: the saved state may be older than they are, and
+where the two differ the requests count, the newest first. An App's context
+blocks stand before that note, under another one that says they are information
+and no request.
 
 | How the words reach a native session | After a reset |
 | --- | --- |
 | The first message | Kept, pinned |
-| A later message that starts a new run; the owner's review comments and a secret-rewrite request come the same way | Kept as a request |
+| A later message that starts a new run | Kept as a request |
+| The owner's review comments, and the request to take a secret out of the branch's history | Kept as a request. The harness writes the text, and review comments quote code, but it is sent because the owner asked for that work |
 | A message during a run | Kept as a request |
 | A fork's instruction | Kept as a request, after those the fork inherits. In a fork that starts from a transcript digest it is part of the pinned first message |
 | An App's message | Kept as a request |
@@ -460,36 +469,39 @@ than they are, and where the two differ the messages count, the newest first.
 
 The kept messages share a limit of 0.3 characters for each token of the window:
 19,660 characters for 65,536 tokens, a tenth of the window at three characters a
-token. Messages in the latest exchange stay in any case, and its requests use up
-the limit too. Above the limit:
+token. The limit is lower where less than that is left of the window after the
+first message, the saved state, the latest exchange and a reply of `max_tokens`.
+Messages in the latest exchange stay in any case, and its requests use up the
+limit too. Above the limit:
 
 - The newest request stays whole, also when it alone is over the limit: it is
-  what the model is working on.
+  what the model is working on. Only when the server refused a prompt or the
+  window cut off a reply, and there is no room for it, is it shortened to its
+  start and its end (at least 200 characters). It is whole again at the first
+  reset that has room for it.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
 - Context blocks come last, and are left out when they don't fit.
 - The note says how many messages are left out.
 
-A private key on the stored message tells a request from a text of the harness;
-what the text says doesn't count (`harness/authorship.py`). The harness marks
-its own: nudges, the saved state, the next-step message, this note, summaries.
-The key goes with the context through checkpoints, rewinds and forks, and is
-taken out of every request to the model server.
+What is stored tells a request from a text of the harness; what the text says
+doesn't count (`harness/authorship.py`). The harness marks its own texts with a
+private key: nudges, the saved state, the next-step message, these notes,
+summaries. A reset and a fork mark the messages they keep. A message without a
+mark counts only if the event log of the session, or of one it was forked from,
+holds it as sent. The keys go with the context through checkpoints, rewinds and
+forks, and are taken out of every request to the model server.
 
-A conversation that began before these marks has none on its system message, and
-neither has a fork of it. There, a message counts as sent only if the event log
-of the session, or of one it was forked from, holds it. If such a parent has
-been deleted, the later requests inherited from it are dropped at the next
-reset; the fork's instruction stays. A request that a reset dropped before this
-change doesn't come back.
+So a conversation from before these marks, or one that an older version went on
+with, keeps its requests and none of the harness's texts. Two things are lost
+there: what a reset of the older version dropped, and, in a fork that the older
+version made, the later requests inherited from a parent that has been deleted
+since.
 
 A **summary** keeps the messages it stands for beside it, unseen by the model,
-and the next reset puts them back under the same limit. In a conversation that
-has been reset, a summary leaves them in the context itself. The one exception is
-a newest request over the limit with which the context would still be more than
-`summarize_at` of the prompt that was too long: the model then has only the
-summary's words for these messages until the next reset.
+and the next reset puts them back under the same limit. Until then the model has
+the summary's words for them.
 
 ## Workspace guidance and repo map
 
