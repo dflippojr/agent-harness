@@ -133,8 +133,9 @@ def rate_windows(snapshot: dict) -> list[tuple[int, str, dict]]:
 
 def limit_end(snapshot: dict) -> tuple[float, float]:
     """When a reached limit is over, and the length of its window in seconds: of the windows that are full, the one that
-    ends last. A spending limit (`individualLimit`) with nothing left counts as one. `rateLimitReachedType` says that
-    a limit is reached, and not which window it is.
+    ends last. A spending limit (`individualLimit`) counts as one when `spendControlReached` says so. Without that it
+    counts when nothing is left of it, except beside a full window with the type `rate_limit_reached`: then that window
+    is what stopped the turn. The type doesn't say which window it is.
 
     With no full window (the credits are gone, or a share was rounded down) nothing says what has to end. Then it is the
     soonest end that is named, and no later than NO_FULL_WINDOW_SECONDS from now: too soon costs one more start of the
@@ -144,7 +145,9 @@ def limit_end(snapshot: dict) -> tuple[float, float]:
     full = [(at, length) for at, length, is_full in windows if is_full]
     spending = obj(snapshot, "individualLimit")
     left = spending.get("remainingPercent")
-    if spending and (snapshot.get("spendControlReached") or (isinstance(left, (int, float)) and left <= 0)):
+    spent = isinstance(left, (int, float)) and left <= 0 and not (
+        full and snapshot.get("rateLimitReachedType") == "rate_limit_reached")
+    if spending and (snapshot.get("spendControlReached") or spent):
         full.append((epoch(spending.get("resetsAt")), 0.0))
     if full:
         return max(full)

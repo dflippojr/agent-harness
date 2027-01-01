@@ -142,11 +142,19 @@ Every time is a number of seconds since 1970, so none has a time zone. The harne
 | Claude Code | `rate_limit_event` with `status: rejected` | `rateLimitType` and `utilization` (0 to 1), and each window in `unifiedWindows` | `resetsAt` of the named window, and of each in `unifiedWindows` |
 | Claude Code | a failed `result` with "rate limit" in its text | none; the last `rate_limit_event` of the same process counts if a window in it is full | as above |
 | Codex | `account/rateLimits/updated` with a `rateLimitReachedType` or `spendControlReached` | `primary` and `secondary`, each with `usedPercent` (0 to 100) and `windowDurationMins`; a spending limit in `individualLimit` | `resetsAt` of each |
+| Codex | an `error` notice with `usageLimitExceeded` | none | only in its text. **The run ends and doesn't wait** |
 | Codex | `turn/completed` with `status: failed` and "usage limit" in its error | none; the last `account/rateLimits/updated` of the same process counts | as above |
 | Cursor | a failed `result` with "rate limit", "usage limit" or "quota" in its text | none | never said |
 
+Codex 0.154.0 sends these three in this order. When the first one says that a limit is reached, the session waits. It may
+not say so: Codex takes the `rateLimitReachedType` from a header of the provider's answer. Then the `error` notice ends the
+run, even with a window at 100%, as every notice without `willRetry: true` does ("When Codex loses the connection to its
+provider"). So with this version the harness never gets to the failed `turn/completed`.
+
 The session waits for the window that is full (100% or more). When several are full, it waits for the one that ends
-last. What the usage display shows is something else: Codex's longest window, full or not.
+last. Codex's spending limit counts as full when `spendControlReached` is set. Without that it counts when nothing is left
+of it, except beside a full window with the type `rate_limit_reached`: then the window stopped the turn. What the usage
+display shows is something else: Codex's longest window, full or not.
 
 - **No window is full, but Codex says that a limit is reached** (the workspace's credits are gone, for example): nothing
   says which window has to end. The session looks again at the soonest time that is named, after an hour at most.
@@ -155,8 +163,9 @@ last. What the usage display shows is something else: Codex's longest window, fu
   days when the length isn't known). During the wait the clock is read every minute. Setting the clock
   meanwhile doesn't make the wait longer. Nor does a restart of the Server, but then the whole length can count again.
 - **The limit is still there after the wait:** the next start is at least 5 minutes after the end of that wait, even when
-  the CLI names an earlier time. So a limit that stays starts the CLI at most 13 times in any hour. Falling back to an
-  API key is one more start, once in a run.
+  the CLI names an earlier time. So a limit that stays starts the CLI at most 13 times in any hour of a run. Falling back
+  to an API key is one more start, once in a run. Each restart of the Server while the CLI runs is one more too. A message
+  after a cancel, a rerun and a fork each begin a new run, which counts anew.
 
 `limit_waiting` and the run's `limit_resets_at` carry the time at which the session goes on. A message sent meanwhile
 waits with it. Cancelling the session ends the wait.

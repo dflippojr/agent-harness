@@ -122,14 +122,15 @@ def window_seconds(name: str) -> float:
 
 def limit_end(info: dict) -> tuple[float, float]:
     """When a reached limit is over, and the length of its window: of the windows that are full, the one that ends last.
-    A `rejected` report names one itself (`rateLimitType`, `resetsAt`), which counts unless `unifiedWindows` says that it
-    has room and another has none. (0, 0) when no window is known to be full, or none of them says when it ends."""
+    A `rejected` report names one itself (`rateLimitType`, `resetsAt`, or else its time in `unifiedWindows`), which
+    counts unless `unifiedWindows` says that it has room and another has none. (0, 0) when no window is known to be full,
+    or none of them says when it ends."""
     windows = obj(info, "unifiedWindows")
     full = {name: (epoch(window.get("resetsAt")), window_seconds(name)) for name, window in windows.items()
             if isinstance(window, dict) and at_least(window.get("utilization"), 1)}
     ends, named = list(full.values()), str(info.get("rateLimitType") or "")
     if info.get("status") == "rejected" and (not full or named in full or named not in windows):
-        ends.append((epoch(info.get("resetsAt")), window_seconds(named)))
+        ends.append((epoch(info.get("resetsAt") or obj(windows, named).get("resetsAt")), window_seconds(named)))
     return max(ends, default=(0.0, 0.0))
 
 
