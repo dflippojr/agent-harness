@@ -52,6 +52,7 @@ class Chat:
 
 
 WRITE = Completion(tool_calls=[call("write_file", 0, path="new.py", content="NEW = 1\n")])
+MORE = Completion(tool_calls=[call("write_file", 2, path="more.py", content="MORE = 1\n")])
 SHELL = Completion(tool_calls=[call("run_shell", 0, command="echo hi")])
 AMEND = Completion(tool_calls=[call("run_shell", 1, command="echo MORE=2 >> new.py && git add -A && "
                                                            "git commit -q --amend -m amended")])
@@ -608,3 +609,294 @@ def test_cancel_returns_while_the_mac_sleeps_in_a_card_or_size_check(tmp_path, o
         await asyncio.sleep(0.3)
         assert w.status(sid) == "cancelled" and w.m.scheduler.holder != sid
     play(tmp_path, body, **STEPS)
+
+
+# ---------------------------------------------------------------- what comes while the Mac still owes an answer
+
+def workspace(w: World, sid: str):
+    return w.tmp_path / "mac-workspaces" / sid
+
+
+def kept_id(w: World, sid: str):
+    return w.m.db.sessions.get_session(sid)["run"].get(runner_mod.TARGET_REQUEST)
+
+
+async def a_late_request_goes_on(w: World, op: str) -> str:
+    """A session without a run, whose Mac is awake again and takes long over the `op` that it slept through."""
+    if op == "prepare":
+        sid = await asleep_in(w, op, "before")
+        await w.soon(w.m.cancel(sid))
+    else:
+        sid = await asleep_in_the_save(w, "before")
+        await w.ended(sid)
+    w.mac.hold(op)
+    w.mac.wake()
+    await w.until(lambda: w.mac.ops(op) and sid in w.m.tasks)
+    return sid
+
+
+@pytest.mark.parametrize("how", ["discard the group", "pick another"])
+def test_a_group_does_not_count_a_member_as_discarded_whose_clone_may_still_come(tmp_path, how):
+    async def body(w):
+        winner = w.start("other", compare_group="g")
+        await w.ended(winner)
+        if how == "pick another":
+            await w.soon(w.m.compare_pick("g", winner, "merge", False))
+        w.mac.sleep_at("prepare", "before")
+        sid = w.start(compare_group="g")
+        await w.asleep()
+
+        def finish():
+            return w.m.compare_discard("g") if how == "discard the group" else w.m.compare_pick("g", winner, "merge", True)
+        with pytest.raises(HarnessError) as said:
+            await w.soon(finish())
+        assert said.value.status == 500 and sid in str(said.value) and "offline or asleep" in str(said.value)
+        assert w.status(sid) == "cancelled" and w.m.db.sessions.get_session(sid)["review"] == ""
+        w.mac.wake()
+        await w.online()
+        await w.soon(finish())
+        s = w.m.db.sessions.get_session(sid)
+        assert s["review"] == "discarded" and s["workspace_removed"] and not workspace(w, sid).exists()
+        assert w.mac.ops("prepare") == ["prepare", "prepare"]       # one for each member
+        w.nothing_was_done_twice()
+    play(tmp_path, body)
+
+
+def test_a_winner_whose_clone_may_still_come_is_not_picked_and_nobody_is_discarded(tmp_path):
+    async def body(w):
+        other = w.start("other", compare_group="g")
+        await w.ended(other)
+        w.mac.sleep_at("prepare", "after")
+        sid = w.start(compare_group="g")
+        await w.asleep()
+        await w.soon(w.m.cancel(sid))
+        with pytest.raises(HarnessError) as said:
+            await w.soon(w.m.compare_pick("g", sid, "merge", True))
+        assert said.value.status == 503
+        assert w.m.db.sessions.get_session(other)["review"] == ""
+    play(tmp_path, body)
+
+
+def test_a_group_that_failed_to_start_keeps_a_member_whose_clone_may_still_come(tmp_path):
+    async def body(w):
+        w.mac.sleep_at("prepare", "before")
+        sid = w.start(compare_group="g")
+        await w.asleep()
+        await w.soon(w.m._compare_rollback([w.m.db.sessions.get_session(sid)]))
+        s = w.m.db.sessions.get_session(sid)
+        assert (s["status"], s["review"], s["compare_group"]) == ("cancelled", "", "")
+        w.mac.wake()
+        await w.online()
+        assert (await w.soon(w.m.review(sid, "discard")))["review"] == "discarded"      # as a session of its own
+        assert not workspace(w, sid).exists()
+    play(tmp_path, body)
+
+
+@WHEN
+@pytest.mark.parametrize("action", ["merge", "discard"])
+@pytest.mark.parametrize("heard", [True, False], ids=["taken", "not-taken"])
+def test_a_review_of_a_session_whose_clone_may_still_come_waits_for_the_mac(tmp_path, action, when, heard):
+    """Also when nobody took the late answer yet."""
+    async def body(w):
+        sid = await asleep_in(w, "prepare", when)
+        await w.soon(w.m.cancel(sid))
+        with pytest.raises(HarnessError, match="offline or asleep; try again when it's awake") as said:
+            await w.soon(w.m.review(sid, action))
+        assert said.value.status == 503
+        if not heard:
+            w.m.hub.on_change = None
+        w.mac.wake()
+        await w.online()
+        await w.soon(w.m.review(sid, action))
+        s = w.m.db.sessions.get_session(sid)
+        assert s["base_commit"] and len(events(w.m, sid, "workspace_ready")) == 1
+        assert workspace(w, sid).exists() == (action == "merge")
+        assert w.mac.ops("prepare") == ["prepare"]
+    play(tmp_path, body)
+
+
+def test_a_review_says_so_when_the_mac_is_awake_and_still_at_the_clone(tmp_path, monkeypatch):
+    async def body(w):
+        real = w.m.hub.call
+        w.mac.hold("prepare")
+        with monkeypatch.context() as patch:
+            patch.setattr(w.m.hub, "call", lambda *args, **kwargs: real(*args, **{**kwargs, "timeout": 0.1}))
+            sid = w.start()
+            await w.ended(sid, "failed")
+            with pytest.raises(HarnessError, match="still making the first clone") as said:
+                await w.soon(w.m.review(sid, "discard"))
+            assert said.value.status == 503
+        w.mac.go_on()
+        assert (await w.soon(w.m.review(sid, "discard")))["review"] == "discarded"
+        assert not workspace(w, sid).exists() and w.mac.ops("prepare") == ["prepare"]
+    play(tmp_path, body)
+
+
+@pytest.mark.parametrize("op", ["prepare", "save_branch"])
+@pytest.mark.parametrize("then", ["goes on", "is cancelled", "the Server stops"])
+def test_a_message_does_not_wait_for_a_late_request(tmp_path, op, then):
+    async def body(w):
+        sid = await a_late_request_goes_on(w, op)
+        before = len(events(w.m, sid, "user_message"))
+        await w.soon(w.m.send(sid, "go on"), 3)
+        assert w.status(sid) == "queued" and len(events(w.m, sid, "user_message")) == before + 1
+        if then == "the Server stops":
+            await w.restart_the_server()
+        elif then == "is cancelled":
+            cancel = asyncio.ensure_future(w.m.cancel(sid))
+            await asyncio.sleep(0.1)
+        w.mac.go_on()
+        if then == "is cancelled":      # a clone on a Mac that is awake is waited for (#203)
+            assert (await w.soon(cancel))["status"] == "cancelled"
+        else:
+            await w.ended(sid)
+        assert w.m.db.sessions.get_session(sid)["base_commit"] and len(events(w.m, sid, "workspace_ready")) == 1
+        assert sum(m["content"] == "go on" for m in w.m.db.sessions.get_session(sid)["context"]) == 1
+        assert w.mac.ops("prepare") == ["prepare"]
+        if op == "save_branch":
+            assert len(events(w.m, sid, "branch_saved")) == w.mac.ops("save_branch").count("save_branch")
+            assert w.saved("new.py", sid) == "NEW = 1"
+        assert kept_id(w, sid) is None
+        w.nothing_was_done_twice()
+        await w.another_gets_the_gpu()
+    play(tmp_path, body, work=[WRITE, Completion(content="done"), Completion(content="bye")])
+
+
+@pytest.mark.parametrize("op", ["prepare", "save_branch"])
+@pytest.mark.parametrize("ticks", [*range(0, 30, 3), 60, 120])
+def test_a_message_in_the_moment_of_the_late_answer_loses_nothing(tmp_path, op, ticks):
+    """The task that takes the answer is given up as the answer comes, is being written, or has been."""
+    async def body(w):
+        sid = await a_late_request_goes_on(w, op)
+        seen = asyncio.Event()
+        real = w.m.hub.result
+
+        def result(*args, **kwargs):
+            seen.set()
+            return real(*args, **kwargs)
+        w.m.hub.result = result
+        w.mac.go_on()
+        await asyncio.wait_for(seen.wait(), scaled(10))
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        await w.soon(w.m.send(sid, "go on"))
+        await w.ended(sid)
+        assert len(events(w.m, sid, "workspace_ready")) == 1 and kept_id(w, sid) is None
+        assert w.mac.ops("prepare") == ["prepare"]
+        assert sum(m["content"] == "go on" for m in w.m.db.sessions.get_session(sid)["context"]) == 1
+        if op == "save_branch":
+            assert len(events(w.m, sid, "branch_saved")) == 2 and w.mac.ops("save_branch") == ["save_branch"] * 2
+        w.nothing_was_done_twice()
+    play(tmp_path, body, work=[WRITE, Completion(content="done"), Completion(content="bye")])
+
+
+@pytest.mark.parametrize("held", ["erase", "review"])
+def test_an_erase_or_review_waits_for_the_late_clone_and_a_message_is_refused_at_once(tmp_path, held):
+    """Beside a clone that is still at work, its removal would come too early."""
+    async def body(w):
+        sid = await asleep_in_an_apps_clone(w, "before")
+        await w.soon(w.m.cancel(sid))
+        w.mac.hold("prepare")
+        w.mac.wake()
+        await w.until(lambda: w.mac.ops("prepare") and sid in w.m.tasks)
+        task = asyncio.ensure_future(w.m.erase_session(sid) if held == "erase" else w.m.review(sid, "discard"))
+        await w.until(lambda: sid in w.m.operations)
+        with pytest.raises(HarnessError, match="in progress") as said:
+            await w.soon(w.m.send(sid, "go on"), 3)
+        assert said.value.status == 409 and not task.done()
+        w.mac.go_on()
+        await w.soon(task)
+        assert not workspace(w, sid).exists() and sh(w.src, "branch", "--list", "agent/*") == ""
+    play(tmp_path, body)
+
+
+def test_a_fetch_that_was_given_up_switches_off_no_later_save(tmp_path):
+    """An App's session from an earlier version: after its project's base branch is changed, its runs make no fetch."""
+    async def body(w):
+        w.cfg.projects["mac"].base_branch = "main"
+        sid = w.start(app=APP, app_metadata={"github_base_branch": "main"})
+        await w.ended(sid)
+        w.m.db.sessions.unset_run(sid, runner_mod.BASE_IS_THE_PROJECTS)
+        w.mac.sleep_at("refresh_origin", "before")
+        await w.soon(w.m.send(sid, "go on"))
+        await w.asleep()
+        await w.soon(w.m.cancel(sid))
+        w.mac.wake()
+        await w.online()
+        sh(w.src, "branch", "dev")
+        w.cfg.projects["mac"].base_branch = "dev"
+        s = w.m.db.sessions.get_session(sid)
+        assert runner_mod.base_unconfirmed(s, w.m.project_for_session(s)) and kept_id(w, sid)["op"] == "refresh_origin"
+        saves = len(events(w.m, sid, "branch_saved"))
+        await w.soon(w.m.send(sid, "write"))
+        await w.ended(sid)
+        assert len(events(w.m, sid, "branch_saved")) == saves + 1 and kept_id(w, sid) is None
+        assert w.saved("new.py", sid) == "NEW = 1"
+    play(tmp_path, body, work=[Completion(content="done"), WRITE, Completion(content="done")])
+
+
+@pytest.mark.parametrize("op", ["refresh_origin", "save_branch"])
+def test_an_id_from_before_a_run_without_a_project_switches_off_no_later_save(tmp_path, op):
+    """The project is gone as the run begins, so the setup asks the Mac for nothing, and is there again as it ends."""
+    async def body(w):
+        if op == "save_branch":
+            sid = await asleep_in_the_save(w, "after")
+            await w.ended(sid)
+        else:
+            sid = await asleep_in(w, op, "after")
+            await w.soon(w.m.cancel(sid))
+        project = w.cfg.projects.pop("mac")
+        w.mac.hold("file")
+        w.mac.wake()
+        await w.online()
+        files = len(w.mac.ops("file"))
+        await w.soon(w.m.send(sid, "more"))
+        await w.until(lambda: len(w.mac.ops("file")) > files)
+        w.cfg.projects["mac"] = project
+        w.mac.go_on()
+        await w.ended(sid)
+        assert w.saved("more.py", sid) == "MORE = 1" and kept_id(w, sid) is None
+    first = [WRITE, Completion(content="done")]
+    play(tmp_path, body, work=[*(first if op == "save_branch" else [Completion(content="done")]), MORE,
+                               Completion(content="done")])
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-server", "restarted-server"])
+def test_one_owed_save_is_told_of_once_however_often_the_mac_wakes(tmp_path, restart):
+    async def body(w):
+        sid = await asleep_in_the_save(w, "before")
+        await w.ended(sid)
+        if restart:
+            await w.restart_the_server()
+        w.mac.hold("save_branch")
+        for _ in range(3):
+            w.mac.wake()
+            await w.until(lambda: sid in w.m.tasks)
+            w.mac.nap()
+            await w.until(lambda: sid not in w.m.tasks)
+        assert [e["message"] for e in events(w.m, sid, "error")] == [NOT_SAVED]
+        w.mac.wake()
+        w.mac.go_on()
+        await w.until(lambda: events(w.m, sid, "branch_saved") and sid not in w.m.tasks)
+        w.mac.sleep_at("save_branch", "before")     # another save that is owed is told of again
+        await w.soon(w.m.send(sid, "go on"))
+        await w.asleep()
+        await w.ended(sid)
+        assert [e["message"] for e in events(w.m, sid, "error")] == [NOT_SAVED] * 2
+    play(tmp_path, body, work=[WRITE, Completion(content="done")])
+
+
+def test_an_owed_save_is_told_of_after_a_crash_that_came_before_the_word(tmp_path):
+    async def body(w):
+        sid = await asleep_in_the_save(w, "before")
+        w.m.bus.emit = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("the Server is gone"))
+        assert kept_id(w, sid)["op"] == "save_branch"
+        for task in list(w.m.tasks.values()):
+            task.cancel()
+        await asyncio.wait(list(w.m.tasks.values()), timeout=scaled(10))
+        del w.m.bus.emit
+        assert not events(w.m, sid, "error")
+        await w.restart_the_server()
+        await w.until(lambda: events(w.m, sid, "error"))
+        assert [e["message"] for e in events(w.m, sid, "error")] == [NOT_SAVED]
+    play(tmp_path, body, work=[WRITE, Completion(content="done")])
