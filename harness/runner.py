@@ -2716,16 +2716,16 @@ class Runner(HostedRuns):
         self.db.sessions.bump_run(sid, **{counter: 1})
 
     async def _record_result(self, sid: str, *args, **kwargs) -> None:
-        await self.db.for_session(sid).awrite(self._result_writer(sid, *args, **kwargs))
+        await self.db.for_session(sid).awrite(self._put_result, sid, *args, **kwargs)
 
-    def _result_writer(self, sid: str, call: dict, name: str, output: str, ok: bool, seconds: float = 0.0,
-                       artifact_content: str | None = None, extra: dict | None = None,
-                       output_chars: int | None = None, banner: str = "", invalid: bool = False,
-                       change: Callable[[], object] | None = None) -> Callable[[], None]:
+    def _put_result(self, sid: str, call: dict, name: str, output: str, ok: bool, seconds: float = 0.0,
+                    artifact_content: str | None = None, extra: dict | None = None,
+                    output_chars: int | None = None, banner: str = "", invalid: bool = False,
+                    change: Callable[[], object] | None = None) -> None:
         """Append the tool message to the context and emit tool_result. `banner` opens the context message only;
         the event and any artifact keep the plain output. `invalid` marks a call the harness rejected before running
         it (bad JSON, unknown tool, bad arguments), for the stuck caps. `change` writes what else the run keeps of the
-        call, in the same transaction."""
+        call, in the same transaction, which is the caller's inside a write."""
         def record_result() -> None:
             nonlocal output, output_chars
             if change is not None:
@@ -2763,7 +2763,7 @@ class Runner(HostedRuns):
             self.bus.emit(sid, "tool_result", payload)
             if stop is not None:
                 self.bus.emit(sid, "stuck", stop)
-        return record_result
+        self.db.for_session(sid).write(record_result)
 
     def _stuck_caps(self) -> stuck.Caps:
         return stuck.Caps(self.cfg.stuck_nudge_after, self.cfg.stuck_stop_after, self.cfg.stuck_invalid_after)
@@ -3171,7 +3171,7 @@ class Runner(HostedRuns):
                     text, executing = while_running, None  # a later call with this id did not start
                     if self.app_tools is not None and name in self.app_tools.names(s) and self.app_tools.cut_off(sid):
                         text = APP_ANSWERED
-                self._result_writer(sid, call, name, text, ok=False)()
+                self._put_result(sid, call, name, text, ok=False)
         await self.db.for_session(sid).awrite(close)
 
     async def _record_cancel(self, sid: str) -> None:
