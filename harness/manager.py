@@ -619,6 +619,12 @@ class Manager:
         self.tasks[sid] = task
         task.add_done_callback(lambda t, sid=sid: self.tasks.pop(sid, None) if self.tasks.get(sid) is t else None)
 
+    async def _run_over(self, sid: str) -> None:
+        """Wait until nothing works on session `sid` any more. A caller that goes away meanwhile leaves the run alone;
+        `asyncio.gather` would cancel it too, also in its last steps, where it gives back the GPU."""
+        if (task := self.tasks.get(sid)) is not None:
+            await asyncio.wait([task])
+
     def resolve_id(self, ref: str, user_id: str | None = None, kind: str | None = None,
                    app: str = EVERY_APP, app_only: bool = False) -> str:
         """The one session `ref` (an id or its prefix) names. `app` is whose App sessions it may name: "" for the
@@ -1264,7 +1270,7 @@ class Manager:
             raise HarnessError(409, WORKSPACE_REMOVED_SEND)
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
-            await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
+            await self._run_over(sid)  # a finished run still wrapping up
             s = self._still_there(sid)
         self._refuse_during_operation(sid)
         self._refuse_unsettled(s)
@@ -1332,9 +1338,7 @@ class Manager:
                 await self.db.for_session(sid).awrite(deliver)
                 break
             except _RunStillEnding:
-                ending = self.tasks.get(sid)
-                if ending is not None:
-                    await asyncio.gather(ending, return_exceptions=True)
+                await self._run_over(sid)
                 if (cancel := self._cancels.get(sid)) is not None:      # its answer names the end of the run before
                     await asyncio.wait([cancel])
         return self.db.sessions.get_session(sid)
@@ -1430,7 +1434,7 @@ class Manager:
             raise HarnessError(409, "this session's workspace was cleaned up or discarded")
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
-            await asyncio.gather(task, return_exceptions=True)
+            await self._run_over(sid)
             s = self.db.sessions.get_session(sid)
         if s["status"] in ACTIVE:
             raise HarnessError(409, CHECKPOINT_IDLE)
@@ -2271,7 +2275,7 @@ class Manager:
         if s["status"] in ACTIVE:
             raise HarnessError(409, REVIEW_BUSY)
         if sid in self.tasks:  # the run ended and is still saving its branch
-            await asyncio.gather(self.tasks[sid], return_exceptions=True)
+            await self._run_over(sid)
             s = self.db.sessions.get_session(sid)
         if s["review"] == "discarded" or (s["workspace_removed"] and action != "discard"):
             raise HarnessError(409, "the session's workspace is gone" if s["workspace_removed"]
@@ -2545,7 +2549,7 @@ class Manager:
             if task is not None and not task.done():
                 self.runner.user_cancelled.add(sid)
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await self._run_over(sid)
                 continue
             self._spawn_task(sid, self.runner.cancel_idle(sid))
             task = self.tasks[sid]
@@ -2713,7 +2717,7 @@ class Manager:
         await self._compare_stop(sid)
         task = self.tasks.get(sid)
         if task is not None and task is not asyncio.current_task():
-            await asyncio.gather(task, return_exceptions=True)
+            await self._run_over(sid)
 
     async def _erase_cli_history(self, s: dict) -> None:
         """Delete the hosted CLI's history of session `s` from the volume it ran on (its end user's own volume, if it
@@ -2948,7 +2952,7 @@ class Manager:
             if self.db.sessions.get_session(sid) is None:       # the App's store was exchanged
                 if task := self.tasks.get(sid):
                     task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                    await self._run_over(sid)
             else:
                 await self._stop_run(sid)
             await self._remove_sandbox(sid)
