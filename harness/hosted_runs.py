@@ -229,6 +229,7 @@ class HostedRuns:
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
         await self._prepare_repo(s)
         slot = self._backend_slots[backend_name]
+        limited = False     # whether this server started the CLI of this run again, after a usage limit
         while True:
             if recovered and sid not in self._recovery_unanswered:
                 self._note_unanswered(sid)  # a CLI restarted within this daemon, or a run resumed without the Manager
@@ -253,13 +254,15 @@ class HostedRuns:
                     self._held_slots[sid] = held
                     with telemetry.span("hosted_cli_turn", {"harness.backend": backend_name,
                                                             "gen_ai.request.model": backend.model}):
+                        if limited:     # no restart of the server cut this CLI off, so no approval from before one holds
+                            self._recovery_past.add(sid)
                         cli = await self._start_cli(sid, backend_name, backend, credential, use_api_key, api_key,
                                                     backend_session_id, recovered)
                         await self._pump_cli(sid, cli, credential, use_api_key, recovered)
                     return
             except CliLimitError as limit:
                 await self._cli_limit_reached(sid, backend_name, limit, use_api_key)
-                recovered = True
+                recovered = limited = True
             finally:
                 self._recovery_unanswered.pop(sid, None)
                 self._recovery_past.discard(sid)
@@ -864,9 +867,10 @@ class HostedRuns:
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
         request comes back) and binds once, within the run that asked it. An approval does so only until the CLI asks for
-        something that no such card answers (`_recovery_past`): the CLI is past the call that the restart cut off then,
-        and the same call later is a new one. A denial, and a card still open, bind as before. The same command asked and
-        decided before the restart is history (#925). `card`: only an approval that showed the same (`_reads`). A network request whose
+        something that no such card answers, or comes to a usage limit (`_recovery_past`): the CLI is past the call that the
+        restart cut off then, and the same call later is a new one. A denial, and a card still open, bind as before. The
+        same command asked and decided before the restart is history (#925). `card`: only an approval that showed the same
+        (`_reads`). A network request whose
         target is not fully known (reusable_decision) never takes a decision already made: it binds only to a still
         pending approval that names its host, so the owner decides this live request from the card it would get anyway.
         So does every network request here: each has an item id of its own, and only the same id is the same request."""

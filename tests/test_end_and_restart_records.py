@@ -373,6 +373,18 @@ def test_an_approval_from_before_holds_past_a_card_that_closed_at_its_deadline(t
     asyncio.run(body())
 
 
+def test_the_call_of_a_card_that_closed_at_its_deadline_is_another_request(tmp_path, no_docker):
+    """No left-over card answers it, so the approval of the other one ends."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1"), asks("r-2", command="make lint")) as (m, sid, cli, [card, late]):
+            m.decide(sid, card, approve=True)
+            _time_is_over(m, late)
+            await _until(lambda: m.db.sessions.get_approval(late)["status"] == "cancelled", 30)
+            assert await asked_for(m, sid, cli, asks("r-3", command="make lint")) == "a new card"
+            assert await asked_for(m, sid, cli, asks("r-4")) == "a new card"
+    asyncio.run(body())
+
+
 def test_a_left_over_card_that_is_still_open_is_taken_by_its_call_after_another_request(tmp_path, no_docker):
     """The person sees what the CLI waits for and decides it then, on the card that is there."""
     async def body():
