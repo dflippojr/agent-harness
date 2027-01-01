@@ -191,9 +191,9 @@ Session ids stay unique across all stores. The `/api/v1` responses are the same 
   sessions only (Web's store); App sessions are counted only in the per-App metadata above.
 - **Backups.** The nightly backup copies each App's store into the dated backup folder as `apps/<app_id>.sqlite3`,
   one file per App (Web's as `apps/app-web.sqlite3`), next to the main store's `harness.sqlite3`. It leaves out a store
-  that is missing or waits for a restart ([Admin API](admin-api.md)). A session you
+  that is missing, can't be read or waits for a restart, and tells the owner so ([Admin API](admin-api.md)). A session you
   delete, or that retention or a revoke erases, stays in the older backups that hold it until they rotate out
-  (`backup.keep_days`, 14 days by default). Transcripts are included: the owner's in `transcripts.zip`, each known
+  (`backup.keep_days`, 14 days by default; an older one can stay longer when a later backup isn't complete or can't be read). Transcripts are included: the owner's in `transcripts.zip`, each known
   member's in `transcripts/users/<user_id>.zip`, and each App's in `transcripts/apps/<app_id>.zip`. Member and App
   archives contain relative file paths and are omitted when missing or empty. Links and Windows reparse points
   are skipped with warnings. Deleted or erased transcripts remain in older backups until those backups rotate

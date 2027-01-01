@@ -113,15 +113,6 @@ def check_not_too_new(current: int, steps: Sequence[Step]) -> None:
         raise SchemaTooNewError(too_new_message(current, latest))
 
 
-def keep_wal(conn: sqlite3.Connection, path: Path) -> None:
-    """Closing the last connection to a store folds the WAL that a killed daemon left into the main file. After this,
-    closing `conn` leaves both as they are. Nothing changes for a store without one, which closes with no file beside it.
-    (A read-only connection would leave two there, and can't open a store with an interrupted write to roll back.)"""
-    wal = Path(f"{path}-wal")
-    if wal.is_file() and wal.stat().st_size:
-        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-
-
 def _parts(conn: sqlite3.Connection) -> frozenset[str]:
     """The names of a store's tables, columns, indexes and triggers. No column of a virtual table: listing those loads
     the search index, which can be damaged and is built again after the open."""

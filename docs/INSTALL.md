@@ -445,6 +445,51 @@ Pruning removes only a folder named exactly `YYYY-MM-DD` or `YYYY-MM-DD.partial`
 `.harness-backup` marker every backup writes first (#1103); anything else in `backup.dir` is left alone, and an
 exact-named folder with neither file is logged and kept. If such a folder is named today, the backup fails with an
 error naming it instead of replacing it.
+
+**What a backup lacks.** Without the main store there is no backup: when its file is away, or another one is in its place, the
+backup fails and says so, and the earlier backups stay. Without an App's store there is a backup, but an incomplete one:
+`INCOMPLETE.txt` in its folder names what the server has and could not copy, such as `apps/<app_id>.sqlite3`. `missing` in
+`harness maintenance status` names the same, and so do the doctor and the restore. The reason is in `warnings`. Two rules
+protect the better backups:
+
+- On the same day, a backup that lacks a store which today's backup doesn't lack fails and leaves that one in its place. The new
+  one is beside it as `YYYY-MM-DD.partial` until the next backup of the same day, or until it is older than
+  `backup.keep_days`.
+- When a backup lacks a store, two earlier ones stay whatever their age: the newest complete one, and the newest one with a
+  readable copy of that store. They stay at least until the backup that lacks it is older than `backup.keep_days`, or one of the
+  same day that has the store replaces it, and without end while it is the newest backup.
+
+A store is missing until there is one again: put the lost one back, or an empty file if you give its sessions up ([how to
+exchange a store](admin-api.md)). For an App you can also revoke it: once it is erased, 7 days later, its store isn't missing any
+more. Revoking alone doesn't end it, and the erase waits while a store that can't be read lies there: move that away.
+
+So erased data can stay in backups for longer than `backup.keep_days`. A backup lacks a store that is missing, and also one that is
+locked, damaged, exchanged or waits for a restart. At the most, the data stays:
+
+| When | How long |
+| --- | --- |
+| No backup lacked a store | `keep_days` after the erase |
+| A backup lacked a store, and the newest one lacks none | `keep_days` after the last backup that lacked any store, or after the erase if that was later |
+| The same, because the App was revoked and erased | the same; the App itself is erased 7 days after the revoke |
+| The newest backup lacks a store | without end |
+| A dated folder from within `keep_days` can't be read | all older ones stay until it can be read, or is older than `keep_days` |
+| An older one can't be read | that one stays until you make it readable or remove it |
+| An older one can be read but not removed | that one and all later ones that are over age stay until you change that or remove it |
+
+Old backups are removed once the new one is in its place, from the oldest on, and only as part of a backup. So a backup that fails
+before that removes none. The removal ends at a folder that it can't remove, often one that another user made: the new backup is
+in its place then, and the ones before that folder are gone, but the backup counts as failed.
+
+A dated folder that can't be read, for example because of a disk error or missing rights, doesn't stop the backup. It is left out,
+neither removed nor replaced, and named in the log and in `warnings`. Only when it is today's, or today's `.partial`, does the backup fail.
+
+An App that was erased, or that never had a store, isn't missing. After a restart the server knows of an App whose whole folder
+is gone only from an earlier backup in `backup.dir` that it can read. When it can read none that tells of the App, the new backup
+doesn't name the store; `warnings` names the folder that was left out. If that App makes a request before the next backup, it gets
+a new, empty store, and nothing is missing. The good copy then stays at least until the last backup that lacked the store is older
+than `backup.keep_days`. It goes by its own age if there was no such backup, or a later one of the same day replaced it. Backups
+made before there was an `INCOMPLETE.txt` count as complete.
+
 Unless `backup.dir` is set, it is `D:\My Backups\agent-harness` on Windows and `$XDG_DATA_HOME/agent-harness/backups`
 (`~/.local/share/agent-harness/backups` when `XDG_DATA_HOME` is unset) elsewhere. `config/harness.yaml` sets no machine
 path (#854): the others work the same way, with defaults in `harness/config.py`, and `harness.local.yaml` overrides any of
@@ -462,6 +507,7 @@ A backup folder holds exactly:
 | `config/` | `harness.yaml`, `harness.local.yaml`, `projects.yaml` from the install's `config` folder |
 | `managed-config*.json` | the managed-config overlay from `<data_dir>` |
 | `config-audit.jsonl` | the configuration audit trail (who changed which setting), when `<data_dir>` has one |
+| `INCOMPLETE.txt` | what the backup lacks, one name on each line, only when it lacks something |
 
 It does not hold workspaces (a local git project's branches are already saved in its source repository),
 checkpoints, artifact files, `pre-migration/` snapshots, logs, image archives, model files or anything off this
@@ -482,7 +528,10 @@ the database snapshot records the fingerprint it expects. Key copies are retaine
 pruned, so an older off-site database can still find its key after a key change. Move obsolete copies manually
 only when no retained database needs them. The key directory cannot be inside a dated backup folder.
 An invalid or unreadable source key, unavailable key directory or permission-setting failure skips the key copy
-with a warning and leaves the database backup usable. A key is never written without first restricting access.
+with a warning and leaves the database backup usable. So does a missing key file while any member's key is stored. When a
+member's key is stored and no copy was made, the backup lacks `member-keys.key`, and that is told in the same places as a store.
+It doesn't keep the backup from replacing one of the same day, since the key copies are kept apart from both. A key is never
+written without first restricting access.
 
 **Warning:** the key and a database backup together decrypt every member's stored API key. Every run that copies
 the key logs this warning. Keep the key copy somewhere other than where the database backups are kept off-site;
@@ -519,7 +568,7 @@ python -m harness_modules.backup.restore verify <backup.dir>\2026-10-04
 
 It fails (exit code 1) if a store doesn't open read-only or fails `PRAGMA integrity_check`, if a store's schema is
 newer than this code (upgrade the harness first), if a zip fails its CRC check or holds a path outside its folder,
-or if an App or member file isn't named by a valid id.
+or if an App or member file isn't named by a valid id. An incomplete backup passes, with a line for each thing that it lacks.
 
 To restore, stop the daemon (the scheduled task or service), then:
 
@@ -532,13 +581,13 @@ Add `--config-dir <folder>` if the install doesn't use the default `config` fold
 first and refuses, changing nothing, if verification fails or the daemon is still running (it answers on the
 configured port, or something holds a store's write lock). It restores into the configured `data_dir`:
 
-- the main store, and every App store in the backup;
+- the main store, and every App store in the backup. A store that the backup lacks is named, and the one in `data_dir` stays;
 - `member-keys.key` from the separate key directory, only when its fingerprint matches the database snapshot.
   For an off-site restore, set `backup.member_key_dir` to the separately retrieved key directory. Missing,
   unreadable, invalid or mismatched copies produce a warning and the database restore still succeeds; members
   must re-add their API keys if the existing key cannot decrypt them. If members' keys are stored and
   there is no usable key file after such a restore, put one in its place first (see "The member key file" above). Older backups without a fingerprint also
-  warn and leave the existing key in place;
+  warn, if a member's key is stored in them, and leave the existing key in place;
 - the owner's, members' and Apps' transcripts. Each transcripts folder is replaced as a whole;
 - the configuration audit snapshot, with or without `--include-config` (it is history, not configuration). It is
   always archived at `<data_dir>/restored-audits/<sha256>/config-audit.jsonl`; if no active `config-audit.jsonl`
@@ -557,7 +606,8 @@ included, into `<data_dir>/restore-<timestamp>-previous/`, keeping their paths r
 go under its `config/`). `RESTORE.txt` in that folder lists what was moved and what was put in place. To undo, stop
 the daemon, move the restored files listed there out of the way and move the folder's contents back. Start the
 daemon after a restore as usual; `python -m harness.doctor` checks the result.
-Doctor also reports whether the last backup has a separate member-key copy and repeats the off-site warning.
+Doctor also reports whether the last backup failed or lacks something, and whether it has a separate member-key copy, and
+repeats the off-site warning. It says nothing about the key when no member's key is stored.
 
 ## Uninstall
 
