@@ -25,6 +25,12 @@ characters. Ask for a later range if the first slice is truncated.
 Identical full outputs share a digest, so one artifact row can back more than
 one rewritten tool message.
 
+A fork gets its own copy of each stored result that the context of its
+checkpoint names, by its digest, so it can recover them also after the parent
+was deleted. It gets no other result of the parent, and none of another session,
+whatever its context quotes. The copies are deleted with the fork. A range of one
+opens with the same untrusted-content banner as in the parent.
+
 ## Large tool results
 
 Masking shortens a result after the model has used it; `tool_output` bounds

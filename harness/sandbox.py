@@ -31,13 +31,14 @@ from urllib.parse import urlsplit
 
 from .config import SandboxConfig
 from .disk_watch import DiskLimitExceeded, DiskLimits, DiskWatch
-from .fileops import CappedStream, first_part, last_part
+from .fileops import TIME_OUT_NOTE, CappedStream, first_part, last_part
 from .principal import OWNER_USER_ID
 
 log = logging.getLogger(__name__)
 
 
 SETUP_TIMEOUT = 600
+BACKSTOP = 30       # seconds after a command's own limit at which its `docker exec` client is ended too
 PUMP_WAKE_WAIT = 10
 PROXY_START = "docker compose -f ops/egress/compose.yaml up -d --build sandbox"
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
@@ -702,6 +703,7 @@ class Sandbox:
         self._retire = False        # the current container must be removed before anything else uses it
         self._attempts: list[tuple[str, asyncio.Event]] = []   # creations not settled: (name, the client has ended)
         self._clients: list[tuple[asyncio.Future, asyncio.Event]] = []   # exec clients and their 'gone' events
+        self._over_limit = False    # whether the harness's limit ended the last command in the container
         self._lock = asyncio.Lock()
         self._idle_timer: asyncio.Task | None = None
 
@@ -1070,7 +1072,13 @@ class Sandbox:
         finished = asyncio.Event()
         task = asyncio.ensure_future(run_cmd(args, timeout=timeout, drain=CLIENT_DRAIN, finished=finished))
         self._clients.append((task, finished))
-        return await task
+        started = time.monotonic()
+        code, out, err = await task
+        # `timeout` ends with 124 when its first signal stopped the command and with 137 when it took the second, but
+        # the command can end with either by itself: only the time tells. The client starts before `timeout` and ends
+        # after it; the thousandth is for an engine whose clock runs a little faster.
+        self._over_limit = code in (124, 137) and time.monotonic() - started >= (timeout - BACKSTOP) * 0.999
+        return code, out, err
 
     async def _run_in(self, env: list[str], command: str, timeout: int,
                       egress: tuple[str, str] | None = None) -> tuple[int, str, str]:
@@ -1080,7 +1088,7 @@ class Sandbox:
         cid = await self._admit(egress)
         return await self._watched(
             ["docker", "exec", *env, "-w", "/workspace", cid, "timeout", "-k", "5", str(timeout), "sh", "-c",
-             command], timeout=timeout + 30, cid=cid)
+             command], timeout=timeout + BACKSTOP, cid=cid)
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
@@ -1138,9 +1146,11 @@ class Sandbox:
                 code, out, err = await self._with_egress(lambda egress: self._run_in(env, command, timeout, egress))
             else:
                 code, out, err = await self._run_in(env, command, timeout)
+            over_limit = self._over_limit
         output = notice + out + (("\n" + err) if err else "")
-        if code == 124:
-            output += f"\n[command timed out after {timeout}s]"
+        if over_limit:
+            code = 124      # also for 137: the same answer as the Mac runner's
+            output += f"\n{TIME_OUT_NOTE}{timeout}s]"
         return code, output
 
     async def _watched(self, args: list[str], timeout: float, cid: str) -> tuple[int, str, str]:
