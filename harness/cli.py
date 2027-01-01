@@ -360,7 +360,8 @@ def _print_event(t: str, d: dict, args) -> None:
             saved = int(d.get("tokens_saved") or 0)
             print(f"{DIM}Removed repeated, stale and noisy tool output (~{saved} tokens saved){RESET}")
         elif d.get("tier") == "round_reset":
-            print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
+            short = "; the newest message was shortened for the model" if d.get("newest_message_shortened") else ""
+            print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{short}{RESET}")
         else:
             print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
     elif t == "error":

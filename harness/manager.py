@@ -40,6 +40,7 @@ from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
+from . import authorship
 from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
 from . import sandbox as sandbox_mod
 from .sandbox import install_identity
@@ -470,6 +471,7 @@ class Manager:
         App's that can't be taken up waits (`not_resumed`) and holds up none of the others."""
         def left(rows: list[dict]) -> list[dict]:
             return [s for s in rows if not app_id or s["id"] not in self.tasks and (only is None or s["id"] in only)]
+        self.db.close_left_app_tool_calls(app_id, self.tasks)  # an App's other sessions may be at work by now (#1363)
         db = self.db.for_app(app_id) if app_id else self.db
         for s in left(db.sessions.sessions_with_run_flag(END_PENDING)):
             if s["status"] not in ACTIVE:
@@ -1620,7 +1622,7 @@ class Manager:
                     cp.summary, parent, int(turn))
                 context, base_context = self._digest_context(parent, saved_context, log_digest, prompt)
             else:
-                base_context = saved_context
+                base_context = authorship.marked(saved_context, self.runner.log_senders(parent))
                 context = base_context + [{"role": "user", "content": prompt}]
             # The fork may run on another backend than its parent: its prompt follows the session it becomes (#641).
             backend = choice["backend"] if choice is not None else parent.get("backend", "local")

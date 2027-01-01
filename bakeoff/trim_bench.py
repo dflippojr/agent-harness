@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from bakeoff import prefix_diff
-from harness import compaction, tools
+from harness import authorship, compaction, tools
 from harness.compaction import TrimRules
 
 CONTEXT_TOKENS = 65536      # config/harness.yaml's local models
@@ -317,7 +317,7 @@ def prompt_digests() -> dict:
                 for arm in ARMS[:2]:
                     prompts = hashlib.sha256()
                     replay(steps, arm, mask, n, on_prompt=lambda context, sink=prompts: sink.update(
-                        json.dumps(context, sort_keys=True).encode("utf-8")))
+                        json.dumps(authorship.for_model(context), sort_keys=True).encode("utf-8")))
                     digests[f"{name} | {n} | mask={mask} | {arm.name}"] = prompts.hexdigest()
     return digests
 
