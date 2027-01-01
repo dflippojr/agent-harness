@@ -17,7 +17,7 @@ ORIGIN = "origin"
 HARNESS, REQUEST, INFORMATION = "harness", "request", "information"
 CARRIED = "carried"    # on a summary: the messages sent to the session that it stands for
 WHOLE = "whole"        # on a shortened message: its whole text, for when there is room again
-RATIO = "ratio"        # on a shortened message: the characters a token that the room for it was measured by
+RATIO = "ratio"        # on a shortened message: its characters a token, by the last call that had it whole
 PRIVATE = frozenset({ORIGIN, CARRIED, WHOLE, RATIO})
 EVENT_ORIGINS = {"user_message": REQUEST, "app_context": INFORMATION}
 
@@ -33,6 +33,7 @@ REQUESTS_NOTE = ("Requests sent to you after the first message follow, {count} m
                  "for word except where one says that its middle is left out. Others before them can be missing to "
                  "save room. The saved state may be older than they are. Where the two differ, go by the requests, and "
                  "by the newest one first. Earlier ones may be done already: check before you redo one.")
+LEFT_OUT_NOTE = "Some earlier messages are left out to save room."
 
 
 def harness_message(content: str, **private) -> dict:
@@ -73,6 +74,12 @@ def sent(messages: list[dict], known: dict[str, str] | None = None) -> list[dict
 
 def newest_shortened(messages: list[dict], known: dict[str, str]) -> bool:
     return any(WHOLE in m for m in [m for m in sent(messages, known) if m[ORIGIN] == REQUEST][-1:])
+
+
+def restored(before: list[dict], after: list[dict]) -> bool:
+    """Whether a message that is shortened in `before` is whole in `after`."""
+    cut = {m[WHOLE] for m in before if WHOLE in m}
+    return any(m.get("content") in cut for m in after)
 
 
 def limit_chars(context_tokens: int) -> int:
@@ -133,10 +140,12 @@ def within(older: list[dict], newer: list[dict], limit: float, room: float = flo
     return [kept[i] for i in sorted(kept)]
 
 
-def standing(kept: list[dict]) -> list[dict]:
+def standing(kept: list[dict], complete: bool = True) -> list[dict]:
     """The messages a reset context holds for `kept`. Information comes first, under a note of its own, so that the note
     on the requests, which tells the model what to follow, never stands for it."""
     information = [m for m in kept if m[ORIGIN] == INFORMATION]
     requests = [m for m in kept if m[ORIGIN] == REQUEST]
     out = [harness_message(INFORMATION_NOTE.format(count=len(information))), *information] if information else []
-    return [*out, harness_message(REQUESTS_NOTE.format(count=len(requests))), *requests] if requests else out
+    if requests:
+        return [*out, harness_message(REQUESTS_NOTE.format(count=len(requests))), *requests]
+    return out if complete else [*out, harness_message(LEFT_OUT_NOTE)]

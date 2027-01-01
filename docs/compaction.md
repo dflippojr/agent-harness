@@ -482,13 +482,15 @@ limit too. Above the limit:
   refused a prompt or the window cut off a reply, and the request doesn't fit the
   window beside the rest and the room for a reply. The text says that the missing
   part can hold a limit or a condition, and to ask or go carefully. Before each
-  call the harness checks, by the server's own count, whether a reset would now
-  make it whole, and if so resets.
+  call the harness checks, by the server's own counts, whether a reset would now
+  make it whole. If so it resets, which also drops the exchanges before the latest
+  one.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
 - Context blocks come last, and are left out when they don't fit.
-- The note on requests says that others can be missing.
+- The note on requests says that others can be missing. Where no older request is
+  kept, a note says that some earlier messages are left out.
 
 When the newest message is shortened, the `compaction` event has
 `newest_message_shortened: true`, and the transcript and the command line say so

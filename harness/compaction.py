@@ -568,17 +568,17 @@ def reset_again(messages: list[dict]) -> bool:
 
 
 def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None,
-                      room: float = float("inf"), squeeze: bool = False) -> list[dict]:
+                      room: float = float("inf"), squeeze: bool = False, scale: float = 1) -> list[dict]:
     """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
     stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
-    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:
-    authorship.senders."""
+    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). One character of
+    theirs takes the room of 1 / `scale` others. `known`: authorship.senders."""
     head_n, tail_i = _head_len(messages), _reset_tail(messages)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
     front = [*messages[:head_n], authorship.harness_message(
         f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
         authorship.harness_message(ROUND_CONTINUE)]
     room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
-    kept = authorship.within(authorship.sent(messages[head_n:tail_i], known), authorship.sent(messages[tail_i:], known),
-                             limit, room, squeeze)
-    return [*front, *authorship.standing(kept), *messages[tail_i:]]
+    older = authorship.sent(messages[head_n:tail_i], known)
+    kept = authorship.within(older, authorship.sent(messages[tail_i:], known), limit, room * scale, squeeze)
+    return [*front, *authorship.standing(kept, len(kept) == len(older)), *messages[tail_i:]]
