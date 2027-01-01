@@ -361,6 +361,21 @@ def test_a_server_with_a_smaller_window_than_configured_gets_a_prompt_that_fits(
     assert LICENCE in got and blocks[0] not in got and blocks[2] in got, "the oldest go, and no more than needed"
 
 
+def test_a_server_with_a_smaller_window_does_not_refuse_once_for_each_block(tmp_path, monkeypatch):
+    """The size of the refused prompt says how large the window is at most, and the room is measured by that."""
+    monkeypatch.setattr(test_reset_room, "WINDOW", WINDOW // 2)
+    blocks = [f"Block {n}: " + "b" * 3_000 for n in range(36)]
+    model = Dense(says("read"), says("licensed"), reply=1000)
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *(("app_context", block) for block in blocks))
+            return (await ask(m, sid, LICENCE))["stop_reason"]
+    assert asyncio.run(body()) == "final_message" and model.refused == 1
+
+
 @pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
 @pytest.mark.parametrize("number", [1, 10, 99_999_999])
 def test_each_refusal_costs_a_block_whatever_number_the_server_names(tmp_path, start, number):
@@ -424,7 +439,8 @@ def test_a_note_on_information_never_speaks_of_a_request(step, gone, answered):
         introduced(context, known)
         context = authorship.without_information(context, known, size)
         assert authorship.left_out(context) >= 1
-    introduced(context, known)
+    counts = introduced(context, known)
+    assert step != "refusal" or counts == ([1] if gone == 2 else []), "only B3 stands right behind a block that goes"
     assert all(text in texts(context) for kind, text in SAID if kind == "user_message") or "summary" in step
 
 
