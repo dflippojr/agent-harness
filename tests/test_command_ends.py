@@ -219,10 +219,14 @@ REAL = [
      "RuntimeError: set up - broke"),
     ("ERROR test_y.py - ImportError: no - module", "test_y.py", "ImportError: no - module"),
     ("ERROR test_y.py", "test_y.py", "error"),
+    # the message of a file that could not be read can name a test
+    ("ERROR test_y.py - Failed: test_y.py::test_b: in \"parametrize\" the number of names (2):", "test_y.py",
+     "Failed: test_y.py::test_b: in \"parametrize\" the number of names (2):"),
+    ("ERROR test_y.py - ImportError: no b.py::c[x] - y", "test_y.py", "ImportError: no b.py::c[x] - y"),
 ]
 
 
-@pytest.mark.parametrize("line,nodeid,message", REAL, ids=[nodeid for _, nodeid, _ in REAL])
+@pytest.mark.parametrize("line,nodeid,message", REAL, ids=[f"{n}-{line[1]}" for n, line in enumerate(REAL)])
 def test_a_failed_test_is_read_with_any_name(line, nodeid, message):
     (found,) = parse_pytest(f"=== short test summary info ===\n{line}\n=== 1 failed in 0.12s ===\n")
     assert (found["nodeid"], found["message"]) == (nodeid, message)
