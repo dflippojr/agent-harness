@@ -44,13 +44,13 @@ class Clock:
 
 
 class SteppedClock:
-    """The real clock, and a wall clock that somebody can set to another time."""
+    """The real clock, and a wall clock that somebody can set to another time (`step`) or stop (`stopped`, its time)."""
 
-    def __init__(self):
-        self.step = 0.0
+    def __init__(self, stopped: float | None = None):
+        self.step, self.stopped = 0.0, stopped
 
     def time(self) -> float:
-        return time.time() + self.step
+        return (time.time() if self.stopped is None else self.stopped) + self.step
 
     def monotonic(self) -> float:
         return time.monotonic()
@@ -176,6 +176,16 @@ def test_codex_counts_a_spending_limit_as_a_window(manager, clock, more, seconds
     assert wait_after(manager, clock, "codex", record) == seconds
 
 
+@pytest.mark.parametrize("five_hours, more, seconds", [
+    (100, {}, 30 * MINUTE), (100, {"spendControlReached": True}, 2 * DAY), (40, {}, 2 * DAY),
+], ids=["the-window", "spend-control-too", "only-the-spending-limit"])
+def test_codex_says_by_the_type_that_a_window_is_reached_and_not_the_spending_limit(manager, clock, five_hours, more,
+                                                                                    seconds):
+    spent = {"limit": "20", "used": "20", "remainingPercent": 0, "resetsAt": NOW + 2 * DAY}
+    record = codex(window(300, five_hours, 30 * MINUTE), window(10080, 40, 4 * DAY), individualLimit=spent, **more)
+    assert wait_after(manager, clock, "codex", record) == seconds
+
+
 def test_a_codex_turn_that_fails_on_a_limit_waits_for_the_full_window_of_the_last_report(manager, clock):
     report = codex(window(300, 100, 30 * MINUTE), window(10080, 40, 4 * DAY), reached=None)
     assert wait_after(manager, clock, "codex", report, codex_failed()) == 30 * MINUTE
@@ -212,7 +222,10 @@ CLAUDE_FAILED = {"type": "result", "subtype": "success", "is_error": True, "num_
     (claude("rejected", "seven_day", 0.4, 4 * DAY, five_hour=(1.0, 30 * MINUTE), seven_day=(0.4, 4 * DAY)), 30 * MINUTE),
     (claude("rejected", "seven_day_opus", 1.0, 4 * DAY, five_hour=(0.2, 30 * MINUTE), seven_day=(0.6, 3 * DAY)), 4 * DAY),
     (claude("rejected", "five_hour", 1.0, NO_TIME, five_hour=(1.0, 30 * MINUTE)), 30 * MINUTE),
-], ids=["named", "week-not-full", "both-full", "named-one-not-full", "a-window-of-its-own", "time-only-in-the-list"])
+    (claude("rejected", "five_hour", 0.99, NO_TIME, five_hour=(0.99, 30 * MINUTE), seven_day=(0.4, 4 * DAY)),
+     30 * MINUTE),
+], ids=["named", "week-not-full", "both-full", "named-one-not-full", "a-window-of-its-own", "time-only-in-the-list",
+        "time-only-in-the-list-and-rounded-down"])
 def test_claude_waits_for_the_window_that_is_full(manager, clock, record, seconds):
     assert wait_after(manager, clock, "claude", record) == seconds
 
@@ -376,12 +389,20 @@ def in_seconds(seconds: float) -> float:
     return time.time() - NOW + seconds
 
 
-def test_a_codex_session_goes_on_when_its_five_hours_are_over(tmp_path):
+def test_a_codex_session_goes_on_when_its_five_hours_are_over(tmp_path, monkeypatch):
+    clock = SteppedClock()
+    monkeypatch.setattr(hosted_runs, "time", clock)
+    monkeypatch.setattr(hosted_runs, "LIMIT_LOOK_SECONDS", 0.2, raising=False)
+    resets_in = in_seconds(HOUR)
+
     async def body():
         run = Run(tmp_path, "codex", [
-            [codex(window(300, 100, in_seconds(3)), window(10080, 40, in_seconds(4 * DAY)))], ANSWERS["codex"]])
+            [codex(window(300, 100, resets_in), window(10080, 40, in_seconds(4 * DAY)))], ANSWERS["codex"]])
         await run.m.start()
         sid = run.m.create("go on", backend="codex")["id"]
+        s = await wait_status(run.m, sid, "waiting_limit")
+        assert (s["run"]["limit_resets_at"], run.starts()) == (NOW + resets_in, 1)
+        clock.step = HOUR               # the five hours are over, the week isn't
         s = await wait_status(run.m, sid, "done", "failed", timeout=12)
         assert (s["status"], s["answer"], run.starts()) == ("done", "went on", 2)
         await run.m.stop()
@@ -474,17 +495,20 @@ def test_a_clock_that_is_put_right_over_a_restart_does_not_make_the_wait_longer(
 @pytest.mark.parametrize("step", [2 * HOUR, -2 * HOUR], ids=["put-forward", "put-back"])
 def test_a_clock_that_is_put_right_during_the_wait_does_not_make_it_longer(tmp_path, monkeypatch, step):
     """Put forward past the reset, the session goes on at the next look. Put back, it goes on after the time it meant to
-    wait, not two hours later."""
-    clock = SteppedClock()
+    wait, not two hours later. That clock stands still, so the reset is as far away when the CLI names it, however long
+    the CLI takes to start."""
+    clock = SteppedClock(stopped=None if step > 0 else time.time())
     monkeypatch.setattr(hosted_runs, "time", clock)
     monkeypatch.setattr(hosted_runs, "LIMIT_LOOK_SECONDS", 0.2, raising=False)
-    wait = HOUR if step > 0 else 4.0
+    wait = HOUR if step > 0 else 2.0
+    resets_in = clock.time() - NOW + wait
 
     async def body():
-        run = Run(tmp_path, "codex", [[codex(window(300, 100, in_seconds(wait)))], ANSWERS["codex"]])
+        run = Run(tmp_path, "codex", [[codex(window(300, 100, resets_in))], ANSWERS["codex"]])
         await run.m.start()
         sid = run.m.create("go on", backend="codex")["id"]
-        await wait_status(run.m, sid, "waiting_limit")
+        s = await wait_status(run.m, sid, "waiting_limit")
+        assert s["run"]["limit_resets_at"] == NOW + resets_in
         await asyncio.sleep(0.5)        # the wait has begun
         clock.step = step
         s = await wait_status(run.m, sid, "done", "failed", timeout=12)
