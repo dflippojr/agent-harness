@@ -448,10 +448,15 @@ def test_an_unknown_tool_leaves_nothing_to_deliver(clock):
 
 # The limit is one of each outage
 
-def _stream(clock, lines: list[str], lasts: float = 0, error: Exception | None = None) -> httpx.Response:
+def _stream(clock, lines: list[str], lasts: float = 0, error: Exception | None = None,
+            keepalives: int = 0) -> httpx.Response:
+    """`lines` at once, then a keepalive every 15 s as the Server sends them, then nothing for `lasts` seconds."""
     class Body(httpx.SyncByteStream):
         def __iter__(self):
             yield "".join(line + "\n\n" for line in lines).encode()
+            for _ in range(keepalives):
+                clock.now += 15
+                yield b": keepalive\n\n"
             clock.now += lasts
             if error is not None:
                 raise error
@@ -494,9 +499,49 @@ def test_a_quiet_stream_that_a_proxy_cuts_again_and_again_goes_on(clock, error):
     assert left == []
 
 
+SILENT = httpx.ReadTimeout("silent")
+
+
+@pytest.mark.parametrize("back", [True, False], ids=["comes back", "stays away"])
+@pytest.mark.parametrize(("lasts", "error"), [(90, SILENT), (0, httpx.ReadError("broken")), (0, None)],
+                         ids=["silent", "breaks", "ends"])
+@pytest.mark.parametrize("how", ["run", "attach", "events"])
+def test_an_outage_after_a_long_quiet_stream_has_the_whole_time_again(clock, how, lasts, error, back):
+    """The stream got over one outage, then brought only keepalives for longer than the limit: a run that waits for an
+    approval."""
+    server, streams = StandIn(), []
+
+    def down(request):
+        if not is_stream(request):
+            return None
+        streams.append(clock.now)
+        if len(streams) == 2:
+            return _stream(clock, [": connected"], lasts, error, keepalives=60)
+        if back and len(streams) > 2 and clock.now >= streams[2] + 500:
+            return None
+        return httpx.ConnectError("refused", request=request)
+    server.down = down
+
+    def follow(client):
+        if how == "events":
+            return next(client.events("s1"))["type"] == "run_finished"
+        return drive(client, how, order_tool(lambda n: None)).events[-1]["type"] == "run_finished"
+    with server.client() as client:
+        if back:
+            assert follow(client)
+        else:
+            with pytest.raises(httpx.ConnectError):
+                follow(client)
+    waits = clock.waits[1:]  # the first is the one of the earlier outage
+    assert waits[:5] == [1, 2, 4, 8, 16] and (500 <= sum(waits) < 600 if back else sum(waits) == 600)
+
+
 @pytest.mark.parametrize(("lines", "lasts", "error"), [
     ([], 0, None), ([": connected"], 0, None), ([": connected"], 0, httpx.ReadError("broken")),
-    ([], 90, httpx.ReadTimeout("silent"))], ids=["empty", "ends", "breaks", "silent"])
+    ([], 90, SILENT), ([": connected"], 90, SILENT), ([": connected", ": keepalive"], 0, httpx.ReadError("broken")),
+    ([], 10, None), ([], 10, httpx.ReadError("broken"))],
+    ids=["empty", "ends", "breaks", "silent", "silent after its first line", "breaks after a keepalive",
+         "ends late without a line", "breaks late without a line"])
 def test_a_stream_that_never_works_ends_too(clock, lines, lasts, error):
     server = StandIn(retry_seconds=300)
     server.down = lambda request: _stream(clock, lines, lasts, error) if is_stream(request) else None
