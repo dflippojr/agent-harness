@@ -60,9 +60,18 @@ class ToolsOnlyUnsupported(CliBackendError):
     """This backend can't be limited to an App's tools, so an App-tools-only session refuses to run on it (#329)."""
 
 
+# How long a session waits at a usage limit (`HostedRuns._limit_over`).
+LIMIT_RETRY_SECONDS = 300               # when the CLI names no time to come, and between two starts at a limit that stays
+LONGEST_LIMIT_SECONDS = 7 * 86400       # the most when the length of the full window, or of the wait, isn't known
+LIMIT_LOOK_SECONDS = 60                 # how often the wait looks at the clock, which can be set meanwhile
+
+
 class CliLimitError(Exception):
-    def __init__(self, reset_at: float = 0):
-        self.reset_at = reset_at
+    """The CLI's usage limit is reached until `reset_at` (0 when it names no time). `window` is the length of the full
+    window in seconds (0 when it isn't known)."""
+
+    def __init__(self, reset_at: float = 0, window: float = 0):
+        self.reset_at, self.window = reset_at, window
 
 
 # On `run`: the ids of the approvals whose request the CLI has no answer to yet, for a restart (`_note_unanswered`).
@@ -218,9 +227,8 @@ class HostedRuns:
                 self._note_unanswered(sid)  # a CLI restarted within this daemon, or a run resumed without the Manager
             s = self._live(sid)
             if s["status"] == "waiting_limit":
-                delay = max(0, float(s["run"].get("limit_resets_at") or 0) - time.time())
-                if delay:
-                    await asyncio.sleep(delay)
+                await self._wait_for_limit(float(s["run"].get("limit_resets_at") or 0),
+                                           float(s["run"].get("limit_wait_seconds") or LONGEST_LIMIT_SECONDS))
                 await self.aset_status(sid, "queued")  # still holding its place (HOLDS_PLACE)
             backend_session_id = str(s["run"].get("backend_session_id") or "")
             credential, use_api_key, api_key = self._cli_credentials(sid, s, backend_name)
@@ -504,13 +512,37 @@ class HostedRuns:
                 self.bus.emit(sid, "backend_fallback", {"backend": backend_name, "auth": "api_key"})
             await self.db.for_session(sid).awrite(fall_back)
             return
-        reset = limit.reset_at or time.time() + 300
+        reset = self._limit_over(limit, float(s["run"].get("limit_resets_at") or 0))
 
         def wait_for_limit() -> None:  # one commit, so nobody sees waiting_limit without when it resets
-            self.db.sessions.patch_run(sid, limit_resets_at=reset)
+            self.db.sessions.patch_run(sid, limit_resets_at=reset, limit_wait_seconds=reset - time.time())
             self._status_writer(sid, "waiting_limit", {})()
             self.bus.emit(sid, "limit_waiting", {"backend": backend_name, "resets_at": reset})
         await self.db.for_session(sid).awrite(wait_for_limit)
+
+    @staticmethod
+    def _limit_over(limit: CliLimitError, earlier: float) -> float:
+        """When a session goes on after a usage limit. That is when the CLI says the limit ends, with three exceptions:
+
+        - a window ends at most its own length from now, so a later time (a clock that is off) is cut to that;
+        - a time that has passed, or none, is LIMIT_RETRY_SECONDS from now;
+        - `earlier` is when this run's last wait at a limit ended (0 if there was none). If the limit is still there
+          then, the CLI starts again LIMIT_RETRY_SECONDS after that at the soonest, whatever time it names.
+
+        So two waits of a run end at least LIMIT_RETRY_SECONDS apart: at most 13 starts in any hour."""
+        now = time.time()
+        over = min(limit.reset_at, now + (limit.window or LONGEST_LIMIT_SECONDS))
+        if over <= now:
+            over = now + LIMIT_RETRY_SECONDS
+        return max(over, min(earlier, now) + LIMIT_RETRY_SECONDS) if earlier else over
+
+    @staticmethod
+    async def _wait_for_limit(until: float, longest: float) -> None:
+        """Wait until the clock says `until`, and at most `longest` seconds: as far away as it was at the limit, by the
+        clock of then. So a clock that is set meanwhile, or over a restart, doesn't make the wait longer."""
+        end = time.monotonic() + longest
+        while (left := min(until - time.time(), end - time.monotonic())) > 0:
+            await asyncio.sleep(min(left, LIMIT_LOOK_SECONDS))
 
     @staticmethod
     def _secret_marker(path: str) -> tuple[int, int] | None:
@@ -639,14 +671,13 @@ class HostedRuns:
                 self.bus.emit(sid, "billing_warning", {"backend": s["backend"], "message": warning})
         stop = float(backend.stop_at_utilization or 0)
         if event.limit_reached or (stop and float(event.info.get("utilization") or 0) >= stop):
-            raise CliLimitError(event.resets_at)
+            raise CliLimitError(event.resets_at, event.window)
 
     async def _cli_result(self, sid: str, cli, result: Result) -> bool:
         """The CLI's turn ended: wait out a usage limit, run the messages queued meanwhile as the next turn (the
         turn-based CLIs), or finish the run."""
         if result.limit_reached:
-            latest = self._live(sid)["run"].get("rate_limits") or {}
-            raise CliLimitError(float(latest.get("resetsAt") or 0))
+            raise CliLimitError(result.resets_at, result.window)
         if getattr(cli, "has_followups", False):
             await cli.continue_followups()
             return False

@@ -115,9 +115,9 @@ vendor's records to a small set of neutral events (`harness/backends/events.py`)
 | `Delta(kind, text)` | streamed text or reasoning |
 | `Assistant(content, tool_calls)` | an assistant message and the tool calls it makes |
 | `ToolResult(id, name, ok, output, seconds)` | a tool call's outcome |
-| `RateLimits(info, limit_reached, resets_at)` | the provider's usage windows in the shared 0..1 shape |
+| `RateLimits(info, limit_reached, resets_at, window)` | the provider's usage windows in the shared 0..1 shape; at a reached limit, when it ends and how long its window is |
 | `PermissionRequest(request_id, tool, args, call_id)` | the CLI asks before a tool call |
-| `Result(answer, usage, turns, cost, is_error)` | the turn's end; `limit_reached` when it ended on a usage limit |
+| `Result(answer, usage, turns, cost, is_error)` | the turn's end; `limit_reached` when it ended on a usage limit, with `resets_at` and `window` |
 | `Error(message)` | a failure that ends the run |
 
 A translator keeps only its own session's parse state (tool names by call id, Codex's items, Cursor's aggregate
@@ -130,6 +130,34 @@ only through `SessionStore.patch_run` (`db.sessions.patch_run`), which merges fi
 or Docker: OpenCode's fixtures are recorded from the real CLI; the Claude Code, Codex and Cursor ones are assembled from
 the verified protocol notes (each fixture folder's README says how), so a format change in a new CLI version shows up
 as a fixture diff. The transports' old names are still importable from `harness/cli_backends.py` for one release.
+
+## How long a session waits at a usage limit
+
+Every time is a number of seconds since 1970, so none has a time zone. The harness reads no time from a CLI's text.
+
+| CLI | How it reports a limit | Window and share used | When it ends |
+| --- | --- | --- | --- |
+| Claude Code | `rate_limit_event` with `status: rejected` | `rateLimitType` and `utilization` (0 to 1), and each window in `unifiedWindows` | `resetsAt` of the named window, and of each in `unifiedWindows` |
+| Claude Code | a failed `result` with "rate limit" in its text | none; the last `rate_limit_event` of the same process counts if a window in it is full | as above |
+| Codex | `account/rateLimits/updated` with a `rateLimitReachedType` or `spendControlReached` | `primary` and `secondary`, each with `usedPercent` (0 to 100) and `windowDurationMins`; a spending limit in `individualLimit` | `resetsAt` of each |
+| Codex | `turn/completed` with `status: failed` and "usage limit" in its error | none; the last `account/rateLimits/updated` of the same process counts | as above |
+| Cursor | a failed `result` with "rate limit", "usage limit" or "quota" in its text | none | never said |
+
+The session waits for the window that is full (100% or more). When several are full, it waits for the one that ends
+last. What the usage display shows is something else: Codex's longest window, full or not.
+
+- **No window is full, but Codex says that a limit is reached** (the workspace's credits are gone, for example): nothing
+  says which window has to end. The session looks again at the soonest time that is named, after an hour at most.
+- **No time is named, or it has passed:** the session looks again after 5 minutes.
+- **A clock is off:** a window can't end later than its own length from now, so the wait is never longer than that (7
+  days when the length isn't known). During the wait the clock is read every minute. Setting the clock
+  meanwhile doesn't make the wait longer. Nor does a restart of the Server, but then the whole length can count again.
+- **The limit is still there after the wait:** the next start is at least 5 minutes after the end of that wait, even when
+  the CLI names an earlier time. So a limit that stays starts the CLI at most 13 times in any hour. Falling back to an
+  API key is one more start, once in a run.
+
+`limit_waiting` and the run's `limit_resets_at` carry the time at which the session goes on. A message sent meanwhile
+waits with it. Cancelling the session ends the wait.
 
 ## Tool profiles for hosted backends (#638)
 

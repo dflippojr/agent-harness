@@ -35,7 +35,7 @@ from ..policy import MCP_SERVER, canonical_args
 from ..policy_paths import relative
 from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, path_field, quoted, statement, tool_card, with_direction
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
-                     ToolResult, obj, text_of)
+                     ToolResult, epoch, obj, text_of)
 
 # Thread items an App-tools-only Codex session may produce. Anything else means a built-in tool ran: the run stops.
 # Split mode (#427) turns off the same tools, except the plan tool, which touches no environment.
@@ -100,6 +100,7 @@ NETWORK_ITEM = re.compile(r"network#.*#([^#]+)#([^#]+)#([1-9][0-9]{0,4})#[0-9a-f
                           re.DOTALL)
 NETWORK_ITEM_PROTOCOLS = {"socks5-tcp": "socks5Tcp", "socks5-udp": "socks5Udp"}  # the others are spelled the same
 LIMIT_MARKERS = ("ratelimit", "rate_limit", "usage limit")
+NO_FULL_WINDOW_SECONDS = 3600.0  # the longest wait at a reached limit when no window in the report is full
 
 
 def rate_window(slot: str, value: dict) -> tuple[int, str, dict]:
@@ -116,18 +117,42 @@ def rate_window(slot: str, value: dict) -> tuple[int, str, dict]:
     return minutes, name, window
 
 
+def rate_windows(snapshot: dict) -> list[tuple[int, str, dict]]:
+    """The usage windows a report names (`rate_window`): none, one or two."""
+    return [rate_window(slot, value) for slot in ("primary", "secondary")
+            if isinstance(value := snapshot.get(slot), dict) and value.get("usedPercent") is not None]
+
+
+def limit_end(snapshot: dict) -> tuple[float, float]:
+    """When a reached limit is over, and the length of its window in seconds: of the windows that are full, the one that
+    ends last. A spending limit (`individualLimit`) with nothing left counts as one. `rateLimitReachedType` says that
+    a limit is reached, and not which window it is.
+
+    With no full window (the credits are gone, or a share was rounded down) nothing says what has to end. Then it is the
+    soonest end that is named, and no later than NO_FULL_WINDOW_SECONDS from now: too soon costs one more start of the
+    CLI, too late would outlast the limit. (0, 0) when no time is named."""
+    windows = [(epoch(window.get("resetsAt")), minutes * 60.0, window["utilization"] >= 1)
+               for minutes, _, window in rate_windows(snapshot)]
+    full = [(at, length) for at, length, is_full in windows if is_full]
+    spending = obj(snapshot, "individualLimit")
+    left = spending.get("remainingPercent")
+    if spending and (snapshot.get("spendControlReached") or (isinstance(left, (int, float)) and left <= 0)):
+        full.append((epoch(spending.get("resetsAt")), 0.0))
+    if full:
+        return max(full)
+    named = [at for at, _, _ in windows if at]
+    return (min(named), NO_FULL_WINDOW_SECONDS) if named else (0.0, 0.0)
+
+
 def rate_limits(snapshot: dict) -> dict:
-    """App-server's percent windows in the shared 0..1 shape: the longest window decides `utilization` and
-    `resetsAt`, and a reached limit (or spend control) makes the status `rejected`."""
+    """App-server's percent windows in the shared 0..1 shape, as the usage display shows them: the longest window decides
+    `utilization` and `resetsAt`, and a reached limit (or spend control) makes the status `rejected`. When a reached
+    limit ends is `limit_end`'s business."""
     windows: dict[str, dict] = {}
     ranked: list[tuple[int, str, float, float]] = []
-    for slot in ("primary", "secondary"):
-        value = snapshot.get(slot)
-        if not isinstance(value, dict) or value.get("usedPercent") is None:
-            continue
-        minutes, name, window = rate_window(slot, value)
+    for minutes, name, window in rate_windows(snapshot):
         windows[name] = window
-        ranked.append((minutes, name, window["utilization"], float(value.get("resetsAt") or 0)))
+        ranked.append((minutes, name, window["utilization"], float(window.get("resetsAt") or 0)))
     longest = max(ranked, default=(0, "", 0.0, 0.0))
     reached = snapshot.get("rateLimitReachedType") or ("spend_control" if snapshot.get("spendControlReached") else "")
     result = {**snapshot, "status": "rejected" if reached else "allowed", "unifiedWindows": windows}
@@ -351,6 +376,7 @@ class CodexTranslator:
         self.asked: set[object] = set()
         self.last_answer = ""
         self.token_usage: dict = {}
+        self.limits: dict = {}  # the latest usage report, for a turn that fails on a limit
 
     def translate(self, record: object) -> list[Event]:
         if not isinstance(record, dict):
@@ -372,9 +398,12 @@ class CodexTranslator:
                 self.token_usage = params["tokenUsage"]
             return []
         if method == "account/rateLimits/updated":
-            limits = rate_limits(obj(params, "rateLimits"))
-            return [RateLimits(limits, limit_reached=limits["status"] == "rejected",
-                               resets_at=float(limits.get("resetsAt") or 0))]
+            self.limits = obj(params, "rateLimits")
+            limits = rate_limits(self.limits)
+            reached = limits["status"] == "rejected"
+            resets_at, window = limit_end(self.limits) if reached else (
+                epoch(limits.get("resetsAt")), 60.0 * max((m for m, _, _ in rate_windows(self.limits)), default=0))
+            return [RateLimits(limits, limit_reached=reached, resets_at=resets_at, window=window)]
         if method in (COMMAND_APPROVAL, FILE_APPROVAL):
             return [self._approval(record, method, params)]
         if method == ELICITATION:
@@ -544,10 +573,12 @@ class CodexTranslator:
         error = turn.get("error")
         error_text = json.dumps(error, ensure_ascii=False) if error else ""
         usage = obj(self.token_usage, "last")
+        limit_reached = status == "failed" and any(x in error_text.lower() for x in LIMIT_MARKERS)
+        resets_at, window = limit_end(self.limits) if limit_reached else (0.0, 0.0)
         return Result(
             answer=self.last_answer or error_text, turns=1, is_error=status != "completed",
             subtype="success" if status == "completed" else status or "failed",
-            limit_reached=status == "failed" and any(x in error_text.lower() for x in LIMIT_MARKERS),
+            limit_reached=limit_reached, resets_at=resets_at, window=window,
             usage={"input_tokens": int(usage.get("inputTokens") or 0),
                    "output_tokens": int(usage.get("outputTokens") or 0),
                    "cached_input_tokens": int(usage.get("cachedInputTokens") or 0),
