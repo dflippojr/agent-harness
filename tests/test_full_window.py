@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import random
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ import test_reset_room
 from harness import authorship, cli, compaction, transcript
 from harness.apps import context_text
 from harness.llm import Completion
+from harness.runner import CUT_OFF_NUDGE
 from host_git import needs_host_git
 from test_checkpoints import make_repo, project_cfg
 from test_daemon import events, make_cfg, wait_status
@@ -426,7 +429,7 @@ def test_a_note_on_information_never_speaks_of_a_request(step, gone, answered):
                                  *({"role": "user", "content": text} for _, text in SAID)], known)
     if answered:
         context += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "Go on."}]
-    size = gone * 3000 - 1
+    size = gone * 3000 - 400    # the note takes up to 264 characters of what the blocks free
     if step.endswith("reset"):
         whole = compaction.apply_round_reset(context, {"goal": "g"}, 100_000, known)
         introduced(whole, known)
@@ -492,3 +495,141 @@ def test_the_person_reads_how_many_messages_of_blocks_are_left_out(tmp_path):
     assert (end, counts) == ("final_message", [1])
     assert "app context messages left out for the model: 1" in written and "blocks left out" not in written
     assert told(model.requests[-1])[0].startswith("1 information message(s)")
+
+
+def chars(messages: list[dict]) -> int:
+    return sum(compaction.message_chars(m) for m in messages)
+
+
+def without_oldest(context: list[dict], known: dict[str, str], count: int) -> list[dict]:
+    """`context` without its `count` oldest blocks, written out plainly."""
+    blocks = [i for i, m in enumerate(authorship.marked(context, known)) if m.get("origin") == "information"][:count]
+    row = 0
+    while context[blocks[-1] + 1 + row:] and context[blocks[-1] + 1 + row].get("origin") == "information":
+        row += 1
+    note = authorship.information_note(row, authorship.left_out(context) + count)
+    context = [note if i == blocks[-1] else None if i in blocks or "gone" in m else m for i, m in enumerate(context)]
+    return [m for m in context if m is not None]
+
+
+def conversation(*messages: str, marks: bool) -> tuple[list[dict], dict[str, str]]:
+    """A text that begins with "B" is a block, and "N" stands for a note from before about three blocks."""
+    known = authorship.senders([{"type": "app_context" if text[0] == "B" else "user_message", "data": {"content": text}}
+                                for text in messages])
+    context = [{"role": "user", "content": "first"}, {"role": "assistant", "content": "ok"}, *(
+        authorship.information_note(1, 3) if text == "N" else {"role": "user", "content": text} for text in messages)]
+    return authorship.marked(context, known) if marks else context, known
+
+
+def gone_by(context: list[dict], known: dict[str, str], size: float) -> int:
+    return authorship.left_out(authorship.without_information(context, known, size)) - authorship.left_out(context)
+
+
+# For each case: the texts, whether they have marks (only then the note introduces what follows), the characters to free,
+# and how many blocks that takes.
+JUST_SHORT = [
+    ("one just too small", ["B1" + "b" * 5_028, "B2" + "b" * 5_028, "Go on."], False, 5_000, 2),
+    ("one just large enough", ["B1" + "b" * 5_066, "B2" + "b" * 5_028, "Go on."], False, 5_000, 1),
+    ("several small ones", ["B%03d" % n + "b" * 96 for n in range(40)] + ["Go on."], False, 1_000, 10),
+    ("several small ones, introduced", ["B%03d" % n + "b" * 96 for n in range(40)] + ["Go on."], True, 1_000, 11),
+    ("a note from before", ["N", "B1" + "b" * 2_998, "Zip it.", "B2" + "b" * 2_998], True, 3_150, 1),
+    ("a note from before, not enough", ["N", "B1" + "b" * 2_998, "Zip it.", "B2" + "b" * 2_998], True, 3_250, 2),
+    ("one smaller than the note", ["B1" + "b" * 2_998, "B2", "B3" + "b" * 2_998, "B4" + "b" * 2_998], False, 2_960, 3),
+]
+
+
+@pytest.mark.parametrize("texts_, marks, size, count", [case[1:] for case in JUST_SHORT], ids=[case[0] for case in JUST_SHORT])
+def test_what_a_block_frees_is_counted_with_the_note_in_its_place(texts_, marks, size, count):
+    context, known = conversation(*texts_, marks=marks)
+    out = authorship.without_information(context, known, size)
+    assert out == without_oldest(context, known, count)
+    assert chars(context) - chars(out) >= size, "the room is there"
+    assert count == 1 or chars(context) - chars(without_oldest(context, known, count - 1)) < size, "and each block was needed"
+
+
+def test_as_few_blocks_go_as_are_enough():
+    """Random conversations, against a search that tries one block, two, three and so on."""
+    for seed in range(400):
+        r = random.Random(seed)
+        said = [r.choice("BBBBR") + str(n) + "b" * r.choice((0, 40, 300, r.randint(0, 6000))) for n in range(r.randint(1, 14))]
+        if r.random() < 0.4:
+            said.insert(r.randrange(len(said)), "N")
+        context, known = conversation(*said, marks=r.random() < 0.6)
+        blocks = sum(text[0] == "B" for text in said)
+        size = r.choice((r.randint(1, 400), r.randint(1, 20_000), sum(map(len, said)) - r.randint(0, 900)))
+        if not blocks or size <= 0:
+            continue
+        enough = [n for n in range(1, blocks + 1) if chars(context) - chars(without_oldest(context, known, n)) >= size]
+        assert authorship.without_information(context, known, size) \
+            == without_oldest(context, known, enough[0] if enough else blocks), seed
+
+
+def test_one_block_goes_at_least_when_asked_and_its_note_costs_no_second_one():
+    """What was refused can't stay as it is, also when the count says that it has room."""
+    context, known = conversation("B1", "B2", "B3" + "b" * 3_000, marks=False)
+    assert authorship.without_information(context, known, 0) is context
+    for size in (0, -5_000):
+        assert authorship.without_information(context, known, size, at_least_one=True) == without_oldest(context, known, 1)
+    assert gone_by(context, known, 1) == 3, "the two small ones free less than their note takes"
+
+
+def test_a_forced_reset_leaves_out_as_few_blocks_as_make_the_room():
+    said = [(f"B{n}" if n % 3 else f"R{n}") + "b" * 900 for n in range(12)]
+    context, known = conversation(*said, marks=True)
+    whole = chars(compaction.apply_round_reset(context, {"goal": "g"}, 100_000, known))
+    for free in range(200, 7_000, 170):
+        out = compaction.apply_round_reset(context, {"goal": "g"}, 100_000, known, whole - free, True)
+        assert chars(out) <= whole - free and all(text in texts(out) for text in said if text[0] == "R")
+        gone = authorship.left_out(out)
+        fewer = compaction.apply_round_reset(context, {"goal": "g"}, 100_000, known)
+        assert gone == 1 or chars(without_oldest(fewer, known, gone - 1)) > whole - free
+
+
+WORK = [("assistant", text) for n in range(8) for text in (f"chapter {n}: " + "w" * 20_000, "ok")]
+LAYOUTS = {     # the messages after the work, the characters that are over, and how many blocks that takes
+    "one just too small": (["B1" + "b" * 2_998, "B2" + "b" * 2_998, "B3" + "b" * 2_998], 2_970, 2),
+    "several small ones": (["B%03d" % n + "b" * 96 for n in range(60)], 2_920, 26),
+    "a note from before": (["N", "B1" + "b" * 2_998, "B2" + "b" * 2_998], 3_150, 1),
+    "one smaller than the note": (["B1" + "b" * 2_998, "B2", "B3" + "b" * 2_998, "B4" + "b" * 2_998], 2_960, 3),
+}
+
+
+@pytest.mark.parametrize("path", ["refused", "cut"])
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+def test_blocks_that_are_enough_together_with_their_note_spare_the_requests_a_summary(tmp_path, path, layout):
+    """Without a saved state a forced summary would cover the request, and the blocks after it would stay."""
+    said, over, count = LAYOUTS[layout]
+    model = Model(says("read"), None, says("licensed"))
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.95, 0.96, 0.97
+    cfg.models["fake"].max_tokens = 1_000
+
+    async def body():
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, ("user_message", TABS), *WORK)
+            s = m.db.sessions.get_session(sid)
+            context, known = conversation(*said, marks=False)
+            for text in known:
+                m.bus.emit(sid, "app_context", {"content": text})
+            m.db.sessions.update_session(sid, context=s["context"] + context[2:])
+
+            async def too_long():
+                """The size that the server names is the one at which `over` characters have to go."""
+                s = m.db.sessions.get_session(sid)
+                stored = s["context"] if path == "refused" else [*s["context"], {"content": ""}, {"content": CUT_OFF_NUDGE}]
+                size = chars(stored) + len(json.dumps(m.runner.tool_schemas(s, m.runner.workspace(s))))
+                if path == "refused":
+                    return await refusal(round((WINDOW - 1_000) / (1 - over / size)))()
+                m.cfg.models["fake"].max_tokens = reply = over * (WINDOW - 100) // size
+                used = round(reply * size / over)
+                assert WINDOW - reply < used <= WINDOW
+                return Completion(finish_reason="length", prompt_tokens=used - 1, completion_tokens=1)
+            model.steps[1] = too_long
+            return (await ask(m, sid, LICENCE))["stop_reason"], compactions(m, sid)
+    end, done = asyncio.run(body())
+    assert (end, done) == ("final_message", [("elide", count)])
+    got = texts(model.requests[-1])
+    assert TABS in got and LICENCE in got
+    assert [t for t in got if t[0] == "B"] == [t for t in said if t[0] == "B"][count:]
