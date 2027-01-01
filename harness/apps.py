@@ -395,7 +395,10 @@ class AppToolBroker:
             while row["status"] == "pending":
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
+                    if not self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False):
+                        row = self.db.sessions.get_app_tool_call(sid, call_id) or row
+                        if row["status"] == "done":
+                            break  # the App was told that its answer is accepted, so it counts (#1380)
                     raise ToolError(f"the app didn't return a result for {name} within {tool['timeout_seconds']} s")
                 # Quick answers keep the GPU slot (and llama-server's prompt cache); slow ones give it up.
                 if held and not waited and on_wait:
@@ -417,18 +420,25 @@ class AppToolBroker:
             self._events.pop(key, None)
             if waited and on_resume and not cancelled:
                 await on_resume()
+        if row["status"] != "done":  # its run ended, and nobody answered it
+            raise ToolError(f"the call of {name} was closed before the app returned a result")
+        return self.answer(row)
+
+    @staticmethod
+    def answer(row: dict) -> str:
+        """What the App answered to the call in `row`; a ToolError with its text if it said that the call failed."""
         if not row["ok"]:
-            raise ToolError(row["output"] or f"{name} failed in the app")
+            raise ToolError(row["output"] or f"{row['name']} failed in the app")
         return row["output"]
 
-    def cut_off(self, sid: str) -> bool:
+    def cut_off(self, sid: str) -> dict | None:
         """Inside the write that tells the agent that its running call was cut off, in the harness's own loop, and before
-        `run` forgets that call: close it, if it is one of an App's tool. Whether the App had answered it, which then
-        stands. False too for a call that the App never got."""
+        `run` forgets that call: close it, if it is one of an App's tool. The call, if the App had answered it: that answer
+        stands, and the agent gets it (#1380). None too for a call that the App never got."""
         close_open_app_calls(self.db.sessions, sid)
         executing = self.db.sessions.get_session(sid)["run"].get("executing") or {}
         row = self.db.sessions.get_app_tool_call(sid, executing.get("app_call_id") or "")
-        return row is not None and row["status"] == "done"
+        return row if row is not None and row["status"] == "done" else None
 
     def submit(self, sid: str, call_id: str, output: str, ok: bool, *, context=None) -> bool:
         def commit():

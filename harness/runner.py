@@ -105,9 +105,6 @@ RUN_FINISHED = "run_finished"
 BASE_IS_THE_PROJECTS = "base_is_the_projects"
 INTERRUPTED = ("Error: the daemon restarted while this tool call was running, so its effects are unknown. "
                "Check the workspace state before retrying.")
-# Of a call that the App had answered when it was cut off, before the agent got the answer.
-APP_ANSWERED = ("Error: the app had already answered this call when it was cut off, but you didn't get its answer. "
-                "The call may have taken effect, so check before you make it again.")
 # The user-role messages the loop adds itself when a reply has no tool calls (fake_model.py skips them, #588).
 CUT_OFF_NUDGE = "Your reply was cut off by the output limit. Continue, using the tools if needed."
 CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give your final answer."
@@ -1836,8 +1833,8 @@ class Runner(HostedRuns):
                 mutated.append(name)
 
             def interrupted() -> None:  # an App's call closes with that, if the start of the Server didn't close it
-                answered = self.app_tools is not None and self.app_tools.cut_off(sid)
-                self._put_result(sid, call, name, APP_ANSWERED if answered else INTERRUPTED, ok=False)
+                if not self._put_app_answer(sid, call, name):
+                    self._put_result(sid, call, name, INTERRUPTED, ok=False)
             await self.db.for_session(sid).awrite(interrupted)
             return None, None
         try:
@@ -2775,6 +2772,27 @@ class Runner(HostedRuns):
                 self.bus.emit(sid, "stuck", stop)
         self.db.for_session(sid).write(record_result)
 
+    def _put_app_answer(self, sid: str, call: dict, name: str) -> bool:
+        """Inside a write, of the running call that is being cut off: when it is one of an App's tool and the App has
+        answered it, put that answer where the agent finds it, as `_execute` would have. Whether it was."""
+        if self.app_tools is None or (row := self.app_tools.cut_off(sid)) is None:
+            return False
+        s = self.db.sessions.get_session(sid)
+        assert s is not None  # the caller's write has read it
+        try:
+            output, ok = utf8_text(self.app_tools.answer(row)), True
+            self._taint_from_result(s, name, {}, output)
+        except ToolError as e:
+            output, ok = utf8_text(self._error_result(s, name, {}, e)), False
+        stored = None
+        if ok:
+            output, stored = self._bound_native(s, output)
+            if stored is None and len(output) >= self.cfg.mask_min_chars:  # so that masking can give it back
+                stored = output
+        self._put_result(sid, call, name, output, ok=ok,
+                         artifact_content=stored if self.artifact_tool_available(s) else None)
+        return True
+
     def _stuck_caps(self) -> stuck.Caps:
         return stuck.Caps(self.cfg.stuck_nudge_after, self.cfg.stuck_stop_after, self.cfg.stuck_invalid_after)
 
@@ -3238,8 +3256,8 @@ class Runner(HostedRuns):
 
     async def _close_unresolved(self, sid: str, not_run: str, while_running: str = "") -> None:
         """Give each tool call the run ends without a result one, so the next run's context answers every call. In one
-        write, which closes the App's running call too: an answer of the App comes before it and the agent is told of it,
-        or after it and is refused (#1363)."""
+        write, which closes the App's running call too: an answer of the App comes before it and the agent gets it, or
+        after it and is refused (#1363, #1380)."""
         def close() -> None:
             s = self.db.sessions.get_session(sid)
             executing = (s["run"].get("executing") or {}).get("id")
@@ -3247,8 +3265,8 @@ class Runner(HostedRuns):
                 name, text = call["function"].get("name", ""), not_run
                 if while_running and call["id"] == executing:
                     text, executing = while_running, None  # a later call with this id did not start
-                    if self.app_tools is not None and self.app_tools.cut_off(sid):
-                        text = APP_ANSWERED
+                    if self._put_app_answer(sid, call, name):
+                        continue
                 self._put_result(sid, call, name, text, ok=False)
         await self.db.for_session(sid).awrite(close)
 

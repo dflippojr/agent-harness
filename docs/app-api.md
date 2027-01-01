@@ -915,12 +915,13 @@ call you have, or have answered since the restart, so it stays open and you don'
 
 When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
 
-- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. If the run ends, or the
-  Server restarts, before the agent has the answer, the agent doesn't get it. On the local model it is told that you had
-  answered.
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. On the local model the
+  agent gets the answer even if the run ends, or the Server restarts, before it had it. After the end of a run it reads the
+  answer in the next one. A hosted CLI doesn't get it any more once the run has ended.
 - **409**: the call was closed first. Nobody gets your answer.
 
-An answer that comes just as `timeout_seconds` are over can get 200 although the agent is told that there was none.
+The same goes for an answer that comes just as `timeout_seconds` are over: 200 and the agent gets it, or 409 and the agent is
+told that the time is over.
 
 **Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
 does: an order that you place after the cancel is placed. You see it in the 409 to your answer, so undo the action then, or
