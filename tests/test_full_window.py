@@ -179,6 +179,21 @@ def test_a_block_that_an_ordinary_reset_has_no_room_for_is_named_too(tmp_path):
         assert long in texts(request) and TABS in texts(request)
 
 
+def test_a_block_stays_when_only_the_estimate_calls_the_window_full(tmp_path):
+    """The server hasn't refused anything: a reset before the call leaves the block to it."""
+    block = "Context from the app: " + "b" * 170_000
+    model = Model(SAVE, says("read"), says("informed"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await inform(m, sid, block)
+            return [e["tier"] for e in events(m, sid, "compaction")], left_out(m, sid)
+    assert asyncio.run(body()) == (["round_reset"], [])
+    assert block in texts(model.requests[-1])
+
+
 def test_a_block_that_a_summary_has_no_room_to_carry_is_named_once(tmp_path):
     """A reset after a summary puts back what the summary carries. This block is past the limit for that."""
     block, long = "Context from the app: " + "b" * 15_000, "Build this: " + "r" * 12_000
@@ -210,5 +225,5 @@ def test_what_the_person_sent_is_no_block_whoever_else_sent_it():
     assert [m["content"] for m in out[:3]] == ["first", "ok", "both"]
     assert len(out) == 4 and out[3]["content"].startswith("2 ") and authorship.left_out(out) == 2
     assert authorship.without_information(out, known, 1_000_000) == out, "nothing is left to give up"
-    assert not any(authorship.PRIVATE & m.keys() for m in authorship.for_model(out))
+    assert all(m.keys() == {"role", "content"} for m in authorship.for_model(out)), "the count stays here"
     assert compaction.message_chars(out[3]) < 300
