@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from harness import cli_backends, namespace_audit
+from harness import backend_state, cli_backends, cli_domains, member_keys, namespace_audit
+from harness.accounts import AccountService
 from harness.config import BackendConfig
 from harness.llm import Completion
 from harness.manager import HarnessError, Manager
@@ -29,6 +31,8 @@ from harness.runner import ACTIVE, END_PENDING
 from host_git import needs_host_git
 from test_checkpoints import started
 from test_daemon import events, make_cfg, wait_status
+from test_end_and_restart_records import Cli, hosted, no_docker, works  # noqa: F401 - a fixture
+from test_leftover_card_deadline import _until
 from waits import scaled
 
 KINDS = ["native", "hosted"]
@@ -592,4 +596,106 @@ def test_a_client_that_goes_away_leaves_the_end_of_the_run_alone(tmp_path, monke
                 await cancel
             m.runner.chat = model
             await wait_status(m, m.create("another one")["id"], "done")
+    asyncio.run(body())
+
+
+# --- a stop that takes something away, and a message meanwhile --------------------------------------------------------
+
+async def signed_in(m, monkeypatch, who: str) -> tuple:
+    """A hosted session of an App's end user, or of a member with a key of their own, whose CLI works: its id, and what
+    takes the sign-in or the key away. `m.taking` is set once that is done with the sessions, and it goes on with `m.taken`."""
+    m.taking, m.taken = asyncio.Event(), asyncio.Event()
+
+    async def take(*_args, **_kwargs):
+        m.taking.set()
+        await m.taken.wait()
+    if who == "an end user":
+        monkeypatch.setattr(backend_state, "_probe_subscription", lambda *_args, **_kwargs: True)
+        monkeypatch.setattr(m.end_user_logins, "unlink", take)
+        app = m.db.main.credentials.create_api_key("planner", "sessions", kind="app")[0]["id"]
+        sid = m.create("order two", backend="claude", app=m.db.credentials.get_api_key(app), end_user="dana")["id"]
+        return sid, lambda: m.end_user_unlink(app, "dana", "claude")
+    keys = {"claude": "made-up"}
+    monkeypatch.setattr(m.member_keys, "open", lambda _user, backend: keys.get(backend, ""))
+    monkeypatch.setattr(m.member_keys, "delete", lambda _user, backend, _ctx: keys.pop(backend))
+    monkeypatch.setattr(cli_domains, "drop_end_user_volumes", take)
+    m.cfg.allowed_logins = ["owner@example.com"]
+    alice = AccountService(m).create("owner", "alice@example.com", "Alice")["user_id"]
+    sid = m.create("order two", backend="claude")["id"]
+    m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, owner_id=alice,
+                                                                     end_user=member_keys.end_user_id(alice)))
+    return sid, lambda: m.member_key_delete(alice, "claude")
+
+
+@pytest.mark.parametrize("sent", ["while the run ends", "while the run ends, the audit is slow", "after the run"])
+@pytest.mark.parametrize("who", ["an end user", "a member"])
+def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monkeypatch, no_docker, who, sent):
+    """Such a run would work with what is being removed, and the one who removes it would wait for the run's end. The
+    message is refused and can be sent again."""
+    async def body():
+        clis = []
+
+        def started(**_kwargs):
+            clis.append(Cli())
+            return clis[-1]
+        async with hosted(tmp_path, Cli()) as m:
+            m.runner.cli_factory = started
+            sid, take_away = await signed_in(m, monkeypatch, who)
+            await _until(lambda: works(m, sid), 30)
+            ends, go_on, record, settled = asyncio.Event(), asyncio.Event(), m.runner._record_cancel, m._settled_thread
+
+            async def hold_the_record(sid):
+                ends.set()
+                await go_on.wait()
+                await record(sid)
+            monkeypatch.setattr(m.runner, "_record_cancel", hold_the_record)
+            sends = []
+
+            async def slow_audit(fn, *args, **kwargs):      # until the message has its answer
+                if fn is namespace_audit.record and sent.endswith("slow"):
+                    await asyncio.wait(sends, timeout=scaled(10))
+                return await settled(fn, *args, **kwargs)
+            monkeypatch.setattr(m, "_settled_thread", slow_audit)
+            removal = asyncio.create_task(take_away())
+            await asyncio.wait_for(ends.wait(), scaled(10))
+            if sent != "after the run":
+                sends.append(asyncio.create_task(m.send(sid, "order three")))
+                await asyncio.sleep(0)
+            go_on.set()
+            await asyncio.wait_for(m.taking.wait(), scaled(10))
+            if sent == "after the run":
+                sends.append(asyncio.create_task(m.send(sid, "order three")))
+            with pytest.raises(HarnessError, match="in progress; retry when it finishes") as refused:
+                await asyncio.wait_for(sends[0], scaled(10))
+            assert refused.value.status == 409
+            assert m.db.sessions.get_session(sid)["status"] == "cancelled" and sid not in m.tasks and len(clis) == 1
+            assert "order three" not in [e["data"].get("content") for e in events(m, sid, "user_message")]
+            m.taken.set()
+            await asyncio.wait_for(removal, scaled(10))
+            await m.send(sid, "order four")     # nothing holds the session any more
+            await _until(lambda: len(clis) == 2 if who == "an end user" else
+                         m.db.sessions.get_session(sid)["status"] == "failed", 30)
+    asyncio.run(body())
+
+
+def test_a_run_that_fails_while_someone_waits_for_it_leaves_no_unread_error(tmp_path, model):
+    """asyncio logs an error that nobody has read, once its task is gone."""
+    async def body():
+        logged = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: logged.append(context["message"]))
+        async with server(config(tmp_path), model) as m:
+            async def fails():
+                raise RuntimeError("made up")
+
+            async def never():
+                await asyncio.Event().wait()
+            m._spawn_task("s-1", fails())
+            await m._run_over("s-1")
+            m._spawn_task("s-2", never())
+            await asyncio.sleep(0)
+            m.tasks["s-2"].cancel()
+            await m._run_over("s-2")        # a cancelled run is no error of the one who waits for it
+            await asyncio.sleep(0)
+            gc.collect()
+            assert m.tasks == {} and logged == []
     asyncio.run(body())
