@@ -344,6 +344,25 @@ def test_a_rewind_to_a_commit_that_tracks_an_ignored_file_is_refused(tmp_path, n
     asyncio.run(body())
 
 
+def test_a_tracked_file_that_a_newer_rule_of_the_hosts_own_names_goes_back_like_any_other(tmp_path, monkeypatch):
+    """The checkpoint has it, from before that rule."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        commit(ws, {"a.local": "A\n", "b.local": "A\n"}, "both tracked")
+        turn = checkpoint(m, sid)
+        hosts_own_ignore(tmp_path, monkeypatch, "*.local\n")
+        write(ws, {"a.local": "B\n"})
+        before = files(ws)
+        with failing(monkeypatch, "files"), pytest.raises(HarnessError, match="nothing was rewound: disk full"):
+            await m.rewind(sid, turn)
+        assert files(ws) == before
+        await m.rewind(sid, turn)
+        assert files(ws) == {**before, "a.local": ("file", b"A\n")}
+        await m.stop()
+
+    asyncio.run(body())
+
+
 # Git goes by bytes. macOS takes no such name as the first one, and makes the second one itself.
 ODD_NAMES = [*(["caf\udce9.key"] if sys.platform != "darwin" else []), "Icon\r.key", "two\r\nlines.key"]
 
@@ -1021,6 +1040,8 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
         for _ in range(10):
             shuffle(ws, dice, 5)
             turn = checkpoint(m, sid)
+            if dice.random() < 0.3:
+                hosts_own_ignore(tmp_path, monkeypatch, dice.choice([HOSTS, "", "*.txt\n*.local\n"]))
             shuffle(ws, dice, 5)
             before, git, commit_before = files(ws), everything(ws), sh(ws, "rev-parse", "HEAD")
             ignored = listed(ws, "ls-files", "-o", "-i", "-z", "--exclude-standard")

@@ -8,8 +8,8 @@ mechanism serves git projects and scratch workspaces. Commits sit on the hidden 
 
 What a rewind restores: every file `git add -A` would see (tracked, untracked, deleted). Git-ignored files
 (virtualenvs, build output) are neither snapshotted nor removed; a rewind after which git would no longer ignore one of
-them is refused, since the next save would commit it. What only `.git/info/exclude` or `core.excludesFile` names counts as
-any other file, here and in a save. A repository nested in the workspace (a clone)
+them is refused, since the next save would commit it. What only `.git/info/exclude` or a `core.excludesFile` names counts as
+any other file, here and in a save, which goes by the host user's own one. A repository nested in the workspace (a clone)
 is snapshotted as its plain files, never its own .git: restoring a checkpoint that has the clone brings its files
 back without their history, and rewinding to before the clone removes its directory, .git and ignored files included. For git
 projects the session branch is also reset to the HEAD recorded with the checkpoint; a HEAD that was detached then
@@ -379,11 +379,11 @@ class Store:
 
     # restore ----------------------------------------------------------------------------------------------------
     def plan(self, workspace: Path, sha: str, tmp: Path, tracked: set[str] | None = None,
-             again: set[str] | None = None) -> Plan:
+             commit: set[str] | None = None) -> Plan:
         """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything. With `tracked`, for
         a rewind, refuses when that would remove a file that git ignores, or take away the rule that names it. `tracked` are the
-        files in the workspace's own index that `.gitignore` files name all the same: git doesn't ignore those. `again` are
-        the files that the rewind puts back into that index (`tracked_again`): it refuses when git ignores one of them now."""
+        files in the workspace's own index: git doesn't ignore those, also when a rule names them. `commit` are the files that
+        the index will have after the rewind: it refuses when git ignores one of them now."""
         current, nested = self._tree_of(workspace, tmp / "now")
         tree = self._git(None, None, "rev-parse", f"{sha}^{{tree}}").out.strip()
         plan = self._plan(tree, current, nested)
@@ -401,16 +401,16 @@ class Store:
                 other = self._differ(tree, self._with(workspace, tree, unseen, tmp))
                 plan.changed = [path for path in plan.changed if path not in unseen or path in other]
             at = self._in_the_way(workspace, plan, unseen)
-            hidden = (again or set()) - self._listed(plan.current).keys()
-            named_again = sorted(path for path in hidden if _is_file(workspace, path))
+            hidden = (commit or set()) - tracked - self._listed(plan.current).keys()
+            again = sorted(path for path in hidden if _is_file(workspace, path))
         except OSError as e:
             raise Refusal(f"nothing was rewound: could not look through the files that git ignores: {_why(e)}", 409) from e
         if at:
             raise Refusal(f"nothing was rewound: {named(at)}, which git ignores, is in the way of a file of the checkpoint. "
                           "Delete it or move it out of the workspace, then rewind again", 409)
-        if named_again:     # not "delete it": the next save would commit that
-            it = "it" if len(named_again) == 1 else "them"
-            raise Refusal(f"nothing was rewound: git ignores {_some(named_again)} now, but the commit of that checkpoint tracks "
+        if again:       # not "delete it": the next save would commit that
+            it = "it" if len(again) == 1 else "them"
+            raise Refusal(f"nothing was rewound: git ignores {_some(again)} now, but the commit of that checkpoint tracks "
                           f"{it}, so a later save would commit what is in {it}. Rewind to another checkpoint", 409)
         return plan
 
@@ -744,22 +744,21 @@ def _is_file(workspace: Path, rel: str) -> bool:
     return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and all(projects._is_folder(workspace / folder) for folder in above)
 
 
-def named_in_index(workspace: Path) -> set[str]:
-    """The files in the workspace's index that a `.gitignore` names."""
+def tracked_files(workspace: Path) -> set[str]:
+    """The files in the workspace's index: git ignores none of them, whoever's rules name them."""
     if not (workspace / ".git").exists():
         return set()
-    return set(Store._names(projects.git(workspace, "ls-files", "-c", "-i", "-z", "--exclude-per-directory=.gitignore",
-                                         read_only=True, lossless=True).out))
+    return set(Store._names(projects.git(workspace, "ls-files", "-c", "-z", read_only=True, lossless=True).out))
 
 
-def tracked_again(workspace: Path, commit: str) -> set[str]:
-    """The files that a commit has and the workspace's index hasn't: git ignores none of them after `reset_branch`, whoever's
-    rules name them. None when the commit is missing, which that refuses."""
+def files_of(workspace: Path, commit: str) -> set[str]:
+    """The files of a commit, which are the index after `reset_branch`; none when it is missing, which that refuses."""
     if not commit or not (workspace / ".git").exists():
         return set()
-    has = projects.git(workspace, "ls-tree", "-r", "-z", "--name-only", commit, check=False, read_only=True, lossless=True)
-    now = projects.git(workspace, "ls-files", "-c", "-z", read_only=True, lossless=True)
-    return {*Store._names(has.out)}.difference(Store._names(now.out))
+    listed = projects.git(workspace, "ls-tree", "-r", "-z", "--name-only", commit, check=False, read_only=True, lossless=True)
+    if listed.refused is not None:      # git has not looked
+        raise listed.refused
+    return set(Store._names(listed.out))
 
 
 def reset_branch(workspace: Path, head: str, branch: str) -> None:
