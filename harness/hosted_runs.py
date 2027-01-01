@@ -375,7 +375,7 @@ class HostedRuns:
         self._unswept_runs.discard(sid)     # it removes what an earlier process left before it starts, or as it stops
         await self._take_over_stops(sid)
         if self.app_tools is not None:
-            self.app_tools.new_cli(sid)
+            self.app_tools.forget_handed(sid)
         await cli.start()
         prompt = ("The harness restarted; continue the task." if recovered else
                   next((m["content"] for m in reversed(s["context"][1:])
@@ -1002,7 +1002,7 @@ class HostedRuns:
         self.mcp_tokens.revoke(sid)
         self._mcp_grants.pop(sid, None)
         if self.app_tools is not None:
-            self.app_tools.new_cli(sid)
+            self.app_tools.forget_handed(sid)
         left_over = self._left_over_clis.pop(sid, None)
         cli = self._cli_sessions.pop(sid, None) or left_over
         if cli is None:

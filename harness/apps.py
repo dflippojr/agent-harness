@@ -471,9 +471,9 @@ class AppToolBroker:
         if had.intersection(unread):
             self.db.sessions.patch_run(sid, **{APP_UNREAD: [call_id for call_id in unread if call_id not in had]})
 
-    def new_cli(self, sid: str) -> None:
-        """No CLI of this session's has been handed an answer: the last one has ended, and the next one may ask again for
-        what the last one didn't report."""
+    def forget_handed(self, sid: str) -> None:
+        """As a CLI of this session's ends, and before the next one starts: what the last one was handed and didn't report,
+        the next one may ask for again."""
         self._handed.pop(sid, None)
 
     def submit(self, sid: str, call_id: str, output: str, ok: bool, *, context=None) -> bool:
