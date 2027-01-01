@@ -460,8 +460,8 @@ than they are, and where the two differ the messages count, the newest first.
 
 The kept messages share a limit of 0.3 characters for each token of the window:
 19,660 characters for 65,536 tokens, a tenth of the window at three characters a
-token. Messages in the latest exchange stay in any case, and use up the limit
-too. Above the limit:
+token. Messages in the latest exchange stay in any case, and its requests use up
+the limit too. Above the limit:
 
 - The newest request stays whole, also when it alone is over the limit: it is
   what the model is working on.
@@ -477,17 +477,19 @@ its own: nudges, the saved state, the next-step message, this note, summaries.
 The key goes with the context through checkpoints, rewinds and forks, and is
 taken out of every request to the model server.
 
-A conversation that began before these marks has none on its system message. In
-it, a message counts as sent only if the session's own event log holds it. So a
-fork made back then still loses the later requests it inherited, but not its
-instruction. A request that an earlier reset dropped doesn't come back.
+A conversation that began before these marks has none on its system message, and
+neither has a fork of it. There, a message counts as sent only if the event log
+of the session, or of one it was forked from, holds it. If such a parent has
+been deleted, the later requests inherited from it are dropped at the next
+reset; the fork's instruction stays. A request that a reset dropped before this
+change doesn't come back.
 
 A **summary** keeps the messages it stands for beside it, unseen by the model,
 and the next reset puts them back under the same limit. In a conversation that
-has been reset, a summary leaves them in the context itself. The exception is a
-newest request that alone is over the limit: until the next reset the model then
-has only the summary's words for it, because the summary is what gets that
-context under the window again.
+has been reset, a summary leaves them in the context itself. The one exception is
+a newest request over the limit with which the context would still be more than
+`summarize_at` of the prompt that was too long: the model then has only the
+summary's words for these messages until the next reset.
 
 ## Workspace guidance and repo map
 

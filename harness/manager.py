@@ -40,7 +40,8 @@ from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
-from . import audit_context, authorship, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import authorship
+from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
 from . import sandbox as sandbox_mod
 from .sandbox import install_identity
 

@@ -25,7 +25,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import audit_context, authorship, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, sandbox as sandbox_mod, state as agent_state, stuck, taint, telemetry, tool_profiles
+from . import authorship
+from . import audit_context, operation_audit, namespace_audit, compaction, credential_sources, delegate_edit, efficiency, grounding, llm, planning, projects, sandbox as sandbox_mod, state as agent_state, stuck, taint, telemetry, tool_profiles
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
@@ -2890,8 +2891,14 @@ class Runner(HostedRuns):
         return touched if paths is None else paths
 
     def _log_senders(self, s: dict) -> dict[str, str]:
-        """Who sent what, by the event log, for a conversation from before the marks (harness/authorship.py)."""
-        return {} if authorship.recorded(s["context"]) else authorship.senders(self.db.sessions.events(s["id"]))
+        """Who sent what, by the event logs, for a conversation from before the marks (harness/authorship.py). A fork's
+        own log lacks what it inherited, so its parents' are read too, as far as they still exist."""
+        logged: list[dict] = []
+        source = None if authorship.recorded(s["context"]) else s
+        while source is not None:
+            logged += self.db.sessions.events(source["id"])
+            source = self.db.sessions.get_session(source["parent_id"]) if source.get("parent_id") else None
+        return authorship.senders(logged)
 
     def _round_reset(self, s: dict, context: list, before: int, cpt: float, overhead: int) -> dict:
         sid = s["id"]
@@ -3074,7 +3081,9 @@ class Runner(HostedRuns):
         if summary.content.strip():
             context = compaction.apply_summary(context, start, end, summary.content,
                                                notes=s["run"].get("notes", ""),
-                                               limit=authorship.limit_chars(n), known=self._log_senders(s))
+                                               limit=authorship.limit_chars(n), known=self._log_senders(s),
+                                               # a prompt that was refused is larger than its estimate says
+                                               room=(self.cfg.summarize_at * min(before, n) - overhead) * cpt)
             after = compaction.estimate_tokens(context, cpt) + overhead
             data.update(tier="summary", tokens_after=after, summarized_messages=end - start,
                         summary=summary.content)

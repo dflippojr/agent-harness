@@ -68,6 +68,13 @@ def test_information_from_an_app_never_takes_the_room_of_a_request():
     assert authorship.within(older, [], 7000) == (older, 0)
 
 
+def test_information_in_the_latest_exchange_takes_no_room_of_a_request_either():
+    older = sent("a" * 500, ("j" * 300, authorship.INFORMATION), "b" * 300)
+    blocks = sent(("i" * 6000, authorship.INFORMATION))
+    assert authorship.within(older, blocks, 1000) == ([older[0], older[2]], 1)
+    assert authorship.within(older, sent("c" * 300), 1000) == (older[1:], 1), "a request there does"
+
+
 def test_the_count_of_what_is_left_out_goes_on_through_a_second_reset():
     context = [{"role": "system", "content": "s", authorship.ORIGIN: authorship.HARNESS}, {"role": "user", "content": "t"}]
     for n in range(3):
@@ -138,6 +145,47 @@ def test_an_apps_context_blocks_do_not_push_the_request_out(tmp_path, while_runn
         assert authorship.LEFT_OUT_NOTE.format(count=1) in got[3]
 
 
+def test_blocks_that_fill_the_context_cost_no_request_in_the_reset_they_cause(tmp_path):
+    first = "Request A: " + "a" * 5000
+    blocks = "Context from the app. " + "i" * 30_000
+    model = Model(SAVE, says("done"), write("big.txt", "x" * 85_000), says("A done"), says("B done"), says("noted"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, first)
+            await ask(m, sid, LICENCE)
+            assert not resets(m, sid)
+            await m.send(sid, blocks, kind="app_context")
+            await wait_status(m, sid, "done")
+            assert len(resets(m, sid)) == 1
+    asyncio.run(body())
+    assert texts(model.requests[-1])[-3:] == [first, LICENCE, blocks]
+
+
+@needs_host_git
+def test_a_fork_of_a_conversation_from_before_the_marks_goes_by_its_parents_log_too(tmp_path):
+    model = Model(SAVE, write("README.md"), says(""), says("done"), write("LICENCE.txt"), says("added"),
+                  RESET, write("c.txt"), says("forked"))
+
+    async def body():
+        async with daemon(project_cfg(tmp_path, str(make_repo(tmp_path / "src"))), model) as m:
+            sid = m.create("Write a readme.", project="proj")["id"]
+            await wait_status(m, sid, "done")
+            s = await ask(m, sid, LICENCE)
+            store = m.runner.checkpointer.store(s)
+            context, run = store.load_turn(s["turn_seq"])
+            store.save_context(s["turn_seq"], authorship.for_model(context), run)
+            fork = await m.fork(sid, s["turn_seq"], TABS)
+            await wait_status(m, fork["id"], "done")
+            assert len(resets(m, fork["id"])) == 1
+    asyncio.run(body())
+    assert CONTINUE_NUDGE in texts(model.requests[6])
+    for request in model.requests[7:]:
+        assert texts(request)[2:] == [compaction.ROUND_CONTINUE, authorship.KEPT_NOTE, LICENCE, TABS]
+
+
 def test_a_conversation_from_before_the_marks_goes_by_its_event_log(tmp_path):
     """Nothing in its context says who wrote what: a message that the log holds as sent stays, the rest goes."""
     model = Model(SAVE, says("done"), says(""), says("0"), RESET, write("a.txt"), RESET, write("b.txt"), says("1"))
@@ -159,7 +207,8 @@ def test_a_conversation_from_before_the_marks_goes_by_its_event_log(tmp_path):
 
 
 # summaries, rewinds and the size of the context
-def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path):
+@pytest.mark.parametrize("request_text", [LICENCE, "Build what this says: " + "b" * 25_000], ids=["short", "over-the-limit"])
+def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path, request_text):
     """The server calls the prompt too long although the estimate is small, which summarizes at any size."""
     async def too_long():
         raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
@@ -170,11 +219,30 @@ def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path):
         async with daemon(make_cfg(tmp_path), model) as m:
             sid = m.create("Write a readme.")["id"]
             await wait_status(m, sid, "done")
-            await ask(m, sid, LICENCE)
+            await ask(m, sid, request_text)
             assert [e["tier"] for e in events(m, sid, "compaction")] == ["round_reset", "summary"]
     asyncio.run(body())
-    assert [texts(r).count(LICENCE) for r in model.requests[2:]] == [1] * 6
+    assert [texts(r).count(request_text) for r in model.requests[2:]] == [1] * 6
     assert any(t.startswith(compaction.SUMMARY_TAG) for t in texts(model.requests[-1]))
+
+
+def test_a_request_too_large_to_stand_beside_a_summary_is_back_after_the_next_reset(tmp_path):
+    """It is most of the context that the server refused: with it standing, the one retry would fail as well."""
+    huge = "Do all of this: " + "h" * 100_000
+
+    async def too_long():
+        raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
+    model = Model(SAVE, says("done"), RESET, write("a.txt"), too_long, write("b.txt"), RESET, write("c.txt"), says("ok"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, huge)
+            tiers = [e["tier"] for e in events(m, sid, "compaction")]
+            assert [t for t in tiers if t != "elide"] == ["round_reset", "summary", "round_reset"]
+    asyncio.run(body())
+    assert [texts(r).count(huge) for r in model.requests[2:]] == [1, 1, 1, 0, 0, 1, 1]
 
 
 @needs_host_git

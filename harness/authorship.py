@@ -24,7 +24,7 @@ EVENT_ORIGINS = {"user_message": REQUEST, "app_context": INFORMATION}
 LIMIT_CHARS_PER_TOKEN = 0.3  # a tenth of the window at 3 characters a token. Not the measured ratio: a limit that moved
                              # with it could cut at a second reset what the first one kept
 SHORTEN_MIN_CHARS = 1000     # with less room than this, a request is left out rather than shortened
-SHORTENED = "\n[... {count} characters in the middle of this message are left out to save room ...]\n"
+SHORTENED = "\n[... the middle of this message is left out to save room ...]\n"
 KEPT_NOTE = ("The messages that follow are what was sent to you after the first message, oldest first, in the "
              "sender's own words. The notes above may be older than they are. Where the two differ, go by the "
              "messages, and by the newest one first. Earlier ones may be done already: check before you redo one.")
@@ -90,17 +90,19 @@ def limit_chars(context_tokens: int) -> int:
 
 
 def _shorten(text: str, limit: int) -> str:
-    keep = limit - len(SHORTENED.format(count=len(text)))
-    return text[:keep - keep // 2] + SHORTENED.format(count=len(text) - keep) + text[len(text) - keep // 2:]
+    keep = limit - len(SHORTENED)
+    return text[:keep - keep // 2] + SHORTENED + text[len(text) - keep // 2:]
 
 
 def within(older: list[dict], newer: list[dict], limit: int) -> tuple[list[dict], int]:
     """(What stays of `older`, how many of them don't). `newer` stays in any case and uses up the limit too, so what one
     reset keeps the next one keeps as well. The newest request of all is never cut. The others get the room that is
-    left, newest first and requests before information; then the newest request that didn't fit is shortened into what
-    is still left."""
+    left, newest first; then the newest request that didn't fit is shortened into what is still left. Information, in
+    `newer` too, only uses what the requests leave."""
+    def size(origin: str) -> int:
+        return sum(len(m["content"]) for m in newer if m[ORIGIN] == origin)
     kept: dict[int, dict] = {}
-    room = limit - sum(len(m["content"]) for m in newer)
+    room = limit - size(REQUEST)
 
     def fill(origin: str) -> list[int]:
         nonlocal room
@@ -119,6 +121,7 @@ def within(older: list[dict], newer: list[dict], limit: int) -> tuple[list[dict]
     if over and room >= SHORTEN_MIN_CHARS:
         kept[over[0]] = {**older[over[0]], "content": _shorten(older[over[0]]["content"], room)}
         room = 0
+    room -= size(INFORMATION)
     fill(INFORMATION)
     return [kept[i] for i in sorted(kept)], len(older) - len(kept)
 

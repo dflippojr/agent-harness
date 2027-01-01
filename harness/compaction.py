@@ -548,20 +548,20 @@ def _sent_before(messages: list[dict], end: int, limit: int, known: dict | None)
 
 
 def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "", limit: int = 0,
-                  known: dict | None = None) -> list[dict]:
+                  known: dict | None = None, room: float = 0) -> list[dict]:
     """The summary stands for the messages sent in its span too, and carries them for a later round reset (`limit` and
-    `known`: see there). Once the conversation has been reset they stay in the context itself, unless the newest alone
-    is over the limit: then the summary is all that gets the context under the window again."""
+    `known`: see there). Once the conversation has been reset they stay in the context itself, but a newest request over
+    the limit only if the context is then at most `room` characters: a summary has to get it under the window again."""
     head_n = _head_len(messages)
     head = [m for m in messages[:head_n] if not (m.get("content") or "").startswith(SUMMARY_TAG)]
     kept, left_out = _sent_before(messages, end, limit, known)
-    after_reset = any(_is_saved_state(m) or authorship.is_note(m) for m in messages[head_n:end])
-    if after_reset and sum(len(m["content"]) for m in kept) <= limit:
-        stand_in = [authorship.harness_message(summary_content(summary, notes)), *authorship.standing(kept, left_out)]
-    else:
-        carried = {authorship.CARRIED: kept, authorship.LEFT_OUT: left_out} if kept or left_out else {}
-        stand_in = [authorship.harness_message(summary_content(summary, notes), **carried)]
-    return head + stand_in + messages[end:]
+    text = summary_content(summary, notes)
+    if any(_is_saved_state(m) or authorship.is_note(m) for m in messages[head_n:end]):
+        standing = [*head, authorship.harness_message(text), *authorship.standing(kept, left_out), *messages[end:]]
+        if sum(len(m["content"]) for m in kept) <= limit or sum(message_chars(m) for m in standing) <= room:
+            return standing
+    carried = {authorship.CARRIED: kept, authorship.LEFT_OUT: left_out} if kept or left_out else {}
+    return [*head, authorship.harness_message(text, **carried), *messages[end:]]
 
 
 def _is_saved_state(message: dict) -> bool:
