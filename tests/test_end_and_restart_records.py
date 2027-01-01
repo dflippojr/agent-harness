@@ -17,7 +17,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from harness import cli_backends
+from harness import cli_backends, projects, runner
 from harness.api import create_app
 from harness.backends.events import PermissionRequest, Result
 from harness.config import BackendConfig
@@ -283,6 +283,147 @@ def test_an_answer_after_a_restart_still_holds_for_the_same_call(tmp_path, no_do
     asyncio.run(body())
 
 
+@contextlib.asynccontextmanager
+async def taken_up(tmp_path, *cards: PermissionRequest):
+    """The server after a restart with open `cards`, once it reads the CLI again, and the ids of the cards."""
+    sid = await stopped_with_open_cards(tmp_path, *cards)
+    cli = Cli()
+    async with hosted(tmp_path, cli) as m:
+        await _until(lambda: works(m, sid), 30)
+        yield m, sid, cli, [card["id"] for card in m.db.sessions.pending_approvals(sid)]
+
+
+def waits_on_a_card(m, sid: str, event: PermissionRequest) -> str:
+    """The open card that was made for this request and that it waits for."""
+    return next((card["id"] for card in m.db.sessions.pending_approvals(sid)
+                 if card["tool_call_id"] == event.call_id and card["id"] in m.runner.approval_events), "")
+
+
+async def asked_for(m, sid: str, cli: Cli, event: PermissionRequest) -> str:
+    """What the CLI gets for its request: `allow`, `deny`, or `a new card`, which a person then approves."""
+    cli.says.put_nowait(event)
+    await _until(lambda: dict(cli.answers).get(event.request_id) or waits_on_a_card(m, sid, event), 30)
+    if card := waits_on_a_card(m, sid, event):
+        m.decide(sid, card, approve=True)
+        await _until(lambda: dict(cli.answers).get(event.request_id) == "allow", 30)
+        return "a new card"
+    return dict(cli.answers)[event.request_id]
+
+
+def no_longer(m, command: str) -> None:
+    """A rule denies this command from now on."""
+    m.cfg.projects["scratch"].rules.append({"tool": "Bash", "args": {"command": f"^{command}$"}, "action": "deny",
+                                            "reason": "not any more"})
+
+
+OTHER = {
+    "a card": (asks("r-2", command="make lint"), "a new card"),
+    "allowed by the policy": (PermissionRequest("r-2", "Read", {"file_path": "/workspace/a"}, call_id="toolu-r-2"), "allow"),
+    "denied by the policy": (asks("r-2", command="make deploy"), "deny"),
+    "refused without a card": (PermissionRequest("r-2", "Bash", {"command": "x"}, call_id="toolu-r-2", decidable=False), "deny"),
+}
+
+
+@pytest.mark.parametrize("denied_by_now", [False, True], ids=["", "a rule denies it by now"])
+@pytest.mark.parametrize("approved", ["before the other request", "after the other request"])
+@pytest.mark.parametrize("other", OTHER)
+def test_an_approval_from_before_ends_with_another_request(tmp_path, no_docker, other, approved, denied_by_now):
+    """Once the CLI has asked for something that no left-over card is about, it is past the call that the restart cut off.
+    The same call is a new one then: the policy is asked, and a person."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            no_longer(m, "make deploy")
+            if approved == "before the other request":
+                m.decide(sid, card, approve=True)
+            event, answer = OTHER[other]
+            assert await asked_for(m, sid, cli, event) == answer
+            if approved == "after the other request":
+                m.decide(sid, card, approve=True)
+            if denied_by_now:
+                no_longer(m, "make test")
+            assert await asked_for(m, sid, cli, asks("r-3")) == ("deny" if denied_by_now else "a new card")
+            assert m.db.sessions.get_approval(card)["used_at"] is None
+            assert m.db.sessions.get_session(sid)["status"] == "running"
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["as asked", "the other way round"])
+def test_left_over_cards_that_are_asked_again_one_after_the_other_all_hold(tmp_path, no_docker, order):
+    async def body():
+        commands = [COMMAND, {"command": "make lint"}]
+        async with taken_up(tmp_path, asks("r-1"), asks("r-2", **commands[1])) as (m, sid, cli, cards):
+            for card in cards:
+                m.decide(sid, card, approve=True)
+            for n in order:
+                assert await asked_for(m, sid, cli, asks(f"again-{n}", **commands[n])) == "allow"
+            assert len(m.db.sessions.approvals(sid)) == 2
+            assert await asked_for(m, sid, cli, asks("r-3")) == "a new card"      # each holds once
+    asyncio.run(body())
+
+
+def test_a_left_over_card_that_is_still_open_is_taken_by_its_call_after_another_request(tmp_path, no_docker):
+    """The person sees what the CLI waits for and decides it then, on the card that is there."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            assert await asked_for(m, sid, cli, OTHER["a card"][0]) == "a new card"
+            cli.says.put_nowait(asks("r-3"))
+            await _until(lambda: card in m.runner.approval_events, 30)
+            m.decide(sid, card, approve=True)
+            await _until(lambda: dict(cli.answers).get("r-3") == "allow", 30)
+            assert len(m.db.sessions.approvals(sid)) == 2
+    asyncio.run(body())
+
+
+def test_a_denial_from_before_holds_past_another_request(tmp_path, no_docker):
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            m.decide(sid, card, approve=False)
+            assert await asked_for(m, sid, cli, OTHER["a card"][0]) == "a new card"
+            assert await asked_for(m, sid, cli, asks("r-3")) == "deny"
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("first", ["the left-over call", "the other call"])
+def test_two_requests_at_the_same_time_after_a_restart(tmp_path, no_docker, first):
+    """One is what the left-over card was for, the other isn't. Which of them comes first says whether the answer holds."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            m.decide(sid, card, approve=True)
+            again, other = asks("again"), asks("other", command="make lint")
+            events_ = [again, other] if first == "the left-over call" else [other, again]
+            requests = [asyncio.create_task(m.runner._permission_request(sid, cli, event, recovered=True)) for event in events_]
+            if first == "the left-over call":
+                await _until(lambda: cli.answers and waits_on_a_card(m, sid, other), 30)
+                assert cli.answers == [("again", "allow")] and m.db.sessions.get_approval(card)["used_at"]
+            else:
+                await _until(lambda: waits_on_a_card(m, sid, other) and waits_on_a_card(m, sid, again), 30)
+                assert cli.answers == [] and m.db.sessions.get_approval(card)["used_at"] is None
+            for waiting in m.db.sessions.pending_approvals(sid):
+                m.decide(sid, waiting["id"], approve=True)
+            await asyncio.gather(*requests)
+            assert sorted(cli.answers) == [("again", "allow"), ("other", "allow")]
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("approved", ["before the second restart", "after the second restart"])
+def test_an_approval_and_a_second_restart(tmp_path, no_docker, approved):
+    """Another request came between the two restarts. A card still open then is left over from the second one too, whose
+    CLI starts anew with that call. An approval that no call has used isn't kept over a restart."""
+    async def body():
+        async with taken_up(tmp_path, asks("r-1")) as (m, sid, cli, [card]):
+            assert await asked_for(m, sid, cli, OTHER["a card"][0]) == "a new card"
+            if approved == "before the second restart":
+                m.decide(sid, card, approve=True)
+        cli = Cli()
+        async with hosted(tmp_path, cli) as m:
+            await _until(lambda: works(m, sid), 30)
+            if approved == "after the second restart":
+                m.decide(sid, card, approve=True)
+            assert await asked_for(m, sid, cli, asks("r-3")) == (
+                "allow" if approved == "after the second restart" else "a new card")
+    asyncio.run(body())
+
+
 # --- 3: the effort of a rerun -----------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("asked, effort", [({}, "low"), ({"backend": "claude"}, "low"), ({"model": "claude-sonnet-5"}, "low"),
@@ -336,6 +477,23 @@ def test_the_list_and_the_session_name_the_same_failure(tmp_path, monkeypatch, s
             assert (failure.get("code"), failure.get("retryable")) == (code, retryable)
         assert one["failure"] == listed["failure"]
         assert "context" not in listed and not listed.get("run")      # the list doesn't read whole sessions
+
+
+@pytest.mark.parametrize("run", ["", "{broken", "[]", "null", '{"failure": "x", "scheduled_run": "y"}'])
+def test_a_damaged_row_takes_no_other_out_of_the_lists(tmp_path, monkeypatch, run):
+    """Nor itself: both lists show the rest of it."""
+    m = Manager(make_cfg(tmp_path))
+    monkeypatch.setattr(m, "_spawn", lambda *args, **kwargs: None)
+    with TestClient(create_app(m)) as client:
+        good, bad = m.create("x")["id"], m.create("y")["id"]
+        sessions = m.db.sessions
+        m.db.web.write(lambda: [sessions.update_session(sid, status="failed", stop_reason="internal_error: x", job_id="j",
+                                                         answer="read", run={"failure": AUTH}) for sid in (good, bad)])
+        m.db.web.write(lambda: m.db.web.conn.execute("UPDATE sessions SET run = ? WHERE id = ?", (run, bad)))
+        listed = {row["id"]: row["failure"]["code"] for row in client.get("/sessions").json()}
+        assert listed == {good: "provider_auth_required", bad: "internal_error"}
+        rows = {row["id"]: (row["status"], row["stop_reason"], row["answer"]) for row in sessions.job_sessions("j")}
+        assert rows == dict.fromkeys((good, bad), ("failed", "internal_error: x", "read"))
 
 
 # --- 5: a stop inside `finish` ----------------------------------------------------------------------------------------
@@ -394,4 +552,37 @@ def test_a_cancel_inside_finish_keeps_the_kept_answer_out_of_the_record_of_the_r
             assert (await m.cancel(sid))["status"] == "cancelled"
             [ended] = events(m, sid, "run_finished")
             assert (ended["status"], ended["answer"]) == ("cancelled", "") and "finish_answer" not in ended["run"]
+            assert "finish_answer" not in m.db.sessions.get_session(sid)["run"]
+    asyncio.run(body())
+
+
+@pytest.mark.parametrize("trouble", ["the run can't start", "its time is over", "its access has ended"])
+def test_the_answer_of_finish_needs_nothing_that_a_run_needs(tmp_path, monkeypatch, trouble):
+    """After the stop only the end is left to do, so what would fail a run or end it early doesn't cost the answer. An App
+    or a member without access gets no answer any more."""
+    async def body():
+        async with daemon(tmp_path, Model(finish("the answer"))) as m:
+            reached = asyncio.Event()
+
+            async def hold(_sid):
+                reached.set()
+                await asyncio.Event().wait()
+            m.runner._join_checkpoint = hold
+            sid = m.create("go")["id"]
+            await asyncio.wait_for(reached.wait(), scaled(30))
+
+        async def broken(*_args):
+            raise projects.GitError("made up")
+        if trouble == "the run can't start":
+            monkeypatch.setattr(runner.Runner, "_prepare_repo", broken)
+        elif trouble == "its time is over":
+            monkeypatch.setattr(runner.Runner, "_time_left", lambda *_args: 0.0)
+        else:
+            monkeypatch.setattr(runner, "access_ended", lambda *_args: True)
+        async with daemon(tmp_path, Model(LLMError("not asked"))) as m:
+            s = await wait_status(m, sid, "done", "failed", "cancelled")
+            assert (s["status"], s["stop_reason"], s["answer"]) == (
+                ("cancelled", "cancelled", "") if trouble == "its access has ended" else ("done", "finished", "the answer"))
+            [ended] = events(m, sid, "run_finished")
+            assert ended["answer"] == s["answer"]
     asyncio.run(body())
