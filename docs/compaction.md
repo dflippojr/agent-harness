@@ -479,8 +479,8 @@ limit too. Above the limit:
   window cut off a reply, and there is no room for it, is it shortened to its
   start and its end. After a first cut reply it keeps at least 2,000 characters,
   so a shorter one is whole. After a refused prompt or a second cut reply in a
-  row, when the run is about to end, it keeps at least 200. It is whole again at
-  the first reset that has room for it.
+  row, when the run is about to end, it keeps at least 200. Once shortened it
+  grows again only at a reset that has room for more of it.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
