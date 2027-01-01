@@ -1651,9 +1651,6 @@ class Manager:
         run.update(carried)                                 # the agent's state and notes as of the checkpoint
         # What the checkpoint's context names, never what the new prompt does: that could be from after the checkpoint.
         named = named_digests(base_context)
-        banners = self.runner.artifact_banners(parent, named)
-        if banners:
-            run[INHERITED_BANNERS] = banners
         for key in ("max_turns", "max_completion_tokens"):
             if key in parent["run"]:
                 run[key] = parent["run"][key]
@@ -1690,6 +1687,9 @@ class Manager:
                     self.db.sessions.put_artifact(new_sid, digest, content)
             self.bus.emit(new_sid, "forked", forked)
         try:
+            banners = self.runner.artifact_banners(parent, named)
+            if banners:
+                run[INHERITED_BANNERS] = banners        # `run` is the session's own
             await self._settled_thread(cp.store(session).save_context, int(turn), base_context, carried)
             await self.db.for_session(sid).awrite(insert_fork)
         except Exception:              # nothing recorded (the write is one transaction): leave no half-made fork

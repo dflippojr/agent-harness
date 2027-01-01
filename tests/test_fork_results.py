@@ -294,15 +294,19 @@ def test_a_fork_whose_parents_log_cannot_be_read_leaves_nothing(tmp_path, monkey
         turn, before = checkpoint(m, sid), folders(m)
         rows = {s["id"] for s in m.db.sessions.list_sessions()}
         assert any(name.endswith(sid) for name in before)
-        fork_made, log = [], app_stores.SessionStore.events
+        fork_made, log, banners = [], app_stores.SessionStore.events, m.runner.artifact_banners
 
         def fails(self, sid_, *args, **kwargs):
-            fork_made.extend(folders(m) - before)
-            if sid_ == sid and fork_made:
+            if fork_made:
                 raise sqlite3.OperationalError("disk I/O error")
             return log(self, sid_, *args, **kwargs)
+
+        def read_banners(*args):
+            fork_made.extend(folders(m) - before)
+            return banners(*args)
         with monkeypatch.context() as patched:
             patched.setattr(app_stores.SessionStore, "events", fails)
+            patched.setattr(m.runner, "artifact_banners", read_banners)
             with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
                 await m.fork(sid, turn, "carry on")
         assert {name.split("/")[0] for name in fork_made} == {"workspaces", "checkpoints"}
