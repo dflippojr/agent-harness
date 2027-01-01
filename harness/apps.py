@@ -37,6 +37,7 @@ from .manager import HarnessError, public_approval
 from .modules import principal_capabilities
 from .origins import check_key_origin, daemon_origins, normalize_origin
 from .principal import OWNER_USER_ID
+from .session_store import close_open_app_calls
 from .policy import TOOLS_ONLY, canonical_args
 from .body_fields import BodyList, ClosedBody
 from .body_limit import body_limit
@@ -355,7 +356,9 @@ class AppToolBroker:
     async def call(self, s: dict, call_id: str, name: str, args: dict, on_wait=None, on_resume=None) -> str:
         """Have the App run a call, and wait for its answer. Each call is one the App gets under a call id of its own:
         model output can repeat an id. Only a hosted CLI goes back into a call that was cut off; the harness's own loop
-        tells the agent that it was."""
+        tells the agent that it was. The end of the run closes the call (SessionStore.update_session), not the cut here,
+        which also comes when the Server stops."""
+        from .runner import ACTIVE
         sid = s["id"]
         tool = next(t for t in s["app_tools"] if t["name"] == name)
         row = self.db.sessions.get_app_tool_call(sid, call_id)
@@ -368,9 +371,17 @@ class AppToolBroker:
                 self.db.sessions.finish_app_tool_call(sid, call_id, "expired", "", False)
                 call_id, row = f"{call_id}-{uuid.uuid4().hex[:12]}", None
         if row is None:
-            self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
-            self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
-                                                 "timeout_seconds": tool["timeout_seconds"]})
+            def publish() -> bool:
+                """In one write with the look at the run, whose end closes the calls that are open by then."""
+                current = self.db.sessions.get_session(sid)
+                if current is None or current["status"] not in ACTIVE:
+                    return False
+                self.db.sessions.insert_app_tool_call(sid, call_id, name, args)
+                self.bus.emit(sid, "app_tool_call", {"call_id": call_id, "name": name, "args": args,
+                                                     "timeout_seconds": tool["timeout_seconds"]})
+                return True
+            if not self.db.for_session(sid).write(publish):
+                raise ToolError(f"the run has ended, so the app was not asked for {name}")
             row = self.db.sessions.get_app_tool_call(sid, call_id)
         key = f"{sid}:{call_id}"
         event = self._events.setdefault(key, asyncio.Event())
@@ -405,6 +416,14 @@ class AppToolBroker:
         if not row["ok"]:
             raise ToolError(row["output"] or f"{name} failed in the app")
         return row["output"]
+
+    def cut_off(self, sid: str) -> bool:
+        """Inside the write that tells the agent that its running call of an App's tool was cut off, in the harness's own
+        loop: close the call. Whether the App had answered it, which then stands. The loop makes one call at a time, so it
+        is the newest one, whatever id the App has it under."""
+        close_open_app_calls(self.db.sessions, sid)
+        calls = self.db.sessions.app_tool_calls(sid)
+        return bool(calls) and calls[-1]["status"] == "done"
 
     def submit(self, sid: str, call_id: str, output: str, ok: bool, *, context=None) -> bool:
         def commit():

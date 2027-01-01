@@ -491,8 +491,11 @@ call `send()` first for a follow-up. Replayed calls that were already answered a
 not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
-before its result reaches the server, the call is still pending and runs again after attachment, so tools should be
-read-only or idempotent, or the App must reconcile its own side effects.
+before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
+tools should be read-only or idempotent, or the App must reconcile its own side effects. A call whose run has ended is
+closed, so `attach()` to a later run doesn't run it. A tool function that is already running when its run ends isn't
+stopped: its result gets 409, which `run()` and `attach()` pass over in silence
+([when a call closes](#when-a-tool-call-closes)).
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
@@ -879,7 +882,8 @@ usual durable order is `session_created` / `user_message`, status changes, assis
 `status`, then `run_finished`. A follow-up begins another status-to-`run_finished` run in the same session.
 
 ### `GET /api/v1/sessions/{id}/tool_calls?status=pending`
-Calls waiting for your app. Use it after a reconnect instead of relying on events alone.
+Calls waiting for your app. Use it after a reconnect instead of relying on events alone. A call leaves this list once it
+is answered or [closes](#when-a-tool-call-closes); `?status=` (empty) lists all, with `done` or `expired` for those.
 
 ### `POST /api/v1/sessions/{id}/tool_calls/{call_id}`  (only the app that registered the tool)
 
@@ -892,9 +896,32 @@ answers within 3 s keeps the session on the GPU; slower answers let other sessio
 call not answered within its `timeout_seconds` fails with an error the agent sees. Every call you get has a `call_id`
 of its own in the session. It is the agent's id for the call, or that id with a suffix when the agent used it before, so
 answer with the `call_id` from the `app_tool_call` event or the list above, not with the `id` of a `tool_call` event.
-When the agent makes the same call again after the first was cut off (its run was cancelled, say), you get a new call and
-the old one is no longer pending: answering it gets 409. A hosted CLI that goes on with its run after a restart asks for
-the same call again under the same id. That is still the call you have, or have answered, so you don't get it twice.
+
+<a id="when-a-tool-call-closes"></a>
+#### When a tool call closes
+
+A call that you haven't answered closes, and answering it then gets 409:
+
+- **When its run ends**, whatever ended it: a cancel, a deadline, a failure, or the end of the agent's turn. This goes for
+  each open call of the session, and a later run doesn't open it again. No event of its own says so: `run_finished` does.
+- **When its `timeout_seconds` are over** while the run waits for it.
+- **After a restart of the Server**, in a session on the local model: when the run goes on, the agent is told that the call
+  was cut off, and the call closes with that. Until then it is open and an answer gets 200, but the agent doesn't get that
+  answer. If the agent makes the same call again, you get a new call.
+
+A hosted CLI that goes on with its run after a restart asks for the same call again under the same id. That is still the
+call you have, or have answered, so it stays open and you don't get it twice.
+
+When your answer and a cancel come at the same moment, one of them is first, and your status code says which:
+
+- **200**: your answer was first. The call is `done`, also when the run is cancelled right after that. The agent then doesn't
+  get the answer; on the local model it is told that you had answered.
+- **409**: the call was closed first. Nobody gets your answer.
+
+**Closing a call doesn't stop an App that has already begun to carry it out.** The Server can't take back what your App
+does: an order that you place after the cancel is placed. You see it in the 409 to your answer, so undo the action then, or
+tell the person. To notice a cancel sooner, follow the session's events, or look at the list above just before a step that
+can't be undone. A cancel can still come between that look and the step.
 
 ### `POST /api/v1/sessions/{id}/messages`
 `{"content": "..."}`. Delivered before the agent's next step, or starts a new run if the session had finished.

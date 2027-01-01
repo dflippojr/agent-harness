@@ -81,6 +81,13 @@ def _data_of(store: CoreStore, sid: str, kind: str, most: int = -1) -> list[dict
     return [json.loads(row["data"]) for row in rows]
 
 
+def close_open_app_calls(sessions: SessionStore, sid: str) -> None:
+    """Inside a write on the store of session `sid`: close its App calls that are still open, as nobody waits for an
+    answer any more. The App gets 409 for one (#1363)."""
+    for call in sessions.app_tool_calls(sid, "pending"):
+        sessions.finish_app_tool_call(sid, call["call_id"], "expired", "", False)
+
+
 class SessionStore(CoreStore):
     """Sessions, checkpoints, artifacts, review comments, secret dismissals, events, search, approvals and smart reviews;
     and each App's tool calls, end users, idempotency keys and namespace audit."""
@@ -97,9 +104,9 @@ class SessionStore(CoreStore):
 
     @_writes
     def update_session(self, sid: str, **fields) -> None:
-        """Every write of a session's status goes through here. A status that ends its run (any outside
-        runner.ACTIVE) cancels the session's pending approvals in the same transaction: once the run is over nothing
-        is left to decide, and the next run must not find an approval the last one asked."""
+        """Every write of a session's status goes through here. A status that ends its run (any outside runner.ACTIVE)
+        cancels the session's pending approvals and closes its open App calls in the same transaction: once the run is
+        over nothing is left to decide or to answer, and the next run must not find what the last one asked."""
         from .runner import ACTIVE
         fields["updated_at"] = time.time()
         sets = ", ".join(f"{k} = ?" for k in fields)
@@ -108,6 +115,7 @@ class SessionStore(CoreStore):
             self.conn.execute(f"UPDATE sessions SET {sets} WHERE id = ?", [*values, sid])
         if "status" in fields and fields["status"] not in ACTIVE:
             self._cancel_pending_approvals(sid)
+            close_open_app_calls(self, sid)
 
     @_writes
     def patch_run(self, sid: str, /, **fields: object) -> dict | None:

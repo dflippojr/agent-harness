@@ -42,7 +42,7 @@ import time
 import weakref
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .db import Database, merge_newest_first
 from .session_store import SessionStore, approval_link_digest
@@ -175,7 +175,7 @@ def _chunks(ids: list[str], size: int = 500):
         yield ids[i:i + size]
 
 
-def _marks(ids: list[str]) -> str:
+def _marks(ids: Sequence[str]) -> str:
     return ",".join("?" * len(ids))
 
 
@@ -194,6 +194,16 @@ def _delete_session_rows(conn: sqlite3.Connection, sids: list[str]) -> None:
         for table in (*SESSION_TABLES, "search_index"):
             conn.execute(f"DELETE FROM {table} WHERE session_id IN ({_marks(part)})", part)
         conn.execute(f"DELETE FROM sessions WHERE id IN ({_marks(part)})", part)
+
+
+def _close_left_calls(conn: sqlite3.Connection) -> None:
+    """Close the App calls in this store that ended runs left open, as they did before #1363: those of a session without a
+    run, and those made before the session's present run began. That run's own stay, and so do all of a run that doesn't
+    say when it began."""
+    conn.execute("UPDATE app_tool_calls SET status = 'expired', finished_at = ? WHERE status = 'pending' AND NOT EXISTS ("
+                 f"SELECT 1 FROM sessions s WHERE s.id = app_tool_calls.session_id AND s.status NOT IN ({_marks(_ENDED)}) "
+                 "AND app_tool_calls.created_at >= COALESCE(json_extract(s.run, '$.started_at'), 0))",
+                 (time.time(), *_ENDED))
 
 
 def _unused(path: Path) -> Path:
@@ -889,6 +899,16 @@ class SessionStores:
         for app_id in apps:
             rows += self._call(app_id, "sessions_with_run_flag", flag)
         return sorted(rows, key=lambda r: r["updated_at"])
+
+    def close_left_app_tool_calls(self, app_id: str = "") -> None:
+        """Close the App calls that ended runs left open (`_close_left_calls`), in every store or in App `app_id`'s. A
+        store that can't be written keeps them until the next start, and holds up nothing else."""
+        for one in [app_id] if app_id else [WEB_APP_ID, *self._apps()]:
+            store = self.for_app(one)
+            try:
+                store.write(lambda store=store: _close_left_calls(store.conn))
+            except (sqlite3.Error, StoreUnread):
+                log.warning("could not close the calls that ended runs of App %s left open", one, exc_info=True)
 
     def count_sessions(self, user_id: str, *statuses: str, holding: bool = False) -> int:
         """From the index for App sessions; `holding` (the sessions that hold a place) needs their rows, so it counts

@@ -355,6 +355,24 @@ def test_one_apps_calls_that_cannot_be_closed_hold_up_neither_the_start_nor_the_
     asyncio.run(body())
 
 
+def test_an_app_whose_store_is_read_after_the_start_has_its_left_calls_closed_then(tmp_path):
+    async def body():
+        m = Manager(make_cfg(tmp_path))
+        ids = [m.db.credentials.create_api_key(name, "sessions", kind="app")[0]["id"] for name in ("one", "two")]
+        await m.start()
+        try:
+            for app_id in ids:
+                _insert(m, "s-" + app_id, "done", app_id=app_id)
+                _left_open(m, "s-" + app_id, "c1", time.time())
+            m.db.read_late.add(ids[0])
+            await m.read_unread_apps()
+            assert [_calls(m, "s-" + app_id) for app_id in ids] == [[("c1", "expired")], [("c1", "pending")]]
+        finally:
+            await m.stop()
+            m.db.close()
+    asyncio.run(body())
+
+
 # The SDK
 
 class _Model:
