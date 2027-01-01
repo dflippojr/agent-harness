@@ -527,3 +527,69 @@ def test_a_cancel_looks_for_the_cli_of_an_earlier_run_only_if_there_was_one(tmp_
                 await over(m, sid)
         assert (f"harness-{sid}-codex" in [cmd[-1] for cmd in model.docker]) == ran_before
     asyncio.run(body())
+
+
+# --- who waits for a run that ends -----------------------------------------------------------------------------------
+
+WAITING = {"a message": lambda m, sid: m.send(sid, "order three"), "a rewind": lambda m, sid: m.rewind(sid, 1),
+           "a review": lambda m, sid: m._review(sid, "merge"), "an erase": lambda m, sid: m._stop_run(sid)}
+
+
+@pytest.mark.parametrize("who", [*WAITING, "a message during a cancel"])
+def test_a_client_that_goes_away_leaves_the_end_of_the_run_alone(tmp_path, monkeypatch, model, who):
+    """The run gives back the GPU last. A cancel of the one who waits for it must not reach it."""
+    async def body():
+        async with server(config(tmp_path), model) as m:
+            ending, go_on, stop = asyncio.Event(), asyncio.Event(), m.runner._stop_cli
+
+            async def hold(sid):
+                ending.set()
+                await go_on.wait()
+                await stop(sid)
+            monkeypatch.setattr(m.runner, "_stop_cli", hold)
+            monkeypatch.setattr(m, "project_for_session", lambda _s: SimpleNamespace(repo="made up"))
+            sid = m.create("order two")["id"]
+            m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, branch="made-up"))
+            run = m.tasks[sid]
+            if who == "a message during a cancel":
+                recorded_, cancelling, record = asyncio.Event(), asyncio.Event(), m.runner._record_cancel
+
+                async def hold_the_record(sid):
+                    cancelling.set()
+                    await recorded_.wait()
+                    await record(sid)
+                monkeypatch.setattr(m.runner, "_record_cancel", hold_the_record)
+                works = asyncio.Event()
+
+                async def never(*_args, **_kwargs):
+                    works.set()
+                    await asyncio.Event().wait()
+                monkeypatch.setattr(m.runner, "chat", never)
+                await works.wait()
+                cancel = asyncio.create_task(m.cancel(sid))
+                await cancelling.wait()
+                before = len(run._callbacks)
+                client = asyncio.create_task(m.send(sid, "order three"))
+                while len(run._callbacks) == before and not client.done():      # until it waits for the run
+                    await asyncio.sleep(0)
+                recorded_.set()
+                await ending.wait()
+            else:
+                await ending.wait()
+                before = len(run._callbacks)
+                client = asyncio.create_task(WAITING[who](m, sid))
+                while len(run._callbacks) == before and not client.done():
+                    await asyncio.sleep(0)
+            assert m.scheduler.holder == sid
+            client.cancel()
+            await asyncio.wait([client])
+            assert client.cancelled()
+            asked = run.cancelling()
+            go_on.set()
+            await asyncio.wait([run])
+            assert asked == (who == "a message during a cancel") and m.scheduler.holder is None
+            if who == "a message during a cancel":
+                await cancel
+            m.runner.chat = model
+            await wait_status(m, m.create("another one")["id"], "done")
+    asyncio.run(body())
