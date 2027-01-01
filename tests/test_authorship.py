@@ -257,6 +257,48 @@ def test_a_refused_prompt_is_reset_and_keeps_the_request(tmp_path):
     assert [texts(r).count(LICENCE) for r in model.requests[2:]] == [1] * 6
 
 
+@pytest.mark.parametrize("request_text,refused,tiers", [
+    (LICENCE, "(900000 tokens)", ["round_reset", "round_reset", "summary"]),
+    ("Build what this says: " + "b" * 25_000, "", ["round_reset", "round_reset"]),
+], ids=["short", "over-the-limit"])
+def test_after_a_reset_a_summary_leaves_the_requests_standing(tmp_path, request_text, refused, tiers):
+    """The server calls the prompt too long although the estimate is small. With a saved state that resets at any size,
+    and where a reset isn't enough by the server's count, summarizes too."""
+    async def too_long():
+        raise LLMError(f"HTTP 400: the request {refused} {llm.CONTEXT_OVERFLOW}")
+    model = Model(SAVE, says("done"), RESET, write("a.txt", "a" * 20_000), write("b.txt", "b" * 45_000), too_long,
+                  write("c.txt"), says("added"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, request_text)
+            assert [e["tier"] for e in events(m, sid, "compaction") if e["tier"] != "elide"] == tiers
+    asyncio.run(body())
+    assert [texts(r).count(request_text) for r in model.requests[2:]] == [1] * 6
+    assert any(t.startswith(compaction.SUMMARY_TAG) for t in texts(model.requests[-1])) == ("summary" in tiers)
+
+
+def test_a_request_too_large_to_stand_beside_a_summary_is_back_after_the_next_reset(tmp_path):
+    """It is most of the context that the server refused: with it whole, the one retry would fail as well."""
+    huge = "Do all of this: " + "h" * 100_000
+
+    async def too_long():
+        raise LLMError(f"HTTP 400: the request {llm.CONTEXT_OVERFLOW}")
+    model = Model(SAVE, says("done"), RESET, write("a.txt"), too_long, write("b.txt"), RESET, write("c.txt"), says("ok"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, huge)
+            tiers = [e["tier"] for e in events(m, sid, "compaction")]
+            assert [t for t in tiers if t != "elide"] == ["round_reset"] * 3
+    asyncio.run(body())
+    assert [texts(r).count(huge) for r in model.requests[2:]] == [1, 1, 1, 0, 0, 1, 1]
+
+
 @needs_host_git
 def test_a_rewind_to_after_a_reset_keeps_what_the_reset_kept(tmp_path):
     model = Model(SAVE, says("done"), RESET, write("a.txt"), write("b.txt"), says("added"),

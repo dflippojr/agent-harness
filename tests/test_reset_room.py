@@ -14,7 +14,7 @@ from harness.llm import Completion, LLMError
 from harness.runner import CONTINUE_NUDGE
 from host_git import needs_host_git
 from test_checkpoints import make_repo, project_cfg
-from test_daemon import events, make_cfg, wait_status
+from test_daemon import call, events, make_cfg, wait_status
 from test_request_survives_reset import LICENCE, RESET, SAVE, TABS, Model, ask, daemon, resets, says, texts, write
 
 WINDOW = 65_536
@@ -45,10 +45,14 @@ class Server(Model):
         return Completion(content=step.content, tool_calls=step.tool_calls, prompt_tokens=prompt, completion_tokens=self.reply)
 
 
-def session(tmp_path, model, first: str, *later: str) -> tuple[list[str], list[str]]:
+def read(path: str, idx: int) -> Completion:
+    return Completion(tool_calls=[call("read_file", idx, path=path)])
+
+
+def session(tmp_path, model, first: str, *later: str, cfg=None) -> tuple[list[str], list[str]]:
     """How each run ended, and the compaction tiers."""
     async def body():
-        async with daemon(make_cfg(tmp_path), model) as m:
+        async with daemon(cfg or make_cfg(tmp_path), model) as m:
             sid = m.create(first)["id"]
             ends = [await wait_status(m, sid, "done", "failed")]
             for text in later:
@@ -99,6 +103,37 @@ def test_a_request_the_server_has_no_room_for_keeps_its_start_and_end(tmp_path):
     last = next(t for t in texts(model.requests[-1]) if t.startswith("START of it"))
     assert last != huge and last.endswith("END of it") and len(last) > 5000
     assert model.cut == 1 and [huge in texts(r) for r in model.requests[2:5]] == [True, True, False]
+
+
+def test_results_that_are_masked_away_do_not_count_as_room_the_request_took(tmp_path):
+    """The refused prompt held a large result that the model had used. Without it the request fits whole."""
+    async def too_long():
+        raise LLMError(f"HTTP 400: request (110000 tokens) {llm.CONTEXT_OVERFLOW} ({WINDOW} tokens)")
+    asked = "START of it: " + "h" * 50_000
+    model = Model(SAVE, says("one"), write("big.txt", ("x" * 79 + "\n") * 600), read("big.txt", idx=1), write("a.txt", idx=2), too_long,
+                  write("b.txt", idx=3), says("two"))
+    cfg = make_cfg(tmp_path)
+    cfg.mask_batch_at, cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.84, 0.85, 0.9, 0.95  # only the refusal acts
+    ends, tiers = session(tmp_path, model, "Write a readme.", asked, cfg=cfg)
+    assert ends == ["final_message"] * 2 and tiers == ["mask", "round_reset"]
+    assert all(asked in texts(r) for r in model.requests[2:])
+
+
+@pytest.mark.parametrize("usage", [0, 9000], ids=["no-usage", "a-smaller-output-limit"])
+def test_a_reply_cut_in_a_small_context_resets_nothing(tmp_path, usage):
+    """The server ended it for a reason of its own: the window had room."""
+    cut = Completion(finish_reason="length", prompt_tokens=usage, completion_tokens=usage and 500)
+    asked = "Build what this says: " + "b" * 15_000
+    model = Model(SAVE, says("done"), write("a.txt"), cut, write("b.txt"), says("added"))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            await ask(m, sid, asked)
+            assert events(m, sid, "compaction") == []
+    asyncio.run(body())
+    assert all(asked in texts(r) for r in model.requests[2:])
 
 
 # an App's context blocks are no request
