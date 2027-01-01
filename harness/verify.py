@@ -128,7 +128,7 @@ def _marker(line: str) -> str:
 
 def _summary_lines(lines: list[str]) -> list[bool | None]:
     """For each line of a log: True in pytest's list of failures, None where pytest never lists one, False where that can't
-    be told. Captured output can hold anything, pytest's own headings too, and a log can lack the heading of its list (cut,
+    be told, so that a plain name still counts. Captured output can hold anything, pytest's own headings too, and a log can lack the heading of its list (cut,
     `| tail`, `| grep`) or the result (`-qq`, a run that was stopped). What a test printed comes before the list, so the last
     heading before a result is the real one. Within the list a message can have many lines, when CI is set."""
     marks = [(n, mark) for n, line in enumerate(lines) if (mark := _marker(line))]
@@ -140,16 +140,16 @@ def _summary_lines(lines: list[str]) -> list[bool | None]:
             run.append((n, mark))
             continue
         has_result = mark in ("failed", "passed")
-        last = max((at for at, heading in run if heading == SUMMARY), default=-1)
+        lists = [at for at, heading in run if heading == SUMMARY]
         if not run and (mark == "failed" or mark == "end" and before in ("", "cut")):
             out[begin:n] = [True] * (n - begin)         # nothing but the rest of a list, for all that can be seen
         for (at, heading), (until, following) in zip(run, [*run, (n, mark)][1:], strict=True):
             if heading == SUMMARY:
                 # one heading right after another: printed by a test, or a run with -qq before this one
                 value = not (has_result and following == SUMMARY)
-            else:
-                value = None if has_result else False
-            if has_result and 0 <= last < at:
+            else:       # before the first list of a finished run nothing is listed; later it can be two runs at once
+                value = None if has_result and lists and at < lists[0] else False
+            if has_result and lists and lists[-1] < at:
                 value = True
             out[at:until] = [value] * (until - at)
         begin, before, run = n + 1, mark, []
