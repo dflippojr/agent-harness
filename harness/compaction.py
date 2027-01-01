@@ -576,7 +576,7 @@ def reset_again(messages: list[dict]) -> bool:
 
 
 def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None,
-                      room: float = float("inf"), squeeze: bool = False) -> list[dict]:
+                      room: float = float("inf"), squeeze: int = 0) -> list[dict]:
     """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
     stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
     whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:

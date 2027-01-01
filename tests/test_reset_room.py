@@ -119,6 +119,18 @@ def test_results_that_are_masked_away_do_not_count_as_room_the_request_took(tmp_
     assert all(asked in texts(r) for r in model.requests[2:])
 
 
+def test_an_ordinary_request_is_shortened_only_when_the_run_would_end(tmp_path):
+    """The window cuts one reply after the other. The first reset keeps 1,500 characters whole, the second can't."""
+    asked = "START of it: " + "h" * 1500
+
+    def cut(tokens):
+        return Completion(finish_reason="length", prompt_tokens=WINDOW - tokens, completion_tokens=tokens)
+    model = Model(SAVE, says("one"), write("a.txt"), cut(300), cut(200), write("b.txt", idx=1), says("two"))
+    ends, _ = session(tmp_path, model, "Long task: " + "f" * 1000, asked)
+    assert ends == ["final_message"] * 2
+    assert [asked in texts(r) for r in model.requests[2:]] == [True, True, True, False, False]
+
+
 @pytest.mark.parametrize("usage", [0, 9000], ids=["no-usage", "a-smaller-output-limit"])
 def test_a_reply_cut_in_a_small_context_resets_nothing(tmp_path, usage):
     """The server ended it for a reason of its own: the window had room."""

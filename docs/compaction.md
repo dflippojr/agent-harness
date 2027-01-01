@@ -410,8 +410,8 @@ estimate is short and llama-server rejects the prompt (HTTP 400 with
 `request (N tokens) exceeds the available context size (M tokens), try
 increasing it`, the message of the pinned b10950 build; the match is
 `llm.CONTEXT_OVERFLOW`), the runner makes room and retries the call once. With a
-valid saved state it [resets the round](#round-reset), and goes by the number of
-tokens in the server's message from then on instead of the estimate. Without
+valid saved state it [resets the round](#round-reset), and for that reset goes by
+the number of tokens in the server's message instead of the estimate. Without
 one, or when the context is still too long after the reset, it runs one forced
 elide-and-summary pass, whatever `summarize_at` says. Each step emits a
 `compaction` event like a threshold one plus `reason: "overflow"`; its `tier` is
@@ -444,7 +444,7 @@ context stays as it is, without elide or summary, and grows past `reset_at`. So 
 newest request that alone holds the context over `reset_at` doesn't cause a reset
 before every model call, unless it also takes the room for the reply. An explicit
 `reset_round` always resets. So does the next turn after a reply that the window
-cut off.
+cut off. All of this needs a valid saved state.
 
 ### Later requests
 
@@ -477,8 +477,10 @@ limit too. Above the limit:
 - The newest request stays whole, also when it alone is over the limit: it is
   what the model is working on. Only when the server refused a prompt or the
   window cut off a reply, and there is no room for it, is it shortened to its
-  start and its end (at least 200 characters). It is whole again at the first
-  reset that has room for it.
+  start and its end. After a first cut reply it keeps at least 2,000 characters,
+  so a shorter one is whole. After a refused prompt or a second cut reply in a
+  row, when the run is about to end, it keeps at least 200. It is whole again at
+  the first reset that has room for it.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
@@ -495,13 +497,14 @@ forks, and are taken out of every request to the model server.
 
 So a conversation from before these marks, or one that an older version went on
 with, keeps its requests and none of the harness's texts. Two things are lost
-there: what a reset of the older version dropped, and, in a fork that the older
-version made, the later requests inherited from a parent that has been deleted
-since.
+there: what a reset or a summary of the older version dropped, and, in a fork
+that the older version made, the later requests inherited from a parent that has
+been deleted since.
 
 A **summary** keeps the messages it stands for beside it, unseen by the model,
 and the next reset puts them back under the same limit. Until then the model has
-the summary's words for them.
+the summary's words for them. Only the newest request stays in sight beside the
+summary, when a reset has kept it before.
 
 ## Workspace guidance and repo map
 

@@ -78,13 +78,15 @@ def test_room_in_the_window_bounds_the_older_requests_too():
 def test_the_newest_request_is_shortened_only_once_the_server_had_no_room_for_it():
     older = sent("old", "START" + "n" * 5000 + "END")
     assert authorship.within(older, [], 9000, room=2000) == (older[1:], 1)
-    cut, left_out = authorship.within(older, [], 9000, room=2000, squeeze=True)
-    assert left_out == 1 and len(cut) == 1 and len(cut[0]["content"]) == 2000
+    cut, left_out = authorship.within(older, [], 9000, room=2500, squeeze=authorship.NEWEST_MIN_CHARS)
+    assert left_out == 1 and len(cut) == 1 and len(cut[0]["content"]) == 2500
     assert cut[0]["content"].startswith("START") and cut[0]["content"].endswith("END")
-    assert authorship.within(cut, [], 9000, room=2000) == (cut, 0), "it stays so at the next reset"
+    assert authorship.within(cut, [], 9000, room=2500) == (cut, 0), "it stays so at the next reset"
     assert authorship.within(cut, [], 9000, room=6000) == (older[1:], 0), "and is whole again when there is room"
-    none, _ = authorship.within(older, [], 9000, room=-50, squeeze=True)
-    assert len(none[0]["content"]) == authorship.NEWEST_MIN_CHARS
+    for least in (authorship.NEWEST_MIN_CHARS, authorship.NEWEST_LAST_CHARS):
+        none, _ = authorship.within(older, [], 9000, room=-50, squeeze=least)
+        assert len(none[0]["content"]) == least
+        assert authorship.within(none, [], 9000, room=-50) == (none, 0)
 
 
 def test_information_stands_before_the_note_on_requests_under_a_note_of_its_own():

@@ -2909,12 +2909,15 @@ class Runner(HostedRuns):
         """`context` after a round reset that leaves room for a reply. `counted`: the last prompt or reply didn't fit,
         and took so many tokens by the server's count where the estimate, before masking, said `before`."""
         model = self.cfg.models[s["model"]]
-        schemas = overhead * cpt
+        schemas, squeeze = overhead * cpt, 0
         if counted:
             cpt = min(cpt, before * cpt / counted)
+            # a refused prompt has one retry, and the third idle reply in a row ends the run
+            last = counted > model.context_tokens or s["run"]["idle"] > 1
+            squeeze = authorship.NEWEST_LAST_CHARS if last else authorship.NEWEST_MIN_CHARS
         room = (model.context_tokens - self._reply_tokens(model)) * cpt - schemas
         return compaction.apply_round_reset(context, payload, authorship.limit_chars(model.context_tokens),
-                                            self.log_senders(s), room, squeeze=bool(counted))
+                                            self.log_senders(s), room, squeeze)
 
     @staticmethod
     def _reply_tokens(model: ModelConfig) -> int:
