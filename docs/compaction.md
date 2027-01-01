@@ -444,7 +444,8 @@ context stays as it is, without elide or summary, and grows past `reset_at`. So 
 newest request that alone holds the context over `reset_at` doesn't cause a reset
 before every model call, unless it also takes the room for the reply. An explicit
 `reset_round` always resets. So does the next turn after a reply that the window
-cut off. All of this needs a valid saved state.
+cut off, and the next turn on which a reset makes a shortened request whole
+([Later requests](#later-requests)). All of this needs a valid saved state.
 
 ### Later requests
 
@@ -475,17 +476,24 @@ Messages in the latest exchange stay in any case, and its requests use up the
 limit too. Above the limit:
 
 - The newest request stays whole, also when it alone is over the limit: it is
-  what the model is working on. Only when the server refused a prompt or the
-  window cut off a reply, and there is no room for it, is it shortened to its
-  start and its end. After a first cut reply it keeps at least 2,000 characters,
-  so a shorter one is whole. After a refused prompt or a second cut reply in a
-  row, when the run is about to end, it keeps at least 200. Once shortened it
-  grows again only at a reset that has room for more of it.
+  what the model is working on. One of up to 2,000 characters is never cut, even
+  if the run then ends because the window is full. A longer one is shortened to
+  its start and its end, at least 2,000 characters in all, when the server
+  refused a prompt or the window cut off a reply, and the request doesn't fit the
+  window beside the rest and the room for a reply. The text says that the missing
+  part can hold a limit or a condition, and to ask or go carefully. Before each
+  call the harness checks, by the server's own count, whether a reset would now
+  make it whole, and if so resets.
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
 - Context blocks come last, and are left out when they don't fit.
-- The note says how many messages are left out.
+- The note on requests says that others can be missing.
+
+When the newest message is shortened, the `compaction` event has
+`newest_message_shortened: true`, and the transcript and the command line say so
+on the line "Round reset". A later reset without it means the model sees the
+newest message whole.
 
 What is stored tells a request from a text of the harness; what the text says
 doesn't count (`harness/authorship.py`). The harness marks its own texts with a

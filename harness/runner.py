@@ -2900,24 +2900,24 @@ class Runner(HostedRuns):
         logged: list[dict] = []
         source: dict | None = s
         while source is not None:
-            logged += self.db.sessions.events(source["id"], types=tuple(authorship.EVENT_ORIGINS))
+            logged += self.db.sessions.events(source["id"])
             source = self.db.sessions.get_session(source["parent_id"]) if source.get("parent_id") else None
         return authorship.senders(logged)
 
-    def _reset_context(self, s: dict, context: list, payload: dict, before: int, cpt: float, overhead: int,
-                       counted: int = 0) -> list:
-        """`context` after a round reset that leaves room for a reply. `counted`: the last prompt or reply didn't fit,
-        and took so many tokens by the server's count where the estimate, before masking, said `before`."""
+    def _reset_context(self, s: dict, context: list, files: list[str], before: int, cpt: float, overhead: int,
+                       counted: int = 0) -> tuple[list, bool]:
+        """`context` after a round reset that leaves room for a reply, and whether the newest request is shortened
+        there. `counted`: the last prompt or reply didn't fit, and took so many tokens by the server's count where the
+        estimate, before masking, said `before`. What is shortened keeps that measure until it is whole again."""
         model = self.cfg.models[s["model"]]
-        schemas, squeeze = overhead * cpt, 0
-        if counted:
-            cpt = min(cpt, before * cpt / counted)
-            # a refused prompt has one retry, and the third idle reply in a row ends the run
-            last = counted > model.context_tokens or s["run"]["idle"] > 1
-            squeeze = authorship.NEWEST_LAST_CHARS if last else authorship.NEWEST_MIN_CHARS
-        room = (model.context_tokens - self._reply_tokens(model)) * cpt - schemas
-        return compaction.apply_round_reset(context, payload, authorship.limit_chars(model.context_tokens),
-                                            self.log_senders(s), room, squeeze)
+        measured = [before * cpt / counted] if counted else [m.get(authorship.RATIO, cpt) for m in context]
+        ratio, known = min([cpt, *measured]), self.log_senders(s)
+        new = compaction.apply_round_reset(
+            context, agent_state.inject_payload(s["run"].get("state"), files, self.cfg.state_max_chars),
+            authorship.limit_chars(model.context_tokens), known,
+            (model.context_tokens - self._reply_tokens(model)) * ratio - overhead * cpt, bool(counted))
+        new = [{**m, authorship.RATIO: ratio} if authorship.WHOLE in m else m for m in new]
+        return new, authorship.newest_shortened(new, known)
 
     @staticmethod
     def _reply_tokens(model: ModelConfig) -> int:
@@ -2927,9 +2927,8 @@ class Runner(HostedRuns):
                      reason: str = "") -> dict:
         sid = s["id"]
         model = self.cfg.models[s["model"]]
-        payload = agent_state.inject_payload(s["run"].get("state"), self._files_modified(s),
-                                             self.cfg.state_max_chars)
-        new_context = self._reset_context(s, context, payload, before, cpt, overhead, counted)
+        files = self._files_modified(s)
+        new_context, shortened = self._reset_context(s, context, files, before, cpt, overhead, counted)
         if self._guidance_eligible(s):  # the one place the guidance and map are refreshed after the start
             new_context = self._with_workspace_context(s, new_context)
         after = compaction.estimate_tokens(new_context, cpt) + overhead
@@ -2939,9 +2938,18 @@ class Runner(HostedRuns):
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             self.bus.emit(sid, "compaction", {"tier": "round_reset", "tokens_before": before, "tokens_after": after,
                                               "context_tokens": model.context_tokens,
-                                              **({"reason": reason} if reason else {})})
+                                              **({"reason": reason} if reason else {}),
+                                              **({"newest_message_shortened": True} if shortened else {})})
         self.db.for_session(s["id"]).write(round_reset)
         return self.db.sessions.get_session(sid)
+
+    def _reset_restores(self, s: dict, context: list, before: int, cpt: float, overhead: int) -> bool:
+        """Whether a request that was shortened for the model is whole after a reset now."""
+        cut = {m[authorship.WHOLE] for m in context if authorship.WHOLE in m}
+        if not cut:
+            return False
+        after, _ = self._reset_context(s, context, self._files_modified(s), before, cpt, overhead)
+        return any(m.get("content") in cut for m in after)
 
     def _reset_waits(self, s: dict, context: list, pressure: int, cpt: float, overhead: int) -> bool:
         """Whether a repeated reset at the threshold would free too little to rewrite the prompt for. Once there is no
@@ -2950,8 +2958,7 @@ class Runner(HostedRuns):
             return False
         model = self.cfg.models[s["model"]]
         touched = list(s["run"].get("files_touched") or [])[:agent_state.FILES_MODIFIED_MAX]  # an estimate: no git
-        payload = agent_state.inject_payload(s["run"].get("state"), touched, self.cfg.state_max_chars)
-        after = self._reset_context(s, context, payload, pressure, cpt, overhead)
+        after, _ = self._reset_context(s, context, touched, pressure, cpt, overhead)
         freed = compaction.estimate_tokens(context, cpt) - compaction.estimate_tokens(after, cpt)
         full = pressure + self._reply_tokens(model) > model.context_tokens
         return freed < (1 if full else compaction.RESET_MIN_SHARE * model.context_tokens)
@@ -2980,8 +2987,9 @@ class Runner(HostedRuns):
         explicit = bool(s["run"].get("pending_round_reset"))
         valid = self.has_valid_saved_state(s)
         no_room = int(s["run"].get("no_room", 0))
-        if (explicit or no_room or pressure >= self.cfg.reset_at * n) and valid:
-            if not explicit and not no_room and self._reset_waits(s, context, pressure, cpt, overhead):
+        due = explicit or no_room or valid and self._reset_restores(s, context, before, cpt, overhead)
+        if (due or pressure >= self.cfg.reset_at * n) and valid:
+            if not due and self._reset_waits(s, context, pressure, cpt, overhead):
                 return s  # what is left is mostly what the user wrote: no summary in place of that either
             with telemetry.span("compaction", {"harness.compaction_tier": "round_reset",
                                                "harness.tokens_before": before}):

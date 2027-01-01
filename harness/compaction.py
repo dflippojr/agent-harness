@@ -538,13 +538,6 @@ def summary_request(messages: list[dict], start: int, end: int, max_chars: int, 
     ]
 
 
-def _sent_in(gone: list[dict], rest: list[dict], known: dict | None, **bounds) -> tuple[list[dict], int]:
-    """What stays of the messages sent to the session in `gone` when those go and `rest` stays, and how many don't, the
-    ones an earlier pass left out included. `bounds` and `known`: see authorship.within and senders."""
-    kept, left_out = authorship.within(authorship.sent(gone, known), authorship.sent(rest, known), **bounds)
-    return kept, left_out + sum(m.get(authorship.LEFT_OUT, 0) for m in gone)
-
-
 def apply_summary(messages: list[dict], _start: int, end: int, summary: str, notes: str = "", limit: int = 0,
                   known: dict | None = None) -> list[dict]:
     """The summary also carries the messages sent in its span, unseen by the model, for a later round reset. The newest
@@ -556,9 +549,8 @@ def apply_summary(messages: list[dict], _start: int, end: int, summary: str, not
     if requests and messages[head_n + requests[-1]].get(authorship.ORIGIN) \
             and not any(m[authorship.ORIGIN] == authorship.REQUEST for m in authorship.sent(rest, known)):
         rest = [gone.pop(requests[-1]), *rest]
-    kept, left_out = _sent_in(gone, rest, known, limit=limit)
-    carried = {authorship.CARRIED: kept, authorship.LEFT_OUT: left_out} if kept or left_out else {}
-    return [*head, authorship.harness_message(summary_content(summary, notes), **carried), *rest]
+    kept = authorship.within(authorship.sent(gone, known), authorship.sent(rest, known), limit)
+    return [*head, authorship.harness_message(summary_content(summary, notes), **{authorship.CARRIED: kept}), *rest]
 
 
 RESET_MIN_SHARE = 0.10  # of the window: a repeated reset that frees less waits while there is room for a reply, or
@@ -576,17 +568,17 @@ def reset_again(messages: list[dict]) -> bool:
 
 
 def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known: dict | None = None,
-                      room: float = float("inf"), squeeze: int = 0) -> list[dict]:
+                      room: float = float("inf"), squeeze: bool = False) -> list[dict]:
     """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
     stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
     whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:
     authorship.senders."""
-    tail_i = _reset_tail(messages)
+    head_n, tail_i = _head_len(messages), _reset_tail(messages)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
-    front = [*messages[:_head_len(messages)], authorship.harness_message(
+    front = [*messages[:head_n], authorship.harness_message(
         f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
         authorship.harness_message(ROUND_CONTINUE)]
     room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
-    kept, left_out = _sent_in(messages[_head_len(messages):tail_i], messages[tail_i:], known, limit=limit, room=room,
-                              squeeze=squeeze)
-    return [*front, *authorship.standing(kept, left_out), *messages[tail_i:]]
+    kept = authorship.within(authorship.sent(messages[head_n:tail_i], known), authorship.sent(messages[tail_i:], known),
+                             limit, room, squeeze)
+    return [*front, *authorship.standing(kept), *messages[tail_i:]]

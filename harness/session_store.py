@@ -503,11 +503,10 @@ class SessionStore(CoreStore):
         return {**dict(row), "taint": json.loads(row["taint"] or "[]")} if with_taint else dict(row)
 
     @_reads
-    def events(self, sid: str, after: int = 0, types: tuple[str, ...] = ()) -> list[dict]:
-        of = f"AND type IN ({', '.join('?' * len(types))}) " if types else ""
+    def events(self, sid: str, after: int = 0) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute(f"SELECT * FROM events WHERE session_id = ? AND seq > ? {of}ORDER BY seq",
-                                     (sid, after, *types)).fetchall()
+            rows = self.conn.execute("SELECT * FROM events WHERE session_id = ? AND seq > ? ORDER BY seq",
+                                     (sid, after)).fetchall()
         return _rows(rows)
 
     @_reads
