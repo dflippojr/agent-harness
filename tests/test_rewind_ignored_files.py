@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import checkpointer, checkpoints
+from harness import checkpointer, checkpoints, projects
 from harness.manager import HarnessError, Manager
 
 from host_git import needs_host_git
@@ -233,6 +233,24 @@ def test_a_rewind_that_goes_through_removes_a_newer_clone_for_good(tmp_path, cas
         await m.stop()
 
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("by_handle", [True, False])
+def test_a_scratch_workspace_gets_its_ignored_files_back(tmp_path, monkeypatch, by_handle):
+    """Without a repository of its own; `by_handle` is False on Windows, where git opens the files by their names."""
+    monkeypatch.setattr(projects, "_FD_OPS", by_handle and projects._FD_OPS)
+    ws, store = tmp_path / "ws", checkpoints.Store(tmp_path / "store")
+    ws.mkdir()
+    write(ws, {"env.txt": "A\n", "sub/gone.txt": "A\n"})
+    sha = store.snapshot(ws, "s", 1, "", "")
+    write(ws, {"env.txt": "B\n", "sub/gone.txt": None, ".gitignore": "*.txt\n", "own.txt": "1\n"})
+    before = files(ws)
+    (tmp_path / "tmp").mkdir()
+    plan = store.plan(ws, sha, tmp_path / "tmp")
+    assert store.restore(ws, sha, plan) == []
+    assert files(ws) == {"env.txt": ("file", b"A\n"), "sub/gone.txt": ("file", b"A\n"), "own.txt": ("file", b"1\n")}
+    assert store.restore(ws, plan.current, plan.back()) == []
+    assert files(ws) == before
 
 
 def test_a_file_that_something_else_makes_during_a_rewind_stays_and_undoes_it(tmp_path, monkeypatch):

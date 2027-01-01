@@ -408,7 +408,6 @@ class Store:
         current, nested = self._tree_of(workspace, tmp / "now", tree)
         found = self._differ(tree, current)
         dirs, extra = self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"]
-        # A repository that goes takes its own rules with it, but while it is there they are what counts in it.
         kept = self._ignored(tree, [*dirs, *extra], nested, tmp / "kept")
         plan = Plan(tree, current, [path for path in dirs if path not in kept], [path for path in extra if path not in kept],
                     [path for path, how in found.items() if how != "A"], nested)
