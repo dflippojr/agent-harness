@@ -237,7 +237,26 @@ def a_link_where_a_folder_was(ws, take):
     return turn, {"other/b", "other/c"}
 
 
-GOES = [*KEEPS, rules_removed_since, rules_of_this_workspace_only, in_a_clone_that_is_newer, a_clone_where_a_file_was,
+def tracked_files_that_newer_rules_name(ws, take):
+    """Git doesn't ignore a file that is in its index, whatever the rules say: these are in commits already."""
+    commit(ws, {"old.log": "1\n", "same.log": "1\n"}, "logs")
+    turn = take()
+    write(ws, {".gitignore": "*.log\n", "old.log": "2\n", "deep/new.log": "1\n"})
+    sh(ws, "add", "-f", "deep/new.log", ".gitignore")
+    sh(ws, "commit", "-qam", "more logs")
+    write(ws, {"old.log": "not committed\n"})
+    return turn, set()
+
+
+def a_tracked_file_under_rules_that_name_themselves(ws, take):
+    commit(ws, {"env.txt": "A\n"}, "a file")
+    turn = take()
+    write(ws, {"env.txt": "B\n", ".gitignore": ".gitignore\n*.txt\n"})
+    return turn, {".gitignore"}
+
+
+TRACKED = [tracked_files_that_newer_rules_name, a_tracked_file_under_rules_that_name_themselves]
+GOES = [*KEEPS, *TRACKED, rules_removed_since, rules_of_this_workspace_only, in_a_clone_that_is_newer, a_clone_where_a_file_was,
         a_link_where_a_folder_was]
 
 
@@ -377,7 +396,7 @@ def test_an_undone_rewind_leaves_every_file_as_it_was(tmp_path, monkeypatch, cas
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("case", [*KEEPS, a_link_where_a_folder_was], ids=lambda case: case.__name__)
+@pytest.mark.parametrize("case", [*KEEPS, *TRACKED, a_link_where_a_folder_was], ids=lambda case: case.__name__)
 def test_a_rewind_after_which_every_ignored_file_is_still_ignored_goes_through(tmp_path, case):
     async def body():
         m, sid, ws, _ = await session(tmp_path)
@@ -388,8 +407,10 @@ def test_a_rewind_after_which_every_ignored_file_is_still_ignored_goes_through(t
         after = files(ws)
         assert {name: after.get(name) for name in kept} == {name: before[name] for name in kept}
         store = cp.store(m.db.sessions.get_session(sid))
-        there = set(store._git(None, None, "ls-tree", "-r", "--name-only", cp.checkpoint(sid, turn)["sha"]).out.split())
-        assert there <= set(after)
+        sha = cp.checkpoint(sid, turn)["sha"]
+        there = set(store._git(None, None, "ls-tree", "-r", "--name-only", sha).out.split())
+        assert {name: after[name][1].decode() for name in there} == \
+            {name: store._git(None, None, "show", f"{sha}:{name}").out for name in there}
         assert {name for name in set(after) - there - kept if "/.git/" not in name} == set()     # nothing else stays
         assert sid not in m.unsettled
         assert saved_since(ws, commit_before) & kept == set()
@@ -422,14 +443,14 @@ def test_a_scratch_workspace_is_looked_at_in_the_same_way(tmp_path, monkeypatch,
     before = files(ws)
     for at in ("one", "two"):
         (tmp_path / at).mkdir()
-    plan = store.plan(ws, turn, tmp_path / "one", True)
+    plan = store.plan(ws, turn, tmp_path / "one", set())
     assert store.restore(ws, turn, plan) == []
     assert files(ws) == {name: what for name, what in before.items() if name != ".gitignore"}
     assert store.restore(ws, plan.current, plan.back()) == []
     assert files(ws) == before
     write(ws, {"a.tmp": "1\n"})
     with pytest.raises(checkpoints.Refusal, match="'a.tmp'"):
-        store.plan(ws, turn, tmp_path / "two", True)
+        store.plan(ws, turn, tmp_path / "two", set())
 
 
 def test_a_file_that_something_else_makes_during_a_rewind_stays_and_undoes_it(tmp_path, monkeypatch):
@@ -593,7 +614,7 @@ def test_a_rewind_is_refused_where_an_ignored_file_is_in_the_way(tmp_path, monke
 
 
 @pytest.mark.parametrize("adds", [False, True], ids=["commit -a", "add -A"])
-def test_merge_keeps_an_ignored_file_of_others_after_a_refused_rewind(tmp_path, adds):
+def test_merge_keeps_an_ignored_file_of_others_after_an_undone_rewind(tmp_path, monkeypatch, adds):
     """Main brings rules and a tracked file that they name; the agent's merge of it is open during the rewind."""
     async def body():
         m, sid, ws, src = await session(tmp_path)
@@ -602,7 +623,7 @@ def test_merge_keeps_an_ignored_file_of_others_after_a_refused_rewind(tmp_path, 
         sh(src, "commit", "-qm", "an ignored file")
         open_merge(ws)
         before, git = files(ws), everything(ws)
-        with pytest.raises(HarnessError, match="nothing was rewound: git ignores 'made.log' now"):
+        with failing(monkeypatch, "files"), pytest.raises(HarnessError, match="nothing was rewound: disk full"):
             await m.rewind(sid, 1)
         assert files(ws) == before and everything(ws) == git and "MERGE_HEAD" in notes(ws)
         write(ws, {"app.py": "VALUE = 11\n"})
@@ -610,6 +631,24 @@ def test_merge_keeps_an_ignored_file_of_others_after_a_refused_rewind(tmp_path, 
             sh(ws, "add", "-A")
         sh(ws, "commit", "-qm" if adds else "-qam", "main merged")
         assert says_it_has_main(ws) and "squash-merged" in await merged(m, sid)
+        assert on_main(src, "made.log") == "from others"
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_merge_keeps_an_ignored_file_of_others_after_a_rewind_out_of_their_merge(tmp_path):
+    async def body():
+        m, sid, ws, src = await session(tmp_path)
+        write(src, {".gitignore": "*.log\n", "made.log": "from others\n"})
+        sh(src, "add", "-f", ".gitignore", "made.log")
+        sh(src, "commit", "-qm", "an ignored file")
+        open_merge(ws)
+        await m.rewind(sid, 1)
+        assert not (ws / "made.log").exists() and not (ws / ".gitignore").exists() and notes(ws) == {}
+        write(ws, {"own.txt": "x\n"})
+        assert saved_since(ws, sh(ws, "rev-parse", "HEAD")) == {"app.py", "own.txt"}
+        await merged(m, sid)
         assert on_main(src, "made.log") == "from others"
         await m.stop()
 
@@ -736,6 +775,7 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
                 await m.rewind(sid, turn)
             assert files(ws) == before and everything(ws) == git and sid not in m.unsettled
             refused = "ignores" in str(error.value)
+            assert ignored or not refused or "'lib/" in str(error.value)        # the clone has an index and rules of its own
             fails = refused or dice.random() < 0.4
             if not fails:
                 await m.rewind(sid, turn)

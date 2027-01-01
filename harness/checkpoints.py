@@ -377,32 +377,45 @@ class Store:
         return self.load_turn(turn)[0]
 
     # restore ----------------------------------------------------------------------------------------------------
-    def plan(self, workspace: Path, sha: str, tmp: Path, keep_ignored: bool = False) -> Plan:
-        """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything. With
-        `keep_ignored`, refuses when that would remove a file that git ignores, or take away the rule that names it."""
+    def plan(self, workspace: Path, sha: str, tmp: Path, tracked: set[str] | None = None) -> Plan:
+        """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything. With `tracked`, for
+        a rewind, refuses when that would remove a file that git ignores, or take away the rule that names it. `tracked` are the
+        files in the workspace's own index that `.gitignore` files name all the same: git doesn't ignore those."""
         current, nested = self._tree_of(workspace, tmp / "now")
         tree = self._git(None, None, "rev-parse", f"{sha}^{{tree}}").out.strip()
-        found = self._differ(tree, current)
-        plan = Plan(tree, current, self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"],
-                    [path for path, how in found.items() if how != "A"])
-        if keep_ignored:
-            try:
-                self._refuse_lost_rules(workspace, plan, [path for path in nested if not _inside(f"{path}/", plan.dirs)], tmp)
-                unseen = [path for path, how in found.items() if how == "D" and _is_file(workspace, path)]
-                if unseen:
-                    index = tmp / "unseen"
-                    self._git(workspace, index, "read-tree", tree)
-                    self._add(workspace, index, unseen, tmp)
-                    other = self._differ(tree, self._git(workspace, index, "write-tree").out.strip())
-                    same = {path for path in unseen if path not in other}
-                    plan.changed = [path for path in plan.changed if path not in same]
-                at = self._in_the_way(workspace, plan, unseen)
-            except OSError as e:
-                raise Refusal(f"nothing was rewound: could not look through the files that git ignores: {_why(e)}", 409) from e
-            if at:
-                raise Refusal(f"nothing was rewound: {named(at)}, which git ignores, is in the way of a file of the checkpoint. "
-                              "Delete it or move it out of the workspace, then rewind again", 409)
+        plan = self._plan(tree, current, nested)
+        if tracked is None:
+            return plan
+        try:
+            freed = self._refuse_lost_rules(workspace, plan, [path for path in nested if not _inside(f"{path}/", plan.dirs)],
+                                            tracked, tmp)
+            unseen = [path for path, how in self._differ(tree, current).items() if how == "D" and _is_file(workspace, path)]
+            freed = sorted({*freed, *tracked.intersection(unseen)})
+            if freed:       # files like any other
+                plan = self._plan(tree, self._with(workspace, current, freed, tmp), nested)
+                unseen = [path for path in unseen if path not in freed]
+            if unseen:
+                other = self._differ(tree, self._with(workspace, tree, unseen, tmp))
+                plan.changed = [path for path in plan.changed if path not in unseen or path in other]
+            at = self._in_the_way(workspace, plan, unseen)
+        except OSError as e:
+            raise Refusal(f"nothing was rewound: could not look through the files that git ignores: {_why(e)}", 409) from e
+        if at:
+            raise Refusal(f"nothing was rewound: {named(at)}, which git ignores, is in the way of a file of the checkpoint. "
+                          "Delete it or move it out of the workspace, then rewind again", 409)
         return plan
+
+    def _plan(self, tree: str, current: str, nested: list[str]) -> Plan:
+        found = self._differ(tree, current)
+        return Plan(tree, current, self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"],
+                    [path for path, how in found.items() if how != "A"])
+
+    def _with(self, workspace: Path, tree: str, paths: list[str], tmp: Path) -> str:
+        """`tree` with the files `paths` as they are in the workspace, ignored or not."""
+        index = tmp / uuid.uuid4().hex
+        self._git(workspace, index, "read-tree", tree)
+        self._add(workspace, index, paths, tmp)
+        return self._git(workspace, index, "write-tree").out.strip()
 
     def _differ(self, tree: str, other: str) -> dict[str, str]:
         """The paths in which `other` differs from `tree`, each with git's letter: A (only in `other`), D (only in `tree`),
@@ -410,19 +423,21 @@ class Store:
         said = self._names(self._git(None, None, "diff-tree", "-r", "-z", "--no-renames", "--name-status", tree, other).out)
         return dict(zip(said[1::2], said[::2], strict=True))
 
-    def _refuse_lost_rules(self, workspace: Path, plan: Plan, nested: list[str], tmp: Path) -> None:
-        """Refuse when a file that `.gitignore` files ignore now would not be ignored after `plan`: the next save would
-        commit it. Each of the repositories `nested`, which stay, goes by the rules in it alone. A folder that is ignored as a whole
-        afterwards too isn't looked into. Where the look ends at a limit, that is a refusal as well."""
+    def _refuse_lost_rules(self, workspace: Path, plan: Plan, nested: list[str], tracked: set[str], tmp: Path) -> list[str]:
+        """Refuse when a file that `.gitignore` files ignore now would not be ignored after `plan`: the next save would commit
+        it. Returns those that are `tracked`. Each of the repositories `nested`, which stay, goes by the rules in it alone. A
+        folder that is ignored as a whole afterwards too isn't looked into. Where the look ends at a limit, that is a refusal."""
+        freed: list[str] = []
         if all(path.rpartition("/")[2] != ".gitignore" or _inside(path, plan.dirs) for path in [*plan.extra, *plan.changed]):
-            return
+            return freed
         listed = [entry.split("\t", 1) for entry in self._names(self._git(None, None, "ls-tree", "-r", "-z", plan.tree).out)]
         rules = [path for kind, path in listed if kind.startswith("100") and path.rpartition("/")[2] == ".gitignore"]
         index, until, left = tmp / "rules", time.monotonic() + _LOOK_SECONDS, _LOOK_MOST
         self._git(workspace, index, "read-tree", plan.tree)
         for repository in ["", *nested]:
             inside = f"{repository}/" if repository else ""
-            now = self._git(workspace / repository, tmp / "none", "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z")
+            now = self._git(workspace / repository, tmp / "none", "ls-files", "-o", "-i", "-z", "--exclude-standard",
+                            "--directory")
             waiting = [inside + name for name in self._names(now.out)]
             self._add_rules(workspace, index, rules, waiting, tmp)
             while waiting:
@@ -431,12 +446,12 @@ class Store:
                 left -= len(some)
                 if left < 0 or time.monotonic() > until:
                     raise Refusal("nothing was rewound: the .gitignore files would change, and git ignores too many files to see "
-                                  f"whether it still would after this rewind, {named(some[0])} among them. Delete them or move them out of the workspace, or "
-                                  "rewind to a checkpoint that has the rules of now", 409)
+                                  f"whether it still would after this rewind, {named(some[0])} among them. Delete them or move "
+                                  "them out of the workspace, or rewind to a checkpoint that has the rules of now", 409)
                 lost = []
                 for path in self._seen(index, rules, repository, some, tmp / uuid.uuid4().hex):
                     if not path.endswith("/") or os.path.lexists(workspace / path / ".git"):
-                        lost.append(path)
+                        (freed if path in tracked else lost).append(path)
                         continue
                     with os.scandir(workspace / path) as entries:
                         below = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in islice(entries, _LOOK_MOST + 1)]
@@ -445,9 +460,10 @@ class Store:
                     waiting += found
                 if lost:
                     raise Refusal(f"nothing was rewound: git ignores {', '.join(map(named, sorted(lost)[:3]))}"
-                                  f"{' and others' if len(lost) > 3 else ''} now and would not after this rewind, so the next save "
-                                  "would commit them. Delete them or move them out of the workspace, or rewind to a checkpoint "
-                                  "that has the rule", 409)
+                                  f"{' and others' if len(lost) > 3 else ''} now and would not after this rewind, so the next "
+                                  "save would commit them. Delete them or move them out of the workspace, or rewind to a "
+                                  "checkpoint that has the rule", 409)
+        return freed
 
     def _add_rules(self, workspace: Path, index: Path, rules: list[str], ignored: list[str], tmp: Path) -> None:
         """Add those of the files `ignored` that are rules themselves to `rules` and to `index`: ignored by what is in them, as
@@ -478,7 +494,7 @@ class Store:
             self._git(folder, index, "-c", "core.symlinks=false", "checkout-index", "-f", "-z", "--stdin",
                       input_="\0".join(rules) + "\0")
         for path in paths:
-            with contextlib.suppress(FileExistsError, NotADirectoryError):  # the checkpoint has a folder for a file: `_in_the_way`
+            with contextlib.suppress(FileExistsError, NotADirectoryError):  # a folder for a file: see `_in_the_way`
                 if path.endswith("/"):      # a repository: git lists it by its name, whatever is in it
                     for part in ("objects", "refs"):
                         (folder / path / ".git" / part).mkdir(parents=True)
@@ -574,7 +590,7 @@ class Store:
             after, _ = self._tree_of(workspace, Path(tmp) / "after")
             if after != plan.tree and not failures:
                 # A file that is there and ignored has just been written, or was the same before (`plan`).
-                fine = [how == "A" if undoes else how == "D" and _is_file(workspace, path)
+                fine = [how == "D" and _is_file(workspace, path) or how == "A" and undoes is not None
                         for path, how in self._differ(plan.tree, after).items()]
                 if not all(fine):
                     failures.append("the workspace still differs from the checkpoint after restoring")
@@ -703,6 +719,14 @@ def _is_file(workspace: Path, rel: str) -> bool:
     except OSError:
         return False
     return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and all(projects._is_folder(workspace / folder) for folder in above)
+
+
+def named_in_index(workspace: Path) -> set[str]:
+    """The files in the workspace's index that a `.gitignore` names."""
+    if not (workspace / ".git").exists():
+        return set()
+    return set(Store._names(projects.git(workspace, "ls-files", "-c", "-i", "-z", "--exclude-per-directory=.gitignore",
+                                         read_only=True).out))
 
 
 def reset_branch(workspace: Path, head: str, branch: str) -> None:
