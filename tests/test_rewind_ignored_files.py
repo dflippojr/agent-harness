@@ -456,7 +456,6 @@ def test_a_rewind_to_a_checkpoint_with_the_rule_goes_through(tmp_path):
     asyncio.run(body())
 
 
-@pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root can read every folder")
 def test_an_ignored_folder_that_cant_be_read_refuses_the_rewind(tmp_path):
     """Only where somebody has to look into it: a folder that stays ignored as a whole doesn't matter."""
     async def body():
@@ -637,8 +636,7 @@ def no_room(*_args, **_options):
 
 
 @pytest.mark.parametrize("fault", [
-    pytest.param("read-only", marks=pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder without write permission")),
-    "no room for the folder", "no room for the move"])
+    "read-only", "no room for the folder", "no room for the move"])
 @pytest.mark.parametrize("place", ["a file", "nothing"])
 def test_after_a_clone_that_cant_be_moved_aside_nothing_is_written(tmp_path, monkeypatch, fault, place):
     """What the checkpoint has in its place would be written over it, with its history. The clone has no file at its top, which
@@ -699,7 +697,6 @@ def test_a_workspace_with_a_clone_in_a_clone_can_be_rewound(tmp_path, monkeypatc
     asyncio.run(body())
 
 
-@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder without write permission")
 def test_an_undo_writes_no_file_that_the_rewind_left_alone(tmp_path, monkeypatch):
     """A tracked one that a newer rule names is hidden from the undo's look, but there. Its folder may take no file."""
     async def body():
