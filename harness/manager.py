@@ -318,6 +318,7 @@ class Manager:
         self.not_resumed: dict[str, str] = {}   # App's session (or a whole App) that could not be taken up -> why
         self._reading_apps: asyncio.Task | None = None      # `read_unread_apps`, begun by an App's request
         self._late_discards: set[asyncio.Task] = set()      # `_discard_after`
+        self._late_answers: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()   # the tasks of `_settle`
         # By account, held while it creates a project (`acreate_member_project`).
         self.project_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # By session: the view of its changes that waits to begin, and the lock of the one that is read (`changes`).
@@ -609,21 +610,29 @@ class Manager:
 
     def target_back(self, target: str, _online: bool) -> None:
         """A runner is online again (`RunnerHub.on_change`): take the answers to what it slept through, for the sessions
-        that no run or operation will ask it for. As the session's task, so a message, a review or an erase waits for it."""
+        that no run or operation will ask it for."""
         for s in self.db.sessions.sessions_with_run_flag(TARGET_REQUEST):
             sid = s["id"]
             if s["target"] == target and s["status"] not in ACTIVE and sid not in self.tasks and sid not in self.operations:
-                self._spawn_task(sid, self._settle(sid))
+                self._take_late_answer(sid)
+
+    def _take_late_answer(self, sid: str) -> None:
+        """As the session's task: a review or an erase waits for it. A message doesn't: `send` queues it meanwhile, so the
+        session shows its status and can be cancelled, and its run begins once this is over."""
+        self._spawn_task(sid, self._settle(sid))
+        self._late_answers.add(self.tasks[sid])
 
     async def _settle(self, sid: str) -> None:
         try:
             await self.runner.settle(sid)
         except asyncio.CancelledError:
-            if sid in self.runner.user_cancelled:   # such a message's run was cancelled before it began
+            if sid in self.runner.user_cancelled:   # a message's run, before it began
+                self._late_answers.discard(self.tasks[sid])     # the next message waits for this end
                 await self.runner.cancel_idle(sid)
+                self._take_late_answer(sid)     # the Mac may be awake and at work, and nobody else would take it
             raise
-        # A message of the same moment may have found this task and started no run. One that comes after the look starts its
-        # own, so this must not count as the session's task any more.
+        # A message that came meanwhile found this task and started no run. One that comes after the look starts its own, so
+        # this must not count as the session's task any more.
         if self.tasks.get(sid) is asyncio.current_task():
             del self.tasks[sid]
         s = self.db.sessions.get_session(sid)
@@ -1283,7 +1292,7 @@ class Manager:
         if s["workspace_removed"]:
             raise HarnessError(409, WORKSPACE_REMOVED_SEND)
         task = self.tasks.get(sid)
-        if task and s["status"] not in ACTIVE:
+        if task and s["status"] not in ACTIVE and task not in self._late_answers:
             await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
             s = self._still_there(sid)
         self._refuse_during_operation(sid)
@@ -1312,7 +1321,8 @@ class Manager:
             if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
                 raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
-            if current["status"] not in ACTIVE and ending is not None and not ending.done():
+            if (current["status"] not in ACTIVE and ending is not None and not ending.done()
+                    and ending not in self._late_answers):
                 raise _RunStillEnding()  # nothing written: the ended run's results stay as they are until it is over
             self._refuse_unsettled(current)
             self.bus.emit(sid, kind, {"content": content})
@@ -2113,6 +2123,8 @@ class Manager:
             except Exception:
                 log.warning("compare rollback could not discard %s cleanly", sid, exc_info=True)
                 try:
+                    if TARGET_REQUEST in self.db.sessions.get_session(sid)["run"]:
+                        raise   # its Mac may still make the clone, which would stay there: to be discarded later
                     # Claimed as review claims it. Refused while the member still runs or something else holds it:
                     # it is kept then, as a session of its own.
                     async with self._exclusive(sid, "review", REVIEW_BUSY):
@@ -2305,8 +2317,12 @@ class Manager:
             await asyncio.gather(self.tasks[sid], return_exceptions=True)
             s = self.db.sessions.get_session(sid)
         if s["target"] != "tower":
+            asleep = HarnessError(503, f"the {s['target']} is offline or asleep; try again when it's awake")
+            if not await self.runner.settle_clone(sid):
+                raise asleep if not self.hub.online(s["target"]) else HarnessError(
+                    503, f"the {s['target']} is still making the first clone; try again when it's done")
             if not await self.runner.settle_save(sid):
-                raise HarnessError(503, f"the {s['target']} is offline or asleep; try again when it's awake")
+                raise asleep
             s = self.db.sessions.get_session(sid)
         if s["review"] == "discarded" or (s["workspace_removed"] and action != "discard"):
             raise HarnessError(409, "the session's workspace is gone" if s["workspace_removed"]
@@ -2883,8 +2899,8 @@ class Manager:
                               "The server's owner finds the folder in the server's log; retry once it is dealt with")
 
     async def _erase_remote_app_branch(self, s: dict) -> None:
-        """An App session on a runner: its branch and working directory there go with it (best effort: a runner that
-        is asleep keeps them until its own cleanup)."""
+        """An App session on a runner: its branch and working directory there go with it. Best effort: a runner that is
+        asleep keeps them for good, unless it still owes the answer to a clone or save (`_discard_after`)."""
         given_up = (s.get("run") or {}).get(TARGET_REQUEST)     # a first clone among them has no branch here yet
         if not s.get("app_id") or not (s.get("branch") or given_up) or s["target"] == "tower":
             return

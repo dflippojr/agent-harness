@@ -56,7 +56,8 @@ the runner's PATH puts it first.)
   when the Mac is back, before anything else of a new message or a review.
 - **Nothing twice.** The id of a clone, fetch or save stays on the session until its answer is recorded. If the Mac slept
   through it and the run was cancelled or the Server was restarted, the Server asks for the same id when the Mac is back.
-  The runner goes on with that request or answers it from its recent results. After an old fetch, a run makes its own,
+  The runner goes on with that request or answers it from its recent results. A message that comes meanwhile is queued, and
+  its run begins after that; a review or an erase waits. After an old fetch, a run makes its own,
   since what the old one brought can be hours old.
 - **Keeping the Mac awake.** Polls return `keep_awake` while any of the runner's sessions is `running` (not while
   queued or waiting for an approval). The runner then holds `caffeinate -i -w <runner pid>`. Lid close still sleeps.

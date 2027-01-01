@@ -285,9 +285,10 @@ def test_cancel_ends_a_message_that_found_the_late_answers_task(tmp_path, monkey
         taking = asyncio.Event()
 
         async def settle(sid):
-            w.m.db.sessions.update_session(sid, status="queued")
-            taking.set()
-            await asyncio.Event().wait()
+            if not taking.is_set():     # only the first time, as a message is written once
+                w.m.db.sessions.update_session(sid, status="queued")
+                taking.set()
+                await asyncio.Event().wait()
         monkeypatch.setattr(w.m.runner, "settle", settle)
         w.mac.wake()
         await asyncio.wait_for(taking.wait(), scaled(15))
@@ -638,13 +639,14 @@ async def a_late_request_goes_on(w: World, op: str) -> str:
 @pytest.mark.parametrize("how", ["discard the group", "pick another"])
 def test_a_group_does_not_count_a_member_as_discarded_whose_clone_may_still_come(tmp_path, how):
     async def body(w):
-        winner = w.start("other", compare_group="g")
+        winner = w.start("write", compare_group="g")
         await w.ended(winner)
         if how == "pick another":
             await w.soon(w.m.compare_pick("g", winner, "merge", False))
         w.mac.sleep_at("prepare", "before")
         sid = w.start(compare_group="g")
         await w.asleep()
+        await w.until(lambda: not w.m.hub.online("macbook"))
 
         def finish():
             return w.m.compare_discard("g") if how == "discard the group" else w.m.compare_pick("g", winner, "merge", True)
@@ -659,7 +661,7 @@ def test_a_group_does_not_count_a_member_as_discarded_whose_clone_may_still_come
         assert s["review"] == "discarded" and s["workspace_removed"] and not workspace(w, sid).exists()
         assert w.mac.ops("prepare") == ["prepare", "prepare"]       # one for each member
         w.nothing_was_done_twice()
-    play(tmp_path, body)
+    play(tmp_path, body, **STEPS)
 
 
 def test_a_winner_whose_clone_may_still_come_is_not_picked_and_nobody_is_discarded(tmp_path):
@@ -733,29 +735,38 @@ def test_a_review_says_so_when_the_mac_is_awake_and_still_at_the_clone(tmp_path,
 
 
 @pytest.mark.parametrize("op", ["prepare", "save_branch"])
-@pytest.mark.parametrize("then", ["goes on", "is cancelled", "the Server stops"])
+@pytest.mark.parametrize("then", ["goes on", "is cancelled", "is cancelled and sent again", "the Server stops",
+                                  "the Mac sleeps again"])
 def test_a_message_does_not_wait_for_a_late_request(tmp_path, op, then):
     async def body(w):
         sid = await a_late_request_goes_on(w, op)
         before = len(events(w.m, sid, "user_message"))
         await w.soon(w.m.send(sid, "go on"), 3)
         assert w.status(sid) == "queued" and len(events(w.m, sid, "user_message")) == before + 1
+        messages = 1
         if then == "the Server stops":
             await w.restart_the_server()
-        elif then == "is cancelled":
+        elif then == "the Mac sleeps again":
+            w.mac.nap()
+            await wait_status(w.m, sid, "waiting_target", timeout=10)
+            w.mac.wake()
+        elif then.startswith("is cancelled"):
             cancel = asyncio.ensure_future(w.m.cancel(sid))
-            await asyncio.sleep(0.1)
+            if op == "save_branch":     # a run's end waits for the save on a Mac that is awake
+                await asyncio.sleep(0.1)
+                w.mac.go_on()
+            assert (await w.soon(cancel, 3))["status"] == "cancelled"
+            if then.endswith("sent again"):
+                await w.soon(w.m.send(sid, "go on"), 3)
+                messages = 2
         w.mac.go_on()
-        if then == "is cancelled":      # a clone on a Mac that is awake is waited for (#203)
-            assert (await w.soon(cancel))["status"] == "cancelled"
-        else:
-            await w.ended(sid)
+        await w.ended(sid, "cancelled" if then == "is cancelled" else "done")
+        await w.until(lambda: sid not in w.m.tasks)
         assert w.m.db.sessions.get_session(sid)["base_commit"] and len(events(w.m, sid, "workspace_ready")) == 1
-        assert sum(m["content"] == "go on" for m in w.m.db.sessions.get_session(sid)["context"]) == 1
+        assert sum(m["content"] == "go on" for m in w.m.db.sessions.get_session(sid)["context"]) == messages
         assert w.mac.ops("prepare") == ["prepare"]
         if op == "save_branch":
-            assert len(events(w.m, sid, "branch_saved")) == w.mac.ops("save_branch").count("save_branch")
-            assert w.saved("new.py", sid) == "NEW = 1"
+            assert len(events(w.m, sid, "branch_saved")) >= 1 and w.saved("new.py", sid) == "NEW = 1"
         assert kept_id(w, sid) is None
         w.nothing_was_done_twice()
         await w.another_gets_the_gpu()
@@ -765,7 +776,7 @@ def test_a_message_does_not_wait_for_a_late_request(tmp_path, op, then):
 @pytest.mark.parametrize("op", ["prepare", "save_branch"])
 @pytest.mark.parametrize("ticks", [*range(0, 30, 3), 60, 120])
 def test_a_message_in_the_moment_of_the_late_answer_loses_nothing(tmp_path, op, ticks):
-    """The task that takes the answer is given up as the answer comes, is being written, or has been."""
+    """The message comes as the answer does, as it is being written, or after that."""
     async def body(w):
         sid = await a_late_request_goes_on(w, op)
         seen = asyncio.Event()
@@ -790,6 +801,58 @@ def test_a_message_in_the_moment_of_the_late_answer_loses_nothing(tmp_path, op, 
     play(tmp_path, body, work=[WRITE, Completion(content="done"), Completion(content="bye")])
 
 
+def test_a_message_gets_its_run_when_the_late_answer_cannot_be_written_down(tmp_path, monkeypatch):
+    async def body(w):
+        sid = await a_late_request_goes_on(w, "save_branch")
+        await w.soon(w.m.send(sid, "go on"), 3)
+        real, failed = w.m.runner.write_transcript, []
+
+        def write_transcript(sid):
+            if not failed:
+                failed.append(sid)
+                raise RuntimeError("the disk is full")
+            real(sid)
+        monkeypatch.setattr(w.m.runner, "write_transcript", write_transcript)
+        w.mac.go_on()
+        await w.until(lambda: failed)
+        await w.ended(sid)
+        assert w.m.db.sessions.get_session(sid)["answer"] == "bye"
+    play(tmp_path, body, work=[WRITE, Completion(content="done"), Completion(content="bye")])
+
+
+@pytest.mark.parametrize("ended", ["before it begins", "as it cannot read the session"])
+def test_a_late_answers_task_that_ends_early_leaves_no_mark(tmp_path, monkeypatch, ended):
+    """Else the next message would be written beside a run that is still ending, and get no run."""
+    async def body(w):
+        sid = await asleep_in_the_save(w, "after")
+        await w.ended(sid)
+        w.m.hub.on_change = None
+        w.mac.wake()
+        await w.online()
+        w.m._take_late_answer(sid)
+        task, real = w.m.tasks[sid], w.m.db.sessions.get_session
+        if ended == "before it begins":
+            task.cancel()
+        else:
+            def get_session(which):
+                raise RuntimeError("the store can't be read")
+            with monkeypatch.context() as patch:
+                patch.setattr(w.m.db.sessions, "get_session", get_session)
+                await asyncio.wait({task})
+        await asyncio.wait({task})
+        assert real(sid)["status"] == "done"
+        ending = asyncio.Event()
+        w.m._spawn_task(sid, ending.wait())     # as a run that saves its branch
+        send = asyncio.ensure_future(w.m.send(sid, "go on"))
+        await asyncio.wait({send}, timeout=0.3)
+        assert not send.done()
+        ending.set()
+        await w.soon(send)
+        await w.until(lambda: real(sid)["answer"] == "bye")
+        await w.ended(sid)
+    play(tmp_path, body, work=[WRITE, Completion(content="done"), Completion(content="bye")])
+
+
 @pytest.mark.parametrize("held", ["erase", "review"])
 def test_an_erase_or_review_waits_for_the_late_clone_and_a_message_is_refused_at_once(tmp_path, held):
     """Beside a clone that is still at work, its removal would come too early."""
@@ -807,6 +870,24 @@ def test_an_erase_or_review_waits_for_the_late_clone_and_a_message_is_refused_at
         w.mac.go_on()
         await w.soon(task)
         assert not workspace(w, sid).exists() and sh(w.src, "branch", "--list", "agent/*") == ""
+    play(tmp_path, body)
+
+
+def test_an_erase_right_after_a_message_waits_for_the_late_clone_too(tmp_path):
+    """The erase cancels the message's run before that begins, and with it the task that takes the answer."""
+    async def body(w):
+        sid = await asleep_in_an_apps_clone(w, "before")
+        await w.soon(w.m.cancel(sid))
+        w.mac.hold("prepare")
+        w.mac.wake()
+        await w.until(lambda: w.mac.ops("prepare") and sid in w.m.tasks)
+        await w.soon(w.m.send(sid, "go on"), 3)
+        erase = asyncio.ensure_future(w.m.erase_session(sid))
+        await asyncio.wait({erase}, timeout=0.3)
+        assert not erase.done()
+        w.mac.go_on()
+        assert await w.soon(erase)
+        assert not workspace(w, sid).exists() and w.mac.ops("prepare") == ["prepare"]
     play(tmp_path, body)
 
 

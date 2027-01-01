@@ -112,7 +112,8 @@ MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_m
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
 TARGET_CHECK_SECONDS = 5    # how often a wait for a runner's answer looks whether the runner is still online
-# On `run`: the id and the op of a clone, fetch or save that the session's Mac was asked for, until its answer is recorded.
+# On `run`: the id and the op of a clone, fetch or save that the session's Mac was asked for, until its answer is recorded
+# (`said`: the person was told that the save is owed).
 # A Mac that fell asleep may still carry it out, so the next one who needs something of the Mac asks for the same request
 # first (`_asked_once`). new_run() carries it, and it outlives the Server.
 TARGET_REQUEST = "target_request"
@@ -1207,7 +1208,9 @@ class Runner(HostedRuns):
             return op != "prepare" or e.kind != "timeout"
         sid = s["id"]
         s = self.db.sessions.get_session(sid) or s
-        if ((s.get("run") or {}).get(TARGET_REQUEST) or {}).get("op") == op:
+        kept = (s.get("run") or {}).get(TARGET_REQUEST) or {}
+        said = {"said": True} if kept.get("op") == op and kept.get("said") else {}
+        if kept.get("op") == op:
             try:
                 answer = await ask(s)
                 if op != "refresh_origin":      # what a fetch brought can be hours old by now
@@ -1218,7 +1221,7 @@ class Runner(HostedRuns):
                 if not anew or not over(e):
                     raise
                 log.info("session %s: the %s that its Mac was asked for before failed: %s", sid, op, e.kind)
-        run = self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {"id": uuid.uuid4().hex[:12], "op": op}})
+        run = self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {"id": uuid.uuid4().hex[:12], "op": op, **said}})
         try:
             return await ask({**s, "run": run or {}})
         except RunnerError as e:    # an answer too
@@ -2072,6 +2075,10 @@ class Runner(HostedRuns):
         else:
             await self._ride_out_on_target(sid, target, setup)
         setup.result()
+        # What is still kept now is of a run before this one, and the setup had no use for it. It must not pass for this
+        # run's (`save_branch`). Without a clone it stays: that may still come.
+        if ((self.db.sessions.get_session(sid) or s)["run"].get(TARGET_REQUEST) or {"op": "prepare"})["op"] != "prepare":
+            self.db.sessions.unset_run(sid, TARGET_REQUEST)
 
     async def _ride_out_on_target(self, sid: str, target: str, setup: asyncio.Future) -> None:
         """`ride_out` for a setup on a Mac, as long as the Mac is online. Offline, the session shows as waiting for it,
@@ -3527,23 +3534,35 @@ class Runner(HostedRuns):
             await self.save_branch(sid)
         return not owed_by()
 
+    async def settle_clone(self, sid: str) -> bool:
+        """As `settle_save`, for a first clone: until the answer is there, it may still come, and nobody would remove it."""
+        def owed_by() -> str:
+            s = self.db.sessions.get_session(sid)
+            if not s or (s["run"].get(TARGET_REQUEST) or {}).get("op") != "prepare" or s["workspace_removed"]:
+                return ""
+            return s["target"]
+        if (target := owed_by()) and self.hub.online(target):
+            await self.settle(sid)
+        return not owed_by()
+
     async def settle(self, sid: str) -> None:
         """The session's Mac is back and no run of the session is there to ask: record the answer to the save or the first
         clone that it slept through. The Mac remembers an answer only for a while."""
-        s = self.db.sessions.get_session(sid)
-        op = (s["run"].get(TARGET_REQUEST) or {}).get("op") if s else None
-        if not s or op not in ("prepare", "save_branch"):   # a fetch is the next run's: nobody needs it before
-            return
         try:
-            if op == "prepare":
-                await self._while_online(s["target"], self._setup_repo(s, anew=False))
-            else:
-                await self.settle_save(sid)
-        except (RunnerError, RunnerOffline) as e:       # the next run asks
-            log.info("session %s: its clone was not finished on the %s: %s", sid, s["target"], getattr(e, "kind", "offline"))
+            s = self.db.sessions.get_session(sid)
+            op = (s["run"].get(TARGET_REQUEST) or {}).get("op") if s else None
+            if not s or op not in ("prepare", "save_branch"):   # a fetch is the next run's: nobody needs it before
+                return
+            try:
+                if op == "prepare":
+                    await self._while_online(s["target"], self._setup_repo(s, anew=False))
+                else:
+                    await self.settle_save(sid)
+            except (RunnerError, RunnerOffline) as e:       # the next run asks
+                log.info("session %s: its clone was not finished on the %s: %s", sid, s["target"], getattr(e, "kind", "offline"))
+            self.write_transcript(sid)
         except Exception:  # noqa: BLE001 - whatever it is, a message that waits for this must go on
-            log.exception("session %s: could not take what the %s answered late", sid, s["target"])
-        self.write_transcript(sid)
+            log.exception("session %s: could not take what its Mac answered late", sid)
 
     async def save_branch(self, sid: str) -> None:
         """Commit leftovers on the session branch and copy it to a local source repo. A Mac that is offline, or falls
@@ -3577,8 +3596,11 @@ class Runner(HostedRuns):
                 info = await work()
         except RunnerOffline:
             def not_saved_yet() -> None:
-                if TARGET_REQUEST not in (self.db.sessions.get_session(sid) or s)["run"]:      # not even asked for
-                    self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {"id": uuid.uuid4().hex[:12], "op": "save_branch"}})
+                owed = ((self.db.sessions.get_session(sid) or s)["run"].get(TARGET_REQUEST)
+                        or {"id": uuid.uuid4().hex[:12], "op": "save_branch"})     # not even asked for
+                if owed.get("said"):    # once for one save, however often the Mac wakes and sleeps again
+                    return
+                self.db.sessions.patch_run(sid, **{TARGET_REQUEST: {**owed, "said": True}})
                 self.bus.emit(sid, "error", {"message": f"the {s['target']} is offline, so the branch "
                                                         "wasn't saved yet; review saves it when it's back"})
             await self.db.for_session(sid).awrite(not_saved_yet)
