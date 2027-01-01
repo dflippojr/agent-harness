@@ -119,6 +119,8 @@ vendor's records to a small set of neutral events (`harness/backends/events.py`)
 | `PermissionRequest(request_id, tool, args, call_id)` | the CLI asks before a tool call |
 | `Result(answer, usage, turns, cost, is_error)` | the turn's end; `limit_reached` when it ended on a usage limit, with `resets_at` and `window` |
 | `Error(message)` | a failure that ends the run |
+| `Reconnecting(message, attempt, discard_partial)` | the CLI lost its provider and tries again by itself; the run goes on |
+| `Reconnected()` | the provider answers again |
 
 A translator keeps only its own session's parse state (tool names by call id, Codex's items, Cursor's aggregate
 answer and its usage over the turns) and touches no database, bus or Runner. The Runner applies the events in one
@@ -251,3 +253,22 @@ all        bash-only     4   3/4 (75%)     186,900          11,500  0.7332  0.18
 
 These numbers are made up to show the format. Read the per-type rows, not `all`: a cheaper profile that loses edit
 tasks is not a saving.
+
+## When Codex loses the connection to its provider
+
+Codex says whether an `error` notice ends the turn, in its field `willRetry`:
+
+| `error` notice | What Codex does | What the harness does |
+| --- | --- | --- |
+| `willRetry: true`, "Reconnecting... 2/5" | tries again: 5 times after a stream that broke or a provider that failed | the run goes on |
+| `willRetry: true`, "Reconnecting... waiting for network" | tries again without end, up to a minute apart, while it can't connect | the run goes on, for 30 minutes at most |
+| `willRetry: false`, or no such field | ends the turn: the tries are used up, or trying again can't help (the login, the request, the context's size, a usage limit) | the run ends with the notice's text |
+
+Each try is an `llm_retry` event, so the person sees "Reconnecting..." and the cause in the session, the transcript and
+`harness watch`. Codex doesn't announce its first try when it uses WebSockets. Text that was streamed before the loss is
+dropped (`discard_partial`), because Codex starts the message again.
+
+The 30 minutes count from the first notice to the model's next word. After that the run ends as `provider_unavailable`
+with the last reason. Codex's own 5 tries usually end sooner, since it gives each one up after 5 silent minutes. They can
+take longer: the provider can ask for a pause before a try, and a change from WebSockets to HTTPS brings 5 more. Then the
+30 minutes end first. The session keeps its backend slot meanwhile.

@@ -27,8 +27,8 @@ from .backends.cards import about_call, in_former_form
 from .backends.claude import ClaudeSession
 from .backends.codex import CodexSession
 from .backends.cursor import CursorSession
-from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session,
-                              ToolResult, obj, result_of)
+from .backends.events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Reconnected, Reconnecting,
+                              Result, Session, ToolResult, obj, result_of)
 from .backends.print_mode import PrintModeSession
 from .cli_backends import CliBackendError, LeftOverCli, forwarder_url
 from .config import BUILTIN_BACKENDS, ModelConfig
@@ -54,6 +54,9 @@ Transport = ClaudeSession | CodexSession | CursorSession | PrintModeSession
 
 CLI_STOP_SECONDS = 60           # how long a run waits for its CLI to end before it goes on without that
 CLI_STOP_RETRY_SECONDS = 15     # and how long until the next try to end a CLI whose login is kept
+# How long a CLI may try to get back the connection to its provider before the run ends. With no network Codex tries for
+# ever. Its bounded tries usually end sooner: 5 of them, each given up after 5 silent minutes.
+RECONNECT_SECONDS = 1800
 
 
 class ToolsOnlyUnsupported(CliBackendError):
@@ -167,6 +170,7 @@ class HostedRuns:
         gpu_poll_seconds: float
         _recovery_unanswered: dict[str, set[str]]
         _read_clis: dict[str, Any]
+        _lost_connections: dict[str, tuple[float, str]]
         _cli_sessions: dict[str, Transport]
         _left_over_clis: dict[str, LeftOverCli]
         _cli_stops: dict[str, list[_CliStop]]
@@ -462,6 +466,7 @@ class HostedRuns:
         try:
             while True:
                 self._check_cli_credential(credential, use_api_key)
+                self._check_connection(sid, cli)
                 await self._send_cli_inbox(sid, cli)
                 record = await cli.receive(timeout=0.05)
                 if record is None:
@@ -472,6 +477,22 @@ class HostedRuns:
                         return
         finally:
             self._read_clis.pop(sid, None)
+            self._lost_connections.pop(sid, None)
+
+    def _check_connection(self, sid: str, cli) -> None:
+        """End a run whose CLI has been trying to get its provider back for RECONNECT_SECONDS, with the last reason. Not
+        while something it said is unread: after a person took long for an approval, that can be that it is back."""
+        since, reason = self._lost_connections.get(sid, (0.0, ""))
+        if since and not cli.unread and time.monotonic() - since >= RECONNECT_SECONDS:
+            raise CliBackendError(f"{self._live(sid)['backend']} lost the connection to its provider and did not get it "
+                                  f"back within {RECONNECT_SECONDS / 60:g} minutes: {reason}", "provider_unavailable")
+
+    def _reconnecting(self, sid: str, event: Reconnecting) -> None:
+        """Show that the CLI is connecting again, as a model call's retry, and keep since when."""
+        since, _ = self._lost_connections.get(sid, (time.monotonic(), ""))
+        self._lost_connections[sid] = (since, event.message)
+        self.bus.emit(sid, "llm_retry", {"attempt": event.attempt, "discard_partial": event.discard_partial,
+                                         "error": f"{self._live(sid)['backend']}: {event.message}"[:500]})
 
     def _left_over(self, sid: str, aid: str) -> bool | None:
         """Whether nothing waits for this pending approval, as far as the Server can know; None when the next look will
@@ -637,6 +658,10 @@ class HostedRuns:
                 return await self._cli_result(sid, cli, event)
             case Error():
                 raise CliBackendError(event.message)
+            case Reconnecting():
+                self._reconnecting(sid, event)
+            case Reconnected():
+                self._lost_connections.pop(sid, None)
         return False
 
     async def _permission_request(self, sid: str, cli, event: PermissionRequest, recovered: bool) -> None:

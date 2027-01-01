@@ -15,7 +15,9 @@ turns into events:
   progress with the same server and arguments. The card shows every field that changes what is approved, and a request
   with something a card cannot show is declined (`COMMAND_FIELDS`, `FILE_FIELDS`, `ELICITATION_FIELDS`);
 - `item/permissions/requestApproval`: Codex asks for more access for the turn or the session, which is declined;
-- `thread/tokenUsage/updated` (kept for the result), `account/rateLimits/updated`, `turn/completed`, `error`.
+- `thread/tokenUsage/updated` (kept for the result), `account/rateLimits/updated`, `turn/completed`;
+- `error`: with `willRetry: true` Codex lost the connection to its provider and tries again by itself
+  (`Reconnecting`). Any other one ends the run.
 
 Responses to the harness's own requests carry no method and are the transport's business.
 """
@@ -34,6 +36,7 @@ from ..mcp_server import TOKEN_ENV, codex_mcp_overrides
 from ..policy import MCP_SERVER, canonical_args
 from ..policy_paths import relative
 from .card_text import CODEX_MESSAGE, CODEX_REASON, as_json, field, path_field, quoted, statement, tool_card, with_direction
+from .events import Reconnected, Reconnecting
 from .events import (Assistant, Delta, Error, Event, PermissionRequest, RateLimits, Result, Session, ToolCall,
                      ToolResult, epoch, obj, text_of)
 
@@ -94,6 +97,7 @@ DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 LEFT_OUT = "[REDACTED_SECRET]"
 DELTAS = {"item/agentMessage/delta": "content", "item/reasoning/summaryTextDelta": "reasoning",
           "item/reasoning/textDelta": "reasoning"}
+MODEL_ITEMS = ("agentMessage", "reasoning")  # the items whose text those stream
 # The item id of a network request, a format internal to Codex (`approval_id_for_key` in its network_approval.rs, then
 # a UUID; the same in 0.154.0 and 0.166.0). Only the environment id, matched greedily, can hold a "#".
 NETWORK_ITEM = re.compile(r"network#.*#([^#]+)#([^#]+)#([1-9][0-9]{0,4})#[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
@@ -374,6 +378,8 @@ class CodexTranslator:
         self.mode = mode
         self.items: dict[str, dict] = {}
         self.asked: set[object] = set()
+        self.retries = 0        # the tries to connect again since the connection was lost
+        self.partial = False    # text was streamed of a message that isn't complete yet
         self.last_answer = ""
         self.token_usage: dict = {}
         self.limits: dict = {}  # the latest usage report, for a turn that fails on a limit
@@ -383,12 +389,18 @@ class CodexTranslator:
             return []
         method = str(record.get("method") or "")
         params = obj(record, "params")
+        if self.retries and self._model_speaks(method, params):
+            self.retries = 0
+            return [Reconnected(), *self.translate(record)]
         if method == "thread/started":
             thread_id = str(obj(params, "thread").get("id") or "")
             return [Session(thread_id)] if thread_id else []
         if method in DELTAS:
             text = params.get("delta")
-            return [Delta(DELTAS[method], text)] if isinstance(text, str) and text else []
+            if not isinstance(text, str) or not text:
+                return []
+            self.partial = True
+            return [Delta(DELTAS[method], text)]
         if method == "item/started":
             return self._started(obj(params, "item"))
         if method == "item/completed":
@@ -413,9 +425,24 @@ class CodexTranslator:
             return [_declined(record, "request_permissions", args, self._new_id(params), EXTRA_PERMISSIONS)]
         if method == "turn/completed":
             return [self._result(obj(params, "turn"))]
+        if method == "error" and params.get("willRetry") is True:
+            return [self._reconnecting(obj(params, "error"))]
         if method == "error":
             return [Error(f"Codex app-server error: {params.get('error') or params}")]
         return []
+
+    @staticmethod
+    def _model_speaks(method: str, params: dict) -> bool:
+        """Whether a message comes from the model's answer, so the provider is connected. A command that was started
+        earlier goes on and ends without it."""
+        return (method in DELTAS or method == "item/started"
+                or (method == "item/completed" and obj(params, "item").get("type") in MODEL_ITEMS))
+
+    def _reconnecting(self, error: dict) -> Reconnecting:
+        self.retries += 1
+        partial, self.partial = self.partial, False
+        message, cause = str(error.get("message") or "Reconnecting..."), str(error.get("additionalDetails") or "")
+        return Reconnecting(f"{message} ({cause})" if cause else message, self.retries, partial)
 
     def _keep(self, item: dict) -> str:
         item_id = str(item.get("id") or "")
@@ -451,6 +478,8 @@ class CodexTranslator:
 
     def _completed(self, item: dict) -> list[Event]:
         item_id, kind = self._keep(item), str(item.get("type") or "")
+        if kind in MODEL_ITEMS:
+            self.partial = False
         if kind == "agentMessage":
             self.last_answer = str(item.get("text") or "")
             return [Assistant(self.last_answer)]

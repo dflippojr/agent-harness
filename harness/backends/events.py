@@ -114,7 +114,22 @@ class Error:
     message: str
 
 
-Event = Union[Session, Delta, Assistant, ToolResult, RateLimits, PermissionRequest, Result, Error]
+@dataclass(frozen=True)
+class Reconnecting:
+    """The CLI lost the connection to its provider and tries again by itself, so the run goes on. `attempt` counts the
+    tries since the loss. `discard_partial`: text was streamed of a message that now starts again."""
+    message: str
+    attempt: int = 1
+    discard_partial: bool = False
+
+
+@dataclass(frozen=True)
+class Reconnected:
+    """After `Reconnecting`: the provider answers again."""
+
+
+Event = Union[Session, Delta, Assistant, ToolResult, RateLimits, PermissionRequest, Result, Error, Reconnecting,
+              Reconnected]
 
 
 class Translator(Protocol):
