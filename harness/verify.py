@@ -11,10 +11,13 @@ import hashlib
 import re
 from collections import OrderedDict
 
-from .fileops import ToolError
+from .fileops import TIME_OUT_NOTE, ToolError
 
 PYTEST_CMD = re.compile(r"\bpytest\b")
 PYTEST_LOCATION = re.compile(r"^(\S+?):(\d+):\s+in\s+(\S+)", re.M)
+# With one space, as pytest writes it: a captured log record pads its level, and can name a test further on.
+PYTEST_WORD = re.compile(r"(FAILED|ERROR) (?=\S)")
+PYTEST_FILE = re.compile(r"\.\w+$")       # the end of a file's name
 GENERIC_LINE = re.compile(r"(?i)(error|fail)")
 # Timings ("1.23s", "45ms"), PIDs, and hex addresses must not split otherwise-identical failures.
 TIME_RE = re.compile(r"\b\d+\.\d+s\b|\b\d+\s*ms\b", re.I)
@@ -41,6 +44,12 @@ def infer_parser(check) -> str:
     if parser in ("pytest", "generic"):
         return parser
     return "pytest" if PYTEST_CMD.search(getattr(check, "command", "") or "") else "generic"
+
+
+def over_harness_limit(code: int, output: str) -> bool:
+    """Whether the harness's own limit ended a command, by the note that the sandbox and the Mac runner add then: a
+    command with a limit of its own can end with 124 too."""
+    return code == 124 and output.rpartition("\n")[2].startswith(TIME_OUT_NOTE)
 
 
 def _is_word(ch: str) -> bool:
@@ -77,8 +86,29 @@ def _replace_pids(text: str) -> str:
     return "".join(out)
 
 
+def _split_node_id(text: str) -> tuple[str, str]:
+    """(node id, message) of a summary line after its first word, where the id names a test in a file; else ('', '').
+    A file, a test and its parameters can hold spaces and ` - `, which is also what comes before the message. Parameters
+    end at the first `] - `, or with the line, as pytest leaves out a message that has no room."""
+    name = text.find("::")
+    if name < 0 or not PYTEST_FILE.search(text, max(0, name - 20), name):
+        return "", ""
+    dash, bracket = text.find(" - ", name), text.find("[", name)
+    if bracket < 0 or 0 <= dash < bracket:
+        return (text, "") if dash < 0 else (text[:dash], text[dash + 3:].strip())
+    end = text.find("] - ", bracket)
+    if end >= 0:
+        return text[:end + 1], text[end + 4:].strip()
+    return (text, "") if text.endswith("]") else ("", "")
+
+
 def _parse_pytest_summary_line(line: str) -> tuple[str, str, str] | None:
     """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length."""
+    word = PYTEST_WORD.match(line)
+    if word is not None:
+        nodeid, message = _split_node_id(line[word.end():].rstrip())
+        if nodeid:
+            return word[1].lower(), nodeid, message
     if line.startswith("FAILED"):
         kind, start = "failed", 6
     elif line.startswith("ERROR"):
@@ -126,7 +156,9 @@ def parse_pytest(log: str) -> list[dict]:
             continue
         kind, nodeid, message = parsed
         path = nodeid.split("::", 1)[0]
-        test = nodeid.rsplit("::", 1)[-1] if "::" in nodeid else ""
+        bracket = nodeid.find("[", len(path))       # its parameters can hold `::` too
+        name = nodeid.rfind("::", 0, bracket if bracket >= 0 else len(nodeid))
+        test = nodeid[name + 2:] if name >= 0 else ""
         line = None
         for loc_path, loc_line, where in locations:
             if path in loc_path or loc_path in path:
@@ -213,7 +245,8 @@ def bound_rendered(text: str, limit: int, raw_log: str, *, artifact_available: b
 
 
 async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
-    """Run every configured check serially. `exec_cmd(command, timeout) -> (code, output)`."""
+    """Run every configured check serially. `exec_cmd(command, timeout)` gives (code, output), and where it can tell,
+    whether the harness's limit ended the command; else an exit code of 124 says so."""
     if not checks:
         raise ToolError("no configured checks")
     logs: list[str] = []
@@ -221,8 +254,8 @@ async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
     failures: list[dict] = []
     for check in checks:
         timeout = min(int(getattr(check, "timeout", 120) or 120), 1800)
-        code, output = await exec_cmd(check.command, timeout)
-        timed_out = code == 124
+        code, output, *known = await exec_cmd(check.command, timeout)
+        timed_out = known[0] if known else code == 124
         logs.append(f"=== {check.name} (exit {code}) ===\n{output}")
         row = {"name": check.name, "code": code, "timed_out": timed_out, "timeout": timeout,
                "parser": infer_parser(check)}

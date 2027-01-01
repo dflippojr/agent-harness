@@ -80,6 +80,7 @@ _PUBLIC = {
     'shell_result': ('harness.tools', 'shell_result'),
     'tool_schemas': ('harness.tools', 'tool_schemas'),
     'ToolOutput': ('harness.verify', 'ToolOutput'),
+    'over_harness_limit': ('harness.verify', 'over_harness_limit'),
     'run_verify': ('harness.verify', 'run_verify'),
     'RunnerError': ('harness.runner_contract', 'RunnerError'),
     'RunnerOffline': ('harness.runner_contract', 'RunnerOffline'),

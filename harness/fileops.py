@@ -42,6 +42,7 @@ _KEEP_MODE = os.name == "posix"  # Windows has only a read-only flag, which a re
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
 MAX_PUT_BYTES = 32 * 1024 * 1024  # binary files the daemon may send to a runner (ComfyUI PNGs are much smaller)
 OUTPUT_CAP = 1_000_000  # characters of command output kept in the sandbox / Mac runner
+TIME_OUT_NOTE = "[command timed out after "  # starts the last line of a command that the harness's own limit ended
 CAPTURE_CAPPED_NOTE = f"[capture capped at {OUTPUT_CAP} characters per stream]"
 
 
