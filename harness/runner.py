@@ -810,9 +810,9 @@ class Runner(HostedRuns):
                 parked["waiting"] = False
                 await self._resume_from_app(sid)
             # Parked on the App's reply: its time does not count toward the run's budget (#524).
+            own = {"cli_call_id": cli_call_id} if cli_call_id not in ("", call_id) else {}
             try:
-                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume,
-                                                 cli_call_id=cli_call_id)
+                return await self.app_tools.call(s, call_id, name, args, on_wait=wait, on_resume=resume, **own)
             finally:
                 if parked["waiting"]:  # cancelled while it waited (a provider limit, a deadline): no reply to resume
                     self._drop_app_wait(sid)

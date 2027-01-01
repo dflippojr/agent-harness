@@ -30,9 +30,9 @@ class Cli:
         _insert(self.m, "s1", "running", backend="claude", run=new_run())
         self.tasks: list[asyncio.Task] = []
 
-    def ask(self, call_id: str, n: int = 1) -> asyncio.Task:
-        """The CLI's call, which the policy allowed."""
-        self.m.runner._grant_mcp("s1", "mcp__harness__order", {"n": n}, call_id)
+    def ask(self, call_id: str, n: int = 1, approved_as: str = "") -> asyncio.Task:
+        """The CLI's call, which the policy allowed, or a person, when the CLI first asked for it as `approved_as`."""
+        self.m.runner._grant_mcp("s1", "mcp__harness__order", {"n": n}, call_id, approval_call_id=approved_as)
         self.tasks.append(asyncio.create_task(self.m.runner.mcp_call("s1", "order", {"n": n}, call_id)))
         return self.tasks[-1]
 
@@ -198,6 +198,21 @@ def test_a_cli_that_is_started_again_by_the_same_server_gets_the_answer_it_did_n
         await cli.m.runner._stop_cli("s1")
         assert await cli.gets("c2") == ("ordered", True)
         assert cli.app_got() == ["c1"]
+    _with_cli(tmp_path, body)
+
+
+def test_a_call_that_runs_on_an_earlier_approval_is_reported_under_the_clis_own_id(tmp_path):
+    """A person allowed the call before the stop. The CLI makes it again under a new id, and reports that one."""
+    async def body(cli):
+        asking = cli.ask("c2", approved_as="c1")
+        await asyncio.sleep(0.05)
+        assert cli.app_got() == ["c1"] and cli.answer("c1")
+        assert await asyncio.wait_for(asking, scaled(10)) == ("ordered", True)
+        assert cli.m.db.sessions.get_session("s1")["run"]["app_unread"] == ["c1"]
+        cli.reports("c2")
+        assert cli.m.db.sessions.get_session("s1")["run"]["app_unread"] == []
+        await cli.restart()
+        await cli.waits("c3")
     _with_cli(tmp_path, body)
 
 
