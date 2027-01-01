@@ -601,9 +601,13 @@ def test_a_client_that_goes_away_leaves_the_end_of_the_run_alone(tmp_path, monke
 
 # --- a stop that takes something away, and a message meanwhile --------------------------------------------------------
 
+WHOSE = pytest.mark.parametrize("who", ["an end user", "a member"])
+
+
 async def signed_in(m, monkeypatch, who: str) -> tuple:
-    """A hosted session of an App's end user, or of a member with a key of their own, whose CLI works: its id, and what
-    takes the sign-in or the key away. `m.taking` is set once that is done with the sessions, and it goes on with `m.taken`."""
+    """A hosted session of an App's end user, or of a member with a key of their own, whose CLI works: its id, what takes
+    the sign-in or the key away, and what makes one more session of that person. `m.taking` is set once the removal is done
+    with the sessions, and it goes on with `m.taken`."""
     m.taking, m.taken = asyncio.Event(), asyncio.Event()
 
     async def take(*_args, **_kwargs):
@@ -613,22 +617,27 @@ async def signed_in(m, monkeypatch, who: str) -> tuple:
         monkeypatch.setattr(backend_state, "_probe_subscription", lambda *_args, **_kwargs: True)
         monkeypatch.setattr(m.end_user_logins, "unlink", take)
         app = m.db.main.credentials.create_api_key("planner", "sessions", kind="app")[0]["id"]
-        sid = m.create("order two", backend="claude", app=m.db.credentials.get_api_key(app), end_user="dana")["id"]
-        return sid, lambda: m.end_user_unlink(app, "dana", "claude")
+
+        def create() -> str:
+            return m.create("order two", backend="claude", app=m.db.credentials.get_api_key(app), end_user="dana")["id"]
+        return create(), lambda: m.end_user_unlink(app, "dana", "claude"), create
     keys = {"claude": "made-up"}
     monkeypatch.setattr(m.member_keys, "open", lambda _user, backend: keys.get(backend, ""))
     monkeypatch.setattr(m.member_keys, "delete", lambda _user, backend, _ctx: keys.pop(backend))
     monkeypatch.setattr(cli_domains, "drop_end_user_volumes", take)
     m.cfg.allowed_logins = ["owner@example.com"]
     alice = AccountService(m).create("owner", "alice@example.com", "Alice")["user_id"]
-    sid = m.create("order two", backend="claude")["id"]
-    m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, owner_id=alice,
-                                                                     end_user=member_keys.end_user_id(alice)))
-    return sid, lambda: m.member_key_delete(alice, "claude")
+
+    def create() -> str:
+        sid = m.create("order two", backend="claude")["id"]
+        m.db.for_session(sid).write(lambda: m.db.sessions.update_session(sid, owner_id=alice,
+                                                                         end_user=member_keys.end_user_id(alice)))
+        return sid
+    return create(), lambda: m.member_key_delete(alice, "claude"), create
 
 
 @pytest.mark.parametrize("sent", ["while the run ends", "while the run ends, the audit is slow", "after the run"])
-@pytest.mark.parametrize("who", ["an end user", "a member"])
+@WHOSE
 def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monkeypatch, no_docker, who, sent):  # noqa: F811 - the fixture
     """Such a run would work with what is being removed, and the one who removes it would wait for the run's end. The
     message is refused and can be sent again."""
@@ -640,7 +649,7 @@ def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monke
             return clis[-1]
         async with hosted(tmp_path, Cli()) as m:
             m.runner.cli_factory = started
-            sid, take_away = await signed_in(m, monkeypatch, who)
+            sid, take_away, _ = await signed_in(m, monkeypatch, who)
             await _until(lambda: works(m, sid), 30)
             ends, go_on, record, settled = asyncio.Event(), asyncio.Event(), m.runner._record_cancel, m._settled_thread
 
@@ -678,31 +687,61 @@ def test_no_message_starts_a_run_while_its_sign_in_is_taken_away(tmp_path, monke
     asyncio.run(body())
 
 
-def test_a_session_that_ended_and_is_under_review_does_not_hold_up_the_removal_of_a_key(tmp_path, monkeypatch, no_docker):  # noqa: F811 - the fixture
-    """It ended by itself while another one was being stopped. Nothing of it is left to stop."""
-    async def body():
-        async with hosted(tmp_path, Cli()) as m:
-            m.runner.cli_factory = lambda **_kwargs: Cli()
-            first, take_away = await signed_in(m, monkeypatch, "a member")
-            await _until(lambda: works(m, first), 30)
-            with monkeypatch.context() as patch:
-                patch.setattr(m, "_spawn", lambda *_args, **_kwargs: None)
-                second = m.create("order three", backend="claude")["id"]
-            owner = m.db.sessions.get_session(first)
-            m.db.for_session(second).write(lambda: m.db.sessions.update_session(
-                second, owner_id=owner["owner_id"], end_user=owner["end_user"]))
-            stopped, stop = [], m._stop_run
+@contextlib.asynccontextmanager
+async def one_ends_by_itself(tmp_path, monkeypatch, who: str, ended):
+    """A sign-in or key is taken away from a person with two sessions. While the first of them is being stopped, the other
+    one ends by itself, and `ended(m, sid)` is called for it. The server, the removal, and what was stopped."""
+    async with hosted(tmp_path, Cli()) as m:
+        m.runner.cli_factory = lambda **_kwargs: Cli()
+        working, take_away, create = await signed_in(m, monkeypatch, who)
+        await _until(lambda: works(m, working), 30)
+        await m.cancel(working)
+        await over(m, working)
+        with monkeypatch.context() as patch:
+            patch.setattr(m, "_spawn", lambda *_args, **_kwargs: None)
+            pair = {create(), create()}
+        stopped, stop = [], m._stop_run
 
-            async def meanwhile(sid):
-                stopped.append(sid)
-                [other] = {first, second} - {sid}
+        async def meanwhile(sid):
+            stopped.append(sid)
+            if len(stopped) == 1:
+                [other] = pair - {sid}
                 m.db.for_session(other).write(lambda: m.db.sessions.update_session(other, status="done"))
-                m.operations[other] = "review"
-                await stop(sid)
-            monkeypatch.setattr(m, "_stop_run", meanwhile)
+                ended(m, other)
+            await stop(sid)
+        monkeypatch.setattr(m, "_stop_run", meanwhile)
+        yield m, asyncio.create_task(take_away()), stopped
+
+
+@WHOSE
+def test_a_session_that_ended_and_is_under_review_does_not_hold_up_the_removal(tmp_path, monkeypatch, no_docker, who):  # noqa: F811 - the fixture
+    """Its run is over, and the review neither ends the removal nor makes it wait."""
+    async def body():
+        def review(m, sid) -> None:
+            m.operations[sid] = "review"
+        async with one_ends_by_itself(tmp_path, monkeypatch, who, review) as (m, removal, stopped):
             m.taken.set()
-            await asyncio.wait_for(take_away(), scaled(10))
+            await asyncio.wait_for(removal, scaled(10))
             assert len(stopped) == 1 and m.taking.is_set()
+    asyncio.run(body())
+
+
+@WHOSE
+def test_a_removal_waits_for_a_run_that_ended_by_itself_and_is_not_over(tmp_path, monkeypatch, no_docker, who):  # noqa: F811 - the fixture
+    """Its status is final, but its CLI can still use what is being removed."""
+    async def body():
+        go_on, waited_for = asyncio.Event(), []
+
+        def last_steps(m, sid) -> None:
+            m._spawn_task(sid, go_on.wait())
+            waited_for.append(m.tasks[sid])
+        async with one_ends_by_itself(tmp_path, monkeypatch, who, last_steps) as (m, removal, _stopped):
+            m.taken.set()
+            await _until(lambda: m.taking.is_set() or (waited_for and len(waited_for[0]._callbacks or ()) > 1), 10)
+            assert not m.taking.is_set() and not waited_for[0].done()
+            go_on.set()
+            await asyncio.wait_for(removal, scaled(10))
+            assert m.taking.is_set() and not waited_for[0].cancelled()
     asyncio.run(body())
 
 
