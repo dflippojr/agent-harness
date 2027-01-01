@@ -222,6 +222,7 @@ REAL = [
     # the message of a file that could not be read can name a test
     ("ERROR test_y.py - Failed: test_y.py::test_b: in \"parametrize\" the number of names (2):", "test_y.py",
      "Failed: test_y.py::test_b: in \"parametrize\" the number of names (2):"),
+    ("ERROR pkg - ImportError: no b.py::c[x] - y", "pkg", "ImportError: no b.py::c[x] - y"),
     ("ERROR test_y.py - ImportError: no b.py::c[x] - y", "test_y.py", "ImportError: no b.py::c[x] - y"),
 ]
 

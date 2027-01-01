@@ -87,11 +87,17 @@ def _replace_pids(text: str) -> str:
 
 
 def _split_node_id(text: str) -> tuple[str, str]:
-    """(node id, message) of a summary line after its first word, where the id names a test in a file; else ('', '').
+    """(node id, message) of a summary line after its first word, where that names a test; else ('', '').
     A file, a test and its parameters can hold spaces and ` - `, which is also what comes before the message. Parameters
     end at the first `] - `, or with the line, as pytest leaves out a message that has no room."""
+    def after_a_file(end: int) -> bool:
+        return PYTEST_FILE.search(text, max(0, end - 20), end) is not None
     name = text.find("::")
-    if name < 0 or not PYTEST_FILE.search(text, max(0, name - 20), name):
+    first = text.find(" - ", 0, max(0, name))
+    # A file or a folder that could not be read: it is its message that names a test.
+    if first >= 0 and (after_a_file(first) or " " not in text[:first]):
+        return text[:first], text[first + 3:].strip()
+    if name < 0 or not after_a_file(name):
         return "", ""
     dash, bracket = text.find(" - ", name), text.find("[", name)
     if bracket < 0 or 0 <= dash < bracket:
