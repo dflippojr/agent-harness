@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from harness import checkpointer, checkpoints, projects
+from harness.fileops import remove_tree
 from harness.manager import HarnessError, Manager
 
 from host_git import needs_host_git
@@ -933,6 +934,12 @@ NAMES = ["a", "a/b", "a/b/c.log", "a/keep.txt", ".env", "b.log", "build/out", "k
          "lib/dep/k", "a.local", ".vscode/s", *ODD_NAMES, *(f"sub/{name}" for name in ODD_NAMES)]
 
 
+def make_room(at: Path) -> None:
+    if at.is_dir():
+        remove_tree(at)
+    at.unlink(missing_ok=True)
+
+
 def git_step(ws: Path, *args: str) -> None:
     """Whether or not it works; its words can have a name that isn't UTF-8."""
     subprocess.run(["git", "-C", str(ws), *args], capture_output=True, check=False, timeout=60)
@@ -975,11 +982,10 @@ def shuffle(ws: Path, dice: random.Random, steps: int) -> None:
 
 
 @contextmanager
-def one_fault(monkeypatch, dice: random.Random, already: bool):
-    """One of the store's git calls or removals after the hold fails, or its first move of a clone; if the rewind has fewer, its
-    record does. That one only, when there is a fault `already`."""
+def one_fault(monkeypatch, dice: random.Random, already: bool, moves: bool):
+    """One of the store's git calls or removals after the hold fails, or its first move of a clone (`moves`); if the rewind has
+    fewer, its record does. That one only, when there is a fault `already`."""
     left, git, remove, rename = [], checkpoints.Store._git, checkpoints.Store._remove, os.rename
-    moves = dice.random() < 0.2
     hold, reset = checkpoints.Store.hold, checkpointer.reset_branch
 
     def count() -> None:
@@ -1049,6 +1055,10 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
                 write(ws, {once: "1\n"})
                 git_step(ws, "add", "-f", "--", once)
                 git_step(ws, "commit", "-qm", "tracked")
+            place = dice.random() < 0.25        # a file at the checkpoint, and a clone in its place at the rewind
+            if place:
+                make_room(ws / "lib")
+                write(ws, {"lib": "a file\n"})
             turn = checkpoint(m, sid)
             if dice.random() < 0.3:
                 hosts_own_ignore(tmp_path, monkeypatch, dice.choice([HOSTS, "", "keep.txt\n*.local\n"]))
@@ -1056,9 +1066,12 @@ def test_undone_rewinds_at_random_change_no_file(tmp_path, monkeypatch, seed):
             if once:
                 git_step(ws, "rm", "-q", "--cached", "--", once)
                 git_step(ws, "commit", "-qm", "not tracked any more")
+            if place:
+                make_room(ws / "lib")
+                clone(ws / "lib", {"own.txt": "1\n"})
             before, git, commit_before = files(ws), everything(ws), sh(ws, "rev-parse", "HEAD")
             ignored = listed(ws, "ls-files", "-o", "-i", "-z", "--exclude-standard")
-            with one_read_only(ws, dice) as shut, one_fault(monkeypatch, dice, shut), pytest.raises(HarnessError, match="nothing was rewound") as error:
+            with one_read_only(ws, dice) as shut, one_fault(monkeypatch, dice, shut, dice.random() < 0.3), pytest.raises(HarnessError, match="nothing was rewound") as error:
                 await m.rewind(sid, turn)
             assert files(ws) == before and everything(ws) == git and sid not in m.unsettled
             refused = "ignores" in str(error.value)
