@@ -314,6 +314,7 @@ class _Tries:
 
     def __init__(self, seconds: float):
         self.seconds, self.pause, self.end = seconds, 1.0, None
+        self.opened, self.last_line = 0.0, None  # of the stream that is open
 
     @staticmethod
     def _can_pass(error: Exception) -> bool:
@@ -331,15 +332,25 @@ class _Tries:
         time.sleep(min(self.pause, self.end - now))
         self.pause = min(self.pause * 2, 30)
 
-    def stream_ended(self, works: bool, opened: float | None, error: Exception | None) -> None:
+    def listen(self, lines: Iterator[str]) -> Iterator[str]:
+        """Pass on the lines of a stream that has just opened, and note when the last one came, keepalives too."""
+        self.opened = time.monotonic()
+        for line in lines:
+            self.last_line = time.monotonic()
+            yield line
+
+    def stream_ended(self, works: bool, error: Exception | None) -> None:
         """Wait before a stream is opened again, unless it worked and ended by itself. One that `works` brought an event.
-        Without one it may just be quiet, so one that stayed open for a while worked too."""
-        if opened is not None and not isinstance(error, httpx.TimeoutException):
-            works = works or time.monotonic() - opened >= 5
+        Without one it may just be quiet: it worked too if it brought a line and was alive for 5 s, which is until it
+        ended, or until its last line if it then fell silent."""
+        if self.last_line is not None:
+            alive_until = self.last_line if isinstance(error, httpx.TimeoutException) else time.monotonic()
+            works = works or alive_until - self.opened >= 5
+        self.last_line = None
         if works:
             self.pause, self.end = 1.0, None  # what follows is another outage
         if error is not None or not works:
-            self.wait(error or httpx.RemoteProtocolError("the event stream ended at once"))
+            self.wait(error or httpx.RemoteProtocolError("the event stream ended without an event"))
 
 
 class Harness:
@@ -688,9 +699,9 @@ class Harness:
                           json={"decision": "approve" if approve else "deny", "note": note})
 
     @staticmethod
-    def _sse_events(resp: httpx.Response) -> Iterator[Event]:
+    def _sse_events(lines: Iterator[str]) -> Iterator[Event]:
         data = []
-        for line in resp.iter_lines():
+        for line in lines:
             if line.startswith("data:"):
                 data.append(line[5:].strip())
             elif not line and data:
@@ -700,10 +711,11 @@ class Harness:
 
     def events(self, sid: str, after: int = 0, follow: bool = True) -> Iterator[Event]:
         """Server-sent events of a session. Connects again after the last event seen while the connection fails or a
-        proxy answers 502, 503 or 504, up to `retry_seconds` for each outage; then it raises the error."""
+        proxy answers 502, 503 or 504, up to `retry_seconds` for each outage; then it raises the error. An outage is over
+        when a stream brings an event, or a first line and is then alive for 5 s, also if only keepalives come."""
         last, tries = after, _Tries(self.retry_seconds)
         while True:
-            opened, works, problem = None, False, None
+            works, problem = False, None
             try:
                 with self.client.stream("GET", f"/api/v1/sessions/{sid}/events",
                                         params={"after": last, "follow": str(follow).lower()},
@@ -711,8 +723,7 @@ class Harness:
                     if resp.status_code >= 400:
                         resp.read()
                         self._raise_response(resp)
-                    opened = time.monotonic()
-                    for event in self._sse_events(resp):
+                    for event in self._sse_events(tries.listen(resp.iter_lines())):
                         works = True
                         if event.get("seq"):
                             last = event["seq"]
@@ -721,7 +732,7 @@ class Harness:
                     return
             except (httpx.TransportError, HarnessError) as e:
                 problem = e
-            tries.stream_ended(works, opened, problem)
+            tries.stream_ended(works, problem)
 
     def _patiently(self, request: Callable[..., Any], *args, **kwargs) -> Any:
         """A request that may be made twice, tried again while it fails in a way that can pass."""

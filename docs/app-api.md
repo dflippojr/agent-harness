@@ -487,11 +487,11 @@ result = Harness("http://127.0.0.1:8100", token="ha-...").attach(sid, tools=[sav
 print(result.status, result.answer)
 ```
 
-`attach(sid, tools=None, on_event=None)` creates nothing and sends only results of tools. It reads `last_event_seq` as its cursor, answers
-the calls still pending, streams events after that cursor and stops at the current run's `run_finished`, so an earlier
-run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned immediately without running tools;
-call `send()` first for a follow-up. Replayed calls that were already answered are not executed. Supplying functions does
-not change the tool definitions the session froze at creation.
+`attach(sid, tools=None, on_event=None)` creates nothing and sends only results of tools. It reads `last_event_seq` as
+its cursor, answers the calls still pending, streams events after that cursor and stops at the current run's
+`run_finished`, so an earlier run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned
+immediately without running tools; call `send()` first for a follow-up. Replayed calls that were already answered are not
+executed. Supplying functions does not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
 before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
@@ -524,9 +524,15 @@ stream, and sending a result.
 - **What is tried again.** Only what can pass: a refused or broken connection, a time-out, and 502, 503 and 504. Any other
   answer, such as 401, 403, 404 or 422, ends it at once, and so does a 503 whose body says `retryable: false`.
 - **How long.** The waits are 1, 2, 4, 8 and 16 s and then 30 s each, for 10 minutes in total from the first failure; the
-  last try can add its own time-out. Each outage counts for itself. `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`;
-  `math.inf` sets none, and 0 turns it off. After that you get the error of the last try. `events()` keeps to the same limit; before, it went on without an end. `attach()` to an address where nothing answers
+  last try can add its own time-out. After that you get the error of the last try.
+  `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`; `math.inf` sets none,
+  and 0 turns it off.
+  `events()` keeps to the same limit; before, it went on without an end. `attach()` to an address where nothing answers
   waits that long too.
+- **Each outage has the whole time for itself.** For a request, an outage is over with the first answer that isn't tried
+  again. For the event stream, it is over when a connection brings an event, or brings a first line and stays alive for
+  5 s, as it does while a run waits for an approval and the Server sends only keepalives. A connection that falls silent
+  was alive until its last line. One that opens but never gets that far counts as part of the same outage.
 - **What is never tried again.** Creating a session and sending a message, also within `run()`: for those there is the
   [`Idempotency-Key`](#retrying-a-create-safely-idempotency-key). Any other method that you call yourself is tried once too.
 - **A result that had already arrived** although its answer was lost isn't an error, and isn't in `RunResult.refused`.
@@ -536,13 +542,24 @@ stream, and sending a result.
 the process has to end, save the list, and send the results before you attach:
 
 ```python
+import dataclasses
+import httpx
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
 try:
     result = h.run("Order what is missing", tools=[place_order])
 except (httpx.TransportError, HarnessError):
     save([dataclasses.asdict(r) for r in h.undelivered])     # your own storage
     raise
+```
 
-# later, in another process
+Later, in another process:
+
+```python
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
 for r in load():
     try:
         h.submit_tool_result(r["session_id"], r["call_id"], r["output"], r["ok"])
