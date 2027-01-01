@@ -182,11 +182,11 @@ def folders_with_rules_of_their_own(ws, take):
 
 
 def rules_that_name_themselves(ws, take):
-    """They stay in force, also over a file that the rewind writes, and over `extra.txt`, which the checkpoint has as it is."""
-    write(ws, {"env.txt": "A\n"})
+    """They stay in force, also over a file that the rewind writes, and over one that the checkpoint has as it is."""
+    write(ws, {"env.txt": "A\n", "same.txt": "A\n"})
     turn = take()
     write(ws, {"env.txt": None, ".gitignore": ".gitignore\n*.txt\n", "k.txt": "1\n"})
-    return turn, {".gitignore", "k.txt"}
+    return turn, {".gitignore", "k.txt", "same.txt"}
 
 
 KEEPS = [rules_without_a_file, rules_in_another_place, rules_in_other_words, folders_with_rules_of_their_own,
