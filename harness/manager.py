@@ -28,6 +28,7 @@ from .input_values import METADATA_LEVELS, METADATA_TOO_DEEP, nests_deeper, show
 from .local_inference import NoWarmer
 from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
+from .compaction import named_digests
 from .db import Database, finish_then_cancel, raise_pending_cancel
 from .session_store import link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
@@ -40,7 +41,7 @@ from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
 from .policy import TOOLS_ONLY, TOOLS_ONLY_BACKENDS, TOOLS_ONLY_UNSUPPORTED
-from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, compaction, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
+from . import audit_context, operation_audit, namespace_audit, checkpointer, checkpoints, llm, member_keys, planning, projects, secret_scan, telemetry, efficiency
 from . import sandbox as sandbox_mod
 from .sandbox import install_identity
 
@@ -1616,7 +1617,7 @@ class Manager:
             run["trace"] = {**trace, "started_at": now}
         run.update(carried)                                 # the agent's state and notes as of the checkpoint
         # What the checkpoint's context names, never what the new prompt does: that could be from after the checkpoint.
-        named = compaction.named_digests(base_context)
+        named = named_digests(base_context)
         banners = self.runner.artifact_banners(parent, named)
         if banners:
             run[INHERITED_BANNERS] = banners
