@@ -87,6 +87,21 @@ def last_turn_start(messages: list[dict]) -> int:
 
 
 RECEIPT_PREFIX = "[Observation receipt]"
+DIGEST = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
+def named_digests(messages: list[dict]) -> list[str]:
+    """Each digest in the text or the calls of `messages`, once: receipts and truncation notes name a stored result by
+    its digest, and so can a summary, an answer or a call. Whether a result is stored under it is for the caller."""
+    found: dict[str, None] = {}
+    left: list = list(reversed(messages))
+    while left:
+        value = left.pop()
+        if isinstance(value, str):
+            found.update(dict.fromkeys(DIGEST.findall(value)))
+        elif isinstance(value, (dict, list)):
+            left.extend(reversed(list(value.values()) if isinstance(value, dict) else value))
+    return list(found)
 
 
 def _answered(messages: list[dict]) -> dict[int, dict]:
