@@ -7,9 +7,13 @@ mechanism serves git projects and scratch workspaces. Commits sit on the hidden 
 `refs/harness/checkpoints/<session>/<turn>` and are never pushed (review pushes only the session branch).
 
 What a rewind restores: every file `git add -A` would see (tracked, untracked, deleted). Git-ignored files
-(virtualenvs, build output) are neither snapshotted nor removed. A repository nested in the workspace (a clone)
+(virtualenvs, build output) are neither snapshotted nor removed, whether the rules of now ignore them or those of the
+checkpoint. But one that the checkpoint holds, from before it was ignored, gets the checkpoint's version; and one that
+only `.git/info/exclude` names counts as any other, since that file isn't read. A file that loses its rule through the
+rewind is an untracked one from then on, which the next save commits. A repository nested in the workspace (a clone)
 is snapshotted as its plain files, never its own .git: restoring a checkpoint that has the clone brings its files
-back without their history, and rewinding to before the clone removes its directory, .git included. For git
+back without their history, and rewinding to before the clone removes its directory, .git and ignored files included,
+once the rewind is over; one that is undone puts it back. For git
 projects the session branch is also reset to the HEAD recorded with the checkpoint; a HEAD that was detached then
 is detached again at that commit, and no branch moves. Anything outside the workspace (installed packages,
 processes, images already written to artifacts) is not rewound. A merge, cherry-pick or revert that was open is ended
@@ -29,7 +33,8 @@ import stat
 import tempfile
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path
 
 from . import projects
@@ -54,12 +59,20 @@ _INDEX_LOCKS: dict[str, threading.Lock] = {}     # one staging at a time per sto
 
 @dataclass
 class Plan:
-    """The file operations of one restore: `tree` to reach from `current`."""
+    """The file operations of one restore: `tree` to reach from `current`, which also has the ignored files that `tree`
+    holds (`Store._tree_of`)."""
     tree: str
     current: str
     dirs: list[str]          # nested repositories to remove whole
     extra: list[str]         # files to remove
     changed: list[str]       # files to write
+    nested: list[str] = field(default_factory=list)     # every nested repository that was there
+    aside: dict[str, Path] = field(default_factory=dict)    # those of `dirs` that a restore took away, and where they are
+    undoes: "Plan | None" = None    # the plan that this one takes back; what is left to do is looked up then
+
+    def back(self) -> "Plan":
+        """The plan for `restore` that takes this one back, however far it got."""
+        return Plan(self.current, self.tree, [], [], [], undoes=self)
 
 
 def index_stats(raw: bytes) -> tuple[int, int]:
@@ -135,11 +148,23 @@ class Store:
     def _lock(self) -> threading.Lock:
         return _INDEX_LOCKS.setdefault(str(self.base), threading.Lock())
 
-    def _tree_of(self, workspace: Path, index: Path) -> tuple[str, list[str]]:
-        """The workspace's tree and its nested repositories, staged into an `index` of the caller's own."""
+    def _tree_of(self, workspace: Path, index: Path, *known: str) -> tuple[str, list[str]]:
+        """The workspace's tree and its nested repositories, staged into an `index` of the caller's own. The tree also has
+        each file at a path of the trees `known`, though git ignores it now: a restore writes over it."""
         with self._lock():      # a snapshot removes the private copies it finds
             tree, _, _, nested = self._build(workspace, index)
+            ignored = {path for other in known for path, how in self._differ(other, tree).items()
+                       if how == "D" and _is_file(workspace, path)}
+            if ignored:
+                self._store(workspace, index, "", sorted(ignored))
+                tree = self._git(workspace, index, "write-tree").out.strip()
         return tree, nested
+
+    def _differ(self, tree: str, other: str) -> dict[str, str]:
+        """The paths in which `other` differs from `tree`, each with git's letter: A (only in `other`), D (only in `tree`),
+        M or T."""
+        said = self._names(self._git(None, None, "diff-tree", "-r", "-z", "--no-renames", "--name-status", tree, other).out)
+        return dict(zip(said[1::2], said[::2], strict=True))
 
     def _build(self, workspace: Path, index: Path, inside: str = "") -> tuple[str, int, int, list[str]]:
         """Stage the workspace into `index` and write its tree: (tree, files, bytes, nested repository paths).
@@ -167,12 +192,8 @@ class Store:
         repositories nested there, which it leaves out. Git lists the files, `projects.store_files` stores them."""
         at = workspace / inside if inside else workspace
 
-        def run(*args: str, paths=(), tree: Path = at) -> projects.GitResult:
-            done = self._git(tree, index, *args, check=False, lossless=True,
-                             input_="".join(f"{path}\0" for path in paths) if paths else None)
-            if done.code != 0 or "Ignoring path " in done.err:
-                raise git_could_not("could not stage the workspace", done)
-            return done
+        def run(*args: str, paths=()) -> projects.GitResult:
+            return self._staged(at, index, *args, paths=paths)
 
         def listing() -> tuple[list, list[str]]:
             listed = [entry.partition(" ")[::2] for entry in run(
@@ -192,21 +213,34 @@ class Store:
                 run("update-index", "--force-remove", "-z", "--stdin", paths=sorted(gone))
             missed: list[str] = []
             if there:
-                folder = self.base / f"files.{uuid.uuid4().hex}"
-                folder.mkdir(mode=0o700)
-                try:
-                    _, missed = projects.store_files(
-                        projects._resolve(workspace), sorted(there), folder, prefix=inside,
-                        store=lambda tree, paths: run(*projects._STORE, paths=paths, tree=tree))
-                finally:
-                    with contextlib.suppress(OSError):      # the next snapshot removes what is left
-                        projects._remove_folder(folder)
+                missed = self._store(workspace, index, inside, sorted(there))
                 self._git(at, index, "update-index", "-q", "--refresh", check=False)
             if not missed:
                 return top
         if missed:
             run("update-index", "--force-remove", "-z", "--stdin", paths=missed)
         return top
+
+    def _staged(self, at: Path, index: Path, *args: str, paths=()) -> projects.GitResult:
+        done = self._git(at, index, *args, check=False, lossless=True,
+                         input_="".join(f"{path}\0" for path in paths) if paths else None)
+        if done.code != 0 or "Ignoring path " in done.err:
+            raise git_could_not("could not stage the workspace", done)
+        return done
+
+    def _store(self, workspace: Path, index: Path, inside: str, paths: list[str]) -> list[str]:
+        """Put the files `paths` into `index`, ignored or not; returns those that are gone or behind a link."""
+        if not projects._FD_OPS:    # Windows, where only scratch workspaces get here: git opens the files by name
+            self._staged(workspace / inside, index, *projects._STORE, paths=paths)
+            return []
+        folder = self.base / f"files.{uuid.uuid4().hex}"
+        folder.mkdir(mode=0o700)
+        try:
+            return projects.store_files(projects._resolve(workspace), paths, folder, prefix=inside,
+                                        store=lambda tree, some: self._staged(tree, index, *projects._STORE, paths=some))[1]
+        finally:
+            with contextlib.suppress(OSError):      # the next snapshot removes what is left
+                projects._remove_folder(folder)
 
     def _stage_by_name(self, at: Path, index: Path) -> list[str]:
         added = self._git(at, index, "add", "-A", "--", ".", check=False)
@@ -367,14 +401,107 @@ class Store:
 
     # restore ----------------------------------------------------------------------------------------------------
     def plan(self, workspace: Path, sha: str, tmp: Path) -> Plan:
-        """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything."""
-        current, nested = self._tree_of(workspace, tmp / "now")
+        """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything. Files that the
+        rules in `sha` ignore stay: a checkpoint can't say whether they were there. Refuses when something that git
+        ignores now is in the way of a file to write."""
         tree = self._git(None, None, "rev-parse", f"{sha}^{{tree}}").out.strip()
-        extra = self._names(self._git(None, None, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
-                                      "--diff-filter=A", tree, current).out)
-        changed = self._names(self._git(None, None, "diff-tree", "-r", "-z", "--no-renames", "--name-only",
-                                        "--diff-filter=MDT", tree, current).out)
-        return Plan(tree, current, self._absent_dirs(tree, nested), extra, changed)
+        current, nested = self._tree_of(workspace, tmp / "now", tree)
+        found = self._differ(tree, current)
+        dirs, extra = self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"]
+        # A repository that goes takes its own rules with it, but while it is there they are what counts in it.
+        kept = self._ignored(tree, [*dirs, *extra], nested, tmp / "kept")
+        plan = Plan(tree, current, [path for path in dirs if path not in kept], [path for path in extra if path not in kept],
+                    [path for path, how in found.items() if how != "A"], nested)
+        self._refuse_what_is_in_the_way(workspace, plan)
+        return plan
+
+    def _ignored(self, tree: str, paths: list[str], nested: list[str], folder: Path) -> set[str]:
+        """Those of `paths` that the `.gitignore` files in `tree` ignore, in a workspace with the repositories `nested`.
+        Each of those has rules of its own, unless the rules around it ignore all of it. Git is asked as for a snapshot,
+        in the new `folder`: it gets the rules, and something empty at each path."""
+        rules = [name for mode, name in (self._listed(tree) if paths else [])
+                 if name.rpartition("/")[2] == ".gitignore" and mode.startswith("100")]     # git reads no link there
+        if not rules:
+            return set()
+        folder.mkdir()
+        index = folder.with_name(f"{folder.name}.index")
+        self._git(folder, index, "read-tree", tree)
+        self._git(folder, index, "checkout-index", "-f", "-z", "--stdin", input_="\0".join(rules) + "\0")
+        ignored: set[str] = set()
+        by_repository: dict[str, set[str]] = {}
+        for path in {*paths, *nested}:
+            by_repository.setdefault(_inside(path, nested), set()).add(path)
+        for number, repository in enumerate(sorted(by_repository)):     # the one around another comes first
+            asked = by_repository[repository]
+            if repository in ignored or _inside(repository, sorted(ignored)):
+                ignored |= asked
+                continue
+            asked -= {path for path in asked if not self._stand_in(folder / path, path in nested)}
+            at = folder / repository
+            at.mkdir(parents=True, exist_ok=True)
+            seen = self._names(self._git(at, index.with_name(f"{index.name}.{number}"), "ls-files", "-o", "-z",
+                                         "--exclude-standard").out)
+            ignored |= asked - {f"{repository}/{name}".strip("/") for name in seen}
+        return ignored
+
+    @staticmethod
+    def _stand_in(at: Path, repository: bool) -> bool:
+        """Something empty at `at`: a file, or a repository as git knows one. False when `at` is a folder among the rules, or
+        in the place of one of them: then it can't stay whatever they say."""
+        try:
+            for part in ("objects", "refs") if repository else ():
+                (at / ".git" / part).mkdir(parents=True)
+            at = at / ".git" / "HEAD" if repository else at
+            at.parent.mkdir(parents=True, exist_ok=True)
+            with open(at, "a") as made:
+                made.write("ref: refs/heads/main\n" if repository else "")
+        except (FileExistsError, NotADirectoryError, IsADirectoryError):
+            return False
+        except PermissionError:     # what Windows says of a folder
+            if not projects._is_folder(at):
+                raise
+            return False
+        return True
+
+    @staticmethod
+    def _refuse_what_is_in_the_way(workspace: Path, plan: Plan) -> None:
+        """Git would remove a whole folder to write a file there, with the ignored files in it. What the plan removes
+        first isn't in the way."""
+        goes, removed = set(plan.extra), sorted(plan.dirs)
+
+        def stays(rel: str) -> bool:
+            return rel not in goes and rel not in removed and not _inside(rel, removed)
+
+        def first_in(rel: str) -> str:
+            """A file that stays in the folder `rel`, '' when there is none."""
+            waiting = [rel]
+            while waiting:
+                at = waiting.pop()
+                with os.scandir(workspace / at) as entries:
+                    for entry in entries:
+                        name = f"{at}/{entry.name}"
+                        if stays(name):
+                            if not entry.is_dir(follow_symlinks=False):
+                                return name
+                            waiting.append(name)
+            return ""
+        looked: set[str] = set()
+        for path in plan.changed:
+            above = ""
+            for part in path.split("/")[:-1]:
+                above = f"{above}/{part}" if above else part
+                if above in looked:
+                    continue
+                looked.add(above)
+                if _is_file(workspace, above) and stays(above):
+                    raise _in_the_way(above)
+            if projects._is_folder(workspace / path) and stays(path):
+                try:
+                    found = first_in(path)
+                except OSError as e:
+                    raise Refusal(f"nothing was rewound: could not look into {named(path)}: {_why(e)}", 409) from e
+                if found:
+                    raise _in_the_way(found)
 
     @staticmethod
     def busy(workspace: Path, plan: Plan) -> list[str]:
@@ -403,16 +530,27 @@ class Store:
         return locked
 
     def restore(self, workspace: Path, sha: str, plan: Plan | None = None) -> list[str]:
-        """Make the workspace's files match the checkpoint (`plan`, when given, is this restore's own `plan`).
-        Returns the paths that could not be fixed (locked files on Windows, for instance), in words that can be shown;
-        an empty list means a verified exact restore."""
+        """Make the workspace's files match the checkpoint (`plan`, when given, is this restore's own `plan`, or the
+        `Plan.back` of an earlier one). Returns the paths that could not be fixed (locked files on Windows, for instance),
+        in words that can be shown; an empty list means a verified restore: every file of the checkpoint is there as it was,
+        and no other but those that git ignored before (or, after a `Plan.back`, that something else made meanwhile).
+        With a `plan`, a clone made after the checkpoint is kept aside until `release`, so that `Plan.back` has it."""
         failures: list[str] = []
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
-            plan = plan or self.plan(workspace, sha, Path(tmp))
+            own = plan is None
+            if plan is None:
+                plan = self.plan(workspace, sha, Path(tmp))
+            undoes = plan.undoes
+            if undoes is not None:
+                plan = self._rest_of(workspace, undoes, Path(tmp))
             for rel in plan.dirs:                           # a clone made after the checkpoint goes, .git and all
-                failures += self._remove_dir(workspace, rel)
+                failures += self._remove_dir(workspace, rel) if own else self._put_aside(workspace, rel, plan)
             for rel in plan.extra:
                 failures += self._remove(workspace, rel)
+            if undoes is not None:
+                failures += self._bring_back(workspace, undoes)
+                plan.changed = [path for path in plan.changed if not _inside(path, sorted(undoes.dirs))
+                                or not os.path.lexists(workspace / path)]
             if plan.changed:
                 want_index = Path(tmp) / "want"
                 self._git(workspace, want_index, "read-tree", plan.tree)
@@ -421,9 +559,55 @@ class Store:
                 if result.code != 0:
                     what = "could not write a checkpoint's files"
                     failures.append(projects.tell(what, git_could_not(what, result)))
-            after, _ = self._tree_of(workspace, Path(tmp) / "after")
+            after, _ = self._tree_of(workspace, Path(tmp) / "after", plan.tree)
             if after != plan.tree and not failures:
-                failures.append("the workspace still differs from the checkpoint after restoring")
+                found = self._differ(plan.tree, after)
+                left = {path for path, how in found.items() if how == "A"}
+                # More files than that: an undo leaves those that something else made meanwhile.
+                if len(left) < len(found) or undoes is None and \
+                        left - self._ignored(plan.current, sorted(left), plan.nested, Path(tmp) / "before"):
+                    failures.append("the workspace still differs from the checkpoint after restoring")
+        return failures
+
+    def _rest_of(self, workspace: Path, done: Plan, tmp: Path) -> Plan:
+        """What there is to do to take `done` back. Not a `plan` for the workspace of before, since the rules that are
+        in force now aren't those of then, and the ignored files would count as new: only what `done` can have made goes."""
+        now, _ = self._tree_of(workspace, tmp / "now", done.current, done.tree)
+        made = {path for path, how in self._differ(done.tree, done.current).items() if how == "D"}
+        found = self._differ(done.current, now)
+        return Plan(done.current, now, [], [path for path, how in found.items() if how == "A" and path in made],
+                    [path for path, how in found.items() if how != "A"])
+
+    def _put_aside(self, workspace: Path, rel: str, plan: Plan) -> list[str]:
+        """Move a clone out of the workspace, to where `_bring_back` finds it until `release`. That can't be done when the
+        store is on another file system; then the rewind fails rather than remove it for good."""
+        folder = self.base / "aside"
+        try:
+            if not projects._is_folder(workspace / rel):        # it went with the one around it
+                return []
+            folder.mkdir(mode=0o700, exist_ok=True)
+            at = folder / uuid.uuid4().hex
+            os.rename(workspace / rel, at)
+            plan.aside[rel] = at
+            Store._prune_empty(workspace, (workspace / rel).parent)
+        except OSError as e:
+            return [f"{named(rel)}: {_why(e)}"]
+        return []
+
+    @staticmethod
+    def _bring_back(workspace: Path, plan: Plan) -> list[str]:
+        failures = []
+        for rel, at in reversed(list(plan.aside.items())):
+            try:
+                folder = workspace
+                for part in rel.split("/")[:-1]:
+                    folder /= part
+                    if not projects._is_folder(folder):
+                        folder.mkdir()          # fails on a link
+                os.rename(at, workspace / rel)
+                del plan.aside[rel]
+            except OSError as e:
+                failures.append(f"{named(rel)}: {_why(e)}")
         return failures
 
     def hold(self, sid: str, tree: str) -> None:
@@ -431,6 +615,11 @@ class Store:
         self._git(None, None, "update-ref", f"{UNDO_PREFIX}/{sid}", tree)
 
     def release(self, sid: str) -> None:
+        from .maintenance import remove_tree
+        try:        # the clones that the rewind took away
+            remove_tree(self.base / "aside")
+        except OSError as e:
+            log.warning("could not remove the clones that a rewind of %s took away: %s", sid, e)
         self._git(None, None, "update-ref", "-d", f"{UNDO_PREFIX}/{sid}", check=False)
 
     def holds(self, sid: str) -> bool:
@@ -449,6 +638,11 @@ class Store:
     @staticmethod
     def _names(raw: str) -> list[str]:
         return [n for n in raw.split("\0") if n]
+
+    def _listed(self, tree: str) -> list[tuple[str, str]]:
+        """The (mode, path) of every file in `tree`."""
+        return [(entry.split(" ", 1)[0], entry.split("\t", 1)[1])
+                for entry in self._names(self._git(None, None, "ls-tree", "-r", "-z", tree).out)]
 
     def _absent_dirs(self, tree: str, paths: list[str]) -> list[str]:
         """Those of `paths` that are not a directory in `tree`."""
@@ -490,6 +684,26 @@ class Store:
         """Copy one checkpoint (and its objects) from another session's store, so the fork outlives pruning."""
         self.init()
         self._git(None, None, "fetch", "--quiet", "--no-tags", str(other.repo), f"{sha}:{ref}")
+
+
+def _inside(path: str, folders: list[str]) -> str:
+    """The innermost of `folders` that `path` lies in, '' when it lies in none."""
+    return max((folder for folder in folders if path.startswith(f"{folder}/")), key=len, default="")
+
+
+def _is_file(workspace: Path, rel: str) -> bool:
+    """Whether `rel` is a file or a link in the workspace itself, not behind a link."""
+    *above, _ = accumulate(rel.split("/"), lambda folder, name: f"{folder}/{name}")
+    try:
+        mode = os.lstat(workspace / rel).st_mode
+    except OSError:
+        return False
+    return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and all(projects._is_folder(workspace / folder) for folder in above)
+
+
+def _in_the_way(rel: str) -> Refusal:
+    return Refusal(f"nothing was rewound: {named(rel)}, which git ignores, is in the way of a file of the checkpoint. Move or "
+                   "remove it, then rewind again", 409)
 
 
 def reset_branch(workspace: Path, head: str, branch: str) -> None:

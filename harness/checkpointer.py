@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects, storage
-from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Store, eligible, end_open_state, git_state, head_and_branch,
-                          put_git_state, put_open_state, ref_name, reset_branch)
+from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Plan, Store, eligible, end_open_state, git_state,
+                          head_and_branch, put_git_state, put_open_state, ref_name, reset_branch)
 from .projects import GitError, Refusal, git_could_not, several, tell
 
 log = logging.getLogger("harness.checkpointer")
@@ -39,12 +39,12 @@ def context_summary(context: list[dict], limit: int = 6000) -> str:
 @dataclass
 class Restored:
     """A rewind whose files are restored but not yet recorded: `saved` is the checkpoint's (context, run fields);
-    `tree` (held from `reclaim`) and `before` are the workspace, branch and index as they were before."""
+    `plan` (its `current` is held from `reclaim`) and `before` are what takes the files, branch and index back."""
     sid: str
     saved: tuple[list, dict]
     store: Store
     workspace: Path
-    tree: str
+    plan: Plan
     before: dict | None
 
 
@@ -243,7 +243,7 @@ class Checkpointer:
         if the record fails. The caller has checked that the session is idle and local.
 
         All or nothing: every file the restore must remove or replace is probed first, and a step that still
-        fails puts the branch, index and files back as they were before raising (409, naming the files)."""
+        fails puts the branch, index and files, ignored ones too, back as they were before raising (409, naming the files)."""
         s = self.db.sessions.get_session(sid)
         ckpt = self.checkpoint(sid, turn)
         store, workspace = self.store(s), Path(s["workspace"])
@@ -275,18 +275,18 @@ class Checkpointer:
                     raise Refusal(several(failures, "; "), 409)
             except (GitError, OSError, subprocess.SubprocessError) as e:
                 status = e.status if isinstance(e, GitError) and e.status != 500 else 409
-                error, undone = self._undo(sid, store, workspace, plan.current, before, e, status)
+                error, undone = self._undo(sid, store, workspace, plan, before, e, status)
                 if undone:                  # else it stays held, so the next start finds the session unsettled
                     store.release(sid)
                     self.begun.discard(sid)
                 raise error from e
-        return Restored(sid, saved, store, workspace, plan.current, before)
+        return Restored(sid, saved, store, workspace, plan, before)
 
     def undo_rewind(self, done: Restored, error: Exception) -> tuple[GitError, bool]:
         """After `restore`, when its rewind could not be recorded: put the workspace back as it was before and
         release it. Returns the error to raise and whether the workspace was put back; if it was not, it stays held
         until the caller has marked the session unsettled and calls `release`."""
-        error, undone = self._undo(done.sid, done.store, done.workspace, done.tree, done.before, error, 500)
+        error, undone = self._undo(done.sid, done.store, done.workspace, done.plan, done.before, error, 500)
         if undone:
             self.release(done)
         return error, undone
@@ -335,7 +335,7 @@ class Checkpointer:
             return False
 
     @staticmethod
-    def _undo(sid: str, store: Store, workspace: Path, tree: str, before: dict | None, error: Exception,
+    def _undo(sid: str, store: Store, workspace: Path, plan: Plan, before: dict | None, error: Exception,
               status: int) -> tuple[GitError, bool]:
         """Put the workspace back as it was before a failed rewind; returns the error to raise and whether the
         workspace was put back. The files are, also when the branch, HEAD or the index can't be. A merge that was open is
@@ -346,7 +346,7 @@ class Checkpointer:
         except (GitError, OSError, subprocess.SubprocessError) as e:
             failures.append(tell(f"the undo of a rewind of {sid} failed", e))
         try:
-            failures += store.restore(workspace, tree)
+            failures += store.restore(workspace, plan.current, plan.back())
             if not failures:
                 put_open_state(workspace, before)
         except (GitError, OSError, subprocess.SubprocessError) as e:

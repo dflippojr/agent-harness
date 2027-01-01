@@ -5,6 +5,7 @@ are newer than the checkpoint, and one that goes through keeps them (#1388). Eve
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import random
 import sqlite3
@@ -19,7 +20,7 @@ from harness.manager import HarnessError, Manager
 
 from host_git import needs_host_git
 from test_unfinished_merge import (commit, everything, merged, notes, on_main, open_merge, says_it_has_main,
-                                   session, sh, write)
+                                   restart, session, sh, write)
 from test_unfinished_merge import plain_git  # noqa: F401 - a fixture that every test here uses
 
 pytestmark = needs_host_git
@@ -111,21 +112,30 @@ def a_folder_of_it_was_in_the_checkpoint(ws, take):
 
 def in_a_clone_that_stays(ws, take):
     clone(ws / "lib", {"own.txt": "1\n"})
+    write(ws, {".gitignore": "late.txt\n"})     # no rule for the clone's file of that name: the clone has its own
     turn = take()
-    write(ws / "lib", {".gitignore": "k*\n", "k1": "1\n", "own.txt": "2\n"})
-    write(ws, {".gitignore": "own.txt\n"})      # no rule for the clone's file of that name: the clone has its own
-    return turn, {"lib/k1"}
+    write(ws / "lib", {".gitignore": "k*\n", "k1": "1\n", "own.txt": "2\n", "late.txt": "2\n"})
+    write(ws, {".gitignore": "own.txt\n", "late.txt": "1\n"})
+    return turn, {"lib/k1", "late.txt"}
 
 
 def a_clone_that_is_ignored(ws, take):
     turn = take()
     clone(ws / "vendor" / "lib", {".gitignore": "k\n", "k": "1\n"})
     write(ws, {".gitignore": "lib/\n"})
-    return turn, {"vendor/lib/k", "vendor/lib/c.txt", "vendor/lib/.git/HEAD"}
+    return turn, {"vendor/lib/k", "vendor/lib/c.txt", "vendor/lib/.gitignore", "vendor/lib/.git/HEAD"}
+
+
+def rules_that_name_themselves(ws, take):
+    """No checkpoint has them, so they stay in force, also over a file that the rewind writes."""
+    write(ws, {"env.txt": "A\n"})
+    turn = take()
+    write(ws, {"env.txt": None, ".gitignore": ".gitignore\n*.txt\n", "k.txt": "1\n"})
+    return turn, {".gitignore", "k.txt"}
 
 
 KEPT = [own_files, rules_in_a_subfolder, rules_changed_since, rules_removed_since, a_folder_of_it_was_in_the_checkpoint,
-        in_a_clone_that_stays, a_clone_that_is_ignored]
+        in_a_clone_that_stays, a_clone_that_is_ignored, rules_that_name_themselves]
 
 
 def in_the_checkpoint_too(ws, take):
@@ -162,13 +172,14 @@ def a_clone_where_a_file_was(ws, take):
 
 
 def a_link_where_a_folder_was(ws, take):
-    """The checkpoint's `a/b` isn't in the workspace; behind the link is another file of that name."""
-    write(ws, {"a/b": "1\n"})
+    """The checkpoint's `a/b` and `a/c/d` aren't in the workspace; behind the link are other files, which are not in the way."""
+    write(ws, {"a/b": "1\n", "a/c/d": "1\n"})
     turn = take()
-    write(ws, {"a/b": None, "other/b": "2\n", ".gitignore": "other/\n"})
+    write(ws, {"a/b": None, "a/c/d": None, "other/b": "2\n", "other/c": "2\n", ".gitignore": "other/\n"})
+    (ws / "a" / "c").rmdir()
     (ws / "a").rmdir()
     (ws / "a").symlink_to("other")
-    return turn, {"other/b"}
+    return turn, {"other/b", "other/c"}
 
 
 @pytest.mark.parametrize("at", ["files", "record"])
@@ -203,8 +214,7 @@ def test_a_rewind_over_newer_rules_goes_through_and_keeps_what_they_name(tmp_pat
         store = cp.store(m.db.sessions.get_session(sid))
         there = set(store._git(None, None, "ls-tree", "-r", "--name-only", cp.checkpoint(sid, turn)["sha"]).out.split())
         assert there <= set(after)
-        # Nothing else stays, but for the rest of a clone that is kept: here each has its rules or its git folder in it.
-        assert {name for name in set(after) - there - kept if "lib/" not in name} == set()
+        assert {name for name in set(after) - there - kept if "/.git/" not in name} == set()     # nothing else stays
         assert sid not in m.unsettled
         await m.stop()
 
@@ -220,6 +230,76 @@ def test_a_rewind_that_goes_through_removes_a_newer_clone_for_good(tmp_path, cas
         await m.rewind(sid, turn)
         assert not (ws / "lib").is_dir()
         assert sorted(p.name for p in cp.store(m.db.sessions.get_session(sid)).base.iterdir()) == ["context", "index", "repo.git"]
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_a_file_that_something_else_makes_during_a_rewind_stays_and_undoes_it(tmp_path, monkeypatch):
+    """It is not one that git ignored, so the workspace isn't the checkpoint. The undo leaves it, and is complete."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        turn, _ = own_files(ws, lambda: checkpoint(m, sid))
+        before, reset = files(ws), checkpointer.reset_branch
+
+        def meanwhile(*args):
+            reset(*args)
+            write(ws, {"meanwhile.txt": "x\n"})
+        with monkeypatch.context() as patched:
+            patched.setattr(checkpointer, "reset_branch", meanwhile)
+            with pytest.raises(HarnessError, match="nothing was rewound: the workspace still differs"):
+                await m.rewind(sid, turn)
+        assert files(ws) == {**before, "meanwhile.txt": ("file", b"x\n")} and sid not in m.unsettled
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_a_newer_clone_that_cant_be_moved_aside_fails_the_rewind(tmp_path, monkeypatch):
+    """The checkpoint store is on another file system. The clone is not removed for good before the rewind is recorded."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        turn, _ = in_a_clone_that_is_newer(ws, lambda: checkpoint(m, sid))
+        before, rename = files(ws), os.rename
+
+        def other_disk(a, b, **options):
+            if Path(b).parent.name == "aside":
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return rename(a, b, **options)
+        with monkeypatch.context() as broken:
+            broken.setattr(os, "rename", other_disk)
+            with pytest.raises(HarnessError, match="nothing was rewound: 'lib': Invalid cross-device link"):
+                await m.rewind(sid, turn)
+        assert files(ws) == before and sid not in m.unsettled
+        await m.stop()
+
+    asyncio.run(body())
+
+
+def test_the_next_start_removes_a_clone_that_a_cut_off_rewind_moved_aside(tmp_path, monkeypatch):
+    class Cut(BaseException):
+        """The Server ends here: nothing after it runs."""
+
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        cp = m.runner.checkpointer
+        turn, _ = in_a_clone_that_is_newer(ws, lambda: checkpoint(m, sid))
+        real = checkpoints.Store.restore
+
+        def cut(*args):
+            real(*args)
+            raise Cut
+        with monkeypatch.context() as broken:
+            broken.setattr(checkpoints.Store, "restore", cut)
+            with pytest.raises(Cut):
+                cp.restore(sid, turn)
+        aside = cp.store(m.db.sessions.get_session(sid)).base / "aside"
+        assert len(list(aside.iterdir())) == 1 and not (ws / "lib").exists()
+        await m.stop()
+        m = restart(m)
+        await m.start(maintenance=False)
+        assert not aside.exists()
+        assert sid not in m.unsettled       # the files are those of the newest checkpoint, as the conversation is
         await m.stop()
 
     asyncio.run(body())
