@@ -308,13 +308,43 @@ class ContractError(Exception):
     pass
 
 
+class _Tries:
+    """The waits between the tries of one request, or of one stream, while it fails. Each is twice as long as the one
+    before, up to 30 s, and the last try comes `seconds` after the first failure."""
+
+    def __init__(self, seconds: float):
+        self.seconds, self.pause, self.end = seconds, 1.0, None
+
+    @staticmethod
+    def _can_pass(error: Exception) -> bool:
+        if isinstance(error, HarnessError):
+            return error.status in (502, 503, 504) and error.retryable
+        return isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+
+    def wait(self, error: Exception) -> None:
+        """Wait for the next try, or raise `error` if it can't pass or the time is over."""
+        now = time.monotonic()
+        if self.end is None:
+            self.end = now + self.seconds
+        if now >= self.end or not self._can_pass(error):
+            raise error
+        time.sleep(min(self.pause, self.end - now))
+        self.pause = min(self.pause * 2, 30)
+
+
 class Harness:
-    def __init__(self, base_url: str, token: str = "", timeout: float = 60, origin: str = ""):
+    """`retry_seconds` is how long `run()`, `attach()` and `events()` go on trying while the Server can't be reached, for
+    each outage (`math.inf`: without an end, 0: not at all). Every other method tries once."""
+
+    def __init__(self, base_url: str, token: str = "", timeout: float = 60, origin: str = "",
+                 retry_seconds: float = 600):
         self.base = base_url.rstrip("/")
         self.token = token
         self.origin = origin
         self.audit_warning = ""
         self.paired_app: PairedApp | None = None  # set by pair(): the key it minted, without the secret
+        self.retry_seconds = retry_seconds
+        self._undelivered: dict[tuple[str, str], ToolResult] = {}  # by session and call, until the Server has answered
         self._refused: dict[str, list[ToolResult]] = {}  # by session, until a RunResult says it: an error may come first
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         if origin:
@@ -435,18 +465,20 @@ class Harness:
     # plumbing
     @staticmethod
     def _raise_response(resp: httpx.Response) -> None:
-        error = {}
         try:
             payload = resp.json()
-            detail = payload.get("detail", resp.text)
-            error = payload.get("error") or {}
-            code = error.get("code", "")
         except ValueError:
-            detail, code = resp.text, ""
+            payload = None
+        if not isinstance(payload, dict):  # a proxy's page, or JSON of its own
+            payload = {}
+        error = payload.get("error")
+        if not isinstance(error, dict):
+            error = {}
+        detail, code = payload.get("detail", resp.text), error.get("code", "")
         exc = HarnessError(resp.status_code, str(detail), str(code))
         exc.operation_id = error.get("operation_id", "")
         exc.may_have_completed = bool(error.get("may_have_completed"))
-        if exc.may_have_completed:
+        if exc.may_have_completed or error.get("retryable") is False:
             exc.retryable = False
         raise exc
 
@@ -627,7 +659,16 @@ class Harness:
         return self._call("GET", f"/sessions/{sid}/tool_calls", params={"status": "pending"})
 
     def submit_tool_result(self, sid: str, call_id: str, output: str, ok: bool = True) -> dict:
-        return self._call("POST", f"/sessions/{sid}/tool_calls/{call_id}", json={"output": output, "ok": ok})
+        answer = self._call("POST", f"/sessions/{sid}/tool_calls/{call_id}", json={"output": output, "ok": ok})
+        self._undelivered.pop((sid, call_id), None)
+        return answer
+
+    @property
+    def undelivered(self) -> list[ToolResult]:
+        """The results of tool functions that ran, but that could not be sent before `run()` or `attach()` ended with an
+        error. The next `attach()` to the session sends them instead of running the functions again. To do it
+        without this object, keep them and send each with `submit_tool_result()` before `attach()`."""
+        return list(self._undelivered.values())
 
     def pending_approvals(self, sid: str) -> list[Approval]:
         return self._call("GET", f"/sessions/{sid}/approvals")
@@ -648,9 +689,11 @@ class Harness:
                 yield event
 
     def events(self, sid: str, after: int = 0, follow: bool = True) -> Iterator[Event]:
-        """Server-sent events of a session. Reconnects on network errors, resuming after the last event seen."""
-        last = after
+        """Server-sent events of a session. Connects again after the last event seen while the connection fails or a
+        proxy answers 502, 503 or 504, up to `retry_seconds` for each outage; then it raises the error."""
+        last, tries = after, _Tries(self.retry_seconds)
         while True:
+            opened, works, problem = None, False, None
             try:
                 with self.client.stream("GET", f"/api/v1/sessions/{sid}/events",
                                         params={"after": last, "follow": str(follow).lower()},
@@ -658,38 +701,82 @@ class Harness:
                     if resp.status_code >= 400:
                         resp.read()
                         self._raise_response(resp)
+                    opened = time.monotonic()
                     for event in self._sse_events(resp):
+                        works = True
                         if event.get("seq"):
                             last = event["seq"]
                         yield event
                 if not follow:
                     return
-            except (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError):
-                time.sleep(2)
+            except (httpx.TransportError, HarnessError) as e:
+                problem = e
+            # A stream without events may just be quiet, so one that stayed open for a while worked too.
+            if opened is not None and not isinstance(problem, httpx.TimeoutException):
+                works = works or time.monotonic() - opened >= 5
+            if works:
+                tries = _Tries(self.retry_seconds)  # what follows is another outage
+            if problem is not None or not works:
+                tries.wait(problem or httpx.RemoteProtocolError("the event stream ended at once"))
+
+    def _patiently(self, request: Callable[..., Any], *args, **kwargs) -> Any:
+        """A request that may be made twice, tried again while it fails in a way that can pass."""
+        tries = _Tries(self.retry_seconds)
+        while True:
+            try:
+                return request(*args, **kwargs)
+            except (httpx.TransportError, HarnessError) as e:
+                tries.wait(e)
+
+    def _arrives(self, result: ToolResult, sent_before: bool = False) -> bool:
+        """Send a result until the Server has it, or refuses it because nobody waits for it any more (409)."""
+        tries = _Tries(self.retry_seconds)
+        while True:
+            try:
+                self.submit_tool_result(result.session_id, result.call_id, result.output, result.ok)
+                return True
+            except (httpx.TransportError, HarnessError) as e:
+                if isinstance(e, HarnessError) and e.status == 409:
+                    break
+                tries.wait(e)
+                sent_before = True
+        # An earlier try may have arrived although its answer was lost. Then the call has this result.
+        return sent_before and any(
+            c["call_id"] == result.call_id and c["status"] == "done"
+            and (c.get("output"), bool(c.get("ok"))) == (result.output, result.ok)
+            for c in self._patiently(self._call, "GET", f"/sessions/{result.session_id}/tool_calls",
+                                     params={"status": ""}))
+
+    def _deliver(self, result: ToolResult, sent_before: bool = False) -> None:
+        """Send what a function returned. It stays in `undelivered` if that ends with an error."""
+        key = result.session_id, result.call_id
+        self._undelivered[key] = result
+        arrived = self._arrives(result, sent_before)
+        self._undelivered.pop(key, None)
+        if not arrived:
+            self._refused.setdefault(result.session_id, []).append(result)
 
     def _serve_tool_call(self, sid: str, by_name: dict[str, Tool], handled: set[str], call: dict) -> None:
         """Run the function of a call and send its result, if the call is still open right before that."""
         call_id, name, args = call["call_id"], call["name"], call.get("args") or {}
-        if call_id in handled or not any(c["call_id"] == call_id for c in self.pending_tool_calls(sid)):
+        if call_id in handled or not any(c["call_id"] == call_id
+                                         for c in self._patiently(self.pending_tool_calls, sid)):
             return
         handled.add(call_id)
         t = by_name.get(name)
+        if t is None:
+            self._arrives(ToolResult(sid, call_id, name, args, f"unknown tool {name}", False))
+            return
         try:
-            output, ok = (str(t.fn(**args)), True) if t else (f"unknown tool {name}", False)
+            output, ok = str(t.fn(**args)), True
         except Exception as e:  # noqa: BLE001 - report the app-side failure to the agent
             output, ok = f"{type(e).__name__}: {e}", False
-        try:
-            self.submit_tool_result(sid, call_id, output, ok)
-        except HarnessError as e:
-            if e.status != 409:
-                raise
-            if t:  # the call closed while the function ran
-                self._refused.setdefault(sid, []).append(ToolResult(sid, call_id, name, args, output, ok))
+        self._deliver(ToolResult(sid, call_id, name, args, output, ok))
 
     def _drive(self, sid: str, by_name: dict[str, Tool], result: RunResult, on_event: Callable[[dict], None] | None,
                after: int = 0) -> RunResult:
         handled: set[str] = set()
-        for call in self.pending_tool_calls(sid):
+        for call in self._patiently(self.pending_tool_calls, sid):
             self._serve_tool_call(sid, by_name, handled, call)
         for event in self.events(sid, after=after):
             result.events.append(event)
@@ -699,14 +786,17 @@ class Harness:
                 self._serve_tool_call(sid, by_name, handled, event["data"])
             if event["type"] == "run_finished":
                 break
-        result.session = self.session(sid)
+        result.session = self._patiently(self.session, sid)
         result.refused = self._refused.pop(sid, [])
         return result
 
     def run(self, prompt: str, tools: list[Tool] | None = None, on_event: Callable[[dict], None] | None = None,
             **create_args) -> RunResult:
         """Create a session and serve its tool calls until it ends. With an idempotency key, attach to its current
-        run so a retry skips completed runs and answered tool calls."""
+        run so a retry skips completed runs and answered tool calls.
+
+        Once the session exists, a short outage of the Server doesn't end this (`retry_seconds`). Creating the session
+        is tried once."""
         by_name = {t.name: t for t in tools or []}
         s = self.create_session(prompt, tools=tools, **create_args)
         if create_args.get("idempotency_key") is not None:
@@ -718,15 +808,19 @@ class Harness:
         """Attach to an existing session's current run: serve its pending App tool calls and return the result.
         Deliver already-requested pending approvals to `on_event` before following new events.
 
-        Sends and creates nothing. A finished session is returned as is. Only one driver should own a session."""
-        s = self.session(sid)
+        Creates nothing, and sends only results: also those that an earlier `run()` or `attach()` of this object could
+        not send (`undelivered`). A finished session is returned as is. Only one driver should own a session."""
+        s = self._patiently(self.session, sid)
+        for kept in self.undelivered:
+            if kept.session_id == sid:
+                self._deliver(kept, sent_before=True)
         result = RunResult(session=s)
         if s.get("status") in ("done", "failed", "cancelled"):
             result.refused = self._refused.pop(sid, [])
             return result
         after = s.get("last_event_seq") or 0
         if on_event:
-            pending = {a["id"] for a in self.pending_approvals(sid)}
+            pending = {a["id"] for a in self._patiently(self.pending_approvals, sid)}
             if pending:
                 for event in self.events(sid, follow=False):
                     if event["seq"] > after:
