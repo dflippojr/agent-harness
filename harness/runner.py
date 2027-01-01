@@ -111,6 +111,8 @@ APP_ANSWERED = ("Error: the app had already answered this call when it was cut o
 # The user-role messages the loop adds itself when a reply has no tool calls (fake_model.py skips them, #588).
 CUT_OFF_NUDGE = "Your reply was cut off by the output limit. Continue, using the tools if needed."
 CONTINUE_NUDGE = "Continue the task using the tools. When you are done, give your final answer."
+WINDOW_FULL = ("The window is full, and the harness can't make more room. What you can do: start a new session, or rewind "
+               "this one to an earlier checkpoint if it has one.")
 MODEL_CALL_ATTEMPTS = 4   # a model turn's tries on a retryable LLMError (fake_model.py's error fixtures rely on it)
 DELTA_FLUSH_SECONDS = 0.25  # streamed tokens are batched into one delta event at most this often
 QUOTA_CHECK_SECONDS = 30
@@ -1568,13 +1570,25 @@ class Runner(HostedRuns):
         except llm.LLMError as e:
             if not llm.is_context_overflow(e):
                 raise
-            # The size estimate was short: compact now and try once more; a second failure ends the run as before.
-            s = await self._compact_on_overflow(s, llm.refused_tokens(e))
-            run = s["run"]
-            before = copy.deepcopy(run)
-            tools = self.tool_schemas(s, ws)
-            sent = self._outgoing(s)
-            completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
+            # The size estimate was short: compact now and try again. Each further refusal costs at least one of an
+            # app's context blocks, and the run ends when none is left.
+            known, completion = self.log_senders(s), None
+            s = await self._compact_on_overflow(s, llm.refused_tokens(e), known)
+            while completion is None:
+                run = s["run"]
+                before = copy.deepcopy(run)
+                tools = self.tool_schemas(s, ws)
+                sent = self._outgoing(s)
+                try:
+                    completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
+                except llm.LLMError as again:
+                    if not llm.is_context_overflow(again):
+                        raise
+                    counted = llm.refused_tokens(again) or model.context_tokens + 1
+                    given = self._give_up_information(s, s["context"], counted, known)
+                    if given is None:
+                        raise llm.LLMError(f"{again}. {WINDOW_FULL}", again.retryable) from again
+                    s = given
         with telemetry.span("completion_commit"):
             stream.flush()
             if completion.cache_tokens is None and cache_box["seen"]:
@@ -2918,16 +2932,46 @@ class Runner(HostedRuns):
         return authorship.senders(logged)
 
     def _reset_context(self, s: dict, context: list, payload: dict, known: dict, before: int, cpt: float,
-                       overhead: int, counted: int = 0) -> tuple[list, bool]:
-        """`context` after a round reset that leaves room for a reply, and whether the newest request is shortened
-        there. `counted`: the last prompt or reply didn't fit, and took so many tokens by the server's count where the
-        estimate, before masking, said `before`."""
+                       overhead: int, counted: int = 0) -> tuple[list, dict]:
+        """`context` after a round reset that leaves room for a reply, and what the event tells the person about what
+        the model doesn't see. `counted`: the last prompt or reply didn't fit, and took so many tokens by the server's
+        count where the estimate, before masking, said `before`."""
         model = self.cfg.models[s["model"]]
         measured = min(cpt, before * cpt / counted) if counted else cpt
         new = compaction.apply_round_reset(
             context, payload, authorship.limit_chars(model.context_tokens), known,
             (model.context_tokens - self._reply_tokens(model)) * measured - overhead * cpt, bool(counted))
-        return new, authorship.newest_shortened(new, known)
+        return new, {**({"newest_message_shortened": True} if authorship.newest_shortened(new, known) else {}),
+                     **self._left_out(context, new)}
+
+    @staticmethod
+    def _left_out(before: list, after: list) -> dict:
+        count = authorship.left_out(after) - authorship.left_out(before)
+        return {"app_context_left_out": count} if count > 0 else {}
+
+    def _give_up_information(self, s: dict, context: list, counted: int, known: dict,
+                             enough: bool = False) -> dict | None:
+        """`context` stored without the oldest context blocks of an app, so that it leaves room for a reply. `s` took
+        `counted` tokens by the server's count. None if there is none to give up, or not `enough` of it."""
+        sid, model = s["id"], self.cfg.models[s["model"]]
+        tools = len(json.dumps(self.tool_schemas(s, self.workspace(s))))
+        ratio = (sum(compaction.message_chars(m) for m in s["context"]) + tools) / counted
+        room = (model.context_tokens - self._reply_tokens(model)) * ratio - tools
+        size = sum(compaction.message_chars(m) for m in context)
+        new = authorship.without_information(context, known, size - room)
+        after = sum(compaction.message_chars(m) for m in new)
+        if new is context or enough and after > room:
+            return None
+
+        def give_up() -> None:
+            self.db.sessions.update_session(sid, context=new)
+            self.db.sessions.unset_run(sid, "no_room")
+            self.bus.emit(sid, "compaction", {"tier": "elide", "tokens_before": counted,
+                                              "tokens_after": int((after + tools) / ratio),
+                                              "context_tokens": model.context_tokens, "reason": "overflow",
+                                              **self._left_out(context, new)})
+        self.db.for_session(sid).write(give_up)
+        return self.db.sessions.get_session(sid)
 
     @staticmethod
     def _reply_tokens(model: ModelConfig) -> int:
@@ -2939,7 +2983,7 @@ class Runner(HostedRuns):
         model = self.cfg.models[s["model"]]
         payload = agent_state.inject_payload(s["run"].get("state"), self._files_modified(s),
                                              self.cfg.state_max_chars)
-        new_context, shortened = self._reset_context(
+        new_context, told = self._reset_context(
             s, context, payload, self.log_senders(s) if known is None else known, before, cpt, overhead, counted)
         if self._guidance_eligible(s):  # the one place the guidance and map are refreshed after the start
             new_context = self._with_workspace_context(s, new_context)
@@ -2950,8 +2994,7 @@ class Runner(HostedRuns):
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             self.bus.emit(sid, "compaction", {"tier": "round_reset", "tokens_before": before, "tokens_after": after,
                                               "context_tokens": model.context_tokens,
-                                              **({"reason": reason} if reason else {}),
-                                              **({"newest_message_shortened": True} if shortened else {})})
+                                              **({"reason": reason} if reason else {}), **told})
         self.db.for_session(s["id"]).write(round_reset)
         return self.db.sessions.get_session(sid)
 
@@ -3011,6 +3054,8 @@ class Runner(HostedRuns):
                 return self._round_reset(s, context, before, cpt, overhead, no_room, known=senders())
         if valid and pressure >= self.cfg.reset_at * n:
             return s  # what is left is mostly what the user wrote: no summary in place of that either
+        if no_room and (given := self._give_up_information(s, context, no_room, senders())):
+            return given
         if explicit or no_room:
             self.db.sessions.unset_run(sid, "pending_round_reset", "no_room")
             s = self.db.sessions.get_session(sid)
@@ -3031,9 +3076,10 @@ class Runner(HostedRuns):
                                                    "characters_saved": masked_chars})
         await self.db.for_session(sid).awrite(mask_results)
 
-    async def _compact_on_overflow(self, s: dict, refused: int = 0) -> dict:
+    async def _compact_on_overflow(self, s: dict, refused: int = 0, known: dict | None = None) -> dict:
         """The model server rejected the prompt as too long, `refused` tokens where it says so: a round reset if a state
-        is saved and that makes the context fit, otherwise one summary pass whatever `summarize_at` says."""
+        is saved and that makes the context fit, otherwise one summary pass whatever `summarize_at` says. Without a
+        state an app's context blocks go first if that is enough: a summary puts the requests in other words."""
         n = self.cfg.models[s["model"]].context_tokens
         cpt = s["run"].get("chars_per_token", 3.0)
         overhead = int(len(json.dumps(self.tool_schemas(s, self.workspace(s)))) / cpt)
@@ -3043,9 +3089,12 @@ class Runner(HostedRuns):
             context, artifacts, masked_chars = self._mask_used_results(
                 s, self._tool_outcomes(s["id"], s["context"]))
             await self._store_masked(s["id"], context, artifacts, masked_chars, cpt)
-        if self.has_valid_saved_state(s):
-            counted = refused or n + 1
-            s = self._round_reset(s, context, before, cpt, overhead, counted, reason="overflow")
+        counted, known = refused or n + 1, self.log_senders(s) if known is None else known
+        if not self.has_valid_saved_state(s):
+            if given := self._give_up_information(s, context, counted, known, enough=True):
+                return given
+        else:
+            s = self._round_reset(s, context, before, cpt, overhead, counted, reason="overflow", known=known)
             context = s["context"]
             if (compaction.estimate_tokens(context, cpt) + overhead) * counted <= n * before:
                 return s

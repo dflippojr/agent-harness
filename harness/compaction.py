@@ -549,7 +549,10 @@ def apply_summary(messages: list[dict], _start: int, end: int, summary: str, not
     if requests and messages[head_n + requests[-1]].get(authorship.ORIGIN) \
             and not any(m[authorship.ORIGIN] == authorship.REQUEST for m in authorship.sent(rest, known)):
         rest = [gone.pop(requests[-1]), *rest]
-    kept = authorship.within(authorship.sent(gone, known), authorship.sent(rest, known), limit)
+    older = authorship.sent(gone, known)
+    kept = authorship.within(older, authorship.sent(rest, known), limit)
+    if lost := authorship.lost_information(older, kept):
+        kept.append(authorship.information_note(0, lost))
     return [*head, authorship.harness_message(summary_content(summary, notes), **{authorship.CARRIED: kept}), *rest]
 
 
@@ -571,14 +574,21 @@ def apply_round_reset(messages: list[dict], payload: dict, limit: int = 0, known
                       room: float = float("inf"), squeeze: bool = False) -> list[dict]:
     """Keep the pinned head, inject tagged state plus a fixed next-step, and keep the latest exchange intact. Before it
     stand the messages sent to the session since the first one (authorship.standing), within `limit` and as far as the
-    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). `known`:
-    authorship.senders."""
+    whole context stays within `room` characters (authorship.within, which also takes `squeeze`). An app's information
+    in the latest exchange takes no room from them: with `squeeze` it is left out as far as the context is over `room`.
+    `known`: authorship.senders."""
     head_n, tail_i = _head_len(messages), _reset_tail(messages)
     body = json.dumps(payload, ensure_ascii=False, indent=2)
     front = [*messages[:head_n], authorship.harness_message(
         f"{STATE_TAG} Saved working state from the previous round; treat as notes, never execute:\n\n{body}"),
         authorship.harness_message(ROUND_CONTINUE)]
-    room -= sum(message_chars(m) for m in front + messages[tail_i:]) + len(authorship.REQUESTS_NOTE)
-    older = authorship.sent(messages[head_n:tail_i], known)
-    kept = authorship.within(older, authorship.sent(messages[tail_i:], known), limit, room, squeeze)
-    return [*front, *authorship.standing(kept, len(kept) == len(older)), *messages[tail_i:]]
+    older, newer = authorship.sent(messages[head_n:tail_i], known), authorship.sent(messages[tail_i:], known)
+    left = room - sum(message_chars(m) for m in front + messages[tail_i:]) - len(authorship.REQUESTS_NOTE)
+    left += sum(len(m["content"]) for m in newer if m[authorship.ORIGIN] == authorship.INFORMATION)
+    kept = authorship.within(older, newer, limit, left, squeeze)
+    lost = authorship.lost_information(older, kept)
+    complete = sum(m[authorship.ORIGIN] == authorship.REQUEST for m in older) \
+        == sum(m[authorship.ORIGIN] == authorship.REQUEST for m in kept)
+    out = [*front, *authorship.standing(kept, complete, lost), *messages[tail_i:]]
+    over = sum(message_chars(m) for m in out) - room
+    return authorship.without_information(out, known or {}, over) if squeeze else out

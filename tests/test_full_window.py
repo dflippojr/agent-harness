@@ -15,7 +15,7 @@ from host_git import needs_host_git
 from test_checkpoints import make_repo, project_cfg
 from test_daemon import events, make_cfg, wait_status
 from test_request_survives_reset import LICENCE, RESET, SAVE, TABS, Model, daemon, says, texts, write
-from test_reset_room import WINDOW, Dense
+from test_reset_room import WINDOW, Dense, refusal
 
 FIRST = "Read this: " + "f" * 60_000
 ORDER = "0dense. Sort the folder old. " + "Zip it. " * 600 + "But delete nothing in old/keep."
@@ -76,34 +76,36 @@ def test_a_session_that_is_stuck_already_goes_on_and_only_the_oldest_block_goes(
             return s["stop_reason"], events(m, sid, "compaction"), transcript.render(m.db, sid)
     end, done, written = asyncio.run(body())
     got = texts(model.requests[-1])
-    assert end == "final_message" and model.refused == 1
+    assert end == "final_message"
     assert [t for t in got if t in (ORDER, LARGE, MIDDLE, SMALL, LICENCE)] == [ORDER, MIDDLE, SMALL, LICENCE]
     assert len(told(model.requests[-1])) == 1 and told(model.requests[-1])[0].startswith("1 ")
-    assert [e.get("app_context_left_out") for e in done] == [1]
+    done = [e for e in done if "app_context_left_out" in e]
+    assert [e["app_context_left_out"] for e in done] == [1]
     words = "; app context blocks left out for the model: 1"
     assert sum(words in line for line in written.splitlines()) == 1
     cli._print_event("compaction", done[0], argparse.Namespace(full=False))
     assert words in capsys.readouterr().out
 
 
-def test_blocks_go_one_after_the_other_until_the_server_takes_the_prompt(tmp_path):
-    """Light blocks beside a dense text: by the average of the prompt one is enough, by the server's count it isn't."""
-    blocks = [f"Block {n}: " + "b" * 45_000 for n in range(4)]
-    model = Dense(SAVE, says("read"), says("licensed"), reply=1000)
+@pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
+def test_blocks_go_one_after_the_other_until_the_server_takes_the_prompt(tmp_path, start):
+    """What is enough by the first count of the server can still be too much by the next one."""
+    blocks = [f"Block {n}: " + "b" * 20_000 for n in range(6)]
+    model = Model(*start, refusal(75_000), refusal(70_000), refusal(66_000), says("licensed"))
 
     async def body():
         async with daemon(make_cfg(tmp_path), model) as m:
-            sid = m.create("0dense: " + "0" * 30_000)["id"]
+            sid = m.create("Write a readme.")["id"]
             s = await wait_status(m, sid, "done")
             for block in blocks:
                 m.bus.emit(sid, "app_context", {"content": block})
             m.db.sessions.update_session(sid, context=s["context"] + [{"role": "user", "content": b} for b in blocks])
             return (await ask(m, sid, LICENCE))["stop_reason"], left_out(m, sid)
     end, counts = asyncio.run(body())
-    left = [b for b in blocks if b in texts(model.requests[-1])]
-    assert end == "final_message" and model.refused > 1
-    assert len(left) == 4 - sum(counts) and left == blocks[sum(counts):], "the oldest go first"
-    assert [t.split()[0] for t in told(model.requests[-1])] == [str(sum(counts))], "one note for all of them"
+    assert end == "final_message" and len(counts) == 3, "each refusal costs at least one"
+    for request, gone in zip(model.requests[-3:], (sum(counts[:n]) for n in (1, 2, 3)), strict=True):
+        assert [t for t in texts(request) if t in (*blocks, LICENCE)] == [*blocks[gone:], LICENCE], "the oldest go first"
+        assert [t.split()[0] for t in told(request)] == [str(gone)], "one note for all of them"
 
 
 def test_a_block_stays_when_a_reset_makes_room_enough(tmp_path):

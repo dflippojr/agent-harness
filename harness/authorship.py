@@ -20,7 +20,8 @@ HARNESS, REQUEST, INFORMATION = "harness", "request", "information"
 CARRIED = "carried"    # on a summary: the messages sent to the session that it stands for
 WHOLE = "whole"        # on a shortened message: its whole text, for when there is room again
 AGAIN = "again"        # on a message that was shortened and put back: no second reset only to put it back
-PRIVATE = frozenset({ORIGIN, CARRIED, WHOLE, AGAIN})
+GONE = "gone"          # on the note about an app's information: how many messages of it are left out
+PRIVATE = frozenset({ORIGIN, CARRIED, WHOLE, AGAIN, GONE})
 EVENT_ORIGINS = {"user_message": REQUEST, "app_context": INFORMATION}
 
 LIMIT_CHARS_PER_TOKEN = 0.3  # a tenth of the window at 3 characters a token. Not the measured ratio: a limit that moved
@@ -35,6 +36,7 @@ REQUESTS_NOTE = ("Requests sent to you after the first message follow, {count} m
                  "for word except where one says that its middle is left out. Others before them can be missing to "
                  "save room. The saved state may be older than they are. Where the two differ, go by the requests, and "
                  "by the newest one first. Earlier ones may be done already: check before you redo one.")
+INFORMATION_GONE_NOTE = "{count} information message(s) from an app are left out here to save room."
 LEFT_OUT_NOTE = "Some earlier messages are left out to save room."
 
 
@@ -65,13 +67,25 @@ def marked(messages: list[dict], known: dict[str, str]) -> list[dict]:
 
 def sent(messages: list[dict], known: dict[str, str] | None = None) -> list[dict]:
     """What was sent to the session in `messages`, in order, whole and each with its mark, also what a summary there
-    stands for. `known`: `senders`."""
+    stands for, and the notes on information that is left out. `known`: `senders`."""
     out: list[dict] = []
     for m in marked(messages, known or {}):
         out.extend(m.get(CARRIED) or [])
-        if m.get("role") == "user" and m.get(ORIGIN) in (REQUEST, INFORMATION):
+        if m.get("role") == "user" and (m.get(ORIGIN) in (REQUEST, INFORMATION) or m.get(GONE)):
             out.append(m)
     return out
+
+
+def left_out(messages: list[dict]) -> int:
+    """How many messages of an app's information the notes in `messages` say are left out."""
+    return sum(m.get(GONE, 0) + left_out(m.get(CARRIED) or []) for m in messages)
+
+
+def information_note(shown: int, gone: int) -> dict:
+    """The note before `shown` messages of information, `gone` of which are left out besides."""
+    parts = [INFORMATION_GONE_NOTE.format(count=gone)] if gone else []
+    parts += [INFORMATION_NOTE.format(count=shown)] if shown else []
+    return harness_message(" ".join(parts), **{GONE: gone})
 
 
 def newest_shortened(messages: list[dict], known: dict[str, str]) -> bool:
@@ -85,6 +99,23 @@ def restored(before: list[dict], after: list[dict]) -> bool:
         return Counter(m["content"] for m in messages if m.get("role") == "user")
     more = copies(after) - copies(before)
     return any(m[WHOLE] in more for m in before if WHOLE in m and AGAIN not in m)
+
+
+def without_information(messages: list[dict], known: dict[str, str], size: float) -> list[dict]:
+    """`messages` without the oldest information from an app, until `size` characters are free or none is left. One note
+    says how much is gone, where the last of it was: a reply can't be the end of a prompt."""
+    went: list[int] = []
+    for i, m in enumerate(marked(messages, known)):
+        if size > 0 and m.get("role") == "user" and m.get(ORIGIN) == INFORMATION:
+            went.append(i)
+            size -= len(m["content"])
+    if not went:
+        return messages
+    notes = {i for i, m in enumerate(messages) if GONE in m}
+    shown = sum(m.get(ORIGIN) == INFORMATION for m in messages[went[-1] + 1:])
+    note = information_note(shown, left_out([messages[i] for i in notes]) + len(went))
+    return [note if i == went[-1] else m for i, m in enumerate(messages)
+            if i == went[-1] or i not in notes and i not in went]
 
 
 def limit_chars(context_tokens: int) -> int:
@@ -147,12 +178,17 @@ def within(older: list[dict], newer: list[dict], limit: float, room: float = flo
     return [kept[i] for i in sorted(kept)]
 
 
-def standing(kept: list[dict], complete: bool = True) -> list[dict]:
+def lost_information(older: list[dict], kept: list[dict]) -> int:
+    """How many messages of information are left out once `kept` stays of `older`, those from before included."""
+    return left_out(older) + sum(m[ORIGIN] == INFORMATION for m in older) - sum(m[ORIGIN] == INFORMATION for m in kept)
+
+
+def standing(kept: list[dict], complete: bool = True, gone: int = 0) -> list[dict]:
     """The messages a reset context holds for `kept`. Information comes first, under a note of its own, so that the note
-    on the requests, which tells the model what to follow, never stands for it."""
+    on the requests, which tells the model what to follow, never stands for it. `gone`: `lost_information`."""
     information = [m for m in kept if m[ORIGIN] == INFORMATION]
     requests = [m for m in kept if m[ORIGIN] == REQUEST]
-    out = [harness_message(INFORMATION_NOTE.format(count=len(information))), *information] if information else []
+    out = [information_note(len(information), gone), *information] if information or gone else []
     if requests:
         return [*out, harness_message(REQUESTS_NOTE.format(count=len(requests))), *requests]
     return out if complete else [*out, harness_message(LEFT_OUT_NOTE)]
