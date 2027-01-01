@@ -341,6 +341,30 @@ def test_ignored_files_stay_through_a_rewind_back_and_forward(tmp_path):
     asyncio.run(body())
 
 
+@pytest.mark.parametrize("place", ["a file", "a folder"])
+def test_a_fork_has_the_files_of_the_checkpoint_and_no_others(tmp_path, place):
+    """It starts from a new clone, where nothing is the agent's yet: a committed file that was deleted and ignored at the
+    checkpoint goes, and nothing is in the way."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        commit(ws, {"debug.log": "1\n", "place/k": "1\n"}, "committed")
+        write(ws, {"debug.log": None, ".gitignore": "*.log\nplace/\n"})
+        if place == "a file":
+            write(ws, {"place/k": None})
+            (ws / "place").rmdir()
+            write(ws, {"place": "a file\n"})
+        else:
+            write(ws, {"place/k": None, "place/own.txt": "ignored\n"})
+        turn = checkpoint(m, sid)
+        fork = Path((await m.fork(sid, turn, "go on"))["workspace"])
+        store = m.runner.checkpointer.store(m.db.sessions.get_session(sid))
+        there = store._git(None, None, "ls-tree", "-r", "--name-only", m.runner.checkpointer.checkpoint(sid, turn)["sha"]).out.split()
+        assert sorted(files(fork)) == sorted(there) and "debug.log" not in there and "place/k" not in there
+        await m.stop()
+
+    asyncio.run(body())
+
+
 def a_folder_over_a_file(ws, take):
     write(ws, {"place": "a file\n"})
     turn = take()

@@ -9,8 +9,8 @@ mechanism serves git projects and scratch workspaces. Commits sit on the hidden 
 What a rewind restores: every file `git add -A` would see (tracked, untracked, deleted). Git-ignored files
 (virtualenvs, build output) are neither snapshotted nor removed, whether the rules of now ignore them or those of the
 checkpoint. But one that the checkpoint holds, from before it was ignored, gets the checkpoint's version; and one that
-only `.git/info/exclude` names counts as any other, since that file isn't read. A file that loses its rule through the
-rewind is an untracked one from then on, which the next save commits. A repository nested in the workspace (a clone)
+only `.git/info/exclude` or `core.excludesFile` names counts as any other, since those aren't read. A file that loses its
+rule through the rewind is an untracked one from then on, which the next save commits. A fork keeps nothing. A repository nested in the workspace (a clone)
 is snapshotted as its plain files, never its own .git: restoring a checkpoint that has the clone brings its files
 back without their history, and rewinding to before the clone removes its directory, .git and ignored files included,
 once the rewind is over; one that is undone puts it back. For git
@@ -404,15 +404,19 @@ class Store:
         """What restoring `sha` (a commit or tree) must change in the workspace, without changing anything. Files that the
         rules in `sha` ignore stay: a checkpoint can't say whether they were there. Refuses when something that git
         ignores now is in the way of a file to write."""
+        plan = self._exact_plan(workspace, sha, tmp)
+        kept = self._ignored(plan.tree, [*plan.dirs, *plan.extra], plan.nested, tmp / "kept")
+        plan.dirs, plan.extra = ([path for path in paths if path not in kept] for paths in (plan.dirs, plan.extra))
+        self._refuse_what_is_in_the_way(workspace, plan)
+        return plan
+
+    def _exact_plan(self, workspace: Path, sha: str, tmp: Path) -> Plan:
+        """A `plan` that keeps nothing for the rules in `sha`, for a workspace in which nothing is the agent's yet."""
         tree = self._git(None, None, "rev-parse", f"{sha}^{{tree}}").out.strip()
         current, nested = self._tree_of(workspace, tmp / "now", tree)
         found = self._differ(tree, current)
-        dirs, extra = self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"]
-        kept = self._ignored(tree, [*dirs, *extra], nested, tmp / "kept")
-        plan = Plan(tree, current, [path for path in dirs if path not in kept], [path for path in extra if path not in kept],
+        return Plan(tree, current, self._absent_dirs(tree, nested), [path for path, how in found.items() if how == "A"],
                     [path for path, how in found.items() if how != "A"], nested)
-        self._refuse_what_is_in_the_way(workspace, plan)
-        return plan
 
     def _ignored(self, tree: str, paths: list[str], nested: list[str], folder: Path) -> set[str]:
         """Those of `paths` that the `.gitignore` files in `tree` ignore, in a workspace with the repositories `nested`.
@@ -533,12 +537,13 @@ class Store:
         `Plan.back` of an earlier one). Returns the paths that could not be fixed (locked files on Windows, for instance),
         in words that can be shown; an empty list means a verified restore: every file of the checkpoint is there as it was,
         and no other but those that git ignored before (or, after a `Plan.back`, that something else made meanwhile).
-        With a `plan`, a clone made after the checkpoint is kept aside until `release`, so that `Plan.back` has it."""
+        With a `plan`, a clone made after the checkpoint is kept aside until `release`, so that `Plan.back` has it. Without
+        one, as for a fork, which starts from a new clone, every file that the checkpoint hasn't goes, and for good."""
         failures: list[str] = []
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
             own = plan is None
             if plan is None:
-                plan = self.plan(workspace, sha, Path(tmp))
+                plan = self._exact_plan(workspace, sha, Path(tmp))
             undoes = plan.undoes
             if undoes is not None:
                 plan = self._rest_of(workspace, undoes, Path(tmp))
@@ -563,7 +568,7 @@ class Store:
                 found = self._differ(plan.tree, after)
                 left = {path for path, how in found.items() if how == "A"}
                 # More files than that: an undo leaves those that something else made meanwhile.
-                if len(left) < len(found) or undoes is None and \
+                if len(left) < len(found) or own or undoes is None and \
                         left - self._ignored(plan.current, sorted(left), plan.nested, Path(tmp) / "before"):
                     failures.append("the workspace still differs from the checkpoint after restoring")
         return failures
