@@ -521,9 +521,10 @@ stream, and sending a result.
 
 - **What is tried again.** Only what can pass: a refused or broken connection, a time-out, and 502, 503 and 504. Any other
   answer, such as 401, 403, 404 or 422, ends it at once, and so does a 503 whose body says `retryable: false`.
-- **How long.** The waits are 1, 2, 4, 8 and 16 s and then 30 s each, for 10 minutes in total from the first failure. Each
-  outage counts for itself. `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`;
-  `math.inf` sets none, and 0 turns it off. After that you get the error of the last try. `events()` keeps to the same limit; before, it went on without an end.
+- **How long.** The waits are 1, 2, 4, 8 and 16 s and then 30 s each, for 10 minutes in total from the first failure; the
+  last try can add its own time-out. Each outage counts for itself. `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`;
+  `math.inf` sets none, and 0 turns it off. After that you get the error of the last try. `events()` keeps to the same limit; before, it went on without an end. `attach()` to an address where nothing answers
+  waits that long too.
 - **What is never tried again.** Creating a session and sending a message, also within `run()`: for those there is the
   [`Idempotency-Key`](#retrying-a-create-safely-idempotency-key). Any other method that you call yourself is tried once too.
 - **A result that had already arrived** although its answer was lost isn't an error, and isn't in `RunResult.refused`.
@@ -548,9 +549,10 @@ for r in load():
             raise
 ```
 
-A result that the Server will never take, for example one over 200,000 characters (413), stays in the list, and each
-`attach()` with that object gets the error again. Send a shorter one for the same call with `submit_tool_result()`, and it
-leaves the list.
+A result that the Server doesn't take, for example one over 200,000 characters (413), stays in the list, and each
+`attach()` with that object gets the error again while the call is open. Send a shorter one for the same call with
+`submit_tool_result()`, and it leaves the list. Once the call has closed, the next `attach()` moves it to
+`RunResult.refused`.
 
 **What the SDK promises:** no try that it makes again runs your function again. For one `call_id`, one `Harness` object runs
 it at most once, also over an error and a later `attach()`. The exception is a function that was itself broken off, by Ctrl+C

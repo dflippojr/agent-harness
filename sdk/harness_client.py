@@ -331,6 +331,16 @@ class _Tries:
         time.sleep(min(self.pause, self.end - now))
         self.pause = min(self.pause * 2, 30)
 
+    def stream_ended(self, works: bool, opened: float | None, error: Exception | None) -> None:
+        """Wait before a stream is opened again, unless it worked and ended by itself. One that `works` brought an event.
+        Without one it may just be quiet, so one that stayed open for a while worked too."""
+        if opened is not None and not isinstance(error, httpx.TimeoutException):
+            works = works or time.monotonic() - opened >= 5
+        if works:
+            self.pause, self.end = 1.0, None  # what follows is another outage
+        if error is not None or not works:
+            self.wait(error or httpx.RemoteProtocolError("the event stream ended at once"))
+
 
 class Harness:
     """`retry_seconds` is how long `run()`, `attach()` and `events()` go on trying while the Server can't be reached, for
@@ -711,13 +721,7 @@ class Harness:
                     return
             except (httpx.TransportError, HarnessError) as e:
                 problem = e
-            # A stream without events may just be quiet, so one that stayed open for a while worked too.
-            if opened is not None and not isinstance(problem, httpx.TimeoutException):
-                works = works or time.monotonic() - opened >= 5
-            if works:
-                tries = _Tries(self.retry_seconds)  # what follows is another outage
-            if problem is not None or not works:
-                tries.wait(problem or httpx.RemoteProtocolError("the event stream ended at once"))
+            tries.stream_ended(works, opened, problem)
 
     def _patiently(self, request: Callable[..., Any], *args, **kwargs) -> Any:
         """A request that may be made twice, tried again while it fails in a way that can pass."""
@@ -740,19 +744,32 @@ class Harness:
                     break
                 tries.wait(e)
                 sent_before = True
-        # An earlier try may have arrived although its answer was lost. Then the call has this result.
-        return sent_before and any(
-            c["call_id"] == result.call_id and c["status"] == "done"
-            and (c.get("output"), bool(c.get("ok"))) == (result.output, result.ok)
-            for c in self._patiently(self._call, "GET", f"/sessions/{result.session_id}/tool_calls",
-                                     params={"status": ""}))
+        # An earlier try may have arrived although its answer was lost.
+        return sent_before and self._state(result) == "arrived"
 
-    def _deliver(self, result: ToolResult, sent_before: bool = False) -> None:
+    def _state(self, result: ToolResult) -> str:
+        """What the Server says of the call of a result: "pending", "arrived" if it has this result, or "closed"."""
+        calls = self._patiently(self._call, "GET", f"/sessions/{result.session_id}/tool_calls", params={"status": ""})
+        call = next((c for c in calls if c["call_id"] == result.call_id), {"status": "expired"})
+        if call["status"] == "pending":
+            return "pending"
+        has_it = call["status"] == "done" and (call.get("output"), bool(call.get("ok"))) == (result.output, result.ok)
+        return "arrived" if has_it else "closed"
+
+    def _deliver(self, result: ToolResult) -> None:
         """Send what a function returned. It stays in `undelivered` if that ends with an error."""
-        key = result.session_id, result.call_id
-        self._undelivered[key] = result
-        arrived = self._arrives(result, sent_before)
-        self._undelivered.pop(key, None)
+        self._undelivered[result.session_id, result.call_id] = result
+        self._settle(result, self._arrives(result))
+
+    def _deliver_kept(self, sid: str) -> None:
+        """Send what earlier tries could not, if its call is still open. The Server may refuse a result for itself, so
+        none is sent for a call that isn't."""
+        for result in [r for r in self.undelivered if r.session_id == sid]:
+            state = self._state(result)
+            self._settle(result, self._arrives(result, sent_before=True) if state == "pending" else state == "arrived")
+
+    def _settle(self, result: ToolResult, arrived: bool) -> None:
+        self._undelivered.pop((result.session_id, result.call_id), None)
         if not arrived:
             self._refused.setdefault(result.session_id, []).append(result)
 
@@ -811,9 +828,7 @@ class Harness:
         Creates nothing, and sends only results: also those that an earlier `run()` or `attach()` of this object could
         not send (`undelivered`). A finished session is returned as is. Only one driver should own a session."""
         s = self._patiently(self.session, sid)
-        for kept in self.undelivered:
-            if kept.session_id == sid:
-                self._deliver(kept, sent_before=True)
+        self._deliver_kept(sid)
         result = RunResult(session=s)
         if s.get("status") in ("done", "failed", "cancelled"):
             result.refused = self._refused.pop(sid, [])
