@@ -115,7 +115,8 @@ indistinguishable 404. Errors are `{"detail": "..."}`, with 401
 include `error: {code, message, retryable}`; `detail` remains for compatibility. A `503 app_store_unavailable` (retryable)
 means that the server can't read your App's sessions at the moment, or can't go on with this one yet: they aren't gone, so try
 again later. The SDK exposes these as
-`HarnessError.code`, `.detail`, and `.retryable`.
+`HarnessError.code`, `.detail`, and `.retryable`. The last one is true for 429 and 5xx, unless the body says
+`retryable: false` or `may_have_completed: true`.
 
 A request that fails validation answers 422 with `detail` as a list of `{type, loc, msg, input}` entries. `input`
 echoes a small rejected value. One over 4 KiB as JSON, or nested more than 512 deep, is replaced by a short text. A
@@ -486,11 +487,11 @@ result = Harness("http://127.0.0.1:8100", token="ha-...").attach(sid, tools=[sav
 print(result.status, result.answer)
 ```
 
-`attach(sid, tools=None, on_event=None)` sends and creates nothing. It reads `last_event_seq` as its cursor, answers
-the calls still pending, streams events after that cursor and stops at the current run's `run_finished`, so an earlier
-run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned immediately without running tools;
-call `send()` first for a follow-up. Replayed calls that were already answered are not executed. Supplying functions does
-not change the tool definitions the session froze at creation.
+`attach(sid, tools=None, on_event=None)` creates nothing and sends only results of tools. It reads `last_event_seq` as
+its cursor, answers the calls still pending, streams events after that cursor and stops at the current run's
+`run_finished`, so an earlier run's finish is ignored. A session already `done`, `failed` or `cancelled` is returned
+immediately without running tools; call `send()` first for a follow-up. Replayed calls that were already answered are not
+executed. Supplying functions does not change the tool definitions the session froze at creation.
 
 Limits: only one App tool driver should own a session at a time. If a worker dies after an external side effect but
 before its result reaches the server, the call is still pending while its run goes on and runs again after attachment, so
@@ -512,6 +513,81 @@ Each entry has `session_id`, `call_id`, `name`, `args`, `output` and `ok`. The l
 happened. If `run()` or `attach()` ends with an error before it returns, the next `attach()` to the session with the same
 `Harness` object has the list. A call that somebody else answered while your function ran is in it too. A Server from before
 App calls closed with their run still lists the call of a cancelled run as open, so there the SDK runs it.
+
+<a id="when-the-server-is-away"></a>
+#### When the Server is away for a moment
+
+Once the session exists, a short outage, such as a restart of the Server, doesn't end `run()` or `attach()`, and a function that
+has run keeps its result. These are tried again: reading the session, its open calls and its pending approvals, the event
+stream, and sending a result.
+
+- **What is tried again.** Only what can pass: a refused or broken connection, a time-out, and 502, 503 and 504. Any other
+  answer, such as 401, 403, 404 or 422, ends it at once, and so does a 503 whose body says `retryable: false`.
+- **How long.** The waits are 1, 2, 4, 8 and 16 s and then 30 s each, for 10 minutes in total from the first failure; the
+  last try can add its own time-out. After that you get the error of the last try.
+  `Harness(url, token=..., retry_seconds=60)` sets another limit, also later as `h.retry_seconds`; `math.inf` sets none,
+  and 0 turns it off.
+  `events()` keeps to the same limit; before, it went on without an end. `attach()` to an address where nothing answers
+  waits that long too.
+- **Each outage has the whole time for itself.** For a request, an outage is over with the first answer that isn't tried
+  again. For the event stream, it is over when a connection brings an event, or brings a first line and stays alive for
+  5 s, as it does while a run waits for an approval and the Server sends only keepalives. A connection that falls silent
+  was alive until its last line. One that opens but never gets that far counts as part of the same outage.
+- **What is never tried again.** Creating a session and sending a message, also within `run()`: for those there is the
+  [`Idempotency-Key`](#retrying-a-create-safely-idempotency-key). Any other method that you call yourself is tried once too.
+- **A result that had already arrived** although its answer was lost isn't an error, and isn't in `RunResult.refused`.
+
+**After the error, the result isn't lost.** `h.undelivered` lists the results that could not be sent, with the same fields as
+`RunResult.refused`. Call `attach()` with the same `Harness` object: it sends them and doesn't run those functions again. If
+the process has to end, save the list, and send the results before you attach:
+
+```python
+import dataclasses
+import httpx
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
+try:
+    result = h.run("Order what is missing", tools=[place_order])
+except (httpx.TransportError, HarnessError):
+    save([dataclasses.asdict(r) for r in h.undelivered])     # your own storage
+    raise
+```
+
+Later, in another process:
+
+```python
+from harness_client import Harness, HarnessError
+
+h = Harness("http://127.0.0.1:8100", token="ha-...")
+for r in load():
+    try:
+        h.submit_tool_result(r["session_id"], r["call_id"], r["output"], r["ok"])
+    except HarnessError as e:
+        if e.status != 409:     # 409: it had arrived already, or the call has closed
+            raise
+```
+
+A result that the Server doesn't take, for example one over 200,000 characters (413), stays in the list, and each
+`attach()` with that object gets the error again while the call is open. Send a shorter one for the same call with
+`submit_tool_result()`, and it leaves the list. Once the call has closed, the next `attach()` moves it to
+`RunResult.refused`.
+
+**What the SDK promises:** no try that it makes again runs your function again. For one `call_id`, one `Harness` object runs
+it at most once, also over an error and a later `attach()`. The exception is a function that was itself broken off, by Ctrl+C
+say: it returned nothing, so it runs again.
+
+**What your App has to do itself:**
+
+- **If the process dies** after the function did its work and before the result arrived, nobody has the result, and the next
+  `attach()` runs the function again while the call is open. Make such tools repeatable, for example by storing the
+  `session_id` and your own order number before you order.
+- **The agent can ask again with a new call**, which has a `call_id` of its own and runs the function. This is likely after a
+  restart of the Server in a session on the local model: the Server [closes](#when-a-tool-call-closes) the open call, so the
+  result has nowhere to go and is in `RunResult.refused`, and the agent is told that the call was cut off. It also happens
+  with a hosted CLI if the Server stops right after it took your result and before the CLI has it. If a second time does
+  harm, let the function look whether the thing is already done.
+- **Only one program may serve a session.** Two of them can both run the function of an open call.
 
 `Harness.pair(url, code, origin)` redeems an owner-approved browser pairing code. `capabilities()` and `backends()`
 discover what Agent Harness Server can run; pass `backend="claude"`, `"codex"`, or `"cursor"` to `run()` / `create_session()`
