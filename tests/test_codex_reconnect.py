@@ -15,7 +15,7 @@ import pytest
 
 from harness import hosted_runs
 from harness.backends.codex import CodexSession, CodexTranslator
-from harness.backends.events import Error
+from harness.backends.events import Error, Reconnected
 from harness.config import BackendConfig
 from harness.manager import Manager
 from test_daemon import events, make_cfg, wait_status
@@ -84,6 +84,27 @@ COMMAND_ENDS = [        # a command that the model started before the loss goes 
                                                      "command": "pytest", "aggregatedOutput": "3 passed"}}}]
 USAGE = {"method": "account/rateLimits/updated", "params": {"rateLimits": {
     "primary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 2_000_000_000}, "secondary": None}}}
+COMMAND = {"type": "commandExecution", "status": "inProgress", "command": "make", "cwd": "/workspace"}
+STARTS = {"method": "item/started", "params": {"item": {"id": "call_1", **COMMAND}}}
+PLAN = {"method": "turn/plan/updated", "params": {"turnId": "turn-1", "explanation": None, "plan": [
+    {"step": "build", "status": "inProgress"}]}}
+
+
+def tokens(total: int, last: int = 1000) -> dict:
+    """What Codex says after an answer: the sum of the thread's tokens, and those of the last answer."""
+    return {"method": "thread/tokenUsage/updated", "params": {"threadId": "thread-1", "turnId": "turn-1", "tokenUsage": {
+        "total": {"totalTokens": total}, "last": {"totalTokens": last}, "modelContextWindow": 272000}}}
+
+
+def polls(item: str) -> dict:
+    """The model looked at a command that is still running. `item` is the call that started the command."""
+    return {"method": "item/commandExecution/terminalInteraction", "params": {
+        "threadId": "thread-1", "turnId": "turn-1", "itemId": item, "processId": "1", "stdin": ""}}
+
+
+# A script of the model goes on in the background without the provider. Codex names its calls `exec-` and a UUID.
+IN_A_SCRIPT = "exec-0b7c2f0e-6f0f-4f55-9d3e-3a52a5c1b001"
+SCRIPT_GOES_ON = [{"method": "item/started", "params": {"item": {"id": IN_A_SCRIPT, **COMMAND}}}, polls(IN_A_SCRIPT), PLAN]
 DONE = {"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": []}}}
 
 
@@ -155,7 +176,9 @@ def test_when_every_try_fails_the_run_ends_with_the_last_reason(tmp_path):
     [lost("Reconnecting... waiting for network"), 0.2, "again"],
     [lost("Reconnecting... waiting for network"), USAGE, WARNING, *COMMAND_ENDS, 0.2, "again"],
     [lost("Reconnecting... waiting for network")],
-], ids=["tries-for-ever", "other-news-meanwhile", "falls-silent"])
+    [tokens(5000), lost("Reconnecting... waiting for network"), *SCRIPT_GOES_ON, tokens(5000), tokens(5000, last=10), 0.2,
+     "again"],
+], ids=["tries-for-ever", "other-news-meanwhile", "falls-silent", "a-script-goes-on"])
 def test_a_connection_that_never_comes_back_ends_the_run(tmp_path, monkeypatch, plan):
     monkeypatch.setattr(hosted_runs, "RECONNECT_SECONDS", 1.5, raising=False)
     began = time.monotonic()
@@ -167,11 +190,40 @@ def test_a_connection_that_never_comes_back_ends_the_run(tmp_path, monkeypatch, 
         f"Reconnecting... waiting for network ({CAUSE})"]
 
 
-def test_a_codex_that_works_again_is_not_cut_off(tmp_path, monkeypatch):
-    """It thinks for longer than a lost connection may last, and says nothing that the harness shows."""
+@pytest.mark.parametrize("back", [[THINKS], [STARTS], [polls("call_1"), tokens(6000)]],
+                         ids=["thinks", "starts-a-command", "only-polls-a-command"])
+def test_a_codex_that_works_again_is_not_cut_off(tmp_path, monkeypatch, back):
+    """It works for longer than a lost connection may last, and says nothing meanwhile."""
     monkeypatch.setattr(hosted_runs, "RECONNECT_SECONDS", 1.0, raising=False)
-    s, _, errors = run(tmp_path, lost(), THINKS, 2.5, message("The answer"), DONE)
+    s, _, errors = run(tmp_path, tokens(5000), lost(), *back, 2.5, message("The answer"), DONE)
     assert (s["status"], s["answer"], errors) == ("done", "The answer", [])
+
+
+@pytest.mark.parametrize("record, back", [
+    (tokens(6000), True), (tokens(5000), False), (tokens(5000, last=10), False),
+    (STARTS, True), (SCRIPT_GOES_ON[0], False), (polls("call_1"), False), (polls(IN_A_SCRIPT), False), (PLAN, False),
+    (THINKS, True), (delta("The"), True), (message("The answer"), True), (COMMAND_ENDS[1], False),
+    ({"method": "item/started", "params": {"item": {"id": "u1", "type": "userMessage", "content": []}}}, False),
+    ({"method": "item/started", "params": {"item": {"id": "x1", "type": "contextCompaction"}}}, False),
+], ids=["an-answers-tokens", "the-same-tokens", "counted-anew", "a-command", "a-scripts-command", "a-poll", "a-scripts-poll",
+        "the-plan", "reasoning", "text", "a-message", "a-command-ends", "a-persons-message", "compaction"])
+def test_what_shows_that_codex_has_its_provider_again(record, back):
+    """Codex says some things while it is still cut off. They don't count, or a run that is cut off would never end."""
+    codex = CodexTranslator()
+    for earlier in (tokens(5000), lost()):
+        codex.translate(earlier)
+    assert (Reconnected() in codex.translate(record)) is back
+
+
+def test_a_long_cause_is_cut_and_shown_on_one_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(hosted_runs, "RECONNECT_SECONDS", 0.5, raising=False)
+    notice = lost("Reconnecting...\n\x1b[31mwaiting")
+    notice["params"]["error"]["additionalDetails"] = "http://me:made-up@proxy.example refused " + "x" * 50_000
+    s, retries, errors = run(tmp_path, notice)
+    failure = s["run"]["failure"]
+    for text in (retries[0]["error"], errors[0]["message"], s["stop_reason"], failure["message"]):
+        assert len(text) < 700 and text.isprintable() and "made-up" not in text
+        assert r"Reconnecting... \x1b[31mwaiting (http://" in text
 
 
 def test_the_time_a_person_takes_for_an_approval_does_not_end_the_run(tmp_path, monkeypatch):
