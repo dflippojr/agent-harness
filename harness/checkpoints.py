@@ -723,8 +723,9 @@ class Store:
                 plan = self._rest_of(workspace, undoes, Path(tmp))
             plan.modes.update(undoes.modes if undoes else {})
             for rel in {at for path in [*plan.dirs, *plan.extra, *plan.changed] for at in (path, *_above(path))} - plan.modes.keys():
-                with contextlib.suppress(OSError):
-                    plan.modes[rel] = os.lstat(workspace / rel).st_mode
+                if all(projects._is_folder(workspace / folder) for folder in _above(rel)):      # what is in the workspace itself
+                    with contextlib.suppress(OSError):
+                        plan.modes[rel] = os.lstat(workspace / rel).st_mode
             for rel in plan.dirs:                           # a clone made after the checkpoint goes, .git and all
                 failures += self._remove_dir(workspace, rel) if own else self._put_aside(workspace, rel, plan)
                 if failures and not own:    # the rest would remove its files, or write over it

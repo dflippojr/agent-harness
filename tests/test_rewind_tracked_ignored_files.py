@@ -906,9 +906,10 @@ def test_a_folder_that_an_undone_rewind_makes_again_isnt_wider_than_it_was(tmp_p
     asyncio.run(body())
 
 
-# What is at a path, at the checkpoint and now, and the permissions that it has now. A clone is a folder with a `.git`.
+# What is at a path, at the checkpoint and now, and the permissions that it has now. A clone is a folder with a `.git`. "link above":
+# the folder around it is a link by now.
 KINDS = {"nothing": [0], "file": [0o600, 0o640, 0o644, 0o664, 0o755], "folder": [0o700, 0o711, 0o744, 0o750, 0o755, 0o775], "link": [0],
-         "clone": [0o700, 0o755, 0o775], "empty clone": [0o700, 0o755]}
+         "clone": [0o700, 0o755, 0o775], "empty clone": [0o700, 0o755], "link above": [0, 0o600, 0o666, 0o1700]}
 
 
 def make(at: Path, kind: str, text: str, bits: int) -> None:
@@ -931,10 +932,24 @@ def make(at: Path, kind: str, text: str, bits: int) -> None:
         at.parent.chmod(0o700)
 
 
+def make_link_above(at: Path, other: Path, bits: int) -> None:
+    other.mkdir(parents=True)
+    at.parent.symlink_to(other)
+    if bits >> 9:
+        (other / at.name).mkdir()
+    elif bits:
+        (other / at.name).write_text("other\n")
+    if bits:
+        (other / at.name).chmod(bits & 0o777)
+
+
 def table(ws: Path, entries: list[str]) -> dict:
     """What is there by now: of each entry its kind and permissions, those of the folder around it, and of the files in it."""
     found = {}
     for entry in entries:
+        if (ws / entry).parent.is_symlink():
+            found |= {entry: "nothing", (ws / entry).parent.relative_to(ws).as_posix(): "link"}
+            continue
         for path in (ws / entry, *sorted((ws / entry).glob("*.in")), (ws / entry).parent):
             there = os.lstat(path).st_mode if os.path.lexists(path) else 0
             found[path.relative_to(ws).as_posix()] = "nothing" if not there else "link" if stat.S_ISLNK(there) else \
@@ -942,21 +957,25 @@ def table(ws: Path, entries: list[str]) -> dict:
     return found
 
 
+@pytest.mark.parametrize("umask", [0o000, 0o022, 0o077], ids="{:03o}".format)
 @pytest.mark.parametrize("fails", ["", "files", "record"])
-def test_the_permissions_of_whatever_takes_the_place_of_whatever(tmp_path, monkeypatch, fails):
-    """With the umask 022. Each entry is alone in a folder that only its owner can enter, which goes and comes with it. What takes
+def test_the_permissions_of_whatever_takes_the_place_of_whatever(tmp_path, monkeypatch, fails, umask):
+    """Each entry is alone in a folder that only its owner can enter, which goes and comes with it. What takes
     the place of another kind gets git's usual permissions, and a file no more of them than the folder had that was there."""
     async def body():
         m, sid, ws, _ = await session(tmp_path)
         cases = {f"{then}-{now}-{bits:o}/it".replace(" ", "_"): (then, now, bits)
-                 for then in KINDS for now in KINDS for bits in KINDS[now] if then != "empty clone" and (then, now) != ("nothing",) * 2}
+                 for then in KINDS for now in KINDS for bits in KINDS[now] if then not in ("empty clone", "link above") and (then, now) != ("nothing",) * 2}
         for name, (then, _, _) in cases.items():
             make(ws / name, then, "then\n", 0)
         turn = checkpoint(m, sid)
         for name, (_, now, bits) in cases.items():
             if (ws / name).parent.exists():
                 shutil.rmtree((ws / name).parent)
-            make(ws / name, now, "now\n", bits)
+            if now == "link above":
+                make_link_above(ws / name, tmp_path / "other" / name, bits)
+            else:
+                make(ws / name, now, "now\n", bits)
         before, wide, real, mkdir = table(ws, [*cases]), [], checkpoints.Store._git, os.mkdir
 
         def narrow(at: str) -> None:        # as soon as it is made
@@ -982,26 +1001,114 @@ def test_the_permissions_of_whatever_takes_the_place_of_whatever(tmp_path, monke
             with failing(monkeypatch, fails), pytest.raises(HarnessError):
                 await m.rewind(sid, turn)
             # A folder is made again with no more than the umask gives, and with what its owner needs to write in it.
-            assert table(ws, [*cases]) == {path: was.replace("folder 775", "folder 755") if "clone-775" not in path else was
-                                           for path, was in before.items()}
+            again = {name: f"folder {bits & ~umask | 0o700:o}" for name, (_, now, bits) in cases.items() if now == "folder"}
+            assert table(ws, [*cases]) == before | again
         else:
             await m.rewind(sid, turn)
-            want = {}
+            want, file, folder = {}, f"file {0o666 & ~umask:o}", f"folder {0o777 & ~umask:o}"
             for name, (then, now, bits) in cases.items():
                 around = name.rpartition("/")[0]
-                held = "nothing" if then == "nothing" else "folder 755" if now == "nothing" else "folder 700"
+                held = "nothing" if then == "nothing" else folder if now in ("nothing", "link above") else "folder 700"
                 if then == "file":
-                    shut = {0o700: 0o600, 0o711: 0o600, 0o744: 0o600, 0o750: 0o640, 0o755: 0o644, 0o775: 0o644}
-                    kept = bits if now == "file" else 0o644 if now in ("nothing", "link") else shut[bits]
-                    want[name] = f"file {kept & 0o666:o}"
+                    who = {0o700: 0o600, 0o711: 0o600, 0o744: 0o600, 0o750: 0o640, 0o755: 0o644, 0o775: 0o664}
+                    want[name] = f"file {bits & 0o666:o}" if now == "file" else file if now in ("nothing", "link", "link above") \
+                        else f"file {who[bits] & ~umask | 0o600:o}"
                 elif then in ("folder", "clone"):
-                    kept = bits if now in ("clone", "empty clone") else bits & 0o755 if now == "folder" else 0o755
-                    want |= {name: f"folder {kept:o}", f"{name}/then.in": "file 644"}
+                    kept = f"folder {bits:o}" if "clone" in now else f"folder {bits & ~umask | 0o700:o}" if now == "folder" else folder
+                    want |= {name: kept, f"{name}/then.in": file}
                 else:
                     want[name] = then
                 want[around] = held
             assert table(ws, [*cases]) == want
         assert wide == []
+        await m.stop()
+
+    usual = os.umask(umask)
+    try:
+        asyncio.run(body())
+    finally:
+        os.umask(usual)
+
+
+@pytest.mark.parametrize("umask", [0o000, 0o022, 0o077], ids="{:03o}".format)
+@pytest.mark.parametrize("fails", ["", "files", "record"])
+def test_a_file_in_a_folder_that_is_made_again_gets_the_usual_permissions(tmp_path, monkeypatch, fails, umask):
+    """One and two levels above the file."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        cases = {f"{where}-{bits:o}/{below}it": (where, bits) for where in ("beside", "inside") for bits in KINDS["link above"]
+                 for below in ("", "deep/")}
+        top = {name: name.partition("/")[0] + ("-deep" if "deep" in name else "") for name in cases}
+        names = [f"{top[name]}/{name.partition('/')[2]}" for name in cases]
+        write(ws, dict.fromkeys(names, "then\n"))
+        others = []
+        for name, (where, bits) in zip(names, cases.values(), strict=True):
+            other = (ws if where == "inside" else tmp_path) / "other" / name
+            other.parent.mkdir(parents=True)
+            (other.parent / "beside").write_text("other\n")
+            if bits >> 9:
+                write(other, {"in": "other\n"})
+            elif bits:
+                other.write_text("other\n")
+            if bits:
+                other.chmod(bits & 0o777)
+            others.append(other)
+        turn = checkpoint(m, sid)
+        for name, other in zip(names, others, strict=True):
+            first = name.partition("/")[0]
+            shutil.rmtree(ws / first)
+            (ws / first).symlink_to(other.parent.parent if "/deep/" in name else other.parent)
+        links = {name.partition("/")[0]: os.readlink(ws / name.partition("/")[0]) for name in names}
+
+        def there() -> list:
+            roots = [tmp_path / "other", ws / "other"]
+            return [(str(path), path.lstat().st_mode, path.read_text() if path.is_file() else "") for root in roots
+                    for path in sorted(root.rglob("*"))]
+        before = there()
+        if fails:
+            with failing(monkeypatch, fails), pytest.raises(HarnessError):
+                await m.rewind(sid, turn)
+            assert {name: os.readlink(ws / name) for name in links} == links
+        else:
+            await m.rewind(sid, turn)
+            assert {name: oct(mode(ws / name)) for name in names} == dict.fromkeys(names, oct(0o666 & ~umask))
+            folders = {at for name in names for at in (name.partition("/")[0], name.rpartition("/")[0])}
+            assert {at: oct(mode(ws / at)) for at in folders} == dict.fromkeys(folders, oct(0o777 & ~umask))
+            assert not any((ws / name).is_symlink() for name in links)
+        assert there() == before
+        await m.stop()
+
+    usual = os.umask(umask)
+    try:
+        asyncio.run(body())
+    finally:
+        os.umask(usual)
+
+
+@pytest.mark.parametrize("bits", [0o600, 0o666], ids="{:o}".format)
+def test_a_file_gets_the_usual_permissions_when_its_folder_changes_during_the_rewind(tmp_path, monkeypatch, bits):
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        write(ws, {"d/key": "then\n", "d/same": "then\n"})
+        turn = checkpoint(m, sid)
+        write(ws, {"d/key": "now\n"})
+        other = tmp_path / "other"
+        write(other, {"same": "other\n"})
+        (other / "same").chmod(bits)
+        real = checkpoints.Store.restore
+
+        def restore(self, *args):
+            failures = real(self, *args)
+            if (ws / "d").is_symlink() or args[2].undoes:
+                return failures
+            shutil.rmtree(ws / "d")
+            (ws / "d").symlink_to(other)
+            return [*failures, "disk full"]
+        monkeypatch.setattr(checkpoints.Store, "restore", restore)
+        with pytest.raises(HarnessError):
+            await m.rewind(sid, turn)
+        assert (mode(ws / "d"), mode(ws / "d/same"), mode(other / "same")) == (0o755, 0o644, bits)
+        assert [(ws / name).read_text() for name in ("d/key", "d/same")] == ["now\n", "then\n"]
         await m.stop()
 
     usual = os.umask(0o022)
