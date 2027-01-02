@@ -11,13 +11,15 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
+from harness.fileops import CappedStream
 from harness.llm import Completion
 from harness.manager import Manager
 from harness_modules.memory_library import service
 from test_daemon import Script, call, make_cfg, needs_pinned_dirs, wait_status
-from test_module_memory_library import PROFILE, _git_out, _library, _on_git, _push_upstream, _ready
+from test_module_memory_library import PROFILE, _git_out, _left_commit, _library, _on_git, _push_upstream, _ready
 
 ROOT = Path(__file__).resolve().parents[1]
 REL = PROFILE[0]
@@ -309,6 +311,24 @@ def test_a_save_is_signed_and_has_the_author_that_the_clone_sets(tmp_path, monke
     assert commit.endswith("another\n\nSaved from Stables Settings.")
 
 
+@pytest.mark.parametrize("kind", ["sha256", "reftable", "shallow"])
+def test_a_save_works_in_every_kind_of_clone(tmp_path, monkeypatch, kind):
+    env = {"sha256": "GIT_DEFAULT_HASH", "reftable": "GIT_DEFAULT_REF_FORMAT"}.get(kind)
+    if env:
+        monkeypatch.setenv(env, kind)
+    lib, seed, _ = _ready(tmp_path)
+    if kind == "shallow":
+        _push_upstream(seed)
+        lib.cfg.repo = Path(lib.cfg.repo).as_uri()
+        _git_out(lib.root, "fetch", "-q", "--depth=1", lib.cfg.repo, "+main:refs/remotes/origin/main")
+        _git_out(lib.root, "checkout", "-q", "-B", "main", "origin/main")
+        assert (lib.root / ".git" / "shallow").exists()
+        lib.cfg.repo = str(tmp_path / "remote.git")
+    for text in ("# First\n", "# Second\n"):
+        asyncio.run(lib.owner_write(REL, text, "a note"))
+        _saved(lib, text)
+
+
 def test_a_save_keeps_the_mode_of_the_file(tmp_path):
     lib, seed, _ = _ready(tmp_path)
     asyncio.run(lib.owner_write(*PROFILE))
@@ -391,11 +411,14 @@ def _until(there, seconds=30):
 
 def _killed(lib, here, work="owner_write"):
     """A Server that is killed with every git it started, once `here` is there."""
-    server = subprocess.Popen([sys.executable, "-c", SERVER, str(lib.root), lib.cfg.repo, work, "-", "-"], cwd=ROOT,
-                              start_new_session=True)
+    server = subprocess.Popen([sys.executable, "-c", SERVER, str(lib.root), lib.cfg.repo, work, "-", "-"], cwd=ROOT)
     _until(here.exists)
-    os.killpg(server.pid, signal.SIGKILL) if hasattr(os, "killpg") else server.kill()
+    started = psutil.Process(server.pid).children(recursive=True)
+    for process in [server, *started]:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            process.kill()
     server.wait(timeout=30)
+    psutil.wait_procs(started, timeout=30)
     return service.MemoryLibrary(lib.cfg)
 
 
@@ -432,15 +455,12 @@ def test_the_lock_files_of_a_killed_git_with_the_reftable_format_do_not_block_th
 
 
 @pytest.mark.parametrize("seen", [True, False], ids=["a git", "a git that can not be seen"])
-@pytest.mark.parametrize("cut", ["commit", "merge"])
+@pytest.mark.parametrize("cut", ["commit", "fetch"])
 def test_the_index_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch, cut, seen):
     """The owner commits in the clone after a save was cut off. In another container that git would not be seen."""
     monkeypatch.setattr(service, "GIT_WAIT", 1.0, raising=False)
     lib, _, note = _ready(tmp_path)
     again = _ended(lib, cut)
-    if cut == "merge":
-        asyncio.run(again.refresh())
-        _ended(lib, "commit")
     tool = shutil.which("git")
     if not seen:
         tool = shutil.copy(tool, tmp_path / ("owner-tool" + Path(tool).suffix))
@@ -622,6 +642,52 @@ def test_an_ignored_file_of_the_owner_is_kept_when_the_remote_adds_its_path(tmp_
     _saved(lib, "# Second\n")
 
 
+@pytest.mark.parametrize("ignored", [False, True])
+def test_a_file_of_the_owner_in_an_empty_library_is_kept_when_the_remote_gets_its_path(tmp_path, ignored):
+    """On a branch without a commit git writes over an ignored file even when it is told not to."""
+    lib, _ = _new(tmp_path)
+    lib.cfg.repo = str(tmp_path / "empty.git")
+    _git_out(tmp_path, "init", "-q", "--bare", "-b", "main", lib.cfg.repo)
+    asyncio.run(lib.refresh(force=True))
+    if ignored:
+        _ignored(lib, OWN)
+    _git_out(tmp_path / "seed", "push", "-q", lib.cfg.repo, "HEAD:main")
+    real = lib._move
+
+    async def meanwhile(*args, **how):
+        (lib.root / OWN).parent.mkdir(parents=True, exist_ok=True)
+        (lib.root / OWN).write_text("mine\n")
+        return await real(*args, **how)
+    lib._move = meanwhile
+    for _ in range(2):
+        asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "dirty" and lib.changed_paths == [OWN] and (lib.root / OWN).read_text() == "mine\n"
+
+
+@pytest.mark.parametrize("at", [("switch", "-q", "--detach"), ("switch", "-q", "-c", "mine", "--no-track")],
+                         ids=["detached", "branch without upstream"])
+def test_a_save_where_no_branch_follows_the_remote_says_so(tmp_path, at):
+    lib, _, _ = _ready(tmp_path)
+    _git_out(lib.root, *at)
+    assert "on no branch that follows one of the remote's" in _error(lib.owner_write(*SECOND))
+    assert not (lib.root / REL).exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="nothing is read-only for this user")
+def test_a_folder_that_can_not_be_written_is_still_read_and_says_so(tmp_path):
+    lib, _, _ = _ready(tmp_path)
+    lib.cfg.categories, lib.cfg.refresh_minutes = ["projects"], 0
+    (lib.root / ".git").chmod(0o555)
+    try:
+        assert OWN in asyncio.run(lib.call("memory_index", {}))
+        assert lib.refresh_state == "failed" and "can't be used" in lib.refresh_error
+        assert "can't be used" in _error(lib.owner_write(*SECOND))
+    finally:
+        (lib.root / ".git").chmod(0o755)
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
 def test_a_save_to_an_ignored_file_is_refused_and_changes_nothing(tmp_path):
     lib, _, _ = _ready(tmp_path)
     _ignored(lib, REL)
@@ -632,19 +698,10 @@ def test_a_save_to_an_ignored_file_is_refused_and_changes_nothing(tmp_path):
     assert _git_out(lib.root, "-C", lib.cfg.repo, "rev-parse", "main") == head
 
 
-def _left_by_an_older_version(lib, text="# First\n"):
-    """A commit that a version which committed in the folder made, recorded and didn't push."""
-    (lib.root / REL).write_text(text)
-    _git_out(lib.root, "add", REL), _git_out(lib.root, "commit", "-qm", "first")
-    head = _git_out(lib.root, "rev-parse", "HEAD")
-    _git_out(lib.root, "notes", "--ref", service.RECORD_REF, "add", "-m", head, head)
-    return head
-
-
 @pytest.mark.parametrize("kind", ["nothing", "edit", "new file", "staged", "commit", "ignored"])
 def test_the_commit_that_an_older_version_left_is_dropped_but_nothing_of_the_owner(tmp_path, monkeypatch, kind):
     lib, seed, _ = _ready(tmp_path)
-    _left_by_an_older_version(lib)
+    _left_commit(lib)
     (seed / OWN).write_text("# A, theirs\n"), (seed / "mine.txt").write_text("theirs\n")
     _push_upstream(seed)
     if kind == "ignored":
@@ -789,6 +846,22 @@ def test_a_commit_of_the_owner_in_a_half_way_moved_folder_is_kept(tmp_path):
     assert head[:10] in _error(again.owner_write(*SECOND))
 
 
+def test_a_half_way_moved_folder_with_very_many_files_is_completed(tmp_path, monkeypatch):
+    """More of them than an answer of git's can name that comes through run_cmd, which cuts it."""
+    lib, seed, _ = _ready(tmp_path)
+    for n in range(60):
+        (seed / "categories" / "projects" / f"{n:02}.md").write_text(f"# {n}\n")
+    _push_upstream(seed)
+    monkeypatch.setattr("harness.sandbox.CappedStream", lambda: CappedStream(1000))
+    again = _ended(lib, "merge", "before", "refresh")
+    for n in range(50):
+        (lib.root / "categories" / "projects" / f"{n:02}.md").write_text(f"# {n}\n")
+    (lib.root / "categories" / "projects" / "50.md").write_text("")
+    asyncio.run(again.refresh())
+    assert again.refresh_state == "ok", again.refresh_error
+    assert _git_out(lib.root, "status", "--porcelain") == "" and len(list(lib.root.rglob("[0-9][0-9].md"))) == 60
+
+
 @pytest.mark.parametrize("text", ["", '{"locks": [], "mo', "[]", '{"locks": 1, "move": "x"}', '{"move": ["x", "y"]}'])
 def test_a_mark_that_can_not_be_read_accounts_for_nothing(tmp_path, text):
     lib, seed, _ = _ready(tmp_path)
@@ -861,6 +934,21 @@ def _old_refresh(lib):
         subprocess.run(["git", "-C", str(lib.root), *args], capture_output=True)
 
 
+@pytest.mark.parametrize("state", ["no branch yet", "no files yet"])
+def test_a_first_copy_with_the_reftable_format_that_was_cut_off_is_made_again(tmp_path, monkeypatch, state):
+    """Its HEAD file says the same in every state, and its log of HEAD is no file."""
+    lib, _ = _new(tmp_path)
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
+    if state == "no branch yet":
+        _killed_copy(lib.root)
+    else:
+        _git_out(tmp_path, "clone", "-q", "--no-checkout", lib.cfg.repo, str(lib.root))
+    asyncio.run(lib.refresh())
+    _whole(lib)
+    asyncio.run(service.MemoryLibrary(lib.cfg).refresh())
+    assert len(list((lib.root / ".git").glob("agent-harness-cut-off-*"))) == 1  # not again
+
+
 @pytest.mark.parametrize("refreshed", [0, 1, 2])
 @pytest.mark.parametrize("when", ["asking", "writing"])
 def test_a_really_killed_copy_is_made_again_also_after_refreshes_by_an_older_version(tmp_path, when, refreshed):
@@ -896,6 +984,7 @@ def test_a_first_copy_that_took_too_long_is_made_again(tmp_path, monkeypatch):
     def too_long(args):
         asked.append(args)
         if len(asked) == 1:
+            Path(args[-1]).parent.mkdir()
             _killed_copy(Path(args[-1]))
             return 124, "", "[timed out after 300s]"
         return None
@@ -1125,12 +1214,12 @@ def test_a_folder_that_another_server_holds_is_waited_for(tmp_path, monkeypatch)
     monkeypatch.setattr(service, "FOLDER_WAIT", 0.3, raising=False)
     lib, _, _ = _ready(tmp_path)
     lib.cfg.categories = ["projects"]
-    other = service.leftovers.lock_folder(lib.root)
+    let_go = service.leftovers.hold_folder(lib.root)
     assert "another process is at work" in _error(lib.owner_write(*PROFILE))
     lib.cfg.refresh_minutes = 0
     assert OWN in asyncio.run(lib.call("memory_index", {}))  # reads go on
     assert lib.refresh_state == "failed" and not (lib.root / REL).exists()
-    other.close()
+    let_go()
     asyncio.run(lib.owner_write(*SECOND))
     _saved(lib, "# Second\n")
 
