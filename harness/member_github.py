@@ -685,7 +685,8 @@ class MemberGitHub:
             if commit is not None and self._ref_commit(user_id, repo, ref) != commit:
                 raise GitHubAuthError("policy_rejected", 409, "the session branch changed; review again")
             self._git(user_id, ["-C", str(repo), "push", "--quiet", "--no-verify", "--recurse-submodules=no",
-                                "--", canonical, f"{commit or ref}:{ref}"], timeout=300, generation=generation)
+                                "--", canonical, f"{commit}^{{commit}}:{ref}" if commit else f"{ref}:{ref}"],
+                      timeout=300, generation=generation)
             self._used(user_id)
             return f"pushed {branch} to {ga.display_repo(canonical)}"
         finally:

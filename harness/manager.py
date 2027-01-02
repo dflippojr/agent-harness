@@ -184,6 +184,10 @@ class _OlderRunnerScan(HarnessError):
     then. Push and Merge are blocked as for any scan that could not run; Changes reports the scan unsupported."""
 
 
+class _OffBranch(HarnessError):
+    """A runner refused the scan for Merge or Push: the workspace is not on the session's branch."""
+
+
 # The namespace erase receipt of the session erase running in this task (its audit metadata), if any.
 _ERASE_RECEIPT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("erase_receipt", default=None)
 
@@ -1886,14 +1890,17 @@ class Manager:
         state = self.hub.state.get(s["target"])
         return bool(state and state.info.get("protocol") == 3)
 
-    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True, net: bool = False) -> dict:
-        """Never pass incomplete or older-runner input to the scanner."""
+    async def _remote_scan_input(self, s: dict, *, snapshot: bool = True, action: str = "") -> dict:
+        """Never pass incomplete or older-runner input to the scanner. With `action`, a merge or a push, the runner first
+        checks that the workspace is on the session's branch, and says so; one that doesn't is from before it did."""
+        net = action == "merge"
+        publishing = {"branch": s["branch"], "action": action} if action else {}
         message = "the secret scan could not run; update or reconnect the runner and review again"
         if not self._remote_scan_supported(s):
             raise HarnessError(503, message, code="secret_scan_unavailable")
         try:
             data = await asyncio.wait_for(self.remote(s, "scan_input", {"base_commit": s["base_commit"],
-                                                                       "snapshot": snapshot, "net": net},
+                                                                       "snapshot": snapshot, "net": net, **publishing},
                                                       timeout=120), timeout=120)
         except HarnessError as e:
             if e.code == "secret_scan_head_changed":
@@ -1902,6 +1909,9 @@ class Manager:
             raise HarnessError(503, message, code="secret_scan_unavailable") from None
         except asyncio.TimeoutError:
             raise HarnessError(503, message, code="secret_scan_unavailable") from None
+        refused = data.get("refused") if action and isinstance(data, dict) else None
+        if refused and isinstance(refused, str):
+            raise _OffBranch(409, projects.tell(f"{action} of {s['id']} on {s['target']}", RunnerError(refused)))
         try:
             diffs = data["diffs"]
             valid = (isinstance(diffs, list) and bool(data["head"]) and not data.get("unavailable")
@@ -1924,6 +1934,10 @@ class Manager:
         if net and not all(_net_stated(d) for d in data["diffs"]):
             raise _OlderRunnerScan(503, "merge is blocked: this runner's build does not state the net diff a merge "
                                         "applies; update the runner with harness update and review again",
+                                   code="secret_scan_unavailable")
+        if action and data.get("branch") != s["branch"]:
+            raise _OlderRunnerScan(503, f"{action} is blocked: this runner's build does not check that the workspace is "
+                                        "on the session's branch; update the runner with harness update and review again",
                                    code="secret_scan_unavailable")
         return data
 
@@ -2423,15 +2437,7 @@ class Manager:
         the branch that gets published.
         """
         await self._container_stopped(sid, s, action)
-
-        def checked_out() -> None:
-            if not (ws / ".git").exists():
-                raise projects.Refusal(f"{action} refused: the workspace is not a git repository")
-            ref = projects.git(ws, "symbolic-ref", "-q", "HEAD", check=False, read_only=True)
-            if ref.out.strip() != f"refs/heads/{s['branch']}":
-                raise projects.Refusal(f"{action} refused: the workspace is not on {s['branch']}; "
-                                       f"ask the agent to switch back to it")
-        await self._settled_thread(checked_out)
+        await self._settled_thread(projects.check_on_branch, ws, s["branch"], action)
         # Snapshot first so uncommitted work is scanned too, then gate on the scan (issue #263).
         await self._settled_thread(projects.snapshot, ws, f"Work in progress from session {sid}")
         try:
@@ -2505,7 +2511,11 @@ class Manager:
         params = {"repo": project.repo, "branch": s["branch"], "base_branch": s["base_branch"], "title": s["title"],
                   "base_commit": s["base_commit"]}
         if action in ("merge", "push"):
-            data = await self._remote_scan_input(s, net=action == "merge")
+            try:
+                data = await self._remote_scan_input(s, action=action)
+            except _OffBranch as e:     # noted in the session, as for one on this computer
+                await self.bus.aemit(sid, "error", {"message": f"{action} failed: {e}"})
+                raise
             await self._secret_gate(sid, data["diffs"], action, can_push=projects.is_url(project.repo))
             self._refuse_ended(s)
             params |= {"expect_head": data["head"], "saved": projects.saved_head(self.db.sessions.events(sid))}

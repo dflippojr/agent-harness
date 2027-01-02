@@ -425,7 +425,7 @@ class Checkpointer:
         # Git gives the receiving side none of the settings of this one. A shallow parent makes a shallow fork.
         receive = f"git -c {no_hooks} -c receive.shallowUpdate=true receive-pack"
         projects.git(parent_ws, "push", "-q", "--no-verify", "--no-follow-tags", f"--receive-pack={receive}", "--",
-                     str(workspace), f"{ckpt['head']}:{projects.branch_ref(branch)}", timeout=900, read_only=True)
+                     str(workspace), f"{ckpt['head']}^{{commit}}:{projects.branch_ref(branch)}", timeout=900, read_only=True)
         projects.git(workspace, "checkout", "-q", branch)
         cfg = workspace / ".git" / "config"
         for key, value in (("user.name", projects.AGENT_NAME), ("user.email", projects.AGENT_EMAIL)):

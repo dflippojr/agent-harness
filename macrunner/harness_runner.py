@@ -527,11 +527,12 @@ class Executor:
 
     def op_merge(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
-        self._review_head(ws, sid, p)
+        self._review_head(ws, sid, {**p, "action": "merge"})
         try:
             result = projects.merge(project, ws, sid, p["branch"], p["base_branch"], p["title"],
                                     source_ref=p["expect_head"], last_saved=p.get("saved") or "",
-                                    start=p.get("base_commit") or "")      # an older Server doesn't send it
+                                    start=p.get("base_commit") or "",      # an older Server doesn't send it
+                                    may=lambda: projects.check_on_branch(ws, p["branch"], "merge"))
         except projects.GitError as e:
             if not e.saved or "saved" not in p:     # a Server that keeps no record of it takes the error as such
                 raise
@@ -541,25 +542,43 @@ class Executor:
 
     def op_push(self, p: dict):
         project, ws, sid = self.project(p), self.workspace(p["session"]), p["session"]
-        self._review_head(ws, sid, p)
+        self._review_head(ws, sid, {**p, "action": "push"})
         return {"message": projects.push(project, ws, p["branch"], source_ref=p["expect_head"]),
                 "head": p["expect_head"]}
 
     @staticmethod
     def _review_head(ws: Path, sid: str, p: dict) -> None:
+        """Refuse to publish `expect_head`, the scanned commit, unless the workspace is on the session's branch and that
+        branch is at this commit. This commit itself is then published, also when the agent commits in the meantime."""
+        changed = OpError("the branch changed; review again", "head_changed")
+        if not p.get("expect_head"):
+            raise changed
+        projects.check_on_branch(ws, p["branch"], p["action"])      # the snapshot would commit on another branch
         projects.snapshot(ws, f"Work in progress from session {sid}")
-        if not p.get("expect_head") or projects.head(ws) != p["expect_head"]:
-            raise OpError("the branch changed; review again", "head_changed")
+        with projects.shared_reads():       # both from one copy of the refs
+            projects.check_on_branch(ws, p["branch"], p["action"])
+            tip = projects.git(ws, "rev-parse", "--verify", "-q", f"refs/heads/{p['branch']}^{{commit}}", check=False,
+                               read_only=True).out.strip()
+        if tip != p["expect_head"]:
+            raise changed
 
     def op_scan_input(self, p: dict):
-        """No scanner on the runner: send a complete bounded snapshot to the tower."""
+        """No scanner on the runner: send a complete bounded snapshot to the tower. For a merge or a push the Server names
+        the `action`, and the session's `branch` has to be checked out; the answer repeats it, or says why it was
+        `refused`."""
         ws, sid = self.workspace(p["session"]), p["session"]
+        checked = {"branch": p["branch"]} if p.get("action") else {}    # an older Server names none: publishing checks it
+        if checked:
+            try:
+                projects.check_on_branch(ws, p["branch"], p["action"])
+            except projects.OffBranch as e:
+                return {"refused": e.shown}
         if p.get("snapshot", True):
             projects.snapshot(ws, f"Work in progress from session {sid}")
         head = projects.head(ws)
         diffs = [{k: v for k, v in d.items() if k != "repo"}
                  for d in repo_diffs(ws, p.get("base_commit") or None, strict=True, net=bool(p.get("net")))]
-        data = {"head": head, "diffs": diffs, "covers": list(SCAN_COVERS)}
+        data = {"head": head, "diffs": diffs, "covers": list(SCAN_COVERS), **checked}
         if (sum(len(d["commits"]) for d in diffs) > MAX_SCAN_COMMITS
                 or len(json.dumps(data).encode("utf-8")) > MAX_DIFF_CHARS):
             return {"unavailable": True, "message": "the scan input exceeds the runner limit"}
