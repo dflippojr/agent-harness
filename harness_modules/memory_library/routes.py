@@ -24,6 +24,7 @@ class MemoryCommit(_Reply):
     summary: NotRequired[str]
     at: NotRequired[float]
     pushed: NotRequired[bool]
+    note: NotRequired[str]  # the change is saved, but the folder of the Server's clone could not follow
 
 
 class MemoryResponse(_Reply):

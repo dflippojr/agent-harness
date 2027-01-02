@@ -11,6 +11,7 @@ from harness.config import MemoryLibraryConfig
 from harness.fileops import FileOps, ToolError
 from harness_modules.memory_library.service import MAX_FILE_CHARS, MemoryLibrary
 from test_daemon import needs_pinned_dirs
+from test_edit_text_views import pushed_to_a_remote
 
 
 @pytest.fixture(params=["direct", "delegated", pytest.param("memory", marks=needs_pinned_dirs)])
@@ -23,22 +24,10 @@ def editor(tmp_path, request, monkeypatch):
         db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
         library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]), db)
 
-        async def no_sync(*args):
-            pass
-
-        async def git(*args):
-            return 0, "head", ""
-
-        async def pushed():
-            return True, ""
-
-        monkeypatch.setattr(library, "_refresh", no_sync)
-        monkeypatch.setattr(library, "_sync_for_write", no_sync)
-        monkeypatch.setattr(library, "_git", git)
-        monkeypatch.setattr(library, "_push", pushed)
-
         def edit(old, new):
             args = {"path": path, "old_text": old, "new_text": new, "summary": "edit"}
+            if not library.cfg.repo:
+                pushed_to_a_remote(tmp_path, library)
 
             async def apply():
                 detail, _, binding = await library.preview_bound("memory_edit", args)

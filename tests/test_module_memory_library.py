@@ -357,7 +357,8 @@ def test_a_write_leaves_a_repository_around_the_library_alone(tmp_path, damaged,
 
 
 def test_a_failed_push_keeps_an_edit_made_meanwhile(tmp_path, monkeypatch):
-    """The remote moved on and a file of the clone was edited while the write was pushed."""
+    """The remote moved on and a file of the clone was edited while the write was pushed: it is saved on top of that, and
+    the edit stays."""
     lib, seed, note = _ready(tmp_path)
 
     def meanwhile(_args):
@@ -366,14 +367,14 @@ def test_a_failed_push_keeps_an_edit_made_meanwhile(tmp_path, monkeypatch):
             note.write_text("# A\nlocal\n")
 
     _on_git(monkeypatch, push=meanwhile)
-    with pytest.raises(service.ToolError, match="couldn't be pushed") as e:
-        asyncio.run(lib.owner_write(*PROFILE))
+    saved = asyncio.run(lib.owner_write(*PROFILE))
     assert note.read_text() == "# A\nlocal\n"
-    assert "other changes (categories/projects/a.md)" in str(e.value)
+    assert saved["pushed"] and "note" not in saved and (lib.root / PROFILE[0]).read_text() == PROFILE[1]
+    assert _git_out(lib.root, "status", "--porcelain") == "M categories/projects/a.md"
     note.write_text("# A\n")  # the edit is gone: the next write goes through, on the remote's state
     asyncio.run(lib.owner_write(PROFILE[0], "# Second\n", "another"))
     assert _git_out(seed, "ls-remote", "origin", "main").split()[0] == _git_out(lib.root, "rev-parse", "HEAD")
-    assert _git_out(lib.root, "log", "--format=%s") == "another\ntwo\none"
+    assert _git_out(lib.root, "log", "--format=%s") == "another\na note\ntwo\none"
 
 
 def test_a_second_failed_push_keeps_a_file_made_meanwhile(tmp_path, monkeypatch):
@@ -479,21 +480,21 @@ def _refused(lib, head):
     return str(e.value)
 
 
+def _left_commit(lib, recorded=True):
+    (lib.root / PROFILE[0]).write_text(PROFILE[1])
+    _git_out(lib.root, "add", PROFILE[0]), _git_out(lib.root, "commit", "-qm", PROFILE[2])
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    if recorded:
+        _git_out(lib.root, "notes", "--ref", service.RECORD_REF, "add", "-m", head, head)
+    return head
+
+
 def _stopped_write(lib, monkeypatch, at_push=1):
-    """A write whose Server ends at its first or second push: its commit stays in the clone. Returns the library as a
-    new Server has it."""
-    pushes = []
-
-    def push(_args):
-        pushes.append(1)
-        if len(pushes) == at_push:
-            raise KeyboardInterrupt
-        return None
-
-    with monkeypatch.context() as patch:
-        _on_git(patch, push=push)
-        with pytest.raises(KeyboardInterrupt):
-            asyncio.run(lib.owner_write(*PROFILE))
+    """What a write left whose Server ended at its first or second push, when the module still committed in the clone's
+    folder: its commit, with the record of it. Returns the library as a new Server has it."""
+    if at_push == 2:
+        asyncio.run(lib.refresh(force=True))
+    _left_commit(lib)
     assert _git_out(lib.root, "log", "-1", "--format=%s") == PROFILE[2]
     return service.MemoryLibrary(lib.cfg)
 
@@ -661,7 +662,7 @@ def test_a_failed_push_keeps_a_commit_made_meanwhile(tmp_path, monkeypatch, move
     with pytest.raises(service.ToolError, match="couldn't be pushed") as e:
         asyncio.run(lib.owner_write(*PROFILE))
     log = _git_out(lib.root, "log", "--format=%s")
-    assert log == "by hand\na note\n" + ("two\n" if moved_on else "") + "one"
+    assert log == "by hand\none"  # nothing of the write, which was never in the folder
     head = _git_out(lib.root, "rev-parse", "HEAD")
     assert f"1 commit made outside the approval flow ({head[:10]})" in str(e.value)
 
@@ -686,8 +687,7 @@ def test_a_write_whose_commit_can_not_be_recorded_is_saved(tmp_path, monkeypatch
 
 
 def test_a_commit_that_could_not_be_recorded_is_kept(tmp_path, monkeypatch):
+    """One that was made in the clone's folder, as the module once did, without the record of it."""
     lib, _, _ = _ready(tmp_path)
-    _on_git(monkeypatch, notes=lambda _args: (1, "", "refused"), push=lambda _args: (1, "", "refused"))
-    with pytest.raises(service.ToolError, match="couldn't be pushed.*made outside the approval flow"):
-        asyncio.run(lib.owner_write(*PROFILE))
+    assert "1 commit made outside the approval flow" in _refused(lib, _left_commit(lib, recorded=False))
     assert _git_out(lib.root, "log", "--format=%s") == "a note\none"

@@ -1,6 +1,7 @@
 """Close the normalized-read/raw-write class across edit validation and presentation (#1105)."""
 
 import asyncio
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -118,6 +119,21 @@ def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind, original, snipp
     assert target.read_bytes() == original
 
 
+def pushed_to_a_remote(tmp_path, library):
+    """Make the library's folder, as it is, the clone of a repository of its own: a save only writes what is pushed."""
+    remote = tmp_path.with_name(tmp_path.name + "-remote.git")
+    library.cfg.repo = str(remote)
+    _run_git(tmp_path, ["init", "-q", "--bare", "-b", "main", str(remote)], ["init", "-q", "-b", "main"],
+             ["config", "user.name", "t"], ["config", "user.email", "t@t"], ["config", "core.autocrlf", "false"],
+             ["remote", "add", "origin", str(remote)], ["add", "."], ["commit", "-qm", "one"],
+             ["push", "-qu", "origin", "main"])
+
+
+def _run_git(folder, *commands):
+    for args in commands:
+        subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True)
+
+
 @pytest.mark.parametrize("original", [b"one\rline\r\ntwo\r\n", b"one\rtwo\n"])
 @needs_pinned_dirs
 def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, original):
@@ -129,20 +145,7 @@ def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, o
     approval = {}
     db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
     library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]), db)
-
-    async def no_sync(*a):
-        pass
-
-    async def git(*a):
-        return 0, "head", ""
-
-    async def pushed():
-        return True, ""
-
-    for name in ("_refresh", "_sync_for_write"):
-        monkeypatch.setattr(library, name, no_sync)
-    monkeypatch.setattr(library, "_git", git)
-    monkeypatch.setattr(library, "_push", pushed)
+    pushed_to_a_remote(tmp_path, library)
     args = {"path": path, "old_text": "two", "new_text": "TWO", "summary": "edit"}
 
     async def check():
@@ -151,6 +154,7 @@ def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, o
         # CRLF to LF leaves the card's text view as it was; a bare CR to LF does not. Both stop the write.
         changed = original.replace(b"\r\n", b"\n") if b"\r\n" in original else original.replace(b"\r", b"\n")
         target.write_bytes(changed)
+        _run_git(tmp_path, ["commit", "-qam", "changed"], ["push", "-q"])
         with pytest.raises(ToolError, match="approved diff no longer matches"):
             await library.apply("memory_edit", args, "session", "call")
         assert target.read_bytes() == changed
@@ -232,20 +236,7 @@ def _writable_library(tmp_path, monkeypatch, newline, db=None):
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old\n")
     library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], writes=True), db)
-
-    async def no_sync(*a):
-        pass
-
-    async def git(*a):
-        return 0, "head", ""
-
-    async def pushed():
-        return True, ""
-
-    for name in ("_refresh", "_sync_for_write"):
-        monkeypatch.setattr(library, name, no_sync)
-    monkeypatch.setattr(library, "_git", git)
-    monkeypatch.setattr(library, "_push", pushed)
+    pushed_to_a_remote(tmp_path, library)
     expected_raw = WRITE_ARGS["content"].replace("\n", newline).encode()
     _, _, _, planned_raw = library._proposal("memory_write", WRITE_ARGS)
     assert planned_raw.encode() == expected_raw
