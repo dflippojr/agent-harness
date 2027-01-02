@@ -119,7 +119,7 @@ def test_no_change_does_not_rewrite_raw_newlines(tmp_path, kind, original, snipp
     assert target.read_bytes() == original
 
 
-def _pushed_to_a_remote(tmp_path, library):
+def pushed_to_a_remote(tmp_path, library):
     """Make the library's folder, as it is, the clone of a repository of its own: a save only writes what is pushed."""
     remote = tmp_path.with_name(tmp_path.name + "-remote.git")
     library.cfg.repo = str(remote)
@@ -145,7 +145,7 @@ def test_memory_approval_staleness_uses_the_exact_bytes(tmp_path, monkeypatch, o
     approval = {}
     db = SimpleNamespace(sessions=SimpleNamespace(approval_for_exact_call=lambda *a: approval))
     library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"]), db)
-    _pushed_to_a_remote(tmp_path, library)
+    pushed_to_a_remote(tmp_path, library)
     args = {"path": path, "old_text": "two", "new_text": "TWO", "summary": "edit"}
 
     async def check():
@@ -236,7 +236,7 @@ def _writable_library(tmp_path, monkeypatch, newline, db=None):
     target.parent.mkdir(parents=True)
     target.write_bytes(b"old\n")
     library = MemoryLibrary(MemoryLibraryConfig(clone_dir=str(tmp_path), categories=["work"], writes=True), db)
-    _pushed_to_a_remote(tmp_path, library)
+    pushed_to_a_remote(tmp_path, library)
     expected_raw = WRITE_ARGS["content"].replace("\n", newline).encode()
     _, _, _, planned_raw = library._proposal("memory_write", WRITE_ARGS)
     assert planned_raw.encode() == expected_raw
