@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import gc
 import json
 import queue
 import subprocess
@@ -252,6 +253,22 @@ def _stop_control(proc: subprocess.Popen) -> str:
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+
+
+@contextlib.contextmanager
+def heap_frozen() -> Iterator[None]:
+    """Keeps the test process's own heap out of a measured call. A full garbage collection pass walks every object in
+    the process and holds the interpreter lock while it does: in a test worker that has run thousands of tests one
+    pass took 0.2-1.3 s in CI, whatever the code under test did (a Server just started holds about 124,000 objects, a
+    pass of about 0.02 s). gc.freeze() puts every object there is now out of the collector's reach until
+    gc.unfreeze(), so a pass during the call walks only what the call made; the collection before it leaves no
+    garbage frozen."""
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @contextlib.contextmanager
