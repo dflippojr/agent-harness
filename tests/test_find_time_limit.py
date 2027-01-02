@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import gc
 import importlib
+import os
 import threading
 import re
 import sys
@@ -19,6 +20,7 @@ from itertools import pairwise
 from types import SimpleNamespace
 
 import httpx
+import psutil
 import pytest
 
 from harness.config import WebConfig
@@ -539,3 +541,82 @@ def test_a_lock_handed_over_slowly_is_not_a_hold(tmp_path, short_limit):
         sys.setswitchinterval(switch)
         stop.set()
         other.join()
+
+
+@contextlib.contextmanager
+def _on_one_processor():
+    """Every thread of this process on one processor, where the system lets a process choose (not macOS): Windows sets
+    it for a process, Linux for each thread."""
+    if sys.platform == "win32":
+        process = psutil.Process()
+        before = process.cpu_affinity()
+        process.cpu_affinity(before[-1:])
+        try:
+            yield
+        finally:
+            process.cpu_affinity(before)
+    elif sys.platform == "linux":
+        allowed = os.sched_getaffinity(0)
+        threads = [t.native_id for t in threading.enumerate() if t.native_id is not None]
+        for thread in threads:
+            os.sched_setaffinity(thread, {max(allowed)})  # a thread started later takes its starter's
+        try:
+            yield
+        finally:
+            for thread in threads:
+                with contextlib.suppress(ProcessLookupError):  # it has ended
+                    os.sched_setaffinity(thread, allowed)
+    else:
+        yield
+
+
+def _beside(step):
+    """The Watch over a call that waits for `step` in a worker thread, all on one processor."""
+
+    async def work():
+        with _on_one_processor():
+            await asyncio.to_thread(step)
+
+    outcome, _, watch = _measured(work)
+    assert outcome is None, outcome
+    return watch
+
+
+def test_a_worker_that_computes_on_the_only_processor_is_not_a_hold():
+    """The worker gives the interpreter lock up whenever a thread asks, but a thread the system does not run cannot ask:
+    Windows lets a thread of the same priority finish its time slice first, and the watch's own threads then come late
+    while the process uses CPU, which reads as a hold. The watch has them run ahead of the worker there."""
+
+    def compute():
+        deadline = time.thread_time() + 1.0
+        while time.thread_time() < deadline:
+            pass
+
+    assert_loop_free(_beside(compute))
+
+
+def test_a_hold_just_over_the_bound_on_the_only_processor_is_counted():
+    """A thread that really holds the lock, for 0.13 s of CPU (the clock for it moves in steps of 15.6 ms on Windows):
+    running ahead of it does not give the watch's threads the lock. The message names the step and the thread."""
+    watch = _beside(_holding_the_interpreter_lock(1.3 * MAX_HOLD_SECONDS))
+    with pytest.raises(AssertionError, match="the event loop was held") as failure:
+        assert_loop_free(watch)
+    assert re.search(r"around the longest gap, thread asyncio_0: .* -> step \(test_find_time_limit\.py:\d+\)",
+                     str(failure.value)), failure.value
+
+
+@pytest.mark.parametrize("refused", ["", "the system refused it"], ids=["granted", "refused"])
+def test_the_watchs_own_threads_run_ahead_and_the_loops_is_put_back(refused, monkeypatch):
+    """The loop's thread and the witness's ask to run ahead of the others, and the loop's goes back at the end. A
+    refusal does not change the verdict; the message says it, since a late thread can then read as a hold."""
+    asked: list[tuple[bool, bool]] = []
+
+    def run_ahead(ahead: bool) -> str:
+        asked.append((threading.current_thread() is threading.main_thread(), ahead))
+        return refused
+
+    monkeypatch.setattr(loop_watch, "_run_ahead", run_ahead)
+    _, _, watch = _measured(lambda: asyncio.sleep(0.02))
+    assert sorted(asked) == [(False, True), (True, False), (True, True)] and asked[-1] == (True, False)
+    assert_loop_free(watch)
+    assert ("the watch's threads do not run ahead of the others: the system refused it" in watch.report()) == bool(refused)
