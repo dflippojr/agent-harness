@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 import test_reset_room
-from harness import authorship, cli, compaction, transcript
+from harness import authorship, cli, compaction, llm, transcript
 from harness.apps import context_text
 from harness.llm import Completion
 from harness.runner import CUT_OFF_NUDGE
@@ -382,7 +382,8 @@ def test_a_server_with_a_smaller_window_does_not_refuse_once_for_each_block(tmp_
 @pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
 @pytest.mark.parametrize("number", [1, 10, 99_999_999])
 def test_each_refusal_costs_a_block_whatever_number_the_server_names(tmp_path, start, number):
-    """So a turn makes at most two calls more than there are messages with blocks, and then the error is true."""
+    """So a turn makes at most three calls more than there are messages with blocks, and then the error is true. Behind
+    the blocks comes one pass over the older work, and a call only if that changed something."""
     blocks = [("app_context", f"Block {n}: " + "b" * 4_000) for n in range(6)]
     model = Model(*start, refusal(number))
 
@@ -397,8 +398,8 @@ def test_each_refusal_costs_a_block_whatever_number_the_server_names(tmp_path, s
     assert status == "failed" and "window is full" in message and gone == len(blocks)
     calls = model.requests[len(start):]
     shown = [sum(t.startswith("Block ") for t in texts(r)) for r in calls]
-    assert len(calls) <= len(blocks) + 2 and shown[-1] == 0
-    assert all(a > b for a, b in zip(shown[1:], shown[2:], strict=False)), "each call after the second has fewer"
+    assert len(calls) <= len(blocks) + 3 and shown[-1] == 0 and shown.count(0) <= 2
+    assert all(a > b for a, b in zip(shown[1:], shown[2:], strict=False) if a), "each call after the second has fewer"
 
 
 def introduced(messages: list[dict], known: dict[str, str]) -> list[int]:
@@ -633,3 +634,101 @@ def test_blocks_that_are_enough_together_with_their_note_spare_the_requests_a_su
     got = texts(model.requests[-1])
     assert TABS in got and LICENCE in got
     assert [t for t in got if t[0] == "B"] == [t for t in said if t[0] == "B"][count:]
+
+
+def work(tokens: int, dense: bool) -> list[tuple[str, str]]:
+    """Older work of about so many tokens, in eight replies."""
+    size = tokens // 8 * (1 if dense else 3)
+    return [("assistant", text) for n in range(8) for text in (("0dense " if dense else "") + f"chapter {n}: " + "w" * size, "ok")]
+
+
+LATE = {    # the server's window, the older work, the blocks after it, and the length of the new message
+    "a smaller window than configured": (WINDOW // 2, work(31_000, dense=False), ["Block: " + "b" * 27_000], 9_000),
+    "light blocks after dense work": (WINDOW, work(64_000, dense=True), ["Block: " + "b" * 36_000], 0),
+    "dense requests that a reset keeps": (WINDOW // 4, work(40_000, dense=False) + [
+        sent for n in range(3) for sent in (("user_message", f"0dense request {n}: " + "r" * 6_000), ("assistant", "ok"))],
+        [], 0),
+    "dense work and no block": (WINDOW // 2, work(36_000, dense=True), [], 0),
+    "dense work of three windows": (WINDOW, work(200_000, dense=True), [], 0),
+}
+
+
+@pytest.mark.parametrize("case, start", [
+    ("a smaller window than configured", []), ("light blocks after dense work", []),
+    ("a smaller window than configured", [SAVE]), ("light blocks after dense work", [SAVE]),
+    ("dense requests that a reset keeps", [SAVE]), ("dense work and no block", []),
+    ("dense work of three windows", [])],
+    ids=["window", "density", "window-state", "density-state", "requests-state", "no-block", "three-windows"])
+def test_the_run_ends_only_when_every_way_to_make_room_was_tried(tmp_path, start, case, monkeypatch):
+    """By the estimate the first way is enough, and the server still refuses. A summary of the older work is left."""
+    window, older, blocks, size = LATE[case]
+    monkeypatch.setattr(test_reset_room, "WINDOW", window)
+    model = Dense(*start, says("read"), says("licensed"), reply=1000)
+    cfg = make_cfg(tmp_path)
+    cfg.elide_at, cfg.reset_at, cfg.summarize_at = 0.95, 0.96, 0.97     # only a refusal acts
+
+    async def body():
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *older, *(("app_context", block) for block in blocks))
+            return (await ask(m, sid, LICENCE + "l" * size))["stop_reason"], compactions(m, sid)
+    end, done = asyncio.run(body())
+    assert end == "final_message", done
+    assert LICENCE + "l" * size in texts(model.requests[-1])
+
+
+def test_where_the_last_way_frees_nothing_the_same_prompt_does_not_go_out_again(tmp_path):
+    """The summary call fails too, and the run ends. A client that showed the start of the pass is told of its end."""
+    class Full(Model):
+        async def __call__(self, model, messages, tools, *args, **kwargs):
+            if tools is None:
+                raise llm.LLMError("HTTP 500: no summary today", False)
+            return await super().__call__(model, messages, tools, *args, **kwargs)
+    model = Full(says("read"), refusal(1))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *work(3_000, dense=False), ("app_context", "Block: " + "b" * 4_000))
+            s = await ask(m, sid, LICENCE)
+            return s["run"]["failure"]["message"], compactions(m, sid), s["context"], len(events(m, sid, "compaction_started"))
+    message, done, stored, started = asyncio.run(body())
+    calls = [texts(r) for r in model.requests[1:]]
+    assert "window is full" in message and len(calls) == 2, calls
+    assert done == [("elide", 1), ("elide", None)] and started == 1 and any("chapter 0" in m["content"] for m in stored)
+
+
+def test_a_mask_batch_that_finds_nothing_does_not_spare_the_blocks(tmp_path):
+    """The prompt goes out as it was refused, so it has to lose something, also when the server names the number 1."""
+    model = Model(says("read"), refusal(1), says("licensed"))
+    cfg = make_cfg(tmp_path)
+    cfg.mask_batch_at = 0.5
+
+    async def body():
+        async with daemon(cfg, model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            assert m.runner.artifact_tool_available(m.db.sessions.get_session(sid))
+            add(m, sid, ("app_context", "Block: " + "b" * 4_000), ("app_context", "Block: " + "c" * 4_000))
+            return (await ask(m, sid, LICENCE))["stop_reason"], compactions(m, sid)
+    assert asyncio.run(body()) == ("final_message", [("elide", 1)])
+
+
+@pytest.mark.parametrize("start", [[SAVE, says("read")], [says("read")]], ids=["state", "no-state"])
+def test_a_server_that_refuses_everything_gets_one_last_pass(tmp_path, start):
+    """Older work is left to summarize each time, and still the list of ways comes to its end."""
+    model = Model(*start, refusal(1))
+
+    async def body():
+        async with daemon(make_cfg(tmp_path), model) as m:
+            sid = m.create("Write a readme.")["id"]
+            await wait_status(m, sid, "done")
+            add(m, sid, *work(12_000, dense=False), ("app_context", "Block: " + "b" * 4_000),
+                *((kind, f"{kind} {n}: " + "w" * 9_000) for n in range(4) for kind in ("user_message", "assistant")))
+            s = await ask(m, sid, LICENCE)
+            return s["run"]["failure"]["message"], [tier for tier, _ in compactions(m, sid)]
+    message, tiers = asyncio.run(body())
+    assert "window is full" in message and tiers.count("summary") == 1 and tiers[-1] == "summary", tiers
+    assert len(model.requests) - len(start) <= 4
