@@ -1,0 +1,1148 @@
+"""A memory save, a refresh or a first copy that is cut off (#1413): by a cancel, or by a Server that ends with no
+cleanup. Real git on made-up libraries in temporary folders."""
+import asyncio
+import contextlib
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from harness.llm import Completion
+from harness.manager import Manager
+from harness_modules.memory_library import service
+from test_daemon import Script, call, make_cfg, needs_pinned_dirs, wait_status
+from test_module_memory_library import PROFILE, _git_out, _library, _on_git, _push_upstream, _ready
+
+ROOT = Path(__file__).resolve().parents[1]
+REL = PROFILE[0]
+SECOND = (REL, "# Second\n", "another")
+OWN = "categories/projects/a.md"
+MOMENTS = [(command, side) for command in ("fetch", "add", "commit", "push", "notes") for side in ("before", "after")]
+
+
+def _named(args):
+    """The git command of a command line, behind `-C <folder>` and `-c <setting>`."""
+    words = args[3:] if args[1] == "-C" else args[1:]
+    while words[0] == "-c":
+        words = words[2:]
+    return words[0]
+
+
+def _approvals(lib):
+    """Every call is approved, with the card and the binding that `_propose` keeps for its call id."""
+    rows = {}
+    lib.cfg.categories = ["projects"]
+    lib.db = SimpleNamespace(rows=rows, sessions=SimpleNamespace(
+        approval_for_exact_call=lambda _sid, call_id, _names, _args: rows.get(call_id)))
+    return rows
+
+
+async def _propose(lib, call_id, text):
+    args = {"path": REL, "content": text, "summary": call_id}
+    detail, _, binding = await lib.preview_bound("memory_write", args)
+    lib.db.rows[call_id] = {"status": "approved", "detail": detail, "binding": binding}
+    return args
+
+
+async def _approved(lib, call_id, text):
+    args = await _propose(lib, call_id, text)
+    return await lib.call("memory_write", args, session={"id": "s1"}, call_id=call_id)
+
+
+async def _owner(lib, call_id, text):
+    return await lib.owner_write(REL, text, call_id)
+
+
+SAVES = [pytest.param(_owner, id="owner_write"), pytest.param(_approved, id="apply", marks=needs_pinned_dirs)]
+
+
+def _hold(patch, command, side="before"):
+    """The library's first `command` from now on never ends: it is held before git starts, or when git is done."""
+    real, reached = service.run_cmd, asyncio.Event()
+
+    async def run_cmd(args, **kwargs):
+        if _named(args) != command or reached.is_set():
+            return await real(args, **kwargs)
+        if side == "after":
+            await real(args, **kwargs)
+        reached.set()
+        await asyncio.Event().wait()
+
+    patch.setattr(service, "run_cmd", run_cmd)
+    return reached
+
+
+async def _cancelled(work, reached):
+    """Cancels `work` once `reached` is set; the cancel has to end it soon."""
+    task = asyncio.create_task(work)
+    waiting = asyncio.create_task(reached.wait())
+    await asyncio.wait({task, waiting}, timeout=20, return_when=asyncio.FIRST_COMPLETED)
+    waiting.cancel()
+    assert reached.is_set(), task.done() and task.exception()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=15)
+    assert done and task.cancelled()
+
+
+def _saved(lib, text, rel=REL):
+    """The folder and the remote both hold `text`, and nothing is left over."""
+    assert (lib.root / rel).read_text() == text
+    assert _git_out(lib.root, "-C", lib.cfg.repo, "show", f"main:{rel}") == text.strip()
+    assert _git_out(lib.root, "status", "--porcelain") == ""
+    assert _git_out(lib.root, "rev-parse", "HEAD") == _git_out(lib.root, "-C", lib.cfg.repo, "rev-parse", "main")
+    assert not list((lib.root / ".git").rglob("*.lock"))
+
+
+def _error(work):
+    with pytest.raises(service.ToolError) as e:
+        asyncio.run(work)
+    return str(e.value)
+
+
+# A Server of its own that ends at one moment of one piece of work, without any cleanup; "-" is no moment.
+SERVER = '''
+import asyncio, os, sys
+from types import SimpleNamespace
+from harness.config import MemoryLibraryConfig
+from harness_modules.memory_library import service
+
+clone, repo, work, moment, side = sys.argv[1:6]
+cfg = MemoryLibraryConfig(enabled=True, writes=True, repo=repo, clone_dir=clone, profile_path="profile.md",
+                          categories=["projects"])
+card = {}
+lib = service.MemoryLibrary(cfg, db=SimpleNamespace(
+    sessions=SimpleNamespace(approval_for_exact_call=lambda *_: card)))
+
+
+real = service.run_cmd
+async def run_cmd(args, **kwargs):
+    words = args[3:] if args[1] == "-C" else args[1:]
+    while words[0] == "-c":
+        words = words[2:]
+    if words[0] != moment:
+        return await real(args, **kwargs)
+    if side == "after":
+        await real(args, **kwargs)
+    os._exit(9)
+service.run_cmd = run_cmd
+
+
+async def main():
+    if work == "refresh":
+        return await lib.refresh(force=True)
+    if work == "owner_write":
+        return await lib.owner_write("profile.md", "# First\\n", "first")
+    args = {"path": "profile.md", "content": "# First\\n", "summary": "first"}
+    detail, _, binding = await lib.preview_bound("memory_write", args)
+    card.update(status="approved", detail=detail, binding=binding)
+    await lib.call("memory_write", args, session={"id": "s1"}, call_id="c1")
+
+asyncio.run(main())
+'''
+
+
+def _ended(lib, moment, side="before", work="owner_write"):
+    """A Server that ended hard at `moment`. Returns the library as the next one has it."""
+    done = subprocess.run([sys.executable, "-c", SERVER, str(lib.root), lib.cfg.repo, work, moment, side],
+                          cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 9, done.stderr
+    return service.MemoryLibrary(lib.cfg, lib.db)
+
+
+# ------------------------------------------------------------------------------------------------------- a save, cut off
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same Server", "restarted"])
+@pytest.mark.parametrize("command, side", MOMENTS)
+@pytest.mark.parametrize("save", SAVES)
+def test_the_save_after_a_cancelled_one_succeeds(tmp_path, monkeypatch, save, command, side, restarted):
+    lib, _, _ = _ready(tmp_path)
+    _approvals(lib)
+
+    async def check():
+        again = lib
+        with monkeypatch.context() as patch:
+            await _cancelled(save(lib, "first", "# First\n"), _hold(patch, command, side))
+        if restarted:
+            again = service.MemoryLibrary(lib.cfg, lib.db)
+        await save(again, "second", "# Second\n")
+    asyncio.run(check())
+    _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("moment, side", [*MOMENTS, ("merge", "before"), ("merge", "after")])
+@pytest.mark.parametrize("save", SAVES)
+def test_the_save_after_a_server_that_ended_hard_succeeds(tmp_path, save, moment, side):
+    lib, _, _ = _ready(tmp_path)
+    _approvals(lib)
+    again = _ended(lib, moment, side, "owner_write" if save is _owner else "apply")
+    asyncio.run(save(again, "second", "# Second\n"))
+    _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("moment, side", [*MOMENTS, ("merge", "before"), ("merge", "after")])
+def test_the_refresh_after_a_server_that_ended_hard_succeeds(tmp_path, moment, side):
+    """With the remote moved on. What was pushed is in the folder then, and nothing of what wasn't."""
+    lib, seed, _ = _ready(tmp_path)
+    again = _ended(lib, moment, side)
+    pushed = moment in ("notes", "merge") or (moment, side) == ("push", "after")
+    if pushed:
+        _git_out(seed, "-c", "user.name=t", "-c", "user.email=t@t", "pull", "-q", "--rebase")
+    _push_upstream(seed)
+    asyncio.run(again.refresh())
+    assert again.refresh_state == "ok" and not again.refresh_error
+    assert (lib.root / "categories/projects/b.md").is_file()
+    if pushed:
+        _saved(lib, "# First\n")
+    else:
+        assert not (lib.root / REL).exists() and _git_out(lib.root, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("how", ["cancelled", "ended"])
+@pytest.mark.parametrize("command", ["add", "commit", "push"])
+def test_a_save_that_was_not_pushed_leaves_the_folder_as_it_was(tmp_path, monkeypatch, command, how):
+    """Before anybody settles anything. A card from before the cut still holds."""
+    lib, _, _ = _ready(tmp_path)
+    asyncio.run(lib.owner_write(REL, "# Before\n", "before"))
+    if how == "ended":
+        _ended(lib, command)
+    else:
+        async def cut():
+            with monkeypatch.context() as patch:
+                await _cancelled(lib.owner_write(REL, "# First\n", "first"), _hold(patch, command))
+        asyncio.run(cut())
+    _saved(lib, "# Before\n")
+    assert _git_out(lib.root, "for-each-ref", "refs/heads", "--format=%(refname)") == "refs/heads/main"
+
+
+def test_a_save_that_is_cut_off_again_and_again_does_no_harm(tmp_path, monkeypatch):
+    lib, _, _ = _ready(tmp_path)
+    again = _ended(lib, "commit")
+
+    async def cut(command):
+        await _cancelled(again.owner_write(REL, "# Cancelled\n", "cancelled"), _hold(patch, command))
+    for command in ("fetch", "commit", "push", "status"):
+        with monkeypatch.context() as patch:
+            asyncio.run(cut(command))
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+    assert not [p.name for p in (lib.root / ".git").iterdir() if p.name.startswith("agent-harness")]
+
+
+@needs_pinned_dirs
+def test_a_cancelled_session_ends_and_the_next_session_can_save(tmp_path, monkeypatch):
+    lib, _, _ = _ready(tmp_path)
+    cfg = make_cfg(tmp_path)
+    cfg.memory_library = lib.cfg
+    lib.cfg.enabled, lib.cfg.categories = True, ["projects"]
+    save = Completion(tool_calls=[call("memory_write", 0, path=REL, content="# First\n", summary="a note")])
+
+    async def check():
+        m = Manager(cfg, chat=Script([save, Completion(content="Saved.")]))
+        await m.start(maintenance=False)
+        await m.memory_library.refresh(force=True)
+        with monkeypatch.context() as patch:
+            reached = _hold(patch, "commit")
+            first = m.create("remember this")
+            await wait_status(m, first["id"], "waiting_approval")
+            m.decide(first["id"], None, approve=True)
+            await asyncio.wait_for(reached.wait(), 20)
+            await asyncio.wait_for(m.cancel(first["id"]), 15)
+            await wait_status(m, first["id"], "cancelled")
+        second = m.create("remember that")
+        await wait_status(m, second["id"], "waiting_approval")
+        m.decide(second["id"], None, approve=True)
+        await wait_status(m, second["id"], "done", timeout=30)
+        await m.stop()
+    asyncio.run(check())
+    _saved(lib, "# First\n")
+
+
+# -------------------------------------------------------------------------------- what a save does besides, as git does it
+
+def _on_commit(root, name, body, folder=".git/hooks"):
+    hook = root / folder / name
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\n" + body + "\n")
+    hook.chmod(0o755)
+
+
+@pytest.mark.parametrize("folder", [".git/hooks", ".githooks"], ids=["hooks", "core.hooksPath"])
+def test_the_hooks_of_the_clone_run_for_a_save(tmp_path, folder):
+    """They see the branch, the change and the other files, and can change or refuse the commit."""
+    lib, _, note = _ready(tmp_path)
+    log = (tmp_path / "log").as_posix()
+    if folder != ".git/hooks":
+        _git_out(lib.root, "config", "core.hooksPath", folder)
+        (lib.root / ".git" / "info").mkdir(exist_ok=True)
+        (lib.root / ".git" / "info" / "exclude").write_text(f"{folder}\n")
+    _on_commit(lib.root, "pre-commit", f'echo "$(git symbolic-ref --short HEAD) $(git diff --cached --name-only) '
+                                       f'$(cat {OWN})" >> "{log}"\n! grep -q Refused {REL}', folder)
+    _on_commit(lib.root, "commit-msg", 'echo "Checked-by: hook" >> "$1"', folder)
+    _on_commit(lib.root, "pre-push", f'echo pushed >> "{log}"', folder)
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+    assert Path(log).read_text() == f"main {REL} # A\npushed\n"
+    assert "Checked-by: hook" in _git_out(lib.root, "log", "-1", "--format=%B")
+    assert "git commit failed" in _error(lib.owner_write(REL, "# Refused\n", "refused"))
+    _saved(lib, "# Second\n")
+
+
+def test_a_save_is_signed_and_has_the_author_that_the_clone_sets(tmp_path, monkeypatch):
+    lib, _, _ = _ready(tmp_path)
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+    signer = tmp_path / "signer"
+    signer.write_text('#!/bin/sh\ncat >/dev/null\necho "[GNUPG:] SIG_CREATED " >&2\necho "made-up signature"\n')
+    signer.chmod(0o755)
+    for name, value in (("gpg.program", signer.as_posix()), ("commit.gpgSign", "true"), ("user.name", "The Owner"),
+                        ("user.email", "t@t")):
+        _git_out(lib.root, "config", name, value)
+    asyncio.run(lib.owner_write(*SECOND))
+    commit = _git_out(lib.root, "cat-file", "commit", "HEAD")
+    assert "made-up signature" in commit and "author The Owner <t@t>" in commit
+    assert commit.endswith("another\n\nSaved from Stables Settings.")
+
+
+def test_a_save_keeps_the_mode_of_the_file(tmp_path):
+    lib, seed, _ = _ready(tmp_path)
+    asyncio.run(lib.owner_write(*PROFILE))
+    _git_out(lib.root, "update-index", "--chmod=+x", REL)
+    (lib.root / REL).chmod(0o755)
+    _git_out(lib.root, "commit", "-qm", "mode"), _git_out(lib.root, "push", "-q")
+    asyncio.run(lib.owner_write(*SECOND))
+    assert _git_out(lib.root, "ls-tree", "HEAD", REL).startswith("100755")
+
+
+def test_a_save_is_put_on_top_of_what_somebody_pushed_to_another_part_of_the_file(tmp_path, monkeypatch):
+    lib, seed, note = _ready(tmp_path)
+    text = "".join(f"line {n}\n" for n in range(20))
+    asyncio.run(lib.owner_write(REL, text, "before"))
+    _git_out(seed, "-c", "user.name=t", "-c", "user.email=t@t", "pull", "-q")
+
+    def meanwhile(_args):
+        if (seed / REL).read_text() == text:
+            (seed / REL).write_text("Theirs\n" + text)
+            _push_upstream(seed)
+    with monkeypatch.context() as patch:
+        _on_git(patch, push=meanwhile)
+        asyncio.run(lib.owner_write(REL, text + "Mine\n", "mine"))
+    _saved(lib, "Theirs\n" + text + "Mine\n")
+    assert _git_out(lib.root, "log", "--format=%s") == "mine\ntwo\nbefore\none"
+
+
+@pytest.mark.parametrize("arrived", [True, False], ids=["it arrived", "it did not"])
+def test_a_push_that_ends_with_an_error_is_a_save_only_when_the_remote_has_it(tmp_path, monkeypatch, arrived):
+    lib, _, _ = _ready(tmp_path)
+
+    def broken(args):
+        if arrived:
+            subprocess.run(args, check=True, capture_output=True)
+        return 128, "", "the connection was closed"
+    with monkeypatch.context() as patch:
+        _on_git(patch, push=broken)
+        if arrived:
+            assert asyncio.run(lib.owner_write(*SECOND))["pushed"]
+        else:
+            error = _error(lib.owner_write(*SECOND))
+            assert "the connection was closed" in error and "not saved" in error and "saved locally" not in error
+            assert not lib.last_commit.get("pushed") and not (lib.root / REL).exists()
+    asyncio.run(lib.refresh(force=True))
+    assert (lib.root / REL).exists() == arrived
+    asyncio.run(lib.owner_write(REL, "# Third\n", "third"))
+    _saved(lib, "# Third\n")
+
+
+# --------------------------------------------------------------------------------------------------- git's own lock files
+
+def _hook(root, name, body):
+    """A hook of the clone that says it is there, then waits until somebody lets it go on."""
+    hooks = root / ".git" / "hooks"
+    hooks.mkdir(exist_ok=True)
+    here, go = root.parent / f"{name}.here", root.parent / f"{name}.go"
+    hook = hooks / name
+    hook.write_text(f'#!/bin/sh\n{body}\ntouch "{here.as_posix()}"\n'
+                    f'n=0; while [ ! -e "{go.as_posix()}" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n')
+    hook.chmod(0o755)
+    return hook, here, go
+
+
+def _let_go(hook, go):
+    """Where a kill ends only git itself (Windows), the hook still runs, and git may end its work."""
+    go.touch()
+    for _ in range(100):
+        try:
+            return hook.unlink()
+        except PermissionError:
+            time.sleep(0.1)
+
+
+def _until(there, seconds=30):
+    end = time.monotonic() + seconds
+    while not there():
+        assert time.monotonic() < end
+        time.sleep(0.05)
+
+
+def _killed(lib, here, work="owner_write"):
+    """A Server that is killed with every git it started, once `here` is there."""
+    server = subprocess.Popen([sys.executable, "-c", SERVER, str(lib.root), lib.cfg.repo, work, "-", "-"], cwd=ROOT,
+                              start_new_session=True)
+    _until(here.exists)
+    os.killpg(server.pid, signal.SIGKILL) if hasattr(os, "killpg") else server.kill()
+    server.wait(timeout=30)
+    return service.MemoryLibrary(lib.cfg)
+
+
+LOCKED = {"commit": ("pre-commit", ""), "push": ("reference-transaction", "refs/remotes/origin/"),
+          "record": ("reference-transaction", "refs/notes/"), "folder": ("reference-transaction", "refs/heads/main")}
+
+
+@pytest.mark.parametrize("work", ["save", "refresh"])
+@pytest.mark.parametrize("at", LOCKED)
+def test_the_lock_files_of_a_killed_git_do_not_block_the_next_step(tmp_path, at, work):
+    """A real git is killed in the middle of its work, with its locks held."""
+    lib, _, _ = _ready(tmp_path)
+    name, ref = LOCKED[at]
+    hook, here, go = _hook(lib.root, name, ref and f'[ "$1" = prepared ] && grep -q " {ref}" || exit 0')
+    again = _killed(lib, here)
+    _let_go(hook, go)
+    if work == "refresh":
+        asyncio.run(again.refresh())
+        assert again.refresh_state == "ok", again.refresh_error
+        assert _git_out(lib.root, "status", "--porcelain") == ""
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_the_lock_files_of_a_killed_git_with_the_reftable_format_do_not_block_the_next_save(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
+    lib, _, _ = _ready(tmp_path)
+    monkeypatch.delenv("GIT_DEFAULT_REF_FORMAT")
+    hook, here, go = _hook(lib.root, *(LOCKED["push"][0], '[ "$1" = prepared ] && grep -q " refs/remotes/" || exit 0'))
+    again = _killed(lib, here)
+    _let_go(hook, go)
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("seen", [True, False], ids=["a git", "a git that can not be seen"])
+@pytest.mark.parametrize("cut", ["commit", "merge"])
+def test_the_index_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch, cut, seen):
+    """The owner commits in the clone after a save was cut off. In another container that git would not be seen."""
+    monkeypatch.setattr(service, "GIT_WAIT", 1.0, raising=False)
+    lib, _, note = _ready(tmp_path)
+    again = _ended(lib, cut)
+    if cut == "merge":
+        asyncio.run(again.refresh())
+        _ended(lib, "commit")
+    tool = shutil.which("git")
+    if not seen:
+        tool = shutil.copy(tool, tmp_path / ("owner-tool" + Path(tool).suffix))
+    hook, here, go = _hook(lib.root, "pre-commit", "")
+    note.write_text("# A\nmine\n")
+    owner = subprocess.Popen([tool, "commit", "-qm", "mine", "--", OWN], cwd=lib.root)
+    try:
+        _until(here.exists)
+        lock = lib.root / ".git" / "index.lock"
+        before = lock.stat()
+        for _ in range(2):
+            assert "not saved" in _error(again.owner_write(*SECOND))
+            asyncio.run(again.refresh(force=True))
+            assert again.refresh_state in ("failed", "dirty")
+        assert os.path.samestat(before, lock.stat())
+    finally:
+        go.touch()
+        assert owner.wait(timeout=60) == 0
+    _let_go(hook, go)
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    assert head[:10] in _error(again.owner_write(*SECOND))
+    assert _git_out(lib.root, "rev-parse", "HEAD") == head and note.read_text() == "# A\nmine\n"
+
+
+@pytest.mark.parametrize("name", ["index.lock", "refs/remotes/origin/main.lock"])
+@pytest.mark.parametrize("when", ["before the save", "after a cut"])
+def test_a_lock_of_somebody_else_is_kept_and_the_error_says_what_to_do(tmp_path, monkeypatch, name, when):
+    monkeypatch.setattr(service, "GIT_WAIT", 0.3, raising=False)
+    lib, seed, _ = _ready(tmp_path)
+    _push_upstream(seed)
+    lock = lib.root / ".git" / name
+    lock.write_text("")
+    again = lib
+    if when == "after a cut":
+        again = _ended(lib, "fetch")
+    error = _error(again.owner_write(*PROFILE))
+    asyncio.run(again.refresh(force=True))
+    for text in (error, again.refresh_error):
+        assert name in text and "can be deleted" in text and str(tmp_path) not in text
+    assert lock.exists() and not (lib.root / REL).exists()
+    lock.unlink()
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_a_git_that_outlives_its_server_is_waited_for(tmp_path):
+    """The Server is killed, the git that moves the folder is not: it ends while the next Server is there already."""
+    lib, seed, _ = _ready(tmp_path)
+    attributes, here, go = _slow_checkout(lib, seed)
+    server = subprocess.Popen([sys.executable, "-c", SERVER, str(lib.root), lib.cfg.repo, "refresh", "-", "-"], cwd=ROOT)
+    _until(here.exists)
+    server.kill()
+    server.wait(timeout=30)
+    again = service.MemoryLibrary(lib.cfg)
+
+    async def check():
+        save = asyncio.create_task(again.owner_write(*SECOND))
+        await asyncio.sleep(1)
+        assert not save.done()
+        _let_go(attributes, go)
+        await save
+    asyncio.run(check())
+    _saved(lib, "# Second\n")
+
+
+# ------------------------------------------------------------------------------------------------------- the owner's work
+
+def _mine(lib, kind):
+    """Work of the owner in the folder. Returns the file, its text, and what names it."""
+    file, other = lib.root / OWN, lib.root / "mine.txt"
+    if kind == "new file":
+        other.write_text("mine\n")
+        return other, "mine\n", "mine.txt"
+    file.write_text("# A\nmine\n")
+    if kind != "edit":
+        _git_out(lib.root, "add", OWN)
+    if kind == "commit":
+        _git_out(lib.root, "commit", "-qm", "mine")
+        return file, "# A\nmine\n", _git_out(lib.root, "rev-parse", "HEAD")[:10]
+    return file, "# A\nmine\n", OWN
+
+
+@pytest.mark.parametrize("kind", ["edit", "new file", "staged", "commit"])
+def test_work_of_the_owner_after_a_cut_is_kept_and_reported(tmp_path, kind):
+    lib, seed, _ = _ready(tmp_path)
+    again = _ended(lib, "commit")
+    file, text, named = _mine(lib, kind)
+    _push_upstream(seed)
+    for _ in range(2):
+        error = _error(again.owner_write(*SECOND))
+        assert f"({named})" in error and "not saved" in error
+        asyncio.run(again.refresh(force=True))
+        assert again.refresh_state == ("diverged" if kind == "commit" else "dirty") and file.read_text() == text
+    assert "mine" not in _git_out(lib.root, "-C", lib.cfg.repo, "log", "--format=%s", "main")
+
+
+@pytest.mark.parametrize("work", ["refresh", "save"])
+@pytest.mark.parametrize("kind", ["edit", "new file", "staged", "commit"])
+def test_work_of_the_owner_that_comes_just_before_the_folder_moves_is_kept(tmp_path, monkeypatch, kind, work):
+    """Between the look at the folder and the step that writes files there. The remote has other text for the same file."""
+    lib, seed, _ = _ready(tmp_path)
+    (seed / OWN).write_text("# A, theirs\n"), (seed / "mine.txt").write_text("theirs\n")
+    _push_upstream(seed)
+    made = []
+
+    def meanwhile(_args):
+        if not made:
+            made.append(_mine(lib, kind))
+    real = lib._changed_paths
+
+    async def looked():
+        answer = await real()
+        meanwhile(None)
+        return answer
+    with monkeypatch.context() as patch:
+        patch.setattr(lib, "_changed_paths", looked)
+        if work == "save":
+            assert "not saved" in _error(lib.owner_write(*SECOND))
+        else:
+            asyncio.run(lib.refresh(force=True))
+            assert lib.refresh_state in ("dirty", "diverged", "failed")
+    (file, text, named), = made
+    assert file.read_text() == text
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state in ("dirty", "diverged") and file.read_text() == text
+    assert named in _git_out(lib.root, "status", "--porcelain") + _git_out(lib.root, "log", "-1", "--format=%H")
+
+
+def test_a_save_of_a_file_that_the_owner_edits_meanwhile_says_both(tmp_path, monkeypatch):
+    """The edit comes while the save is pushed: the remote has the save, and the folder keeps the edit."""
+    lib, _, _ = _ready(tmp_path)
+    asyncio.run(lib.owner_write(REL, "# Before\n", "before"))
+    _approvals(lib)
+
+    async def save():
+        args = await _propose(lib, "first", "# First\n")
+        with monkeypatch.context() as patch:
+            _on_git(patch, push=lambda _args: (lib.root / REL).write_text("# Mine\n") and None)
+            return await lib.call("memory_write", args, session={"id": "s1"}, call_id="first")
+    answer = asyncio.run(save())
+    assert answer.startswith("Saved:") and "could not follow" in answer and REL in answer.partition("could not follow")[2]
+    assert lib.refresh_state == "dirty" and (lib.root / REL).read_text() == "# Mine\n"
+    assert _git_out(lib.root, "-C", lib.cfg.repo, "show", f"main:{REL}") == "# First"
+    asyncio.run(lib.refresh(force=True))
+    assert lib.changed_paths == [REL]
+    (lib.root / REL).write_text("# Before\n")
+    asyncio.run(lib.refresh(force=True))
+    _saved(lib, "# First\n")
+
+
+def test_the_answer_to_a_save_from_settings_says_that_the_folder_could_not_follow(tmp_path, monkeypatch):
+    lib, _, _ = _ready(tmp_path)
+    asyncio.run(lib.owner_write(REL, "# Before\n", "before"))
+    _on_git(monkeypatch, push=lambda _args: (lib.root / REL).write_text("# Mine\n") and None)
+    saved = asyncio.run(lib.owner_write(REL, "# First\n", "first"))
+    assert saved["pushed"] and REL in saved["note"]
+
+
+def _ignored(lib, *names):
+    (lib.root / ".git" / "info").mkdir(exist_ok=True)
+    (lib.root / ".git" / "info" / "exclude").write_text("\n".join(names) + "\n")
+
+
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_an_ignored_file_of_the_owner_is_kept_when_the_remote_adds_its_path(tmp_path, work):
+    lib, seed, _ = _ready(tmp_path)
+    _ignored(lib, "draft.md")
+    (lib.root / "draft.md").write_text("mine\n")
+    (seed / "draft.md").write_text("theirs\n")
+    _push_upstream(seed)
+    for _ in range(2):
+        if work == "save":
+            assert "draft.md" in _error(lib.owner_write(*SECOND))
+        asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "failed" and "draft.md" in lib.refresh_error
+        assert (lib.root / "draft.md").read_text() == "mine\n"
+    (lib.root / "draft.md").unlink()
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_a_save_to_an_ignored_file_is_refused_and_changes_nothing(tmp_path):
+    lib, _, _ = _ready(tmp_path)
+    _ignored(lib, REL)
+    (lib.root / REL).write_text("mine\n")
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    assert "ignore" in _error(lib.owner_write(*SECOND))
+    assert (lib.root / REL).read_text() == "mine\n"
+    assert _git_out(lib.root, "-C", lib.cfg.repo, "rev-parse", "main") == head
+
+
+def _left_by_an_older_version(lib, text="# First\n"):
+    """A commit that a version which committed in the folder made, recorded and didn't push."""
+    (lib.root / REL).write_text(text)
+    _git_out(lib.root, "add", REL), _git_out(lib.root, "commit", "-qm", "first")
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    _git_out(lib.root, "notes", "--ref", service.RECORD_REF, "add", "-m", head, head)
+    return head
+
+
+@pytest.mark.parametrize("kind", ["nothing", "edit", "new file", "staged", "commit", "ignored"])
+def test_the_commit_that_an_older_version_left_is_dropped_but_nothing_of_the_owner(tmp_path, monkeypatch, kind):
+    lib, seed, _ = _ready(tmp_path)
+    _left_by_an_older_version(lib)
+    (seed / OWN).write_text("# A, theirs\n"), (seed / "mine.txt").write_text("theirs\n")
+    _push_upstream(seed)
+    if kind == "ignored":
+        _ignored(lib, "mine.txt")
+        (lib.root / "mine.txt").write_text("mine\n")
+    made = []
+    real = lib._local_commits
+
+    async def looked(upstream):
+        answer = await real(upstream)
+        if kind not in ("nothing", "ignored") and not made:
+            made.append(_mine(lib, kind))
+        return answer
+    with monkeypatch.context() as patch:
+        patch.setattr(lib, "_local_commits", looked)
+        if kind != "nothing":
+            assert "not saved" in _error(lib.owner_write(*SECOND))
+    if kind == "nothing":
+        asyncio.run(lib.owner_write(*SECOND))
+        return _saved(lib, "# Second\n")
+    if kind == "ignored":
+        assert (lib.root / "mine.txt").read_text() == "mine\n"
+    for file, text, _named in made:
+        assert file.read_text() == text
+
+
+def test_a_file_that_an_older_version_left_is_kept_and_the_error_says_what_to_do(tmp_path):
+    lib, _, _ = _ready(tmp_path)
+    (lib.root / REL).write_text("# First\n")
+    _git_out(lib.root, "add", REL)
+    error = _error(lib.owner_write(*SECOND))
+    assert f"({REL})" in error and "commit and push them, or to move them out of the clone" in error
+    assert (lib.root / REL).read_text() == "# First\n"
+
+
+# -------------------------------------------------------------------------------------------- the folder, half way moved
+
+def _slow_checkout(lib, seed):
+    """The remote gets three files, and git is held in the clone while it writes the second of them."""
+    for name in ("b.md", "c.md", "d.md"):
+        (seed / "categories" / "projects" / name).write_text(f"# {name}\n")
+    (seed / OWN).write_text("# A, second version\n")
+    for args in (("add", "."), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two"), ("push", "-q")):
+        _git_out(seed, *args)
+    hook, here, go = _hook(lib.root, "smudge", "")
+    with hook.open("a") as f:
+        f.write("cat\n")
+    _git_out(lib.root, "config", "filter.slow.smudge", f'sh "{hook.as_posix()}"')
+    attributes = lib.root / ".git" / "info" / "attributes"
+    attributes.parent.mkdir(exist_ok=True)
+    attributes.write_text("categories/projects/c.md filter=slow\n")
+    return attributes, here, go
+
+
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_a_cancel_while_the_folder_moves_ends_at_once_and_the_folder_is_complete(tmp_path, work):
+    lib, seed, _ = _ready(tmp_path)
+    attributes, here, go = _slow_checkout(lib, seed)
+
+    async def check():
+        task = asyncio.create_task(lib.refresh(force=True) if work == "refresh" else lib.owner_write(*PROFILE))
+        await asyncio.to_thread(_until, here.exists)
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert done and task.cancelled()
+        _let_go(attributes, go)
+        await lib.refresh()
+        assert lib.refresh_state == "ok", lib.refresh_error
+        await lib.owner_write(*SECOND)
+    asyncio.run(check())
+    _saved(lib, "# Second\n")
+    assert (lib.root / "categories/projects/d.md").read_text() == "# d.md\n"
+
+
+def _half_way(lib, seed, part=None):
+    """The folder of a Server that was killed with its git while that wrote `b.md`, `c.md` and `d.md`, after a.md: it
+    was at c.md, of which `part` is there."""
+    attributes, here, go = _slow_checkout(lib, seed)
+    again = _killed(lib, here, "refresh")
+    _let_go(attributes, go)
+    assert (lib.root / "categories/projects/b.md").exists() and not (lib.root / "categories/projects/d.md").exists()
+    (lib.root / "categories/projects/c.md").unlink(missing_ok=True)
+    if part is not None:
+        (lib.root / "categories/projects/c.md").write_text(part)
+    return again
+
+
+@pytest.mark.parametrize("part", [None, "", "# c"], ids=["missing", "empty", "a part"])
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_a_half_way_moved_folder_is_completed(tmp_path, work, part):
+    lib, seed, _ = _ready(tmp_path)
+    again = _half_way(lib, seed, part)
+    if work == "refresh":
+        asyncio.run(again.refresh())
+        assert again.refresh_state == "ok", again.refresh_error
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+    assert (lib.root / "categories/projects/c.md").read_text() == "# c.md\n"
+
+
+@pytest.mark.parametrize("name, text", [
+    (OWN, "# A\nmine\n"), (OWN, "# A, sec"), ("categories/projects/b.md", "# b.md\nmine\n"),
+    ("categories/projects/c.md", "# c, mine\n"), ("categories/projects/d.md", "mine\n"),
+    ("categories/projects/d.md", "# d"), ("mine.txt", "mine\n")],
+    ids=["written file", "start of a written file", "written new file", "the file git was at", "file to come",
+         "start of a file to come", "other file"])
+def test_an_edit_of_the_owner_in_a_half_way_moved_folder_is_kept_and_only_it_is_named(tmp_path, name, text):
+    lib, seed, _ = _ready(tmp_path)
+    again = _half_way(lib, seed)
+    (lib.root / name).write_text(text)
+    for _ in range(2):
+        asyncio.run(again.refresh(force=True))
+        assert again.refresh_state == "dirty" and again.changed_paths == [name]
+        assert f"({name})" in _error(again.owner_write(*SECOND))
+        assert (lib.root / name).read_text() == text
+    assert not (lib.root / ".git" / "index.lock").exists()  # git works for the owner meanwhile
+    (lib.root / name).unlink()
+    if name == OWN:
+        _git_out(lib.root, "checkout", "-q", "--", OWN)
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_a_file_that_the_owner_deletes_in_a_half_way_moved_folder_stays_deleted(tmp_path):
+    lib, seed, _ = _ready(tmp_path)
+    again = _half_way(lib, seed, "# c.md\n")
+    (lib.root / OWN).unlink()
+    asyncio.run(again.refresh(force=True))
+    assert again.refresh_state == "dirty" and again.changed_paths == [OWN] and not (lib.root / OWN).exists()
+
+
+def test_a_commit_of_the_owner_in_a_half_way_moved_folder_is_kept(tmp_path):
+    lib, seed, _ = _ready(tmp_path)
+    again = _half_way(lib, seed)
+    (lib.root / "mine.txt").write_text("mine\n")
+    asyncio.run(again.refresh(force=True))  # says so, and lets git work there
+    _git_out(lib.root, "add", "-A"), _git_out(lib.root, "commit", "-qm", "mine")
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    for _ in range(2):
+        asyncio.run(again.refresh(force=True))
+        assert again.refresh_state == "diverged" and _git_out(lib.root, "rev-parse", "HEAD") == head
+    assert head[:10] in _error(again.owner_write(*SECOND))
+
+
+@pytest.mark.parametrize("text", ["", '{"locks": [], "mo', "[]", '{"locks": 1, "move": "x"}', '{"move": ["x", "y"]}'])
+def test_a_mark_that_can_not_be_read_accounts_for_nothing(tmp_path, text):
+    lib, seed, _ = _ready(tmp_path)
+    again = _half_way(lib, seed)
+    mark = lib.root / ".git" / "agent-harness-memory-library.json"
+    assert mark.exists()
+    mark.write_text(text)
+    asyncio.run(again.refresh(force=True))
+    assert again.refresh_state == "dirty" and OWN in again.changed_paths
+    _git_out(lib.root, "reset", "-q", "--hard"), _git_out(lib.root, "clean", "-qfd")
+    asyncio.run(again.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+# ------------------------------------------------------------------------------------------------------- the first copy
+
+def _new(tmp_path):
+    """A library that isn't copied yet."""
+    lib, seed, _, m = _library(tmp_path)
+    m.db.close()
+    lib.cfg.writes, lib.cfg.profile_path = True, REL
+    return lib, seed
+
+
+def _killed_copy(root, *files):
+    """The folder as a `git clone` that was killed early leaves it, and `files` besides."""
+    _git_out(root.parent, "init", "-q", "-b", "main", str(root))
+    _git_out(root, "config", "remote.origin.url", "somewhere")
+    (root / ".git" / "objects" / "pack" / "tmp_pack_a1B2c3").write_bytes(b"PACK")
+    for name in files:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x = 1\n")
+
+
+def _whole(lib):
+    assert lib.refresh_state == "ok", lib.refresh_error
+    assert (lib.root / OWN).read_text() == "# A\n" and _git_out(lib.root, "status", "--porcelain") == ""
+    assert not [p.name for p in lib.root.iterdir() if p.name.startswith(".agent-harness")]
+
+
+@pytest.mark.parametrize("locks", [(), (".git/config.lock",), (".git/shallow.lock",)], ids=["no lock", "config", "shallow"])
+def test_a_first_copy_that_was_cut_off_is_made_again(tmp_path, locks):
+    lib, _ = _new(tmp_path)
+    _killed_copy(lib.root, *locks)
+    asyncio.run(lib.refresh())
+    _whole(lib)
+
+
+def _really_killed_copy(lib, when):
+    """A `git clone` into the folder that is killed while it waits for the remote, or as it writes its first ref."""
+    if os.name == "nt":  # a kill ends only git itself there, and what it started goes on with the copy
+        return _killed_copy(lib.root)
+    here, slow = lib.root.parent / "clone.here", lib.root.parent / "template" / "hooks" / "reference-transaction"
+    slow.parent.mkdir(parents=True)
+    slow.write_text(f'#!/bin/sh\ntouch "{here.as_posix()}"\nsleep 20\n')
+    slow.chmod(0o755)
+    how = ["-u", slow.as_posix()] if when == "asking" else [f"--template={slow.parent.parent.as_posix()}"]
+    lib.cfg.repo = Path(lib.cfg.repo).as_uri()  # not copied file by file
+    clone = subprocess.Popen(["git", "clone", "-q", *how, "--", lib.cfg.repo, str(lib.root)], stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    _until(here.exists)
+    os.killpg(clone.pid, signal.SIGKILL)
+    clone.wait(timeout=30)
+    (lib.root / ".git" / "hooks" / "reference-transaction").unlink(missing_ok=True)
+
+
+def _old_refresh(lib):
+    """What a version without the repair did with such a folder at each refresh."""
+    for args in (("fetch", "-q", "origin"), ("pull", "-q", "--ff-only")):
+        subprocess.run(["git", "-C", str(lib.root), *args], capture_output=True)
+
+
+@pytest.mark.parametrize("refreshed", [0, 1, 2])
+@pytest.mark.parametrize("when", ["asking", "writing"])
+def test_a_really_killed_copy_is_made_again_also_after_refreshes_by_an_older_version(tmp_path, when, refreshed):
+    lib, seed = _new(tmp_path)
+    _really_killed_copy(lib, when)
+    for n in range(refreshed):
+        _old_refresh(lib)
+        (seed / OWN).write_text("# A\n" if n else "# A, in between\n")
+        _push_upstream(seed, f"b{n}.md")
+    if refreshed == 1:
+        (seed / OWN).write_text("# A\n")
+        _push_upstream(seed, "b1.md")
+    asyncio.run(lib.refresh())
+    _whole(lib)
+    _push_upstream(seed, "last.md")
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state == "ok" and (lib.root / "categories/projects/last.md").exists()
+
+
+def test_a_save_after_a_first_copy_that_was_cut_off_succeeds(tmp_path, monkeypatch):
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "t"), monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+    lib, _ = _new(tmp_path)
+    _killed_copy(lib.root)
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_a_first_copy_that_took_too_long_is_made_again(tmp_path, monkeypatch):
+    lib, _ = _new(tmp_path)
+    asked = []
+
+    def too_long(args):
+        asked.append(args)
+        if len(asked) == 1:
+            _killed_copy(Path(args[-1]))
+            return 124, "", "[timed out after 300s]"
+        return None
+
+    _on_git(monkeypatch, clone=too_long)
+    assert "timed out" in _error(lib.refresh())
+    assert lib.refresh_state == "failed" and "timed out" in lib.refresh_error
+    asyncio.run(lib.refresh())  # at once
+    _whole(lib)
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("how", ["cancelled", "ended"])
+def test_a_first_copy_cut_off_by_a_cancel_or_a_hard_end_is_made_again(tmp_path, monkeypatch, how, side):
+    lib, _ = _new(tmp_path)
+    if how == "ended":
+        again = _ended(lib, "clone", side, "refresh")
+    else:
+        async def cut():
+            with monkeypatch.context() as patch:
+                await _cancelled(lib.refresh(), _hold(patch, "clone", side))
+        asyncio.run(cut())
+        again = lib
+    asyncio.run(again.refresh())
+    _whole(again)
+
+
+@pytest.mark.parametrize("moment", ["read-tree", "checkout-index", "update-index"])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_a_first_copy_cut_off_while_its_files_are_written_is_completed(tmp_path, monkeypatch, moment, side):
+    lib, _ = _new(tmp_path)
+    again = _ended(lib, moment, side, "refresh")
+    ran = _on_git(monkeypatch)
+    asyncio.run(again.refresh())
+    _whole(again)
+    assert "clone" not in ran
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["before the old one is away", "after"])
+def test_a_first_copy_cut_off_while_it_is_moved_in_is_completed(tmp_path, monkeypatch, swapped):
+    lib, _ = _new(tmp_path)
+    _killed_copy(lib.root)
+    (lib.root / ".git" / "mine.txt").write_text("mine")
+    real, moved = os.rename, []
+
+    def rename(old, new):
+        if Path(old).name == ".git":
+            moved.append(1)
+            if len(moved) == 1 + swapped:
+                raise KeyboardInterrupt
+        real(old, new)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", rename)
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(lib.refresh())
+    again = service.MemoryLibrary(lib.cfg)
+    asyncio.run(again.refresh())
+    _whole(again)
+    assert [p.read_text() for p in (lib.root / ".git").rglob("mine.txt")] == ["mine"]
+
+
+OWN_WORK = {
+    "a file beside .git": lambda root: (root / "mine.txt").write_text("mine"),
+    "a hook": lambda root: (root / ".git/hooks/post-commit").write_text("mine"),
+    "a file in .git": lambda root: (root / ".git/mine.txt").write_text("mine"),
+    "a staged file": lambda root: ((root / "mine.txt").write_text("mine"), _git_out(root, "add", "mine.txt")),
+    "a commit": lambda root: ((root / "mine.txt").write_text("mine"), _git_out(root, "add", "mine.txt"), _git_out(
+        root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "mine")),
+}
+
+
+@pytest.mark.parametrize("work", OWN_WORK)
+def test_work_of_the_owner_in_a_cut_off_copy_is_never_lost(tmp_path, work):
+    """What is in the folder stays there and is reported; a `.git` that is replaced is kept inside the new one."""
+    lib, _ = _new(tmp_path)
+    _killed_copy(lib.root)
+    (lib.root / ".git" / "hooks").mkdir(exist_ok=True)
+    OWN_WORK[work](lib.root)
+    for _ in range(2):
+        asyncio.run(lib.refresh(force=True))
+        inside = [p for p in (lib.root / ".git").rglob("*") if p.is_file() and p.read_bytes() == b"mine"]
+        if work in ("a hook", "a file in .git"):
+            assert lib.refresh_state == "ok" and len(inside) == 1
+        else:
+            assert lib.refresh_state in ("dirty", "failed") and lib.refresh_error
+            assert (lib.root / "mine.txt").read_text() == "mine"
+            assert str(tmp_path) not in _error(lib.owner_write(*SECOND))
+    if work == "a commit":
+        assert _git_out(lib.root, "log", "-1", "--format=%s") == "mine"
+
+
+@pytest.mark.parametrize("text", ["# A\nmine\n", "# mine"])
+def test_an_edit_of_the_owner_in_a_copy_that_an_older_version_pulled_into_is_kept(tmp_path, text):
+    lib, seed = _new(tmp_path)
+    _really_killed_copy(lib, "asking")
+    _old_refresh(lib)
+    (lib.root / OWN).parent.mkdir(parents=True, exist_ok=True)
+    (lib.root / OWN).write_text(text)
+    for _ in range(2):
+        asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "dirty" and lib.changed_paths == [OWN] and (lib.root / OWN).read_text() == text
+
+
+def test_a_complete_folder_is_not_cloned_again(tmp_path, monkeypatch):
+    lib, _, note = _ready(tmp_path)
+    note.write_text("# A\nmine\n")
+    ran = _on_git(monkeypatch)
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state == "dirty" and "clone" not in ran and note.read_text() == "# A\nmine\n"
+
+
+def test_an_empty_library_is_cloned_once(tmp_path, monkeypatch):
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "t"), monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+    lib, _ = _new(tmp_path)
+    lib.cfg.repo = str(tmp_path / "empty.git")
+    _git_out(tmp_path, "init", "-q", "--bare", "-b", "main", lib.cfg.repo)
+    ran = _on_git(monkeypatch)
+    for _ in range(3):
+        asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "ok"
+        asyncio.run(service.MemoryLibrary(lib.cfg).refresh(force=True))
+    assert ran.count("clone") == 1
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_a_copy_that_an_older_version_cut_off_while_its_files_were_written_is_completed(tmp_path):
+    """As a `git clone` straight into the folder leaves it when it is killed while it writes files; the remote moved on."""
+    lib, seed = _new(tmp_path)
+    (seed / OWN).write_text("# A, first version\n")
+    _push_upstream(seed)
+    _git_out(tmp_path, "clone", "-q", lib.cfg.repo, str(lib.root))
+    (seed / OWN).write_text("# A\n")
+    _push_upstream(seed, "c.md")
+    (lib.root / ".git" / "index").rename(lib.root / ".git" / "index.lock")
+    (lib.root / "categories/projects/b.md").write_text("#")
+    (lib.root / "mine.txt").write_text("mine")
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state == "dirty" and lib.changed_paths == ["mine.txt"]
+    (lib.root / "mine.txt").unlink()
+    asyncio.run(lib.refresh(force=True))
+    _whole(lib)
+    assert (lib.root / "categories/projects/b.md").read_text() == "# B\n"
+
+
+def test_a_folder_without_a_clone_that_holds_files_is_left_alone(tmp_path, monkeypatch):
+    lib, _ = _new(tmp_path)
+    lib.root.mkdir()
+    (lib.root / "mine.txt").write_text("mine")
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state == "failed" and lib.refresh_error and [p.name for p in lib.root.iterdir()] == ["mine.txt"]
+
+
+def test_a_file_put_into_the_folder_during_the_first_copy_is_kept(tmp_path, monkeypatch):
+    lib, _ = _new(tmp_path)
+
+    def meanwhile(_args):
+        (lib.root / OWN).parent.mkdir(parents=True)
+        (lib.root / OWN).write_text("mine")
+    with monkeypatch.context() as patch:
+        _on_git(patch, clone=meanwhile)
+        with contextlib.suppress(service.ToolError):
+            asyncio.run(lib.refresh())
+    assert lib.refresh_state in ("dirty", "failed") and (lib.root / OWN).read_text() == "mine"
+
+
+@pytest.mark.parametrize("state", ["nothing yet", "cut off"])
+@pytest.mark.parametrize("parent", ["of another device", "that can not be written"])
+def test_a_first_copy_is_made_where_nothing_can_be_moved_in_from_outside(tmp_path, monkeypatch, state, parent):
+    """The library's folder is a mounted disk, or lies in a folder of somebody else, as in a container."""
+    lib, _ = _new(tmp_path)
+    lib.root = tmp_path / "top" / "library"
+    lib.root.mkdir(parents=True)
+    if state == "cut off":
+        _killed_copy(lib.root)
+    inode = lib.root.stat().st_ino
+    real = os.rename
+
+    def rename(old, new):
+        if lib.root in Path(new).parents and lib.root not in Path(old).parents or Path(new) == lib.root:
+            raise OSError(18, "Invalid cross-device link")
+        real(old, new)
+    monkeypatch.setattr(os, "rename", rename)
+    if parent != "of another device":
+        lib.root.parent.chmod(0o555)
+    try:
+        asyncio.run(lib.refresh())
+        _whole(lib)
+    finally:
+        lib.root.parent.chmod(0o755)
+    assert lib.root.stat().st_ino == inode
+
+
+def test_what_an_earlier_first_copy_left_is_removed_by_its_name_and_no_link_is_followed(tmp_path):
+    lib, _ = _new(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("x")
+    left = lib.root / ".agent-harness-copy"
+    (left / "new" / ".git").mkdir(parents=True)
+    with contextlib.suppress(OSError):  # a host that makes no symbolic links
+        (left / "new" / "link").symlink_to(outside, target_is_directory=True)
+    asyncio.run(lib.refresh())
+    _whole(lib)
+    assert (outside / "kept.txt").read_text() == "x"
+
+
+# ---------------------------------------------------------------------------------------------------------- two at once
+
+def test_two_servers_can_save_and_refresh_at_once(tmp_path):
+    lib, seed, _ = _ready(tmp_path)
+    one, two = (service.MemoryLibrary(lib.cfg) for _ in range(2))
+
+    async def check():
+        for n in range(4):
+            await asyncio.gather(one.owner_write(REL, f"# One {n}\n", f"one {n}"), two.refresh(force=True),
+                                 two.owner_write(REL, f"# Two {n}\n", f"two {n}"), one.refresh(force=True))
+            assert one.refresh_state == two.refresh_state == "ok", (one.refresh_error, two.refresh_error)
+    asyncio.run(check())
+    subjects = _git_out(lib.root, "-C", lib.cfg.repo, "log", "--format=%s", "main").split("\n")
+    assert sorted(subjects) == sorted(["one", *(f"{who} {n}" for who in ("one", "two") for n in range(4))])
+    _saved(lib, (lib.root / REL).read_text())
+
+
+def test_a_folder_that_another_server_holds_is_waited_for(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "FOLDER_WAIT", 0.3, raising=False)
+    lib, _, _ = _ready(tmp_path)
+    lib.cfg.categories = ["projects"]
+    other = service.leftovers.lock_folder(lib.root)
+    assert "another process is at work" in _error(lib.owner_write(*PROFILE))
+    lib.cfg.refresh_minutes = 0
+    assert OWN in asyncio.run(lib.call("memory_index", {}))  # reads go on
+    assert lib.refresh_state == "failed" and not (lib.root / REL).exists()
+    other.close()
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+def test_two_servers_that_start_at_once_make_one_copy(tmp_path, monkeypatch):
+    lib, _ = _new(tmp_path)
+    _killed_copy(lib.root)
+    one, two = (service.MemoryLibrary(lib.cfg) for _ in range(2))
+    ran = _on_git(monkeypatch)
+
+    async def check():
+        await asyncio.gather(one.refresh(), two.refresh())
+    asyncio.run(check())
+    _whole(one), _whole(two)
+    assert ran.count("clone") == 1
