@@ -337,6 +337,11 @@ def test_a_save_keeps_the_mode_of_the_file(tmp_path):
     _git_out(lib.root, "commit", "-qm", "mode"), _git_out(lib.root, "push", "-q")
     asyncio.run(lib.owner_write(*SECOND))
     assert _git_out(lib.root, "ls-tree", "HEAD", REL).startswith("100755")
+    (lib.root / REL).chmod(0o600)
+    before = (lib.root / REL).stat().st_mode
+    _git_out(lib.root, "config", "core.fileMode", "false")
+    asyncio.run(lib.owner_write(REL, "# Third\n", "third"))
+    assert (lib.root / REL).stat().st_mode == before
 
 
 def test_a_save_is_put_on_top_of_what_somebody_pushed_to_another_part_of_the_file(tmp_path, monkeypatch):
@@ -673,19 +678,69 @@ def test_a_save_where_no_branch_follows_the_remote_says_so(tmp_path, at):
     assert not (lib.root / REL).exists()
 
 
-@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="nothing is read-only for this user")
-def test_a_folder_that_can_not_be_written_is_still_read_and_says_so(tmp_path):
+def test_a_folder_that_can_not_be_written_is_still_read_and_says_so(tmp_path, monkeypatch):
     lib, _, _ = _ready(tmp_path)
     lib.cfg.categories, lib.cfg.refresh_minutes = ["projects"], 0
-    (lib.root / ".git").chmod(0o555)
-    try:
+
+    def refused(*_args):
+        raise PermissionError(13, "Permission denied", str(lib.root))
+    with monkeypatch.context() as patch:
+        patch.setattr(service.leftovers, "write_mark", refused)
         assert OWN in asyncio.run(lib.call("memory_index", {}))
-        assert lib.refresh_state == "failed" and "can't be used" in lib.refresh_error
-        assert "can't be used" in _error(lib.owner_write(*SECOND))
-    finally:
-        (lib.root / ".git").chmod(0o755)
+        assert lib.refresh_state == "failed" and "can't be used: Permission denied" in lib.refresh_error
+        assert "can't be used: Permission denied" in _error(lib.owner_write(*SECOND))
     asyncio.run(lib.owner_write(*SECOND))
     _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("what", [".git", "the folder"])
+def test_a_file_in_place_of_the_clone_is_named_each_time(tmp_path, what):
+    """And the folder is let go: the next step isn't told that another process is at work there."""
+    lib, _ = _new(tmp_path)
+    if what == ".git":
+        lib.root.mkdir()
+        (lib.root / "mine.txt").write_text("mine")
+    (lib.root / ".git" if what == ".git" else lib.root).write_text("mine")
+    for _ in range(2):
+        with contextlib.suppress(service.ToolError):
+            asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "failed" and lib.refresh_error and "another process" not in lib.refresh_error
+        assert "not saved" in _error(lib.owner_write(*SECOND))
+    assert (lib.root / ".git" if what == ".git" else lib.root).read_text() == "mine"
+
+
+def test_a_clean_up_that_fails_lets_the_folder_go_and_the_save_stands(tmp_path, monkeypatch):
+    lib, _, _ = _ready(tmp_path)
+
+    def refused(_path):
+        raise OSError(39, "Directory not empty")
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "remove_tree", refused)
+        assert asyncio.run(lib.owner_write(REL, "# First\n", "first"))["pushed"]
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("how", ["the branch is gone", "an old commit in an empty library"])
+def test_a_save_keeps_the_library_s_other_files_when_the_remote_has_no_such_branch(tmp_path, monkeypatch, how):
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "t"), monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+    lib, _, _ = _ready(tmp_path)
+    if how == "the branch is gone":
+        _git_out(lib.root, "config", "fetch.prune", "true")
+        _git_out(tmp_path, "-C", lib.cfg.repo, "branch", "-m", "main", "renamed")
+        kept = OWN
+    else:
+        lib.cfg.repo, lib.root, kept = str(tmp_path / "empty.git"), tmp_path / "second", "old.md"
+        _git_out(tmp_path, "init", "-q", "--bare", "-b", "main", lib.cfg.repo)
+        asyncio.run(lib.refresh(force=True))
+        (lib.root / kept).write_text("old\n")
+        _git_out(lib.root, "add", kept), _git_out(lib.root, "commit", "-qm", "old")
+        head = _git_out(lib.root, "rev-parse", "HEAD")
+        _git_out(lib.root, "notes", "--ref", service.RECORD_REF, "add", "-m", head, head)
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+    assert kept in _git_out(lib.root, "ls-tree", "-r", "--name-only", "HEAD").split("\n")
 
 
 def test_a_save_to_an_ignored_file_is_refused_and_changes_nothing(tmp_path):
@@ -984,7 +1039,7 @@ def test_a_first_copy_that_took_too_long_is_made_again(tmp_path, monkeypatch):
     def too_long(args):
         asked.append(args)
         if len(asked) == 1:
-            Path(args[-1]).parent.mkdir()
+            Path(args[-1]).parent.mkdir(exist_ok=True)
             _killed_copy(Path(args[-1]))
             return 124, "", "[timed out after 300s]"
         return None
