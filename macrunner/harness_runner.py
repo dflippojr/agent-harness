@@ -48,7 +48,7 @@ from harness import projects  # noqa: E402
 from harness.changes import (MAX_DIFF_CHARS, MAX_SCAN_COMMITS, SCAN_COVERS, published, repo_diffs,  # noqa: E402
                              workspace_changes)
 from harness.compat import CLIENT_PROTOCOLS, MAC_CLIENT_VERSION, RUNNER_RESULT_BYTES  # noqa: E402
-from harness.fileops import (FILE_TOOLS, CappedStream, FileOps, ProcessLineSearch, ToolError,  # noqa: E402
+from harness.fileops import (FILE_TOOLS, TIME_OUT_NOTE, CappedStream, FileOps, ProcessLineSearch, ToolError,  # noqa: E402
                              SizeUnknown, dir_size, remove_tree, resolve_path)
 from harness.updater import apply_update, owed_handoff, schedule_launchd_handoff, update_status  # noqa: E402
 
@@ -417,7 +417,7 @@ class Executor:
         code = proc.returncode
         if timed_out:
             code = 124
-            output += f"\n[command timed out after {timeout}s]"
+            output += f"\n{TIME_OUT_NOTE}{timeout}s]"
         elif code is not None and code < 0:
             output += f"\n[killed by signal {-code}]"
         return {"code": code, "output": output}

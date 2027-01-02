@@ -23,6 +23,10 @@ PYTEST_RESULT = re.compile(r"(?:no tests ran|\d+ (?:failed|passed|skipped|desele
                            r"subtests)\b).* in \d[\d.]*s(?: \([^()]*\))?$")
 PYTEST_FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b")
 SUMMARY = "short test summary info"
+# What the lines of pytest's list begin with.
+LIST_WORDS = ("FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS", "PASSED", "RERUN", "SUBFAILED", "SUBPASSED", "SUBSKIPPED")
+COLLECTING = " ERROR collecting "         # over the traceback of a file or folder that could not be read, with its whole name
+SKIP, PLAIN, LISTED, CERTAIN = range(4)     # how far a line can be taken for one of the list: see `_places`
 PYTEST_SECTIONS = ("test session starts", "ERRORS", "FAILURES", "XFAILURES", "PASSES", "XPASSES")
 GENERIC_LINE = re.compile(r"(?i)(error|fail)")
 # Timings ("1.23s", "45ms"), PIDs, and hex addresses must not split otherwise-identical failures.
@@ -92,18 +96,34 @@ def _replace_pids(text: str) -> str:
     return "".join(out)
 
 
-def _split_node_id(text: str, error: bool) -> tuple[str, str]:
+def _after_a_file(text: str, end: int) -> bool:
+    return PYTEST_FILE.search(text, max(0, end - 20), end) is not None
+
+
+def _split_unread(text: str, certain: bool) -> tuple[str, str]:
+    """(name, message) of an `ERROR` line for a file or a folder that could not be read; ('', '') where that can't be told.
+    Its message can name a test, and its name can have spaces. Without the title that gives the name, a name with a space
+    is only taken from a `certain` line: elsewhere `ERROR my tests - no` can be any text. A name with both a space and
+    ` - ` can then be cut at the wrong ` - `."""
+    name = text.find("::")
+    first = text.find(" - ", 0, name if name >= 0 else len(text))
+    if first >= 0 and (" " not in text[:first] or (certain or name >= 0) and _after_a_file(text, first)):
+        return text[:first], text[first + 3:].strip()
+    if name >= 0 or not certain or " " not in text:
+        return "", ""
+    end = first
+    while end >= 0 and not _after_a_file(text, end):
+        end = text.find(" - ", end + 3)
+    end = first if end < 0 else end
+    return (text, "") if end < 0 else (text[:end], text[end + 3:].strip())
+
+
+def _split_node_id(text: str) -> tuple[str, str]:
     """(node id, message) of a summary line after its first word, where that names a test; else ('', '').
     A file, a test and its parameters can hold spaces and ` - `, which is also what comes before the message. Parameters
     end at the first `] - `, or with the line, as pytest leaves out a message that has no room."""
-    def after_a_file(end: int) -> bool:
-        return PYTEST_FILE.search(text, max(0, end - 20), end) is not None
     name = text.find("::")
-    first = text.find(" - ", 0, max(0, name))
-    # `ERROR` for a file or a folder that could not be read: it is its message that names a test.
-    if error and first >= 0 and (after_a_file(first) or " " not in text[:first]):
-        return text[:first], text[first + 3:].strip()
-    if name < 0 or not after_a_file(name):
+    if name < 0 or not _after_a_file(text, name):
         return "", ""
     dash, bracket = text.find(" - ", name), text.find("[", name)
     if bracket < 0 or 0 <= dash < bracket:
@@ -112,6 +132,18 @@ def _split_node_id(text: str, error: bool) -> tuple[str, str]:
     if end >= 0:
         return text[:end + 1], text[end + 4:].strip()
     return (text, "") if text.endswith("]") else ("", "")
+
+
+def _unread_names(lines: list[str]) -> dict[int, set[str]]:
+    """The files and folders that could not be read, from the titles over their tracebacks, by the length of the name."""
+    names: dict[int, set[str]] = {}
+    for line in lines:
+        if line[:1] == line[-1:] == "_":
+            title = line.strip("_")
+            if title.startswith(COLLECTING) and title.endswith(" "):
+                name = title[len(COLLECTING):-1]
+                names.setdefault(len(name), set()).add(name)
+    return names
 
 
 def _marker(line: str) -> str:
@@ -126,14 +158,16 @@ def _marker(line: str) -> str:
     return ""
 
 
-def _summary_lines(lines: list[str]) -> list[bool | None]:
-    """For each line of a log: True in pytest's list of failures, None where pytest never lists one, False where that can't
-    be told, so that a plain name still counts. Captured output can hold anything, pytest's own headings too, and a log can lack the heading of its list (cut,
+def _places(lines: list[str]) -> list[int]:
+    """For each line of a log, whether it is in pytest's list of failures. LISTED: yes. CERTAIN: yes, and no message of many
+    lines came before it in the list, so that it has the form of the list. SKIP: pytest never lists one there. PLAIN: that
+    can't be told, and only a name without spaces counts.
+    Captured output can hold anything, pytest's own headings too, and a log can lack the heading of its list (cut,
     `| tail`, `| grep`) or the result (`-qq`, a run that was stopped). What a test printed comes before the list, so the last
     heading before a result is the real one. Within the list a message can have many lines, when CI is set."""
     marks = [(n, mark) for n, line in enumerate(lines) if (mark := _marker(line))]
     marks.append((len(lines), "end"))
-    out: list[bool | None] = [False] * len(lines)
+    out = [PLAIN] * len(lines)
     begin, before, run = 0, "", []              # the run's first line, what ended the one before it, its headings
     for n, mark in marks:
         if mark in (SUMMARY, "section"):
@@ -142,28 +176,41 @@ def _summary_lines(lines: list[str]) -> list[bool | None]:
         has_result = mark in ("failed", "passed")
         lists = [at for at, heading in run if heading == SUMMARY]
         if not run and (mark == "failed" or mark == "end" and before in ("", "cut")):
-            out[begin:n] = [True] * (n - begin)         # nothing but the rest of a list, for all that can be seen
+            out[begin:n] = [LISTED] * (n - begin)         # nothing but the rest of a list, for all that can be seen
         for (at, heading), (until, following) in zip(run, [*run, (n, mark)][1:], strict=True):
             if heading == SUMMARY:
                 # one heading right after another: printed by a test, or a run with -qq before this one
-                value = not (has_result and following == SUMMARY)
+                value = PLAIN if has_result and following == SUMMARY else LISTED
             else:       # before the first list of a finished run nothing is listed; later it can be two runs at once
-                value = None if has_result and lists and at < lists[0] else False
+                value = SKIP if has_result and lists and at < lists[0] else PLAIN
             if has_result and lists and lists[-1] < at:
-                value = True
+                value = LISTED
             out[at:until] = [value] * (until - at)
+            if heading == SUMMARY and value == LISTED:
+                listed = at + 1
+                while listed < until and lines[listed].startswith(LIST_WORDS):
+                    out[listed] = CERTAIN
+                    listed += 1
         begin, before, run = n + 1, mark, []
     return out
 
 
-def _parse_pytest_summary_line(line: str, in_summary: bool = True) -> tuple[str, str, str] | None:
-    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length. Without `in_summary` only a name without
-    spaces counts, since a line from elsewhere can name a test further on."""
-    word = PYTEST_WORD.match(line) if in_summary else None
+def _parse_pytest_summary_line(line: str, place: int = LISTED,
+                               unread: dict[int, set[str]] | None = None) -> tuple[str, str, str] | None:
+    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length. `unread`: see `_unread_names`. In a PLAIN
+    `place` only those and names without spaces count, since a line from elsewhere can name a test further on."""
+    word = PYTEST_WORD.match(line)
     if word is not None:
-        nodeid, message = _split_node_id(line[word.end():].rstrip(), word[1] == "ERROR")
-        if nodeid:
-            return word[1].lower(), nodeid, message
+        text, error = line[word.end():].rstrip(), word[1] == "ERROR"
+        for size, names in sorted((unread or {}).items(), reverse=True) if error else ():
+            if text[:size] in names and (len(text) == size or text.startswith(" - ", size)):
+                return "error", text[:size], text[size + 3:].strip()
+        if place >= LISTED:
+            nodeid, message = _split_unread(text, place == CERTAIN) if error else ("", "")
+            if not nodeid:
+                nodeid, message = _split_node_id(text)
+            if nodeid:
+                return word[1].lower(), nodeid, message
     if line.startswith("FAILED"):
         kind, start = "failed", 6
     elif line.startswith("ERROR"):
@@ -206,8 +253,9 @@ def parse_pytest(log: str) -> list[dict]:
     locations = [(m.group(1), int(m.group(2)), m.group(3)) for m in PYTEST_LOCATION.finditer(log)]
     found: list[dict] = []
     lines = log.splitlines()
-    for raw, in_summary in zip(lines, _summary_lines(lines), strict=True):
-        parsed = None if in_summary is None else _parse_pytest_summary_line(raw, in_summary)
+    unread = _unread_names(lines)
+    for raw, place in zip(lines, _places(lines), strict=True):
+        parsed = None if place == SKIP else _parse_pytest_summary_line(raw, place, unread)
         if parsed is None:
             continue
         kind, nodeid, message = parsed

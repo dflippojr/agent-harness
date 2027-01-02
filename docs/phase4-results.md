@@ -49,8 +49,16 @@ the runner's PATH puts it first.)
   continues after wake.
 - **Waiting.** A Mac session whose runner is offline goes to `waiting_target`, gives up the GPU slot, emits
   `target_waiting` (ntfy notification) and continues on `target_online` (the notification is replaced through the
-  same ntfy sequence id). This happens before the workspace is prepared, before each tool call, and during a call
-  whose runner drops off.
+  same ntfy sequence id). This happens before the workspace is prepared, before each tool call, and when the runner drops
+  off during a call, the clone, the fetch before a follow-up, the making of an approval card or the size check after a
+  command. Cancel and a stop of the Server then don't wait for the Mac. A run that has ended gives up the GPU before its
+  branch is saved. When the Mac drops off during that save, the session says that the branch wasn't saved yet. It is saved
+  when the Mac is back, before anything else of a new message or a review.
+- **Nothing twice.** The id of a clone, fetch or save stays on the session until its answer is recorded. If the Mac slept
+  through it and the run was cancelled or the Server was restarted, the Server asks for the same id when the Mac is back.
+  The runner goes on with that request or answers it from its recent results. A message that comes meanwhile is queued, and
+  its run begins after that; a review or an erase waits. After an old fetch, a run makes its own,
+  since what the old one brought can be hours old.
 - **Keeping the Mac awake.** Polls return `keep_awake` while any of the runner's sessions is `running` (not while
   queued or waiting for an approval). The runner then holds `caffeinate -i -w <runner pid>`. Lid close still sleeps.
 

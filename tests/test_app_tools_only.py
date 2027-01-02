@@ -250,6 +250,16 @@ def test_codex_command_switches_off_every_builtin_tool(tmp_path):
     assert "environments" not in agent._turn_start_params("hi")
 
 
+@pytest.mark.parametrize("kind", [{"tools_only": True}, {"split": True}], ids=["App-tools-only", "split"])
+def test_every_codex_setting_for_sub_agents_is_off_in_a_session_without_an_environment(tmp_path, kind):
+    relay = McpRelay(session_id="abc", backend=_backend(), server=None)
+    command = CodexSession(session_id="abc", workspace=tmp_path, backend=_backend(), sandbox=SandboxConfig(),
+                           system_prompt="s", mcp=relay, mcp_token="t", **kind).command()
+    overrides = [command[i + 1] for i, arg in enumerate(command) if arg == "-c"]
+    assert sorted(o for o in overrides if o.startswith(("agents.", "features.multi_agent", "features.collab"))) == [
+        "agents.enabled=false", "features.multi_agent=false", "features.multi_agent_v2=false"]
+
+
 FAKE_TOOLS_ONLY_CLAUDE = FAKE_MCP_CLAUDE.replace('name = "mcp__harness__" + step["tool"]',
                                                  'name = step.get("raw") or "mcp__harness__" + step["tool"]')
 
@@ -401,7 +411,8 @@ def test_hosted_codex_reaches_only_app_tools_and_starts_without_builtins(tmp_pat
 
 
 @pytest.mark.skipif(NODE is None, reason="node is needed to run the relay")
-@pytest.mark.parametrize("item", ["commandExecution", "fileChange", "imageView", "dynamicToolCall"])
+@pytest.mark.parametrize("item", ["commandExecution", "fileChange", "imageView", "dynamicToolCall",
+                                  "subAgentActivity", "collabAgentToolCall"])
 def test_hosted_codex_stops_if_a_builtin_tool_runs_anyway(tmp_path, item):
     s, _, _, _ = _tools_only_codex(tmp_path, [{"builtin": item}])
     assert s["status"] == "failed"
