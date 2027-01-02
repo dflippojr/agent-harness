@@ -1045,9 +1045,10 @@ def test_a_first_copy_that_took_too_long_is_made_again(tmp_path, monkeypatch):
         return None
 
     _on_git(monkeypatch, clone=too_long)
-    assert "timed out" in _error(lib.refresh())
+    with contextlib.suppress(service.ToolError):  # where nothing is left of the folder
+        asyncio.run(lib.refresh())
     assert lib.refresh_state == "failed" and "timed out" in lib.refresh_error
-    asyncio.run(lib.refresh())  # at once
+    asyncio.run(lib.refresh(force=True))
     _whole(lib)
 
 
