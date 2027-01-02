@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import stat
 from pathlib import Path
 
@@ -412,7 +413,7 @@ def test_a_fork_keeps_a_file_that_only_the_rules_of_the_checkpoint_name(tmp_path
     asyncio.run(body())
 
 
-def rules_that_name_themselves(ws: Path) -> list[str]:
+def uncommitted_rules_that_name_themselves(ws: Path) -> list[str]:
     write(ws, {".gitignore": f"{RULES}.gitignore\n"})
     return [".gitignore", "made.txt", "build/kept.js"]
 
@@ -424,7 +425,7 @@ def untracked_rules_in_a_folder(ws: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("how", ["from before", "no readable index", "new"])
-@pytest.mark.parametrize("rules", [rules_that_name_themselves, untracked_rules_in_a_folder])
+@pytest.mark.parametrize("rules", [uncommitted_rules_that_name_themselves, untracked_rules_in_a_folder])
 def test_merge_of_a_fork_keeps_the_files_that_rules_named_which_the_checkpoint_lacks(tmp_path, rules, how):
     """The rule file names itself, so a checkpoint that doesn't say what was ignored lacks it as well as the files."""
     async def body():
@@ -463,7 +464,7 @@ def test_what_a_tracked_rule_file_says_now_isnt_taken_for_what_it_said_then(tmp_
     """It names itself, then and now, but not the same files. None: it is gone."""
     async def body():
         m, sid, ws, src = await session(tmp_path)
-        turn = old(m, sid, rules_that_name_themselves(ws))
+        turn = old(m, sid, uncommitted_rules_that_name_themselves(ws))
         write(ws, {".gitignore": now})
         before = files(ws)
         with pytest.raises(HarnessError, match=f"nothing was rewound: .*'.gitignore'.* {FORK}"):
@@ -484,7 +485,7 @@ def test_what_a_tracked_rule_file_says_now_isnt_taken_for_what_it_said_then(tmp_
 def test_a_rewind_doesnt_take_files_away_when_the_rules_that_named_themselves_dont_any_more(tmp_path, changed_since):
     async def body():
         m, sid, ws, _ = await session(tmp_path)
-        turn = old(m, sid, rules_that_name_themselves(ws))
+        turn = old(m, sid, uncommitted_rules_that_name_themselves(ws))
         write(ws, {".gitignore": RULES, "app.py": "VALUE = 70\n"})
         if changed_since:       # no other ignored file is there, which would refuse the rewind by itself
             write(ws, {"made.txt": "only copy\n"})
@@ -900,6 +901,132 @@ def test_a_folder_that_an_undone_rewind_makes_again_isnt_wider_than_it_was(tmp_p
         with failing(monkeypatch, fails), pytest.raises(HarnessError):
             await m.rewind(sid, turn)
         assert files(ws) == before and [mode(ws / name) for name in ("own", "own/deep", "links")] == [0o700] * 3
+        await m.stop()
+
+    asyncio.run(body())
+
+
+# What is at a path, at the checkpoint and now, and the permissions that it has now. A clone is a folder with a `.git`.
+KINDS = {"nothing": [0], "file": [0o600, 0o640, 0o644, 0o664, 0o755], "folder": [0o700, 0o711, 0o744, 0o750, 0o755, 0o775], "link": [0],
+         "clone": [0o700, 0o755, 0o775], "empty clone": [0o700, 0o755]}
+
+
+def make(at: Path, kind: str, text: str, bits: int) -> None:
+    if kind != "nothing":
+        at.parent.mkdir(exist_ok=True)
+    if kind == "file":
+        at.write_text(text)
+    elif kind == "link":
+        at.symlink_to(text.strip())
+    elif kind != "nothing":
+        at.mkdir()
+        if kind != "folder":
+            sh(at.parent, "init", "-q", at.name)
+        if kind != "empty clone":
+            (at / f"{text.strip()}.in").write_text(text)
+            (at / f"{text.strip()}.in").chmod(0o644)
+    if bits:
+        at.chmod(bits)
+    if kind != "nothing":
+        at.parent.chmod(0o700)
+
+
+def table(ws: Path, entries: list[str]) -> dict:
+    """What is there by now: of each entry its kind and permissions, those of the folder around it, and of the files in it."""
+    found = {}
+    for entry in entries:
+        for path in (ws / entry, *sorted((ws / entry).glob("*.in")), (ws / entry).parent):
+            there = os.lstat(path).st_mode if os.path.lexists(path) else 0
+            found[path.relative_to(ws).as_posix()] = "nothing" if not there else "link" if stat.S_ISLNK(there) else \
+                f"{'folder' if stat.S_ISDIR(there) else 'file'} {stat.S_IMODE(there):o}"
+    return found
+
+
+@pytest.mark.parametrize("fails", ["", "files", "record"])
+def test_the_permissions_of_whatever_takes_the_place_of_whatever(tmp_path, monkeypatch, fails):
+    """With the umask 022. Each entry is alone in a folder that only its owner can enter, which goes and comes with it. What takes
+    the place of another kind gets git's usual permissions, and a file no more of them than the folder had that was there."""
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        cases = {f"{then}-{now}-{bits:o}/it".replace(" ", "_"): (then, now, bits)
+                 for then in KINDS for now in KINDS for bits in KINDS[now] if then != "empty clone" and (then, now) != ("nothing",) * 2}
+        for name, (then, _, _) in cases.items():
+            make(ws / name, then, "then\n", 0)
+        turn = checkpoint(m, sid)
+        for name, (_, now, bits) in cases.items():
+            if (ws / name).parent.exists():
+                shutil.rmtree((ws / name).parent)
+            make(ws / name, now, "now\n", bits)
+        before, wide, real, mkdir = table(ws, [*cases]), [], checkpoints.Store._git, os.mkdir
+
+        def narrow(at: str) -> None:        # as soon as it is made
+            for path, was in before.items():
+                there = ws / path
+                if (not at or at == str(there)) and " " in was and there.exists() and not there.is_symlink() \
+                        and was[:4] == ("fold" if there.is_dir() else "file") and mode(there) & 0o666 & ~int(was.split()[1], 8):
+                    wide.append((path, was, oct(mode(there))))
+
+        def look(self, workspace, index, *args, **options):
+            done = real(self, workspace, index, *args, **options)
+            if "checkout-index" in args and workspace == ws:
+                narrow("")
+            return done
+
+        def looked_at(path, *args, **options):
+            mkdir(path, *args, **options)
+            if str(path).startswith(f"{ws}/"):
+                narrow(str(path))
+        monkeypatch.setattr(checkpoints.Store, "_git", look)
+        monkeypatch.setattr(os, "mkdir", looked_at)
+        if fails:
+            with failing(monkeypatch, fails), pytest.raises(HarnessError):
+                await m.rewind(sid, turn)
+            # A folder is made again with no more than the umask gives, and with what its owner needs to write in it.
+            assert table(ws, [*cases]) == {path: was.replace("folder 775", "folder 755") if "clone-775" not in path else was
+                                           for path, was in before.items()}
+        else:
+            await m.rewind(sid, turn)
+            want = {}
+            for name, (then, now, bits) in cases.items():
+                around = name.rpartition("/")[0]
+                held = "nothing" if then == "nothing" else "folder 755" if now == "nothing" else "folder 700"
+                if then == "file":
+                    shut = {0o700: 0o600, 0o711: 0o600, 0o744: 0o600, 0o750: 0o640, 0o755: 0o644, 0o775: 0o644}
+                    kept = bits if now == "file" else 0o644 if now in ("nothing", "link") else shut[bits]
+                    want[name] = f"file {kept & 0o666:o}"
+                elif then in ("folder", "clone"):
+                    kept = bits if now in ("clone", "empty clone") else bits & 0o755 if now == "folder" else 0o755
+                    want |= {name: f"folder {kept:o}", f"{name}/then.in": "file 644"}
+                else:
+                    want[name] = then
+                want[around] = held
+            assert table(ws, [*cases]) == want
+        assert wide == []
+        await m.stop()
+
+    usual = os.umask(0o022)
+    try:
+        asyncio.run(body())
+    finally:
+        os.umask(usual)
+
+
+@pytest.mark.parametrize("fails", ["files", "record"])
+@pytest.mark.parametrize("inside", [["lib/in.txt", "key"], ["lib/in.txt"], []], ids=["clone and file", "clone", "clone without files"])
+def test_the_folder_around_a_clone_isnt_wider_after_an_undone_rewind(tmp_path, monkeypatch, inside, fails):
+    async def body():
+        m, sid, ws, _ = await session(tmp_path)
+        turn = checkpoint(m, sid)
+        write(ws, dict.fromkeys((f"private/deep/{name}" for name in inside), "1\n"))
+        (ws / "private/deep/lib").mkdir(parents=True, exist_ok=True)
+        sh(ws / "private/deep/lib", "init", "-q")
+        for name in ("private/deep/lib", "private/deep", "private"):
+            (ws / name).chmod(0o700)
+        before = files(ws)
+        with failing(monkeypatch, fails), pytest.raises(HarnessError):
+            await m.rewind(sid, turn)
+        assert files(ws) == before and (ws / "private/deep/lib/.git").is_dir()
+        assert [oct(mode(ws / name)) for name in ("private", "private/deep", "private/deep/lib")] == ["0o700"] * 3
         await m.stop()
 
     asyncio.run(body())

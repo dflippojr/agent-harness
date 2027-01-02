@@ -78,7 +78,7 @@ class Plan:
     aside: dict[str, Path] = field(default_factory=dict)    # those of `dirs` that a restore took away, and where they are
     left: set[str] = field(default_factory=set)     # files that stay although `tree` lacks them
     undoes: "Plan | None" = None    # the plan that this one takes back; what is left to do is looked up then
-    modes: dict[str, int] = field(default_factory=dict)     # the permissions of what a restore found: its files and their folders
+    modes: dict[str, int] = field(default_factory=dict)     # what a restore found: kind and permissions (`st_mode`)
 
     def back(self) -> "Plan":
         """The plan for `restore` that takes this one back, however far it got."""
@@ -722,11 +722,9 @@ class Store:
             if undoes:
                 plan = self._rest_of(workspace, undoes, Path(tmp))
             plan.modes.update(undoes.modes if undoes else {})
-            for rel in {at for path in [*plan.extra, *plan.changed] for at in (path, *_above(path))} - plan.modes.keys():
+            for rel in {at for path in [*plan.dirs, *plan.extra, *plan.changed] for at in (path, *_above(path))} - plan.modes.keys():
                 with contextlib.suppress(OSError):
-                    found = os.lstat(workspace / rel).st_mode
-                    if stat.S_ISDIR(found) or stat.S_ISREG(found):
-                        plan.modes[rel] = stat.S_IMODE(found)
+                    plan.modes[rel] = os.lstat(workspace / rel).st_mode
             for rel in plan.dirs:                           # a clone made after the checkpoint goes, .git and all
                 failures += self._remove_dir(workspace, rel) if own else self._put_aside(workspace, rel, plan)
                 if failures and not own:    # the rest would remove its files, or write over it
@@ -751,11 +749,14 @@ class Store:
         return failures
 
     def _write(self, workspace: Path, index: Path, plan: Plan) -> list[str]:
-        """Write the files `plan.changed` from `index`. One that is in `plan.modes` is at no moment wider than it was."""
+        """Write the files `plan.changed` from `index`. One that is in `plan.modes` is at no moment wider than what was there."""
         failures, groups = [], {}
         _make_folders(workspace, plan)
+        probe = index.with_name("usual")        # the umask can't be asked for without changing it
+        probe.touch(mode=0o777)
+        usual = 0o777 & ~probe.stat().st_mode
         for path in plan.changed:
-            groups.setdefault(_umask(plan.modes[path]) if path in plan.modes else -1, []).append(path)
+            groups.setdefault(_umask(plan.modes.get(path, 0), usual), []).append(path)
         for umask, paths in groups.items():
             result = self._git(workspace, index, "checkout-index", "-f", "-z", "--stdin", input_="\0".join(paths) + "\0",
                                check=False, umask=umask)
@@ -798,7 +799,7 @@ class Store:
                 for part in rel.split("/")[:-1]:
                     folder /= part
                     if not projects._is_folder(folder):
-                        folder.mkdir()          # fails on a link
+                        folder.mkdir(mode=_folder_mode(plan, folder.relative_to(workspace).as_posix()))     # fails on a link
                 os.rename(at, workspace / rel)
                 del plan.aside[rel]
             except OSError as e:
@@ -927,9 +928,22 @@ def files_of(workspace: Path, commit: str) -> dict[str, str]:
     return {path: kind for kind, _, path in entries if not kind.startswith("160000 ")}
 
 
-def _umask(mode: int) -> int:
-    """With this umask git makes a file that can be read and written as `mode` says, and run by those who can read it, if at all."""
-    return 0o777 & ~(mode & 0o666 | (mode & 0o444) >> 2)
+def _umask(was: int, usual: int) -> int:
+    """The umask with which git makes a file where `was` (`st_mode`, 0 for nothing) has been; -1 for the `usual` one. A file keeps
+    who can read and write it. In the place of a folder it gets the usual permissions, but only for those who could look into that."""
+    if stat.S_ISDIR(was):
+        was = was & (was & 0o111) * 6 | 0o600       # without the right to enter a folder, the one to read it opens nothing
+    elif stat.S_ISREG(was):
+        usual = 0
+    else:
+        return -1
+    return usual | 0o777 & ~(was & 0o666 | (was & 0o444) >> 2)      # those who can read it can run it, if anybody
+
+
+def _folder_mode(plan: Plan, at: str) -> int:
+    """For `mkdir`: what a folder there had, and the usual permissions when there was none."""
+    was = plan.modes.get(at, 0)
+    return (stat.S_IMODE(was) if stat.S_ISDIR(was) else 0o777) | 0o700
 
 
 def _make_folders(workspace: Path, plan: Plan) -> None:
@@ -937,7 +951,7 @@ def _make_folders(workspace: Path, plan: Plan) -> None:
     for at in sorted({at for path in plan.changed for at in _above(path)}):
         if not os.path.lexists(workspace / at) and all(projects._is_folder(workspace / above) for above in _above(at)):
             with contextlib.suppress(OSError):      # git says what is wrong
-                (workspace / at).mkdir(mode=plan.modes.get(at, 0o777) | 0o700)
+                (workspace / at).mkdir(mode=_folder_mode(plan, at))
 
 
 def reset_branch(workspace: Path, head: str, branch: str) -> None:
