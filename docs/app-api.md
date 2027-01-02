@@ -1141,12 +1141,13 @@ repository's statement as the runner sends it and refuses a Merge only when it i
 503 `secret_scan_unavailable` ("this runner's build does not state the net diff a merge applies; update the runner")
 when a repo states neither, or both, and leaves the base branch as it was. Changes and Push don't need it.
 Merge and Push use the default snapshotting mode before applying the gate, and publish exactly the commit that
-was scanned. On the tower they answer 409 unless the workspace root is a repository with the session branch
-checked out, and 503 `secret_scan_unavailable` when the scan can't read the workspace's git history.
+was scanned. On the tower and on a Mac Runner they answer 409 unless the workspace root is a repository with the session
+branch checked out. On the tower they answer 503 `secret_scan_unavailable` when the scan can't read the workspace's git
+history.
 While a container of the session (its sandbox or its provider CLI) is still running, paused or restarting, they
 answer 409 `session_container_running`: send the session a message, since its next run stops or removes the
 container, or retry once it has stopped. When Docker can't be asked, they answer 503 `session_container_unknown`.
-A member's GitHub Push publishes the scanned commit by SHA and answers 409 ("the session branch changed; review again")
+A member's GitHub Push publishes the scanned commit itself and answers 409 ("the session branch changed; review again")
 when the managed branch is no longer at that commit.
 
 ```json
@@ -1177,8 +1178,14 @@ above), **409** `secret_scan_submodule_pointer` (`details: {submodules}`, Merge 
 in the session, and **503** `secret_scan_unavailable` if the scanner cannot run. They fail closed, so a broken install blocks them until it is
 fixed (`python -m harness.doctor` reports it; the daemon fetches the pinned release at start).
 An offline, timed-out or older runner also returns **503** `secret_scan_unavailable`: update or reconnect it.
-The runner checks `expect_head` after its own snapshot and publishes that immutable scanned commit. A changed
-branch returns **409** `secret_scan_head_changed` (review again), with nothing pushed or merged. Discard is never gated.
+The runner checks that the session branch is checked out before it scans and again before it publishes, for Merge also
+after any wait for the project's repository. Otherwise Merge and Push return **409** ("the workspace is not on agent/…;
+ask the agent to switch back to it"). It publishes the scanned commit itself, `expect_head`, and only while the session
+branch is at it after the runner's own snapshot. A changed
+branch returns **409** `secret_scan_head_changed` (review again), with nothing pushed or merged. A runner whose
+`scan_input` does not repeat the session's `branch` is from before these checks: Merge and Push return **503**
+`secret_scan_unavailable` until it is updated with `harness update`. Changes is not affected. Discard is never
+gated.
 
 - `POST /api/v1/sessions/{id}/secret-findings/fix` adds one draft review comment per open finding in the diff, naming
   the rule and line and never the value. Send them with `review-comments/send`. A finding with a `"commit"` has no

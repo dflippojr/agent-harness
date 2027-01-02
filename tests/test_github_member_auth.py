@@ -773,7 +773,7 @@ def test_member_push_publishes_the_scanned_commit(tmp_path, fake):
         detail = asyncio.run(m._push_member_github(s, project, ws, row, scanned))
         assert detail == f"pushed {s['branch']} to alice/app"
         push_call = [c for c in fake.git_calls() if "push" in c["argv"]][-1]
-        assert push_call["argv"][-1] == f"{scanned}:refs/heads/{s['branch']}"
+        assert push_call["argv"][-1] == f"{scanned}^{{commit}}:refs/heads/{s['branch']}"
         bare = Path(fake.server["repos"]["alice/app"]["path"])
         assert _git(bare, "rev-parse", s["branch"]).strip() == scanned
         # the managed branch must be at the commit the caller names
@@ -782,6 +782,26 @@ def test_member_push_publishes_the_scanned_commit(tmp_path, fake):
                                repos_dir(m.cfg, s["owner_id"]),
                                s["branch"], "0" * 40)
         assert e.value.status == 409
+    finally:
+        close(client)
+
+
+@pytest.mark.parametrize("kind", ["heads", "tags"])
+@needs_host_git
+def test_member_push_publishes_the_scanned_commit_itself(tmp_path, fake, kind):
+    client, m, ids = setup(tmp_path, fake)
+    try:
+        from harness import projects
+        s, project, ws, row = _member_session(client, m, fake, ids, "s-itself")
+        managed, bare = Path(row["repo"]), Path(fake.server["repos"]["alice/app"]["path"])
+        other = _git(managed, "rev-parse", "HEAD").strip()
+        (ws / "feature.txt").write_text("feature\n", encoding="utf-8")
+        projects.snapshot(ws, "scanned work")
+        scanned = projects.head(ws)
+        _git(managed, "update-ref", f"refs/{kind}/{scanned}", other)
+        asyncio.run(m._push_member_github(s, project, ws, row, scanned))
+        assert _git(managed, "rev-parse", f"refs/heads/{s['branch']}").strip() == scanned
+        assert _git(bare, "rev-parse", f"refs/heads/{s['branch']}").strip() == scanned
     finally:
         close(client)
 

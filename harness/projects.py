@@ -3619,7 +3619,7 @@ def _changed_files(raw: str) -> tuple[list[str], list[str], list[str], set[str]]
     to store, those that are repositories, and those in conflict that are in the work tree."""
     submodule, fields = f"{GITLINK:o}", raw.split("\0")
     gone, there, repositories, unmerged = {}, {}, {}, set()      # in git's order
-    for meta, path in zip(fields[::2], fields[1::2], strict=False):
+    for meta, path in zip(fields[::2], fields[1::2]):  # noqa: B905 - not in Python 3.9
         before, now, _, _, status = meta.removeprefix(":").split(" ")
         if now == "000000":
             gone[path] = True
@@ -4903,6 +4903,8 @@ def publish_local(project: Project, workspace: Path, branch: str, source_ref: st
     that the session saved last, from the Server's own record. Otherwise somebody added to it there: GitError. With
     `ahead_stays`, a saved branch that contains this one stays as it is. `may` is as for `merge`.
 
+    The commit itself is published: the scanned one, `source_ref`, or else the one that the branch is at.
+
     Push from the isolated workspace into the trusted source so receive-pack (and its hooks) run in the source,
     not upload-pack inside the agent-writable clone.
     """
@@ -4940,21 +4942,36 @@ def _publish_local(src: Path, workspace: Path, branch: str, source_ref: str | No
                            "its branch (with --allow-unrelated-histories if git asks for it); then it can be saved. "
                            "Merging also brings back what those commits hold: if something was removed on purpose, a "
                            "secret say, don't merge, and ask the person who runs the server to delete the saved branch")
-    git(workspace, "push", "--quiet", "--no-verify", *lease, str(src), f"{commit}:{ref}")
+    git(workspace, "push", "--quiet", "--no-verify", *lease, str(src), f"{commit}^{{commit}}:{ref}")
     return commit
+
+
+class OffBranch(Refusal):
+    """The workspace is not where a review may publish from (`check_on_branch`)."""
+
+
+def check_on_branch(workspace: Path, branch: str, action: str) -> None:
+    """Refuse `action`, a merge or a push, unless the workspace is a repository with the session's `branch` checked out.
+    The Server asks it of a session on its own computer and a runner of one on its own, so both are told the same."""
+    if not (workspace / ".git").exists():
+        raise OffBranch(f"{action} refused: the workspace is not a git repository")
+    ref = git(workspace, "symbolic-ref", "-q", "HEAD", check=False, read_only=True)
+    if ref.out.strip() != f"refs/heads/{branch}":
+        raise OffBranch(f"{action} refused: the workspace is not on {branch}; ask the agent to switch back to it")
 
 
 def push(project: Project, workspace: Path, branch: str, source_ref: str | None = None) -> str:
     """Push the session branch to the URL source, with the daemon's (the user's) git credentials.
 
-    Pushes to `project.repo`, not the workspace's `origin` URL, which the agent can rewrite.
+    Pushes to `project.repo`, not the workspace's `origin` URL, which the agent can rewrite. The commit itself is pushed:
+    the scanned one, `source_ref`, or else the one that the branch is at.
     """
     if not is_url(project.repo):
         raise Refusal("push is for URL projects; local projects already have the branch", 400)
     commit = git(workspace, "rev-parse", "--verify", f"{source_ref or f'refs/heads/{branch}'}^{{commit}}",
                  read_only=True).out.strip()
     result = git(workspace, "push", "--quiet", "--no-verify", "--", project.repo,
-                 f"{commit}:refs/heads/{branch}", timeout=300, check=False)
+                 f"{commit}^{{commit}}:refs/heads/{branch}", timeout=300, check=False)
     if result.code != 0:
         raise GitError(f"push failed: {ending(result.text, project.repo)}", shown=_known_failure(result))
     # A push by URL updates no tracking ref; record it so cleanup and the secret scan see what was published.

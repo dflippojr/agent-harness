@@ -448,7 +448,7 @@ def _gitlink_changes(repo: Path, old: str, new: str, within: Path | None) -> lis
 def _gitlinks_in(fields: list[str]) -> list[tuple[str, str, str]]:
     """The submodule pointer changes in `--raw -z` fields: a `:<modes> <ids> <status>` field, then its path."""
     out = []
-    for meta, path in zip(fields[::2], fields[1::2], strict=False):
+    for meta, path in zip(fields[::2], fields[1::2]):  # noqa: B905 - not in Python 3.9
         parts = meta.lstrip(":").split()
         if len(parts) < 4 or GITLINK not in parts[:2]:
             continue
@@ -640,8 +640,8 @@ def _history(repo: Path, revisions: str, strict: bool) -> list[tuple[str, str, D
 def _commits(out: str) -> list[tuple[str, str, str]]:
     """(commit, parents, diff) for each commit in `git log -p` output written with `COMMIT_LINE`."""
     parts = COMMIT.split(out)  # [before, sha, parents, body, sha, parents, body, ...]
-    return [(sha, parents, body.removeprefix("\n"))
-            for sha, parents, body in zip(parts[1::3], parts[2::3], parts[3::3], strict=True)]
+    return [(sha, parents, body.removeprefix("\n"))   # three parts for each commit: the pattern has two groups
+            for sha, parents, body in zip(parts[1::3], parts[2::3], parts[3::3])]  # noqa: B905 - not in Python 3.9
 
 
 def published(repo: Path, commit: str, tips: list[str]) -> bool:
@@ -687,7 +687,7 @@ def repo_diffs(workspace: Path, base_commit: str | None = None, *, strict: bool 
     if names and strict:
         raise cannot_read(names[0], "it can't be opened")
     out += [{"repo": repo, "path": name, "files": [], "base": "", "diff": "", "head": "", "commits": [], "branch": "",
-             "subjects": [], "unread": ["."]} for repo, name in zip(closed, names, strict=True)]
+             "subjects": [], "unread": ["."]} for repo, name in zip(closed, names)]  # noqa: B905 - not in Python 3.9
     return out
 
 
@@ -765,7 +765,7 @@ def changes_from_diffs(diffs: list[dict], scan=None) -> dict:
     secret = None
     if scan is not None:
         secret, masked = scan(diffs)
-        for d, text in zip(diffs, masked, strict=False):
+        for d, text in zip(diffs, masked):  # noqa: B905 - not in Python 3.9
             d["diff"] = text
     repos = []
     budget = MAX_DIFF_CHARS

@@ -84,6 +84,12 @@ bounded net and commit diffs to the tower's pinned gitleaks scanner. The Mac nee
 Changes shows masked findings, audited owner dismissals and **Ask agent to fix**, including history findings.
 Push checks every commit since the session base; squash merge checks the net diff. Published history is dismiss-only.
 
+Merge and Push publish the session's own branch or nothing. The runner checks that the workspace is on that branch before
+the scan and again before it publishes; if the agent left it on another branch, ask the agent to switch back.
 The runner checks the scanned `expect_head` after snapshotting again; if it changed, review again before publishing.
+The scanned commit itself is published.
+A runner from before the branch check has to be updated with `harness update` before Merge or Push. The check stops
+nothing else there: sessions, Changes and Discard work as they did before. An updated runner also refuses by itself when
+the Server is the older one.
 An offline runner, a timeout or oversized input blocks Merge and Push. Protocol 2 still runs sessions but requires
 `harness update` before Merge or Push. Discard bypasses the scan. See [the API contract](app-api.md#secret-scan-before-push-and-merge).
