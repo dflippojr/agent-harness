@@ -578,6 +578,24 @@ on a new card.". One that a later request of the run can still match stays open.
   card cannot show the request. The result of the turn ends the run, and the cards still open then are closed with the note
   "The turn is over, so nothing waits for this decision any more.". No request can match a card in the former form, so it
   closes as soon as its call is asked again, a declined request included.
+- **When a card is answered that nothing waits for.** The CLI may go on without asking again. The session then reads as
+  `running`, unless another card is open, and its running time counts again. If the call comes back after all, a denial
+  still holds for it, and an approval as the next point says.
+- **How long an approval from before a restart holds.** It lets its call run once, and only until the CLI asks for
+  something that none of the cards left over from before the restart answers. The CLI is past the call that the restart cut
+  off then, and the same call later is a new one: the policy is asked first, and unless it refuses the call, a person
+  decides it on a new card. That is also so when the person approved the old card only after the other request. Several
+  cards that are asked again one after the other all hold, in any order. A card that closed at its deadline answers
+  nothing, so its call, when it is asked again, is such another request; that the card closed is none.
+  - A usage limit ends it too. Once the Server has started the CLI again, after the wait or with the API key, an unused
+    approval of such a card no longer holds, whether it was given before the limit, during the wait or later on.
+  - A card that is still open when its call comes back is taken by it, and the person's answer counts, also after another
+    request or a usage limit. The policy isn't asked again then.
+  - A request with the id of the old call is the same request, as ever: an unused approval holds for it also after
+    another request, a usage limit or another restart.
+  - After another restart of the Server this begins anew with the cards that are open then, also when the restart falls
+    into the wait for a usage limit. An approval that was given before that restart and not used is over,
+    except for a request with the id of its call.
 - **The deadline of a card** (`budgets.approval_timeout_seconds`). A card that a request waits for is denied and the run
   ends (`approval_expired`). A card that nothing waits for is closed with the note "Nobody decided it in time and nothing
   waits for it, so the run goes on without it.", and the run goes on. The session then no longer reads as

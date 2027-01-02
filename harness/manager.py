@@ -30,13 +30,13 @@ from .config import BUILTIN_BACKENDS, Config
 from .app_stores import EVERY_APP, SessionStores
 from .compaction import named_digests
 from .db import Database, finish_then_cancel, raise_pending_cancel
-from .session_store import link_may_approve
+from .session_store import JOB_ANSWER_CHARS, link_may_approve
 from .principal import OWNER_USER_ID, require_owner_allowlist, session_user_id
 from .runner_contract import RunnerError, NoRunnerHub, RunnerOffline
 from .runner import (ACTIVE, WAITING, admission_key, capped_app, END_PENDING, holds_place, hosted_refused,
                      base_unconfirmed, pull_request_branch, TARGET_REQUEST,
-                     INHERITED_BANNERS, MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SYSTEM_PROMPT, Runner, new_run,
-                     on_branch, remote_source, when_repository_is_free)
+                     INHERITED_BANNERS, MAC_REPO_PROMPT, MAC_SYSTEM_PROMPT, REPO_PROMPT, SCHEDULED_RUN, SYSTEM_PROMPT, Runner,
+                     new_run, on_branch, remote_source, when_repository_is_free)
 from .github_auth import MemberOps
 from .scheduler import GpuScheduler
 from .settings import app_allows
@@ -299,6 +299,7 @@ class Manager:
         self.runner = Runner(cfg, self.db, self.bus, self.scheduler, chat=chat, warmer=self.warmer, hub=self.hub)
         projects.find_sessions_with(self.runner.session_workspace)
         self.tasks: dict[str, asyncio.Task] = {}
+        self._cancels: dict[str, asyncio.Task] = {}     # session -> the end of its run that a cancel waits for
         self._key_activity_last_touch: dict[str, float] = {}
         self._key_activity_tasks: dict[str, asyncio.Task] = {}
         # One lock per namespace (an App id, or a household member's user id), held by its erases and by every removal
@@ -503,7 +504,8 @@ class Manager:
         for s in recovering:
             log.info("resuming session %s (%s)", s["id"], s["status"])
             self.not_resumed.pop(s["id"], None)
-            self._spawn(s["id"], recovered=True)
+            if self._run_waits(s["id"]):
+                self._spawn(s["id"], recovered=True)
 
     def _could_not_resume(self, key: str, what: str, e: Exception) -> None:
         why = f"{type(e).__name__}: {e}"
@@ -636,9 +638,13 @@ class Manager:
         # this must not count as the session's task any more.
         if self.tasks.get(sid) is asyncio.current_task():
             del self.tasks[sid]
-        s = self.db.sessions.get_session(sid)
-        if s is not None and s["status"] in ACTIVE and sid not in self.tasks:
+        if self._run_waits(sid):
             self._spawn(sid)
+
+    def _run_waits(self, sid: str) -> bool:
+        """Whether the run that session `sid` was recorded with still has to be started: nothing works on the session yet,
+        and the run wasn't cancelled since."""
+        return sid not in self.tasks and self._is_active(sid)
 
     def _spawn(self, sid: str, recovered: bool = False) -> None:
         self._spawn_task(sid, self.runner.run(sid, recovered=recovered))
@@ -648,6 +654,14 @@ class Manager:
         task = asyncio.create_task(coro, name=f"session-{sid}", context=claims.outside())
         self.tasks[sid] = task
         task.add_done_callback(lambda t, sid=sid: self.tasks.pop(sid, None) if self.tasks.get(sid) is t else None)
+
+    async def _run_over(self, sid: str) -> None:
+        """Wait until nothing works on session `sid` any more. A caller that goes away meanwhile leaves the run alone;
+        `asyncio.gather` would cancel it too, also in its last steps, where it gives back the GPU."""
+        if (task := self.tasks.get(sid)) is not None:
+            await asyncio.wait([task])
+            if not task.cancelled():
+                task.exception()        # read it, or asyncio logs it as an error that nobody looked at
 
     def resolve_id(self, ref: str, user_id: str | None = None, kind: str | None = None,
                    app: str = EVERY_APP, app_only: bool = False) -> str:
@@ -917,11 +931,12 @@ class Manager:
         try:
             self.end_user_logins.check(backend, end_user)
             async with self._erase_lock(app_id), namespace_audit.login_operation(
-                    self.db, app_id, end_user, context, "login.unlink", backend=backend):
+                    self.db, app_id, end_user, context, "login.unlink", backend=backend), \
+                    contextlib.AsyncExitStack() as held:
                 for sid in self.db.app_session_ids(app_id):
                     s = self.db.sessions.get_session(sid)
-                    if s and s.get("end_user") == end_user and s["backend"] == backend and s["status"] in ACTIVE:
-                        await self._stop_run(sid)
+                    if s and s.get("end_user") == end_user and s["backend"] == backend:
+                        await self._stop_and_hold(sid, held)
                 await self.end_user_logins.unlink(app_id, end_user, backend)
         except LoginError as e:
             raise self._login_error(e) from e
@@ -974,10 +989,10 @@ class Manager:
         the member's erase lock (their sessions' erase namespace is their user id), so it waits for an erase of one
         of their sessions in progress and runs whole before the next one."""
         end_user = member_keys.end_user_id(user_id)
-        async with self._erase_lock(user_id):
+        async with self._erase_lock(user_id), contextlib.AsyncExitStack() as held:
             for s in self.db.sessions.sessions_with_status(*ACTIVE, user_id=user_id):
                 if s.get("end_user") == end_user and s["backend"] in backends:
-                    await self._stop_run(s["id"])
+                    await self._stop_and_hold(s["id"], held)
             try:
                 await cli_domains.drop_end_user_volumes("", [end_user], backends=tuple(backends))
             except (RuntimeError, OSError):     # OSError: there is no docker program
@@ -1301,7 +1316,7 @@ class Manager:
             raise HarnessError(409, WORKSPACE_REMOVED_SEND)
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE and task not in self._late_answers:
-            await asyncio.gather(task, return_exceptions=True)  # a finished run still wrapping up
+            await self._run_over(sid)  # a finished run still wrapping up
             s = self._still_there(sid)
         self._refuse_during_operation(sid)
         self._refuse_unsettled(s)
@@ -1329,9 +1344,11 @@ class Manager:
             if current["workspace_removed"]:  # a cleanup that claimed and released the session since the first read
                 raise HarnessError(409, WORKSPACE_REMOVED_SEND)
             ending = self.tasks.get(sid)
-            if (current["status"] not in ACTIVE and ending is not None and not ending.done()
-                    and ending not in self._late_answers):
-                raise _RunStillEnding()  # nothing written: the ended run's results stay as they are until it is over
+            if sid in self._cancels or (current["status"] not in ACTIVE and ending is not None and not ending.done()
+                                        and ending not in self._late_answers):
+                # Nothing written: the ended run's results stay as they are until it is over, and no run that is being
+                # cancelled takes the message into its inbox, where it would lie unanswered.
+                raise _RunStillEnding()
             self._refuse_unsettled(current)
             self.bus.emit(sid, kind, {"content": content})
             if current["status"] in ACTIVE:
@@ -1343,6 +1360,10 @@ class Manager:
                                                caps=False)
                 self._enforce_queue_caps(current)
                 run = new_run(carry=current["run"])
+                if current.get("job_id"):
+                    run[SCHEDULED_RUN] = current["run"].get(SCHEDULED_RUN) or {
+                        "status": current["status"], "stop_reason": current["stop_reason"],
+                        "answer": current["answer"][:JOB_ANSWER_CHARS]}
                 app_key = self.db.credentials.get_api_key(current["app_id"]) if current.get("app_id") else None
                 if getattr(self, "settings", None):
                     turns, tokens = self.settings.session_budgets(app_key, session=current)
@@ -1355,7 +1376,7 @@ class Manager:
                                                 status="queued", stop_reason="", answer="")
                 self.bus.emit(sid, "status", {"status": "queued"})
             # With the commit, not after the await: a request cancelled mid-write still gets its run.
-            self.db.after_commit(lambda: sid in self.tasks or self._spawn(sid))
+            self.db.after_commit(lambda: self._run_waits(sid) and self._spawn(sid))
             namespace_audit.record(self.db, s, context,
                                    "session.context" if kind == "app_context" else "session.message",
                                    metadata={"fields": ["context" if kind == "app_context" else "content"]})
@@ -1364,9 +1385,10 @@ class Manager:
                 await self.db.for_session(sid).awrite(deliver)
                 break
             except _RunStillEnding:
-                ending = self.tasks.get(sid)
-                if ending is not None:
-                    await asyncio.gather(ending, return_exceptions=True)
+                if self.tasks.get(sid) not in self._late_answers:   # `_settle` can have a new task there by now
+                    await self._run_over(sid)
+                if (cancel := self._cancels.get(sid)) is not None:      # its answer names the end of the run before
+                    await asyncio.wait([cancel])
         return self.db.sessions.get_session(sid)
 
     def _still_there(self, sid: str) -> dict:
@@ -1394,7 +1416,7 @@ class Manager:
                 "parent_id": s.get("parent_id", ""), "fork_turn": s.get("fork_turn", 0)}
 
     OPERATION_LABELS = {"rewind": "a rewind", "fork": "a fork", "review": "a merge, push or discard", "erase": "an erasure",
-                        "cleanup": "a workspace cleanup", "delete": "a deletion"}
+                        "cleanup": "a workspace cleanup", "delete": "a deletion", "stop": "a stop"}
 
     def _refuse_during_operation(self, sid: str) -> None:
         op = self.operations.get(sid)
@@ -1460,7 +1482,7 @@ class Manager:
             raise HarnessError(409, "this session's workspace was cleaned up or discarded")
         task = self.tasks.get(sid)
         if task and s["status"] not in ACTIVE:
-            await asyncio.gather(task, return_exceptions=True)
+            await self._run_over(sid)
             s = self.db.sessions.get_session(sid)
         if s["status"] in ACTIVE:
             raise HarnessError(409, CHECKPOINT_IDLE)
@@ -1602,7 +1624,7 @@ class Manager:
                                            enabled=operation_audit.owner_session(self.db.sessions.get_session(sid))) as audit:
                 new_sid = await self._fork(sid, int(turn), prompt, choice)
                 audit["resulting_session_id"] = new_sid
-                if new_sid not in self.tasks:
+                if self._run_waits(new_sid):
                     self._spawn(new_sid)
         return self.db.sessions.get_session(new_sid)
 
@@ -1774,7 +1796,8 @@ class Manager:
         if backend != before and tool_profiles.refusal(backend, self.cfg.backends.get(backend), profile):
             profile = tool_profiles.DEFAULT             # the new backend can't run the profile; it starts with its own
         result = self.create(self.original_prompt(s["id"]), project=s["project"], target=s["target"],
-                           model=model, backend=backend, title=s["title"], owner_id=s.get("owner_id", "owner"),
+                           model=model, backend=backend, effort=s.get("effort") if backend == before else None,
+                           title=s["title"], owner_id=s.get("owner_id", "owner"),
                            skills=[item["slug"] for item in (s.get("skills") or []) if item.get("slug")],
                            skill_missing="skip", context=context,
                            app=app,
@@ -2261,11 +2284,6 @@ class Manager:
         except HarnessError:
             if self.db.sessions.get_session(sid)["status"] in ACTIVE:
                 raise
-            return
-        if self.db.sessions.get_session(sid)["status"] in ACTIVE:
-            # cancelled before its first step, so the run's own cleanup never ran and it would be resumed on restart
-            self.runner.user_cancelled.discard(sid)
-            await self.runner.aset_status(sid, "cancelled", stop_reason="cancelled")
 
     # draft line comments on the Changes diff
     def review_comments(self, ref: str) -> list[dict]:
@@ -2329,7 +2347,7 @@ class Manager:
         if s["status"] in ACTIVE:
             raise HarnessError(409, REVIEW_BUSY)
         if sid in self.tasks:  # the run ended and is still saving its branch
-            await asyncio.gather(self.tasks[sid], return_exceptions=True)
+            await self._run_over(sid)
             s = self.db.sessions.get_session(sid)
         if s["target"] != "tower":
             asleep = HarnessError(503, f"the {s['target']} is offline or asleep; try again when it's awake")
@@ -2559,6 +2577,7 @@ class Manager:
             if not self.db.sessions.decide_approval(approval_id, status, note):
                 raise HarnessError(409, f"approval is already {self.db.sessions.get_approval(approval_id)['status']}")
             self.bus.emit(sid, "approval_decided", {"id": approval_id, "status": status, "note": note})
+            self.runner.card_decided(sid, approval_id)
             namespace_audit.record(self.db, self.db.sessions.get_session(sid), context, "approval.decide",
                                    target=approval_id, kind="approval", metadata={"decision": status})
         with operation_audit.operation(self.db, context, approval_id, "approval.decide",
@@ -2584,22 +2603,45 @@ class Manager:
             self.db.for_session(sid).write(clear_taint)
         return self.db.sessions.get_session(sid)
 
-    @namespace_audit.failures("session.cancel")
     async def cancel(self, ref: str, *, context=None) -> dict:
+        """End the run of a session and return the session as the run left it: never with a status that is still active.
+        A caller that goes away meanwhile doesn't stop that, nor the one entry in the audit that says how it went."""
+        return await finish_then_cancel(self._cancel_and_record(ref, context=context))
+
+    @namespace_audit.failures("session.cancel")
+    async def _cancel_and_record(self, ref: str, *, context=None) -> dict:
         sid = self.resolve_id(ref)
-        task = self.tasks.get(sid)
         s = self.db.sessions.get_session(sid)
         if s["status"] not in ACTIVE:
             raise HarnessError(409, f"session is {s['status']}, nothing to cancel")
-        if task is None:  # no live task (shouldn't happen); fix the record anyway
-            await self.runner.aset_status(sid, "cancelled", stop_reason="cancelled")
-            await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
-            return self.db.sessions.get_session(sid)
-        self.runner.user_cancelled.add(sid)
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        ending = self._cancels.get(sid)
+        if ending is None:      # one for all who cancel at once
+            ending = self._cancels[sid] = asyncio.create_task(self._cancel_run(sid), name=f"cancel-{sid}")
+            ending.add_done_callback(lambda _ending: self._cancels.pop(sid, None))
+        ended = await asyncio.shield(ending)
         await self._settled_thread(namespace_audit.record, self.db, s, context, "session.cancel")
-        return self.db.sessions.get_session(sid)
+        return ended
+
+    async def _cancel_run(self, sid: str) -> dict:
+        """End the run of session `sid` and return the session. The run may have no task yet, or one that took no step:
+        cancelling that runs none of its code, so nothing is recorded. Then `cancel_idle` takes the session's place in
+        `tasks`, which also keeps the run from being started, and records the end."""
+        while (ended := self._still_there(sid))["status"] in ACTIVE:
+            task = self.tasks.get(sid)
+            if task is not None and not task.done():
+                self.runner.user_cancelled.add(sid)
+                task.cancel()
+                await self._run_over(sid)
+                continue
+            self._spawn_task(sid, self.runner.cancel_idle(sid))
+            task = self.tasks[sid]
+            await asyncio.wait([task])
+            if not task.cancelled() and (failed := task.exception()) is not None:
+                if self._is_active(sid):
+                    raise failed
+                # It is cancelled all the same; the next start of the server ends what is left (END_PENDING).
+                log.warning("a cancelled run could not be ended in full: %s", type(failed).__name__)
+        return ended
 
     # erasing App data (#330 decision 5)
     async def erase_session(self, sid: str, *, context=None, reason="manual", due: Callable[[], bool] | None = None) -> bool:
@@ -2750,14 +2792,23 @@ class Manager:
             self.runner._sandboxes.setdefault(sid, sandbox)
             raise
 
+    async def _stop_and_hold(self, sid: str, held: contextlib.AsyncExitStack) -> None:
+        """Stop session `sid`, which takes no message until `held` closes: that would start a run with what is being taken
+        away. One that has ended by itself isn't held, since a review may hold it, but its run can still be in its last steps
+        and its CLI be there: wait for that."""
+        if not self._is_active(sid):
+            return await self._run_over(sid)
+        await held.enter_async_context(self._claim(sid, "stop", lambda: self._refuse_during_operation(sid)))
+        await self._stop_run(sid)
+
     async def _stop_run(self, sid: str) -> None:
         """Stop session `sid` if it runs, and wait for its run task to be over, its end included: the status is
         final before the run's end (sandbox stop, branch save, transcript) is, and nothing may be written after an
-        erase."""
+        erase. Call it while the session is held (`_claim`): otherwise a message starts a new run, and this waits for it."""
         await self._compare_stop(sid)
         task = self.tasks.get(sid)
         if task is not None and task is not asyncio.current_task():
-            await asyncio.gather(task, return_exceptions=True)
+            await self._run_over(sid)
 
     async def _erase_cli_history(self, s: dict) -> None:
         """Delete the hosted CLI's history of session `s` from the volume it ran on (its end user's own volume, if it
@@ -3012,7 +3063,7 @@ class Manager:
             if self.db.sessions.get_session(sid) is None:       # the App's store was exchanged
                 if task := self.tasks.get(sid):
                     task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+                    await self._run_over(sid)
             else:
                 await self._stop_run(sid)
             await self._remove_sandbox(sid)
@@ -3187,7 +3238,8 @@ class Manager:
 
     @staticmethod
     def _failure(s: dict) -> dict | None:
-        failure = (s.get("run") or {}).get("failure") or (s.get("run") or {}).get("provider_failure")
+        run = s.get("run") or {}        # a row of a list has no `run`, and its `failure` instead
+        failure = s["failure"] if "failure" in s else run.get("failure") or run.get("provider_failure")
         if str(s.get("status")) != "failed" or failure:
             return failure
         reason = str(s.get("stop_reason") or "failed")

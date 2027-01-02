@@ -149,6 +149,14 @@ READ_ARTIFACT_SCHEMA = {"type": "function", "function": {
 PROGRESS_MIN_TOKENS = 4000   # show prompt-reading progress only when this much of the prompt isn't cached
 
 
+# On `run`, the answer of a `finish` call whose run has not ended yet: written with the call's result, so that a server
+# that stops before the end goes on to end the run with it.
+FINISH_ANSWER = "finish_answer"
+# On the `run` of every later run of a scheduled job's session: how the scheduled run ended (status, stop_reason and the
+# start of its answer). Only the run without it sets the job's result and sends the job's notification.
+SCHEDULED_RUN = "scheduled_run"
+
+
 def new_run(carry: dict | None = None) -> dict:
     """Counters for one run, and its id. Notes and the token calibration belong to the session, so they carry
     over."""
@@ -384,6 +392,8 @@ class Runner(HostedRuns):
         self.approval_events: dict[str, asyncio.Event] = {}
         # Per recovered session: the approvals a restart left unanswered, the only ones a regenerated request binds to.
         self._recovery_unanswered: dict[str, set[str]] = {}
+        # Of those, the sessions whose CLI has asked since for something that none of these approvals answers.
+        self._recovery_past: set[str] = set()
         self._read_clis: dict[str, Any] = {}          # hosted session -> its CLI, while its records are read
         # hosted session -> since when its CLI tries to reach its provider again (monotonic), and the last reason
         self._lost_connections: dict[str, tuple[float, str]] = {}
@@ -949,6 +959,8 @@ class Runner(HostedRuns):
     def _status_writer(self, sid: str, status: str, fields: dict):
         def set_status() -> None:
             clock = self._clocks.get(sid)
+            if status != "cancelled" and self._is_cancelled(sid):
+                return      # a late call of a hosted CLI, say. Only a message starts the session again, with a run of its own.
             self.db.sessions.update_session(sid, status=status, **fields)
             if "run" not in fields and (status == "running" or (clock is not None and clock.since is not None)):
                 # Its first `running` marks its place; leaving `running` records the time it has spent (#524).
@@ -961,6 +973,10 @@ class Runner(HostedRuns):
             self.db.after_commit(lambda: self._tick_clock(sid))
             self.db.after_commit(self.scheduler.recheck)
         return set_status
+
+    def _is_cancelled(self, sid: str) -> bool:
+        brief = self.db.sessions.session_brief(sid, kind=None)
+        return brief is not None and brief["status"] == "cancelled"
 
     def _tick_clock(self, sid: str) -> None:
         """Count the live run's time in `running` only: queue, approval, Mac and App waits are not its time (#524).
@@ -1305,6 +1321,8 @@ class Runner(HostedRuns):
             if s is not None and access_ended(self.db, s):
                 await finish_then_cancel(self._record_cancel_and_end(sid))
                 return
+            if s is not None and FINISH_ANSWER in s["run"] and await finish_then_cancel(self._finish_kept(sid, s)):
+                return
             if s.get("kind") == TOOLS_ONLY and s.get("backend", "local") not in TOOLS_ONLY_BACKENDS:
                 raise ToolsOnlyUnsupported(f"backend {s['backend']!r} can't run App-tools-only sessions")
             if s.get("backend", "local") != "local":
@@ -1523,6 +1541,7 @@ class Runner(HostedRuns):
         try:
             while True:
                 s = self.db.sessions.get_session(sid)
+                assert s is not None  # a session is erased only after its run has ended
                 if s["status"] not in ACTIVE:
                     return
                 pending = unresolved_calls(s["context"])
@@ -2012,12 +2031,29 @@ class Runner(HostedRuns):
             await self._record_result(sid, call, "finish", "Not finished yet. " + grounding.nudge(quotes), ok=False)
             await self._skip_rest(sid, rest, "Not run: fix the quotes first.")
             return False
-        await self._record_bounded(sid, call, "finish", "Task finished.")
+        await self._record_bounded(sid, call, "finish", "Task finished.",
+                                   change=lambda: self.db.sessions.patch_run(sid, **{FINISH_ANSWER: answer}))
+        return await self._finish(sid, answer, rest)
+
+    async def _finish_kept(self, sid: str, s: dict) -> bool:
+        """After a stop of the server between the result of `finish` and the end: end the run with the kept answer, before
+        anything that could fail a run or end it early. False when a message waits: then the run goes on."""
+        if not await self._finish(sid, s["run"][FINISH_ANSWER], unresolved_calls(s["context"])):
+            return False
+        await self._end_run(sid)
+        return True
+
+    async def _finish(self, sid: str, answer: str, rest: list[dict]) -> bool:
+        """End the run with the answer of its `finish` call, whose result is recorded; `rest` are the calls after it that
+        have none yet. False when a message came meanwhile."""
         await self._skip_rest(sid, rest, "Not run: the task was already finished.")
         await self._join_checkpoint(sid)  # as `aset_status` does: a message can come during the wait
         set_done = self._status_writer(sid, "done", {"stop_reason": "finished", "answer": answer})
 
         def finished() -> bool:
+            current = self.db.sessions.get_session(sid)
+            assert current is not None  # a session is erased only after its run has ended
+            self.db.sessions.update_session(sid, run={k: v for k, v in current["run"].items() if k != FINISH_ANSWER})
             if self._goes_on_for_inbox(sid):
                 return False
             set_done()
@@ -2662,12 +2698,14 @@ class Runner(HostedRuns):
             return output, None
         return self._bound_result(s, output, cap), output
 
-    async def _record_bounded(self, sid: str, call: dict, name: str, output: str) -> None:
-        """Record a successful result the loop builds itself (update_state, reset_round, finish), bounded the same way."""
+    async def _record_bounded(self, sid: str, call: dict, name: str, output: str,
+                              change: Callable[[], object] | None = None) -> None:
+        """Record a successful result the loop builds itself (update_state, reset_round, finish), bounded the same way.
+        `change`: as for `_record_result`."""
         s = self.db.sessions.get_session(sid)
         assert s is not None  # the loop only resolves calls of a session it holds
         output, stored = self._bound_native(s, output)
-        await self._record_result(sid, call, name, output, ok=True,
+        await self._record_result(sid, call, name, output, ok=True, change=change,
                                   artifact_content=stored if self.artifact_tool_available(s) else None)
 
     async def _dispatch(self, sid: str, s: dict, call: dict, name: str, args: dict, ws: Workspace, kit) -> str:
@@ -3437,7 +3475,8 @@ class Runner(HostedRuns):
     async def cancel_idle(self, sid: str) -> None:
         """Cancel an active session that no run works on, and end it as a run's cancel would."""
         self._unended.add(sid)
-        self._note_recovered(sid)
+        if self._has_run(sid):      # else it left nothing
+            self._note_recovered(sid)
         try:
             try:
                 await finish_then_cancel(self._record_cancel_and_end(sid))
@@ -3448,6 +3487,13 @@ class Runner(HostedRuns):
             self.admitted.pop(sid, None)
             self.user_cancelled.discard(sid)
             self._unended.discard(sid)
+
+    def _has_run(self, sid: str) -> bool:
+        """Whether any run of the session may have begun, this one or one before it: a message's queued run looks like a
+        new session's, though the run before may have left a CLI that could not be stopped."""
+        s = self.db.sessions.get_session(sid)
+        return (s is None or s["status"] != "queued" or bool(s["run"].get(HOLDS_PLACE))
+                or any(e["type"] == "status" and e["data"].get("status") == "running" for e in self.db.sessions.events(sid)))
 
     async def not_ended(self, theirs: Callable[[dict], bool],
                         row: Callable[[str], dict | None] | None = None) -> list[str]:
@@ -3535,7 +3581,8 @@ class Runner(HostedRuns):
         if s["run"].get(END_PENDING) != RUN_FINISHED:  # else a restart after its run_finished: just the rest
             s = await self._run_finished(sid)
         if s.get("backend", "local") == "local":
-            await asyncio.shield(self.sandbox(s).stop())
+            if sid in self._sandboxes or sid in self._recovered_runs or s["run"].get(HOLDS_PLACE):     # else it never ran
+                await asyncio.shield(self.sandbox(s).stop())
         else:
             await asyncio.shield(self._stop_cli(sid))
             if sid in self._sandboxes:  # split mode: its shell and file tools ran there, maybe still running
@@ -3578,8 +3625,10 @@ class Runner(HostedRuns):
     async def _run_finished(self, sid: str) -> dict:
         self._emit_turn_metrics(sid, final=True)
         s = self.db.sessions.get_session(sid)
+        assert s is not None  # `_end_run_inner` looked
         extra, fields, quotes = {}, {}, []
-        if s.get("job_id"):  # scheduled job: the answer's last STATUS line decides how loudly to notify (jobs.py)
+        # A scheduled job's own run: the answer's last STATUS line decides how loudly to notify (jobs.py).
+        if s.get("job_id") and SCHEDULED_RUN not in s["run"]:
             from .job_results import parse_status
             job_status, reason = parse_status(s["answer"]) if s["status"] == "done" else ("", "")
             fields["job_status"] = job_status
@@ -3597,7 +3646,9 @@ class Runner(HostedRuns):
                 self.db.sessions.patch_run(sid, ungrounded_quotes=quotes)
                 self.bus.emit(sid, "ungrounded_quotes", {"quotes": quotes})
             final = self.db.sessions.get_session(sid)
-            run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, TARGET_REQUEST)}
+            run = {k: v for k, v in final["run"].items() if k not in (END_PENDING, TARGET_REQUEST, SCHEDULED_RUN, FINISH_ANSWER)}
+            if FINISH_ANSWER in final["run"]:       # the run ended another way, so this answer was never given
+                self.db.sessions.update_session(sid, run={k: v for k, v in final["run"].items() if k != FINISH_ANSWER})
             self.db.sessions.patch_run(sid, **{END_PENDING: RUN_FINISHED})
             self.bus.emit(sid, "run_finished", {"status": final["status"], "stop_reason": final["stop_reason"],
                                                 "answer": final["answer"], "run": run, **extra})

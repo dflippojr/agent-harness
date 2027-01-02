@@ -170,6 +170,7 @@ class HostedRuns:
         cli_route_ready: Callable
         gpu_poll_seconds: float
         _recovery_unanswered: dict[str, set[str]]
+        _recovery_past: set[str]
         _read_clis: dict[str, Any]
         _lost_connections: dict[str, tuple[float, str]]
         _cli_sessions: dict[str, Transport]
@@ -228,6 +229,7 @@ class HostedRuns:
             await self.bus.aemit(sid, "resumed", {"status": s["status"]})
         await self._prepare_repo(s)
         slot = self._backend_slots[backend_name]
+        limited = False     # whether this server started the CLI of this run again, after a usage limit
         while True:
             if recovered and sid not in self._recovery_unanswered:
                 self._note_unanswered(sid)  # a CLI restarted within this daemon, or a run resumed without the Manager
@@ -252,15 +254,18 @@ class HostedRuns:
                     self._held_slots[sid] = held
                     with telemetry.span("hosted_cli_turn", {"harness.backend": backend_name,
                                                             "gen_ai.request.model": backend.model}):
+                        if limited:     # no restart of the server cut this CLI off, so no approval from before one holds
+                            self._recovery_past.add(sid)
                         cli = await self._start_cli(sid, backend_name, backend, credential, use_api_key, api_key,
                                                     backend_session_id, recovered)
                         await self._pump_cli(sid, cli, credential, use_api_key, recovered)
                     return
             except CliLimitError as limit:
                 await self._cli_limit_reached(sid, backend_name, limit, use_api_key)
-                recovered = True
+                recovered = limited = True
             finally:
                 self._recovery_unanswered.pop(sid, None)
+                self._recovery_past.discard(sid)
                 self._held_slots.pop(sid, None)
                 self._unreserve(sid)
                 await self._release_cli_turn(sid)  # a local-model CLI turn's leases on the model (#168)
@@ -333,8 +338,9 @@ class HostedRuns:
                          api_key: str, backend_session_id: str, recovered: bool):
         """Start (or resume) the hosted CLI for this attempt and record its billing mode."""
         s = self._live(sid)
-        if s["status"] != "waiting_approval":
-            await self.aset_status(sid, "running")
+        status = self._hosted_status(sid)       # after a restart a card may still be open, or be answered by now
+        if status != "waiting_approval" or s["status"] != status:
+            await self.aset_status(sid, status)
         source = (credential["source"] if use_api_key or credential["source"] == "end_user_login"
                   else "subscription")
         run = self.db.sessions.patch_run(sid, billing_mode="api_key" if use_api_key else backend.billing,
@@ -521,12 +527,22 @@ class HostedRuns:
         longer reads as waiting for it, so its time counts again. Nothing is allowed by this: if its call comes back, a
         person decides it (`_earlier_cards`). A blocking write: no request may take the card between look and close."""
         def close() -> None:
-            if not self._close_open(sid, [approval], LEFT_OVER):
-                return
-            status = self._hosted_status(sid)
-            if self._live(sid)["status"] == "waiting_approval" and status != "waiting_approval":
-                self._status_writer(sid, status, {})()
+            if self._close_open(sid, [approval], LEFT_OVER):
+                self._wait_no_longer(sid)
         self.db.for_session(sid).write(close)
+
+    def card_decided(self, sid: str, aid: str) -> None:
+        """Inside the write of a person's decision: a card of an earlier process that no request waits for changes the
+        status itself, once the CLI has its slot. Before that `_start_cli` looks at the cards, and a request that waits
+        for the card goes on by itself."""
+        if sid in self._held_slots and aid not in self.approval_events:
+            self._wait_no_longer(sid)
+
+    def _wait_no_longer(self, sid: str) -> None:
+        """Inside a write that closed a card: the session reads as waiting only while another one is open."""
+        status = self._hosted_status(sid)
+        if self._live(sid)["status"] == "waiting_approval" and status != "waiting_approval":
+            self._status_writer(sid, status, {})()
 
     async def _cli_limit_reached(self, sid: str, backend_name: str, limit: CliLimitError,
                                  use_api_key: bool) -> None:
@@ -672,6 +688,8 @@ class HostedRuns:
 
     async def _permission_request(self, sid: str, cli, event: PermissionRequest, recovered: bool) -> None:
         if not event.decidable:  # nothing a person could decide on a card (see `PermissionRequest`)
+            if recovered:
+                self._recovery_past.add(sid)
             if event.tool:  # recorded as a policy deny is (`_ask_cli_policy`)
                 await self.bus.aemit(sid, "tool_call", {"id": event.call_id or self._unnamed_call(), "name": event.tool,
                                                         "args": event.args, "decision": DENY,
@@ -767,12 +785,16 @@ class HostedRuns:
         if existing is not None and (existing["used_at"] is not None or existing["status"] == "cancelled"
                                      or not self._reads(existing, card)):
             existing = None  # it let this call run, closed undecided, or showed something else: this one is another
-        if existing is None and recovered and s["status"] == "waiting_approval":
+        answers = existing is not None and existing["id"] in self._recovery_unanswered.get(sid, set())
+        if existing is None and recovered:
             existing = self._recovery_approval(sid, name, args, card)
             if existing is not None and existing["status"] == "cancelled":
                 # Closed at its deadline: it decides nothing, but `_earlier_cards` still has to find it.
                 self._recovery_unanswered[sid].add(existing["id"])
                 existing = None
+            answers = existing is not None
+        if recovered and not answers:       # no left-over card answers it: from here on no earlier approval holds
+            self._recovery_past.add(sid)
         if existing is None:
             earlier = self._earlier_cards(sid, call_id, name, args, card)
             existing = (self._still_denied(earlier, call_id, name, args)
@@ -815,6 +837,7 @@ class HostedRuns:
             ids |= {approval["id"] for approval in self.db.sessions.approvals(sid)
                     if approval["id"] in kept and approval["status"] in ("denied", "cancelled")}
         self._recovery_unanswered[sid] = ids
+        self._recovery_past.discard(sid)
         if sorted(ids) != sorted(kept):
             self.db.sessions.patch_run(sid, **{UNANSWERED: sorted(ids)})
 
@@ -843,8 +866,11 @@ class HostedRuns:
         the interrupted tool request with a new tool_use_id after --resume; it binds to the one durable approval with
         identical semantics so the user sees and decides it once. Only an approval the restart left unanswered, that
         no live request waits on, can bind; it keeps a decision made since (the owner may answer the card before the
-        request comes back) and binds once, within the run that asked it. The same command asked and decided before
-        the restart is history (#925). `card`: only an approval that showed the same (`_reads`). A network request whose
+        request comes back) and binds once, within the run that asked it. An approval does so only until the CLI asks for
+        something that no such card answers, or comes to a usage limit (`_recovery_past`): the CLI is past the call that the
+        restart cut off then, and the same call later is a new one. A denial, and a card still open, bind as before. The
+        same command asked and decided before the restart is history (#925). `card`: only an approval that showed the same
+        (`_reads`). A network request whose
         target is not fully known (reusable_decision) never takes a decision already made: it binds only to a still
         pending approval that names its host, so the owner decides this live request from the card it would get anyway.
         So does every network request here: each has an item id of its own, and only the same id is the same request."""
@@ -855,6 +881,7 @@ class HostedRuns:
                    and (approval.get("run_id") or "") == run_id
                    and approval["tool"] == name and canonical_args(approval["args"]) == canonical_args(args)
                    and self._reads(approval, card)
+                   and not (approval["status"] == "approved" and sid in self._recovery_past)
                    and (not self._names_a_network(approval)
                         or (approval["status"] == "pending" and approval["args"].get("host") and card is not None))]
         if len(matches) != 1:

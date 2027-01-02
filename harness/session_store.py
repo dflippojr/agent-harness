@@ -57,9 +57,32 @@ def _like_prefix(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
+# What a list reads from `run` is read only from valid JSON: one damaged row would fail the query for all.
+_RUN_FAILURE = (
+    "CASE WHEN json_valid(run) THEN CASE 'object' "
+    "WHEN json_type(run, '$.failure') THEN json_extract(run, '$.failure') "
+    "WHEN json_type(run, '$.provider_failure') THEN json_extract(run, '$.provider_failure') END END")
+
+
+def _scheduled(column: str) -> str:
+    """`column` as the scheduled run left it (runner.SCHEDULED_RUN), when the session has run again since."""
+    return f"COALESCE(CASE WHEN json_valid(run) THEN json_extract(run, '$.scheduled_run.{column}') END, {column})"
+
+
 _SESSION_LIST_COLUMNS = (
     "SELECT id, project, target, model, backend, title, status, stop_reason, created_at, updated_at, totals, "
-    "branch, review, workspace_removed, app_id, job_id, job_status, owner_id FROM sessions")
+    "branch, review, workspace_removed, app_id, job_id, job_status, owner_id, "
+    f"{_RUN_FAILURE} AS failure FROM sessions")
+
+
+JOB_ANSWER_CHARS = 300
+
+
+# A job's runs, newest first, each as its scheduled run ended.
+_JOB_RUNS = (
+    f"SELECT id, title, {_scheduled('status')} AS status, {_scheduled('stop_reason')} AS stop_reason, job_status, "
+    f"created_at, updated_at, substr({_scheduled('answer')}, 1, {JOB_ANSWER_CHARS}) AS answer "
+    "FROM sessions WHERE job_id = ? ORDER BY created_at DESC LIMIT ?")
 
 
 def _session_filter(owner_id: str | None, kind: str, target: str | None) -> tuple[str, list]:
@@ -668,9 +691,7 @@ class SessionStore(CoreStore):
     @_reads
     def job_sessions(self, jid: str, limit: int = 10) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute("SELECT id, title, status, stop_reason, job_status, created_at, updated_at, "
-                                     "substr(answer, 1, 300) AS answer FROM sessions WHERE job_id = ? "
-                                     "ORDER BY created_at DESC LIMIT ?", (jid, limit)).fetchall()
+            rows = self.conn.execute(_JOB_RUNS, (jid, limit)).fetchall()
         return [dict(r) for r in rows]
 
     @_reads
