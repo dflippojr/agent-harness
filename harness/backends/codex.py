@@ -19,6 +19,10 @@ turns into events:
 - `error`: with `willRetry: true` Codex lost the connection to its provider and tries again by itself
   (`Reconnecting`). Any other one ends the run.
 
+Codex says what its sub-agents do on the same connection, each with the `threadId` of its own thread. The run is the main
+thread's (`CodexTranslator.of_a_sub_agent`): of a sub-agent only the tool calls and the approval requests become events.
+A usage report names no thread, because the limits are the account's.
+
 Responses to the harness's own requests carry no method and are the transport's business.
 """
 
@@ -379,10 +383,12 @@ class CodexTranslator:
     """One app-server process's messages as neutral events. It keeps the thread's items by id (an approval request
     names only the item), which calls were already asked about, the agent's last message and the latest token
     usage. `mode` is "tools_only" or "split" for a session that starts with no environment: any built-in tool item
-    then stops the run."""
+    then stops the run. `main_thread` is the id of the main agent's thread: the session sets it from the answer to
+    thread/start or thread/resume, before any record is translated. Without that, the first `thread/started` names it."""
 
     def __init__(self, mode: str = ""):
         self.mode = mode
+        self.main_thread = ""
         self.items: dict[str, dict] = {}
         self.asked: set[object] = set()
         self.retries = 0        # the tries to connect again since the connection was lost
@@ -391,17 +397,24 @@ class CodexTranslator:
         self.token_usage: dict = {}
         self.limits: dict = {}  # the latest usage report, for a turn that fails on a limit
 
+    def of_a_sub_agent(self, record: dict) -> bool:
+        """Whether a record names another thread than the main agent's. One that names none is the main agent's, and so is
+        every one while the main thread isn't known."""
+        thread = obj(record, "params").get("threadId")
+        return bool(self.main_thread and isinstance(thread, str) and thread and thread != self.main_thread)
+
     def translate(self, record: object) -> list[Event]:
         if not isinstance(record, dict):
             return []
         method = str(record.get("method") or "")
         params = obj(record, "params")
+        if self.of_a_sub_agent(record) and method not in APPROVALS:
+            return self._sub_agent_works(method, obj(params, "item"))
         if self.retries and self._model_speaks(method, params):
             self.retries = 0
             return [Reconnected(), *self.translate(record)]
         if method == "thread/started":
-            thread_id = str(obj(params, "thread").get("id") or "")
-            return [Session(thread_id)] if thread_id else []
+            return self._thread_started(obj(params, "thread"))
         if method in DELTAS:
             text = params.get("delta")
             if not isinstance(text, str) or not text:
@@ -437,6 +450,23 @@ class CodexTranslator:
         if method == "error":
             return [Error(f"Codex app-server error: {params.get('error') or params}")]
         return []
+
+    def _thread_started(self, thread: dict) -> list[Event]:
+        """The main thread, to go on with after a restart. Not one that Codex starts beside it."""
+        thread_id = str(thread.get("id") or "")
+        if not self.main_thread and not thread.get("parentThreadId"):
+            self.main_thread = thread_id
+        return [Session(thread_id)] if thread_id and thread_id == self.main_thread else []
+
+    def _sub_agent_works(self, method: str, item: dict) -> list[Event]:
+        """A sub-agent's tool calls are recorded, and its items kept for its approval requests. Nothing else it says is the
+        main agent's: not its text, its token counts, its errors and lost connections, nor the end of its turn. Codex
+        itself tells the main agent how a sub-agent ended."""
+        if item.get("type") in MODEL_ITEMS:
+            return []
+        if method == "item/started":
+            return self._started(item)
+        return self._completed(item) if method == "item/completed" else []
 
     def _model_speaks(self, method: str, params: dict) -> bool:
         """Whether a message comes from an answer of the model, so the provider is connected: its text, a call that it
@@ -770,7 +800,7 @@ class CodexSession(JsonlProcess):
         thread_id = str(obj(result, "thread").get("id") or self.backend_session_id)
         if not thread_id:
             raise CliBackendError("Codex app-server did not return a thread id")
-        self.backend_session_id = thread_id
+        self.backend_session_id = self.translator.main_thread = thread_id
         result = await self._request("turn/start", self._turn_start_params(prompt))
         self.active_turn_id = str(obj(result, "turn").get("id") or "")
 
@@ -817,12 +847,14 @@ class CodexSession(JsonlProcess):
         if event.get("id") in self._turn_requests:
             self._turn_requests.discard(event["id"])
             self.active_turn_id = str(obj(obj(event, "result"), "turn").get("id") or self.active_turn_id)
+        if method in APPROVALS:
+            self._approval_methods[str(event.get("id"))] = str(method)
+        elif self.translator.of_a_sub_agent(event):
+            return event    # a message goes to the main agent's turn, whatever a sub-agent's does
         if method == "turn/started":  # the turn a message sent now steers
             self.active_turn_id = str(obj(obj(event, "params"), "turn").get("id") or self.active_turn_id)
         elif method == "turn/completed":  # a message sent now starts a new turn
             self.active_turn_id = ""
-        elif method in APPROVALS:
-            self._approval_methods[str(event.get("id"))] = str(method)
         return event
 
     async def respond_permission(self, request_id, behavior: str, _args: dict, _message: str = "") -> None:
