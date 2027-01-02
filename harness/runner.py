@@ -2622,7 +2622,7 @@ class Runner(HostedRuns):
         elif ok and name == "verify" and extra.get("verify") is not None:
             limits = resolve_tool_output(self.cfg, self.project_for(s))
             cap = limits.verify_summary_chars
-            rendered = render_verify(extra["verify"])
+            rendered = render_verify(extra["verify"], cap)
             raw = artifact_content or ""
             if self.artifact_tool_available(s):
                 output = bound_rendered(rendered, cap, raw)
