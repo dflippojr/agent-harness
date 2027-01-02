@@ -492,6 +492,29 @@ def test_the_index_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch, c
     assert _git_out(lib.root, "rev-parse", "HEAD") == head and note.read_text() == "# A\nmine\n"
 
 
+def test_the_branch_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch):
+    """The owner commits after a save was cut off, and their git has the branch locked."""
+    monkeypatch.setattr(service, "GIT_WAIT", 0.5)
+    lib, _, note = _ready(tmp_path)
+    again = _ended(lib, "commit")
+    hook, here, go = _hook(lib.root, LOCKED["folder"][0], '[ "$1" = prepared ] && grep -q " refs/heads/main" || exit 0')
+    note.write_text("# A\nmine\n")
+    owner = subprocess.Popen(["git", "commit", "-qam", "mine"], cwd=lib.root)
+    try:
+        _until(here.exists)
+        before = service.leftovers.lock_files(lib.root / ".git")
+        assert "refs/heads/main.lock" in before
+        for _ in range(2):
+            assert "not saved" in _error(again.owner_write(*SECOND))
+            asyncio.run(again.refresh(force=True))
+        assert service.leftovers.lock_files(lib.root / ".git") == before
+    finally:
+        go.touch()
+        assert owner.wait(timeout=60) == 0
+    _let_go(hook, go)
+    assert _git_out(lib.root, "rev-parse", "HEAD")[:10] in _error(again.owner_write(*SECOND))
+
+
 @pytest.mark.parametrize("name", ["index.lock", "refs/remotes/origin/main.lock"])
 @pytest.mark.parametrize("when", ["before the save", "after a cut"])
 def test_a_lock_of_somebody_else_is_kept_and_the_error_says_what_to_do(tmp_path, monkeypatch, name, when):
@@ -614,8 +637,10 @@ def test_a_save_of_a_file_that_the_owner_edits_meanwhile_says_both(tmp_path, mon
     asyncio.run(lib.refresh(force=True))
     assert lib.changed_paths == [REL]
     (lib.root / REL).write_text("# Before\n")
+    assert "could not follow" in lib.last_commit["note"]
     asyncio.run(lib.refresh(force=True))
     _saved(lib, "# First\n")
+    assert lib.last_commit["pushed"] and "note" not in lib.last_commit  # it has followed
 
 
 def test_the_answer_to_a_save_from_settings_says_that_the_folder_could_not_follow(tmp_path, monkeypatch):
@@ -826,6 +851,34 @@ def test_a_cancel_while_the_folder_moves_ends_at_once_and_the_folder_is_complete
         assert done and task.cancelled()
         _let_go(attributes, go)
         await lib.refresh()
+        assert lib.refresh_state == "ok", lib.refresh_error
+        await lib.owner_write(*SECOND)
+    asyncio.run(check())
+    _saved(lib, "# Second\n")
+    assert (lib.root / "categories/projects/d.md").read_text() == "# d.md\n"
+
+
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_a_git_that_is_killed_while_the_server_lives_is_no_success(tmp_path, work):
+    """It says nothing when it ends. The step after it completes the folder."""
+    lib, seed, _ = _ready(tmp_path)
+    attributes, here, go = _slow_checkout(lib, seed)
+
+    async def check():
+        task = asyncio.create_task(lib.refresh(force=True) if work == "refresh" else lib.owner_write(*PROFILE))
+        await asyncio.to_thread(_until, here.exists)
+        started = psutil.Process().children(recursive=True)
+        for process in started:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+        _let_go(attributes, go)
+        if work == "refresh":
+            await task
+            assert lib.refresh_state == "failed" and lib.refresh_error
+        else:
+            with pytest.raises(service.ToolError, match="not saved"):
+                await task
+        await lib.refresh(force=True)
         assert lib.refresh_state == "ok", lib.refresh_error
         await lib.owner_write(*SECOND)
     asyncio.run(check())
@@ -1079,6 +1132,17 @@ def test_a_first_copy_cut_off_while_its_files_are_written_is_completed(tmp_path,
     asyncio.run(again.refresh())
     _whole(again)
     assert "clone" not in ran
+
+
+def test_a_first_copy_whose_files_can_not_be_written_is_completed_later(tmp_path, monkeypatch):
+    """Files that are missing for that reason are not taken for ones that the owner deleted."""
+    lib, _ = _new(tmp_path)
+    with monkeypatch.context() as patch:
+        _on_git(patch, **{"checkout-index": lambda _args: (128, "", "No space left on device")})
+        asyncio.run(lib.refresh())
+    assert lib.refresh_state == "failed" and "No space left" in lib.refresh_error
+    asyncio.run(lib.refresh(force=True))
+    _whole(lib)
 
 
 @pytest.mark.parametrize("swapped", [False, True], ids=["before the old one is away", "after"])
