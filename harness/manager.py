@@ -1385,7 +1385,8 @@ class Manager:
                 await self.db.for_session(sid).awrite(deliver)
                 break
             except _RunStillEnding:
-                await self._run_over(sid)
+                if self.tasks.get(sid) not in self._late_answers:   # `_settle` can have a new task there by now
+                    await self._run_over(sid)
                 if (cancel := self._cancels.get(sid)) is not None:      # its answer names the end of the run before
                     await asyncio.wait([cancel])
         return self.db.sessions.get_session(sid)
