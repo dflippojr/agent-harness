@@ -271,7 +271,7 @@ is used to go on after a restart. What names another thread is a sub-agent's:
 
 | What Codex says of a sub-agent | What the harness does |
 | --- | --- |
-| its turn starts or ends, is interrupted or fails | nothing: the run goes on. Codex itself tells the main agent how the sub-agent ended |
+| its turn starts or ends, is interrupted or fails | nothing: the run goes on |
 | text and reasoning | not shown and not stored |
 | token counts | not counted, not in the session's totals either |
 | tool calls and their results | recorded in the session, like the main agent's. A built-in tool stops a session that has none |

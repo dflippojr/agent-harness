@@ -390,6 +390,7 @@ class CodexTranslator:
         self.mode = mode
         self.main_thread = ""
         self.items: dict[str, dict] = {}
+        self.sub_agents: dict[str, str] = {}    # the sub-agent's thread of an item that isn't the main agent's
         self.asked: set[object] = set()
         self.retries = 0        # the tries to connect again since the connection was lost
         self.partial = False    # text was streamed of a message that isn't complete yet
@@ -409,7 +410,7 @@ class CodexTranslator:
         method = str(record.get("method") or "")
         params = obj(record, "params")
         if self.of_a_sub_agent(record) and method not in APPROVALS:
-            return self._sub_agent_works(method, obj(params, "item"))
+            return self._sub_agent_works(method, params["threadId"], obj(params, "item"))
         if self.retries and self._model_speaks(method, params):
             self.retries = 0
             return [Reconnected(), *self.translate(record)]
@@ -458,12 +459,12 @@ class CodexTranslator:
             self.main_thread = thread_id
         return [Session(thread_id)] if thread_id and thread_id == self.main_thread else []
 
-    def _sub_agent_works(self, method: str, item: dict) -> list[Event]:
+    def _sub_agent_works(self, method: str, thread: str, item: dict) -> list[Event]:
         """A sub-agent's tool calls are recorded, and its items kept for its approval requests. Nothing else it says is the
-        main agent's: not its text, its token counts, its errors and lost connections, nor the end of its turn. Codex
-        itself tells the main agent how a sub-agent ended."""
+        main agent's: not its text, its token counts, its errors and lost connections, nor the end of its turn."""
         if item.get("type") in MODEL_ITEMS:
             return []
+        self.sub_agents[str(item.get("id") or "")] = thread
         if method == "item/started":
             return self._started(item)
         return self._completed(item) if method == "item/completed" else []
@@ -615,15 +616,17 @@ class CodexTranslator:
     def _elicitation(self, record: dict, params: dict) -> PermissionRequest:
         """Codex asks before every harness MCP call (default_tools_approval_mode "prompt") with an MCP elicitation
         that follows the call's item/started. It carries no call id, so it belongs to the newest started, unasked
-        call to that server with those arguments: Codex asks right after it starts the item, and never twice for one
-        call. Calls to different tools with the same arguments are told apart by the tool the message names. Any other
-        elicitation is a server's form, which nobody is there to fill in."""
+        call of the same agent to that server with those arguments: Codex asks right after it starts the item, and never
+        twice for one call. Calls to different tools with the same arguments are told apart by the tool the message
+        names. Any other elicitation is a server's form, which nobody is there to fill in."""
         meta = obj(params, "_meta")
         calls = []
         if meta.get("codex_approval_kind") == "mcp_tool_call":
             server, wanted = params.get("serverName"), meta.get("tool_params") or {}
+            agent = params["threadId"] if self.of_a_sub_agent(record) else None
             calls = [i for i in reversed(list(self.items.values()))
                      if i.get("type") == "mcpToolCall" and i.get("server") == server
+                     and self.sub_agents.get(str(i.get("id"))) == agent
                      and i.get("status") == "inProgress" and i.get("id") not in self.asked
                      and canonical_args(i.get("arguments") or {}) == canonical_args(wanted)]
         if len({str(i.get("tool")) for i in calls}) > 1:
