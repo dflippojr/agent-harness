@@ -1138,14 +1138,21 @@ Describe 'GitHub''s renderer call (#767)' {
         # Its sleep records its process id for AfterEach: the renderer kills only gh, and on Windows a survivor holds
         # gh's pipes (redirecting it does not help, as a child inherits every inheritable handle), so two thread-pool
         # threads stay blocked on their reads and the next case's stdin write waits for a free one (#878).
+        # On Windows its reader and its sleep are this PowerShell, which is running already. They used to be Windows
+        # PowerShell, whose first start on a fresh machine took 2 to 15 s with nothing else running, out of the 30 s a
+        # call has. Each step is noted with its time in steps.txt, so a call that runs out of time can show where.
         $script:windowsHost = $env:OS -eq 'Windows_NT'
+        $shell = (Get-Process -Id $PID).Path
         if ($script:windowsHost) {
+            $note = { param([string]$Step) "[IO.File]::AppendAllText('%~dp0steps.txt', [DateTime]::Now.ToString('HH:mm:ss.ff') + ' $Step; ')" }
             $script:fakeGh = Join-Path $TestDrive 'gh.cmd'
             @(
                 '@echo off'
                 'echo %*> "%~dp0args.txt"'
-                'powershell -NoProfile -NonInteractive -Command "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); [IO.File]::WriteAllText(''%~dp0stdin.txt'', [Console]::In.ReadToEnd())"'
-                'if defined FAKE_GH_SLEEP powershell -NoProfile -NonInteractive -Command "Set-Content -LiteralPath ''%~dp0sleeper.txt'' $PID; Start-Sleep %FAKE_GH_SLEEP%"'
+                'echo %TIME% gh started;>> "%~dp0steps.txt"'
+                ('if not defined FAKE_GH_UNREAD "' + $shell + '" -NoProfile -NonInteractive -Command "' + (& $note 'reader started') + '; [Console]::InputEncoding = New-Object Text.UTF8Encoding($false); [IO.File]::WriteAllText(''%~dp0stdin.txt'', [Console]::In.ReadToEnd()); ' + (& $note 'stdin ended') + '"')
+                ('if defined FAKE_GH_SLEEP "' + $shell + '" -NoProfile -NonInteractive -Command "Set-Content -LiteralPath ''%~dp0sleeper.txt'' $PID; Start-Sleep %FAKE_GH_SLEEP%"')
+                'echo %TIME% gh answers;>> "%~dp0steps.txt"'
                 'if defined FAKE_GH_HTML echo %FAKE_GH_HTML%'
                 'exit /b %FAKE_GH_EXIT%'
             ) | Set-Content -LiteralPath $script:fakeGh -Encoding ascii
@@ -1155,8 +1162,11 @@ Describe 'GitHub''s renderer call (#767)' {
                 '#!/bin/sh'
                 'dir=$(dirname "$0")'
                 'printf ''%s\n'' "$*" > "$dir/args.txt"'
-                'cat > "$dir/stdin.txt"'
+                'note() { echo "$(date +%T) $1;" >> "$dir/steps.txt"; }'
+                'note "gh started"'
+                'if [ -z "$FAKE_GH_UNREAD" ]; then cat > "$dir/stdin.txt"; note "stdin ended"; fi'
                 'if [ -n "$FAKE_GH_SLEEP" ]; then sleep "$FAKE_GH_SLEEP" & echo "$!" > "$dir/sleeper.txt"; wait "$!"; fi'
+                'note "gh answers"'
                 'if [ -n "$FAKE_GH_HTML" ]; then printf ''%s\n'' "$FAKE_GH_HTML"; fi'
                 'exit "$FAKE_GH_EXIT"'
             ) | Set-Content -LiteralPath $script:fakeGh -Encoding ascii
@@ -1165,9 +1175,17 @@ Describe 'GitHub''s renderer call (#767)' {
         # cmd's echo needs ^ before < and >; sh prints the value as it is.
         $script:ghHtml = { param([string]$Html) if ($script:windowsHost -and $Html) { $Html -replace '([<>])', '^$1' } else { $Html } }
         $script:sleepers = @()
+        # What the stand-in did and when, for a failure message: step names and times of day only.
+        $script:steps = {
+            param([DateTime]$Called)
+            $path = Join-Path $TestDrive 'steps.txt'
+            $noted = if (Test-Path -LiteralPath $path) { ((Get-Content -Raw -LiteralPath $path) -replace '\s+', ' ').Trim() } else { 'none, so it never started' }
+            "called at $($Called.ToString('HH:mm:ss.ff')), failed at $([DateTime]::Now.ToString('HH:mm:ss.ff')); the stand-in's steps: $noted"
+        }
     }
     BeforeEach {
-        $env:FAKE_GH_SLEEP = $null; $env:FAKE_GH_HTML = & $script:ghHtml '<p>ok</p>'; $env:FAKE_GH_EXIT = '0'
+        Remove-Item -LiteralPath (Join-Path $TestDrive 'steps.txt') -ErrorAction SilentlyContinue
+        $env:FAKE_GH_UNREAD = $null; $env:FAKE_GH_SLEEP = $null; $env:FAKE_GH_HTML = & $script:ghHtml '<p>ok</p>'; $env:FAKE_GH_EXIT = '0'
     }
     AfterEach {
         $sleeper = Join-Path $TestDrive 'sleeper.txt'
@@ -1179,17 +1197,21 @@ Describe 'GitHub''s renderer call (#767)' {
         }
     }
     AfterAll {
-        Remove-Item Env:FAKE_GH_SLEEP, Env:FAKE_GH_HTML, Env:FAKE_GH_EXIT -ErrorAction SilentlyContinue
+        Remove-Item Env:FAKE_GH_UNREAD, Env:FAKE_GH_SLEEP, Env:FAKE_GH_HTML, Env:FAKE_GH_EXIT -ErrorAction SilentlyContinue
     }
 
     It 'posts the body as gfm with the repository as context, on stdin' {
         $text = 'caf' + [char]0xe9 + ' "quoted" <b>' + "`r`nnext"
-        $html = Invoke-ReviewMarkdownRender -Text $text -Repository 'owner/repo' -FilePath $script:fakeGh
+        $called = [DateTime]::Now
+        try { $html = Invoke-ReviewMarkdownRender -Text $text -Repository 'owner/repo' -FilePath $script:fakeGh }
+        catch { throw "$($_.Exception.Message); $(& $script:steps $called)" }
         if ($html.Trim() -ne '<p>ok</p>') { throw "Unexpected HTML: $html" }
         if ((Get-Content -Raw -LiteralPath (Join-Path $TestDrive 'args.txt')).Trim() -ne 'api --method POST markdown --input -') { throw 'Unexpected gh arguments' }
         $request = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $TestDrive 'stdin.txt') | ConvertFrom-Json
         if ($request.text -cne $text -or $request.mode -ne 'gfm' -or $request.context -ne 'owner/repo') { throw "Unexpected request: $($request | ConvertTo-Json -Compress)" }
-        Invoke-ReviewMarkdownRender -Text 'x' -Repository 'not a repository' -FilePath $script:fakeGh | Out-Null
+        $called = [DateTime]::Now
+        try { Invoke-ReviewMarkdownRender -Text 'x' -Repository 'not a repository' -FilePath $script:fakeGh | Out-Null }
+        catch { throw "$($_.Exception.Message); $(& $script:steps $called)" }
         $request = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $TestDrive 'stdin.txt') | ConvertFrom-Json
         if ($request.PSObject.Properties['context']) { throw 'An invalid repository was sent as context' }
     }
@@ -1205,14 +1227,32 @@ Describe 'GitHub''s renderer call (#767)' {
         param($Case, $Sleep, $Html, $Budget, $Exit, $Type, $Missing)
         $env:FAKE_GH_SLEEP = $Sleep; $env:FAKE_GH_HTML = & $script:ghHtml $Html; $env:FAKE_GH_EXIT = $Exit
         $path = if ($Missing) { Join-Path $TestDrive 'missing-gh.exe' } else { $script:fakeGh }
-        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $watch = [Diagnostics.Stopwatch]::StartNew(); $called = [DateTime]::Now
         $caught = $null
         try { Invoke-ReviewMarkdownRender -Text 'body ghp_synthetic12345678' -FilePath $path -TimeoutSeconds $Budget | Out-Null }
         catch { $caught = $_.Exception }
         $name = if ($caught) { $caught.GetType().Name } else { 'no exception' }
-        if ($name -ne $Type) { throw "Expected $Type, got $name" }
+        if ($name -ne $Type) { throw "Expected $Type, got $name; $(& $script:steps $called)" }
         if ($caught.Message -match 'synthetic') { throw "The error echoed text: $($caught.Message)" }
         if ($watch.Elapsed.TotalSeconds -gt $Budget + 12) { throw "The renderer outlived its timeout: $($watch.Elapsed.TotalSeconds) s" }
+    }
+
+    # A program that starts late, one that hangs and one that leaves its output open all run into the same limit: the
+    # message tells them apart. A request larger than a pipe holds is written only as far as the program reads it.
+    It 'says how far a call got when gh <Case>' -TestCases @(
+        @{ Case = 'takes the request and does not answer'; Unread = $null; Length = 1; Stage = '^GitHub''s renderer did not answer within 2 s \(request written after \d+ ms, gh still running\)$' }
+        @{ Case = 'never reads the request'; Unread = '1'; Length = 300000; Stage = '^GitHub''s renderer did not answer within 2 s \(request not fully written, gh still running\)$' }
+    ) {
+        param($Case, $Unread, $Length, $Stage)
+        $env:FAKE_GH_UNREAD = $Unread; $env:FAKE_GH_SLEEP = '6'
+        $caught = $null
+        try { Invoke-ReviewMarkdownRender -Text ('x' * $Length) -FilePath $script:fakeGh -TimeoutSeconds 2 | Out-Null } catch { $caught = $_.Exception }
+        if ($caught -isnot [TimeoutException] -or $caught.Message -notmatch $Stage) { throw "Unexpected answer: $($caught.Message)" }
+    }
+
+    It 'names an output left open by a program that has exited' {
+        $stage = Get-ReviewRenderStage -WrittenAfter 12 -Exited $true
+        if ($stage -ne 'request written after 12 ms, gh exited but its output still open') { throw "Unexpected stage: $stage" }
     }
 
     # Runs after the table: the timeout case's sleeper would otherwise outlive this check by about 15 s, and the wide

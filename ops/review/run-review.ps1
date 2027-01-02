@@ -1158,6 +1158,16 @@ function Remove-ReviewRepositoryCitations {
     return $Text
 }
 
+function Get-ReviewRenderStage {
+    param([int]$WrittenAfter, [bool]$Exited)
+
+    # How far a renderer call got that ran out of time, for its message: a program that starts late, one that
+    # hangs and one whose child keeps the output open all end at the same limit. Times and states only.
+    $request = if ($WrittenAfter -ge 0) { "request written after $WrittenAfter ms" } else { 'request not fully written' }
+    $program = if ($Exited) { 'gh exited but its output still open' } else { 'gh still running' }
+    return "$request, $program"
+}
+
 function Invoke-ReviewMarkdownRender {
     [CmdletBinding()]
     param(
@@ -1170,8 +1180,8 @@ function Invoke-ReviewMarkdownRender {
 
     # GitHub's HTML for $Text as a comment shows it: POST /markdown in gfm mode, with the repository as
     # context, through gh so its authentication applies. The body goes on stdin, never to a file. Throws
-    # a TimeoutException when gh does not finish in time and an InvalidOperationException when it fails;
-    # neither message holds the text, the response or gh's stderr.
+    # a TimeoutException when gh does not finish in time, which says how far the call got, and an
+    # InvalidOperationException when it fails; neither message holds the text, the response or gh's stderr.
     $request = [ordered]@{ text = $Text; mode = 'gfm' }
     if ($Repository -match $script:ReviewRepositoryPattern) { $request.context = $Repository }
     $json = $request | ConvertTo-Json -Compress
@@ -1202,15 +1212,16 @@ function Invoke-ReviewMarkdownRender {
         # Read both streams and write stdin asynchronously, so a full pipe cannot outlast the timeout.
         $stdout = $process.StandardOutput.ReadToEndAsync()
         [void]$process.StandardError.ReadToEndAsync()
+        $writtenAfter = -1
         $written = $process.StandardInput.WriteAsync($json)
-        try { if ($written.Wait((& $remaining))) { $process.StandardInput.Close() } }
+        try { if ($written.Wait((& $remaining))) { $process.StandardInput.Close(); $writtenAfter = [int]$deadline.ElapsedMilliseconds } }
         catch { Write-Verbose 'The renderer stopped reading its input; its exit code decides.' }
         if (-not $process.WaitForExit((& $remaining))) {
             try { $process.Kill() } catch { Write-Verbose 'The renderer exited while it was being stopped.' }
-            throw (New-Object System.TimeoutException "GitHub's renderer did not answer within $TimeoutSeconds s")
+            throw (New-Object System.TimeoutException "GitHub's renderer did not answer within $TimeoutSeconds s ($(Get-ReviewRenderStage -WrittenAfter $writtenAfter -Exited $false))")
         }
         if ($process.ExitCode -ne 0) { throw (New-Object System.InvalidOperationException "GitHub's renderer failed (gh exited with code $($process.ExitCode))") }
-        if (-not $stdout.Wait((& $remaining))) { throw (New-Object System.TimeoutException "GitHub's renderer did not answer within $TimeoutSeconds s") }
+        if (-not $stdout.Wait((& $remaining))) { throw (New-Object System.TimeoutException "GitHub's renderer did not answer within $TimeoutSeconds s ($(Get-ReviewRenderStage -WrittenAfter $writtenAfter -Exited $true))") }
         $html = $stdout.Result
         # A body always renders to something, so an empty answer is a failure, not a clean form.
         if ([string]::IsNullOrWhiteSpace($html) -and -not [string]::IsNullOrWhiteSpace($Text)) { throw (New-Object System.InvalidOperationException 'GitHub''s renderer returned no HTML') }

@@ -15,10 +15,17 @@ one. A test whose subject is a computation (does matching a pattern run on the l
 `assert_loop_not_computing`, which counts a block only as far as the process used CPU time in it.
 
 While it watches, the interpreter lock changes hands fast (`_quick_handover`), so a busy Python thread that gives the
-lock up when asked does not look like one that holds it.
+lock up when asked does not look like one that holds it. A thread that the system does not run cannot ask, though: on
+Windows a thread that wakes waits until one of the same priority has used up its time slice, so with every processor
+busy both of the watch's threads can come late while a worker computes, which reads as a hold. So they run ahead of
+threads of normal priority there (`_run_ahead`). That gives them no lock a step holds: a real hold still counts in
+full. Linux has no such step for a process without privileges, and nothing changes there.
 
 Not covered: a step that holds the lock without using CPU, such as a C call that sleeps with it, and how late the loop
-runs beside a busy Python thread at the interpreter's own switch interval.
+runs beside a busy Python thread at the interpreter's own switch interval. Where the watch's threads come late all the
+same (Linux, a refused priority, a virtual machine that is not run), a worker's CPU time still reads as a hold; the
+failure message shows where each thread was before and after the longest gap. That is a hint, not proof: the
+thread may have left the step that held the lock by then, and a function that only computed for long shows there too.
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, NamedTuple
 
 HEARTBEAT_SECONDS = 0.005  # the witness's tick, and the loop's unless its clock is coarser (tick_seconds)
@@ -64,6 +72,8 @@ class Watch:
     def __init__(self) -> None:
         self.beats: list[Beat] = []
         self.control: list[float] = []  # the control process's ticks: evidence for the message, not in the verdict
+        self.places: list[tuple[float, dict[str, str]]] = []  # each witness tick: when, and where every other thread was
+        self.late_error = ""  # why the watch's threads do not run ahead of the others, where they should
         self.control_error = ""  # why there are none, if the control process did not start or could not be read
 
     def _sorted(self) -> list[Beat]:
@@ -102,9 +112,23 @@ class Watch:
                 control = f"{max([0.0, *overlaps]):.3f}s" if self.control else "unknown"
                 lines.append(f"{name}: a gap of {b.at - a.at:.3f}s at {a.at - beats[0].at:.3f}s, "
                              f"{b.cpu - a.cpu:.3f}s of CPU, longest control gap in it {control}")
+        lines += self._around_the_longest_gap(beats)
+        if self.late_error:
+            lines.append(f"the watch's threads do not run ahead of the others: {self.late_error}")
         if self.control_error:
             lines.append(f"no control process to compare with: {self.control_error}")
         return "\n".join(lines)
+
+    def _around_the_longest_gap(self, beats: list[Beat]) -> list[str]:
+        """Where each thread was at the witness's ticks before and after the longest gap, as a hint at the
+        step that held the lock. Functions, files' names and lines only."""
+        if not self.places or len(beats) < 2:
+            return []
+        start, end = max(pairwise(beats), key=lambda gap: gap[1].at - gap[0].at)
+        before = next((where for at, where in reversed(self.places) if at <= start.at), {})
+        after = next((where for at, where in self.places if at >= end.at), {})
+        return [f"around the longest gap, thread {name}: {before.get(name, 'none')} -> {after.get(name, 'none')}"
+                for name in sorted({*before, *after})]
 
     async def run(self, work: Callable[[], Awaitable[Any]]) -> Any:
         """The work's result or exception, with the loop's heartbeat and the witness ticking from before its start to
@@ -121,12 +145,15 @@ class Watch:
             finally:
                 waiting = False
 
-        def beat(loop: bool) -> None:
-            self.beats.append(Beat(time.perf_counter(), time.process_time(), loop, not waiting))
+        def beat(loop: bool) -> float:
+            at = time.perf_counter()
+            self.beats.append(Beat(at, time.process_time(), loop, not waiting))
+            return at
 
         def witness() -> None:
+            self.late_error = _run_ahead(True) or self.late_error
             while not stop.is_set():
-                beat(loop=False)
+                self.places.append((beat(loop=False), _places()))
                 time.sleep(HEARTBEAT_SECONDS)  # finer than the loop's clock on Windows too, from Python 3.11
 
         async def heartbeat() -> None:
@@ -134,6 +161,7 @@ class Watch:
                 beat(loop=True)
                 await asyncio.sleep(tick)
 
+        self.late_error = _run_ahead(True)
         beat(loop=True)
         selector.select = noted_select
         other = threading.Thread(target=witness)
@@ -149,6 +177,29 @@ class Watch:
             await beating
             other.join()
             del selector.select
+            _run_ahead(False)
+
+
+def _places() -> dict[str, str]:
+    """Where every thread but this one is: its name, and the function, file name and line it runs."""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    return {names.get(ident, str(ident)): f"{f.f_code.co_name} ({Path(f.f_code.co_filename).name}:{f.f_lineno})"
+            for ident, f in sys._current_frames().items() if ident != threading.get_ident()}
+
+
+def _run_ahead(ahead: bool) -> str:
+    """On Windows, has the calling thread run ahead of threads of normal priority, or puts it back to normal: a thread
+    of higher priority that is ready takes the processor at once. Returns why it could not, or "". Elsewhere it does
+    nothing: on Linux it would need a privilege."""
+    if sys.platform != "win32":
+        return ""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThread.restype = ctypes.c_void_p
+    kernel32.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    priority = 2 if ahead else 0  # THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL
+    if kernel32.SetThreadPriority(kernel32.GetCurrentThread(), priority):
+        return ""
+    return f"Windows error {ctypes.get_last_error()}"
 
 
 def assert_loop_free(watch: Watch) -> None:
