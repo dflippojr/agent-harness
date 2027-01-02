@@ -7,11 +7,13 @@ tests and tool_result events. Pytest parsing is tested against `--tb=short -ra`.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from collections import OrderedDict
 
 from .fileops import CUT_MARK, TIME_OUT_NOTE, ToolError
+from .log_locations import lines_of
 
 PYTEST_CMD = re.compile(r"\bpytest\b")
 PYTEST_LOCATION = re.compile(r"^(\S+?):(\d+):\s+in\s+(\S+)", re.M)
@@ -25,6 +27,7 @@ PYTEST_FAILED = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b")
 SUMMARY = "short test summary info"
 # What the lines of pytest's list begin with.
 LIST_WORDS = ("FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS", "PASSED", "RERUN", "SUBFAILED", "SUBPASSED", "SUBSKIPPED")
+MESSAGE = re.compile(r"(?= - )")          # where a message can begin
 COLLECTING = " ERROR collecting "         # over the traceback of a file or folder that could not be read, with its whole name
 SKIP, PLAIN, LISTED, CERTAIN = range(4)     # how far a line can be taken for one of the list: see `_places`
 PYTEST_SECTIONS = ("test session starts", "ERRORS", "FAILURES", "XFAILURES", "PASSES", "XPASSES")
@@ -134,16 +137,44 @@ def _split_node_id(text: str) -> tuple[str, str]:
     return (text, "") if text.endswith("]") else ("", "")
 
 
-def _unread_names(lines: list[str]) -> dict[int, set[str]]:
-    """The files and folders that could not be read, from the titles over their tracebacks, by the length of the name."""
-    names: dict[int, set[str]] = {}
-    for line in lines:
-        if line[:1] == line[-1:] == "_":
-            title = line.strip("_")
-            if title.startswith(COLLECTING) and title.endswith(" "):
-                name = title[len(COLLECTING):-1]
-                names.setdefault(len(name), set()).add(name)
-    return names
+class _UnreadNames:
+    """The files and folders that could not be read, from the titles over their tracebacks. A name can hold ` - `, which is
+    also what comes before the message, so names and lines are compared piece by piece, each up to the next ` - `. That
+    takes time in proportion to the line, however many names there are."""
+
+    def __init__(self, lines: list[str]) -> None:
+        self._names: set[str] = set()
+        self._after: dict[tuple[int, str], int] = {}        # (the pieces before, by their number; a piece) -> their number
+        self._whole: set[int] = set()                       # the numbers of the pieces that are a whole name
+        for line in lines:
+            if line[:1] == line[-1:] == "_":
+                title = line.strip("_")
+                if title.startswith(COLLECTING) and title.endswith(" "):
+                    self._add(title[len(COLLECTING):-1])
+
+    def _add(self, name: str) -> None:
+        if name in self._names:
+            return
+        self._names.add(name)
+        begin = pieces = 0
+        for end in MESSAGE.finditer(name + " - "):
+            pieces = self._after.setdefault((pieces, name[begin:end.start()]), len(self._after) + 1)
+            begin = end.start()
+        self._whole.add(pieces)
+
+    def split(self, text: str) -> tuple[str, str] | None:
+        """(name, message) of the longest name that `text` begins with and that ends there or before a message."""
+        if text in self._names:
+            return text, ""
+        begin = pieces = 0
+        longest = None
+        for end in MESSAGE.finditer(text):
+            following = self._after.get((pieces, text[begin:end.start()]))
+            if following is None:
+                break
+            begin, pieces = end.start(), following
+            longest = begin if pieces in self._whole else longest
+        return None if longest is None else (text[:longest], text[longest + 3:].strip())
 
 
 def _marker(line: str) -> str:
@@ -196,15 +227,15 @@ def _places(lines: list[str]) -> list[int]:
 
 
 def _parse_pytest_summary_line(line: str, place: int = LISTED,
-                               unread: dict[int, set[str]] | None = None) -> tuple[str, str, str] | None:
-    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length. `unread`: see `_unread_names`. In a PLAIN
+                               unread: _UnreadNames | None = None) -> tuple[str, str, str] | None:
+    """Parse a short-summary ``FAILED``/``ERROR`` line. Linear in the line length. `unread`: see `_UnreadNames`. In a PLAIN
     `place` only those and names without spaces count, since a line from elsewhere can name a test further on."""
     word = PYTEST_WORD.match(line)
     if word is not None:
         text, error = line[word.end():].rstrip(), word[1] == "ERROR"
-        for size, names in sorted((unread or {}).items(), reverse=True) if error else ():
-            if text[:size] in names and (len(text) == size or text.startswith(" - ", size)):
-                return "error", text[:size], text[size + 3:].strip()
+        named = unread.split(text) if error and unread is not None else None
+        if named is not None:
+            return "error", *named
         if place >= LISTED:
             nodeid, message = _split_unread(text, place == CERTAIN) if error else ("", "")
             if not nodeid:
@@ -250,10 +281,12 @@ def normalize_message(message: str) -> str:
 
 
 def parse_pytest(log: str) -> list[dict]:
+    """The failures that pytest lists in `log`, in time in proportion to its length."""
     locations = [(m.group(1), int(m.group(2)), m.group(3)) for m in PYTEST_LOCATION.finditer(log)]
     found: list[dict] = []
+    tests: list[tuple[str, str]] = []
     lines = log.splitlines()
-    unread = _unread_names(lines)
+    unread = _UnreadNames(lines)
     for raw, place in zip(lines, _places(lines), strict=True):
         parsed = None if place == SKIP else _parse_pytest_summary_line(raw, place, unread)
         if parsed is None:
@@ -263,13 +296,10 @@ def parse_pytest(log: str) -> list[dict]:
         bracket = nodeid.find("[", len(path))       # its parameters can hold `::` too
         name = nodeid.rfind("::", 0, bracket if bracket >= 0 else len(nodeid))
         test = nodeid[name + 2:] if name >= 0 else ""
-        line = None
-        for loc_path, loc_line, where in locations:
-            if path in loc_path or loc_path in path:
-                if not test or test in where or where in test:
-                    line = loc_line
-                    break
-        found.append({"kind": kind, "file": path, "line": line, "message": message or kind, "nodeid": nodeid})
+        tests.append((path, test))
+        found.append({"kind": kind, "file": path, "line": None, "message": message or kind, "nodeid": nodeid})
+    for item, line in zip(found, lines_of(tests, locations, len(log)), strict=True):
+        item["line"] = line
     return found
 
 
@@ -294,7 +324,9 @@ def _dedup(check_name: str, items: list[dict]) -> list[dict]:
     return list(groups.values())
 
 
-def render_verify(payload: dict) -> str:
+def render_verify(payload: dict, limit: int | None = None) -> str:
+    """The summary that the agent reads. Its end is left out once it is longer than `limit` characters, as
+    `bound_rendered` cuts it there."""
     checks = payload.get("checks") or []
     failures = payload.get("failures") or []
     n_fail = sum(1 for f in failures if f.get("kind") == "failed")
@@ -321,7 +353,10 @@ def render_verify(payload: dict) -> str:
             lines.append(f"[{check['name']}] TIMED OUT after {check.get('timeout')}s (exit 124)")
         elif check.get("code") not in (0, None) and check["name"] not in named:
             lines.append(f"[{check['name']}] exit {check['code']}")
+    size = sum(map(len, lines)) + len(lines) - 1
     for item in failures:
+        if limit is not None and size > limit:
+            break
         loc = item.get("file") or ""
         if item.get("line"):
             loc = f"{loc}:{item['line']}" if loc else f":{item['line']}"
@@ -331,6 +366,7 @@ def render_verify(payload: dict) -> str:
         prefix = f"[{item.get('check')}] {kind}"
         detail = " ".join(p for p in (loc, message) if p)
         lines.append(f"{prefix} {detail}{repeat}".rstrip() if detail else f"{prefix}{repeat}")
+        size += 1 + len(lines[-1])
     return "\n".join(lines)
 
 
@@ -348,9 +384,20 @@ def bound_rendered(text: str, limit: int, raw_log: str, *, artifact_available: b
     return text[:limit] + "\n" + footer
 
 
+def _failures_of(row: dict, output: str) -> list[dict]:
+    """The failures in the output of a check that did not pass, equal ones once. `row`: what is known of the check."""
+    found = parse_pytest(output) if row["parser"] == "pytest" else parse_generic(output)
+    if row["timed_out"]:
+        # A hung check's log tail is not a distinct failure; the full log stays in the artifact.
+        found = [f for f in found if f["kind"] != "log"] or [
+            {"kind": "timeout", "file": "", "line": None, "message": f"timed out after {row['timeout']}s"}]
+    return _dedup(row["name"], found)
+
+
 async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
     """Run every configured check serially. `exec_cmd(command, timeout)` gives (code, output), and where it can tell,
-    whether the harness's limit ended the command; else an exit code of 124 says so."""
+    whether the harness's limit ended the command; else an exit code of 124 says so. An output is read in a thread. A
+    cancel doesn't wait for it: the thread ends by itself, and what it found is dropped."""
     if not checks:
         raise ToolError("no configured checks")
     logs: list[str] = []
@@ -364,16 +411,10 @@ async def run_verify(checks: list, exec_cmd, summary_chars: int) -> ToolOutput:
         row = {"name": check.name, "code": code, "timed_out": timed_out, "timeout": timeout,
                "parser": infer_parser(check)}
         check_rows.append(row)
-        parser = row["parser"]
         if timed_out or code != 0:
-            parsed = parse_pytest(output) if parser == "pytest" else parse_generic(output)
-            if timed_out:
-                # A hung check's log tail is not a distinct failure; the full log stays in the artifact.
-                parsed = [f for f in parsed if f["kind"] != "log"] or [
-                    {"kind": "timeout", "file": "", "line": None, "message": f"timed out after {timeout}s"}]
-            failures.extend(_dedup(check.name, parsed))
+            failures.extend(await asyncio.to_thread(_failures_of, row, output))
     raw_log = "\n\n".join(logs)
     ok = all(row["code"] == 0 and not row["timed_out"] for row in check_rows)
     payload = {"ok": ok, "checks": check_rows, "failures": failures}
-    rendered = bound_rendered(render_verify(payload), summary_chars, raw_log)
+    rendered = bound_rendered(render_verify(payload, summary_chars), summary_chars, raw_log)
     return ToolOutput(rendered, artifact_content=raw_log, extra={"verify": payload})
