@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -903,12 +904,22 @@ def _is_file(workspace: Path, rel: str) -> bool:
 
 def tracked_files(workspace: Path) -> set[str]:
     """The files in the workspace's index: git ignores none of them, whoever's rules name them. Read from the file itself where
-    it has git's usual form, since this runs for each snapshot and a git process in a workspace costs several."""
+    it has git's usual form, since this runs for each snapshot and a git process in a workspace costs several. GitError when
+    the ids in it aren't SHA-1: neither this nor the host's git, which doesn't get that setting, can tell its names then."""
     if not (workspace / ".git").exists():
         return set()
-    raw = projects.read_state_file(projects._resolve_workspace_git(workspace)[0], "index")
+    git_dir, metadata, _ = projects._resolve_workspace_git(workspace)
+    raw = projects.read_state_file(git_dir, "index")
     if raw is None:
         return set()
+    # A right checksum at the end shows SHA-1 ids. Git can leave it out (`index.skipHash`): then it's for the settings to say.
+    if hashlib.sha1(raw[:-20], usedforsecurity=False).digest() != raw[-20:]:
+        config = (projects.read_state_file(metadata, "config") or b"").decode("utf-8", "replace")
+        ids = projects._run(["config", "--file", "-", "--get", "extensions.objectformat"], check=False,
+                            env=projects._isolate_env(), input_=config)
+        if ids.code != 1 and ids.out.strip() != "sha1":     # 1: not set
+            raise Refusal("the harness can't read the workspace's git index: its ids aren't SHA-1, or the git settings there "
+                          "can't be read")
     entries = list(index_entries(raw))
     # "link" begins the part that names another file with the rest of the entries; a folder stands for the files in it.
     if raw[:4] == b"DIRC" and len(entries) == int.from_bytes(raw[8:12], "big") and b"link\0" not in raw \

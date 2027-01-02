@@ -596,7 +596,7 @@ def test_an_index_in_another_form_is_read_too(tmp_path, form):
     asyncio.run(body())
 
 
-@pytest.mark.parametrize("how", ["damaged", "split"])
+@pytest.mark.parametrize("how", ["damaged", "split", "SHA-256"])
 def test_a_checkpoint_without_a_readable_index_doesnt_claim_to_have_such_files(tmp_path, how):
     """It is taken all the same, and a rewind to it is refused as one to a checkpoint from before."""
     async def body():
@@ -604,9 +604,21 @@ def test_a_checkpoint_without_a_readable_index_doesnt_claim_to_have_such_files(t
         index = (ws / ".git" / "index").read_bytes()
         if how == "split":      # the harness's git doesn't read the other half
             sh(ws, "update-index", "--split-index")
-        else:
+        elif how == "damaged":
             (ws / ".git" / "index").write_bytes(b"no index")
+        else:
+            files = sh(ws, "ls-files").split()
+            (ws / ".git").rename(tmp_path / "git")
+            sh(ws, "init", "-q", "--object-format=sha256")
+            sh(ws, "add", "-f", *files)
+            sh(ws, "commit", "-qm", "one")
         turn = checkpoint(m, sid)
+        cp = m.runner.checkpointer
+        said = cp.store(m.db.sessions.get_session(sid))._git(None, None, "cat-file", "-p", cp.checkpoint(sid, turn)["sha"]).out
+        assert "Harness-Turn: " in said and "Ignored: " not in said
+        if how == "SHA-256":
+            shutil.rmtree(ws / ".git")
+            (tmp_path / "git").rename(ws / ".git")
         (ws / ".git" / "index").write_bytes(index)
         write(ws, {"made.txt": "later\n"})
         with pytest.raises(HarnessError, match="nothing was rewound: .*'made.txt'"):
@@ -615,6 +627,49 @@ def test_a_checkpoint_without_a_readable_index_doesnt_claim_to_have_such_files(t
         await m.stop()
 
     asyncio.run(body())
+
+
+@pytest.mark.parametrize("checksum", [True, False], ids=["", "skipHash"])
+@pytest.mark.parametrize("ids", ["sha1", "sha256"])
+@pytest.mark.parametrize("form", ["no entry", "one entry", "version 2", "version 3", "extensions", "version 4"])
+def test_the_names_of_tracked_files_are_read_from_an_index_with_sha1_ids_only(tmp_path, monkeypatch, form, ids, checksum):
+    """Without a process where the checksum shows the ids, and with one where the settings have to say it."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    sh(ws, "init", "-q", f"--object-format={ids}")
+    sh(ws, "config", "index.skipHash", "false" if checksum else "true")
+    sh(ws, "config", "index.recordEndOfIndexEntries", "true" if form == "extensions" else "false")
+    names = {"no entry": [], "one entry": ["a"]}.get(form, ["a", "b c", "d/e.txt", "d/f/g", "\u00fc" * 9, "long" * 40])
+    # With SHA-256, git takes the id of this content for names where it isn't told of the ids. With another it may fail.
+    write(ws, dict.fromkeys([*names, "other"], "0 0\n"))
+    sh(ws, "add", "other", *names)
+    if form == "extensions":
+        sh(ws, "commit", "-qm", "one")
+        sh(ws, "update-index", "--force-untracked-cache")
+        sh(ws, "status")
+    elif form == "version 3":
+        write(ws, {"later": "1\n"})
+        sh(ws, "add", "-N", "later")
+        names = [*names, "later"]
+    elif form == "version 4":
+        sh(ws, "update-index", "--index-version=4")
+    sh(ws, "rm", "-q", "--cached", "-f", "other")
+    raw = (ws / ".git" / "index").read_bytes()
+    assert raw[7] == {"version 3": 3, "version 4": 4}.get(form, 2)
+    assert form != "extensions" or b"UNTR" in raw and b"EOIE" in raw
+    calls, real = [], checkpoints.projects.subprocess.run
+    monkeypatch.setattr(checkpoints.projects.subprocess, "run", lambda command, **options: calls.append(command) or real(command, **options))
+    if ids == "sha256":
+        with pytest.raises(checkpoints.GitError):
+            checkpoints.tracked_files(ws)
+        return
+    assert checkpoints.tracked_files(ws) == {*names}
+    if form != "version 4":
+        assert ["config" in command for command in calls] == ([True] if raw[-20:] == bytes(20) else [])
+    (ws / ".git" / "index").write_bytes(raw[:-20] + bytes(20))
+    (ws / ".git" / "config").write_text("[no")       # nobody can say what the ids are
+    with pytest.raises(checkpoints.GitError):
+        checkpoints.tracked_files(ws)
 
 
 def test_a_checkpoint_starts_no_git_in_the_workspace_for_this(tmp_path, monkeypatch):
