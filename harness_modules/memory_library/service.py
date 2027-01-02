@@ -261,13 +261,17 @@ class MemoryLibrary:
                 raise ToolError(f"the memory library's folder can't be used: {e.strerror}") from e
             raise
         finally:
-            if let_go and not self._cut:
-                for name in (leftovers.SAVE, leftovers.NEW):
-                    remove_tree(self.root / ".git" / name)
-                for name in (leftovers.LIST, leftovers.MARK):
-                    (self.root / ".git" / name).unlink(missing_ok=True)
-            if let_go:
-                let_go()
+            try:
+                if let_go and not self._cut and (self.root / ".git").is_dir():
+                    for name in (leftovers.SAVE, leftovers.NEW):
+                        remove_tree(self.root / ".git" / name)
+                    for name in (leftovers.LIST, leftovers.MARK):
+                        (self.root / ".git" / name).unlink(missing_ok=True)
+            except OSError as e:  # the step itself is done; the next one clears up
+                log.warning("the memory library's folder couldn't be cleared up after a step: %s", e.strerror)
+            finally:
+                if let_go:
+                    let_go()
 
     async def _begin(self) -> list[str]:
         """Settle what was left and mark that a step runs; the answer is _settle's."""
@@ -866,7 +870,7 @@ class MemoryLibrary:
             yield await self._sync_for_write(paths)
 
     async def _sync_for_write(self, paths: list[str] | None = None) -> str:
-        """Bring the clone to the remote's state, and give the commit it has there. Commits that an older version of the
+        """Bring the clone to the remote's state, and give the commit it has then ('': none). Commits that an older version of the
         module made and didn't push are dropped. ToolError when the clone holds anything else: it may be the owner's
         data."""
         commits = ""
@@ -880,10 +884,11 @@ class MemoryLibrary:
                 upstream = await self._upstream()
                 local = await self._local_commits(upstream)
                 if not (commits := self._made_by_hand(local)):
-                    if error := await self._move(upstream or await self._commit_at("HEAD"), drop=bool(local)):
+                    to = upstream or await self._commit_at("HEAD")
+                    if error := await self._move(to, drop=bool(local and upstream)):
                         raise ToolError(f"the memory library's clone can't be brought to the remote's state: {error}")
                     self._refreshed = time.monotonic()
-                    return upstream
+                    return to
         except ToolError as e:
             raise ToolError(f"{e}. This change was not saved. Tell the user to check the clone; the Server's log has "
                             "git's message.") from e
@@ -932,16 +937,20 @@ class MemoryLibrary:
                 if upstream := await self._upstream():
                     await self._move(upstream)
             return f"{detail or 'refused'}{await self._left()}"
-        await self._follow(saved)
+        await self._follow(saved, rel, binding[rel]["mode"])
         await self._record_own(saved)
         return ""
 
-    async def _follow(self, commit: str) -> None:
-        """Bring the folder to a commit that is saved. When it can't follow, last_commit and the refresh state say so."""
+    async def _follow(self, commit: str, rel: str, mode: int | None) -> None:
+        """Bring the folder to a commit that is saved, with the permissions that the file `rel` had: git makes it anew. When
+        the folder can't follow, last_commit and the refresh state say so."""
         paths: list[str] = []
         try:
             error = await self._move(commit)
             paths = await self._changed_paths() if error else []
+            if mode is not None and not error and not (self.root / rel).is_symlink():
+                with contextlib.suppress(OSError):
+                    (self.root / rel).chmod(mode)
         except ToolError as e:
             error = str(e)
         if error:
@@ -1021,7 +1030,7 @@ class MemoryLibrary:
             later = await self._upstream()
             if later and (await self._git("merge-base", "--is-ancestor", commit, later))[0] == 0:
                 return commit, ""  # it arrived, and only the answer didn't
-            if last or later == base:
+            if last or later in ("", base):
                 break
             base = later
             for args in (("checkout", "-q", "-B", branch, later), ("cherry-pick", commit)):

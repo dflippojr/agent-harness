@@ -512,6 +512,9 @@ deleted: it is moved into the new one, as `.git/agent-harness-cut-off-<number>`.
 When it has commits that the remote doesn't have, it stays where it is, and the error says so. A folder with files but
 without a clone is left alone.
 
-Two things need you. A file that an older version of the module wrote and didn't commit looks like your own work, so it
-stays and is named. And after a power cut, what the module last wrote may be missing: then a partly updated folder can be
-reported as `dirty` instead of being completed.
+Three things need you:
+
+- A file that an older version of the module wrote and didn't commit looks like your own work, so it stays and is named.
+- An `index.lock` that a cut-off git of an older version left is empty and could be anybody's, so it stays and is named.
+- After a power cut, what the module last wrote may be missing. Then a partly updated folder can be reported as `dirty`
+  instead of being completed.
