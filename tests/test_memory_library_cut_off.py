@@ -28,6 +28,9 @@ OWN = "categories/projects/a.md"
 MOMENTS = [(command, side) for command in ("fetch", "add", "commit", "push", "notes") for side in ("before", "after")]
 
 
+LOCK_WAIT = service.LOCK_WAIT
+
+
 @pytest.fixture(autouse=True)
 def _short_wait(monkeypatch):
     """The ten seconds that a lock file has to stay are only waited in the test about them."""
@@ -523,7 +526,7 @@ def test_the_branch_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch):
 
 def test_a_branch_lock_that_goes_within_ten_seconds_is_not_removed(tmp_path, monkeypatch):
     """A git that can't be seen has the branch locked for some seconds, after a save was cut off."""
-    monkeypatch.undo()
+    monkeypatch.setattr(service, "LOCK_WAIT", LOCK_WAIT)
     lib, _, note = _ready(tmp_path)
     again = _ended(lib, "commit")
     monkeypatch.setattr(service.leftovers, "git_at_work", lambda _root: [])
@@ -1093,28 +1096,23 @@ def test_a_git_that_is_killed_while_the_server_lives_is_no_success(tmp_path, wor
     assert (lib.root / "categories/projects/d.md").read_text() == "# d.md\n"
 
 
-@pytest.mark.parametrize("edit", ["", OWN, REL], ids=["no edit", "an edit", "an edit of the same file"])
-@pytest.mark.parametrize("side", ["before", "after"])
-@pytest.mark.parametrize("work", ["refresh", "save"])
-def test_a_git_that_ends_at_any_command_does_no_harm(tmp_path, monkeypatch, work, side, edit):
-    """Each command of a refresh and of a save in turn ends with no answer, before or after it did its work."""
-    for turn in range(60):
-        folder = tmp_path / str(turn)
-        folder.mkdir()
-        lib, seed, _ = _ready(folder)
-        (seed / OWN).write_text("# A, theirs\n")
-        _push_upstream(seed)
-        mine, real, ran = lib.root / (edit or OWN), service.run_cmd, []
+ENDED, FAILED = (-9, "", ""), (128, "", "fatal: out of memory")
 
-        async def run_cmd(args, real=real, ran=ran, mine=mine, turn=turn, **kwargs):
+
+def _each_command(monkeypatch, make, work, side, answer, then=lambda _lib: None):
+    """A library from `make`, once for each git command that `work` runs on it. That command gives `answer`, before or after
+    it did its work. Gives the library after that, and the command."""
+    for turn in range(60):
+        lib, real, ran = make(turn), service.run_cmd, []
+
+        async def run_cmd(args, *, real=real, ran=ran, lib=lib, turn=turn, **kwargs):
             ran.append(_named(args))
             if len(ran) != turn + 1:
                 return await real(args, **kwargs)
             if side == "after":
                 await real(args, **kwargs)
-            if edit:
-                mine.write_text((mine.read_text() if mine.exists() else "") + "MINE\n")
-            return -9, "", ""
+            then(lib)
+            return answer
         with monkeypatch.context() as patch:
             patch.setattr(service, "run_cmd", run_cmd)
             with contextlib.suppress(service.ToolError):
@@ -1122,22 +1120,62 @@ def test_a_git_that_ends_at_any_command_does_no_harm(tmp_path, monkeypatch, work
         if len(ran) <= turn:
             assert turn > 5
             return
-        at = f"{ran[turn]}, command {turn + 1}"
+        yield lib, f"{ran[turn]}, command {turn + 1}"
+    pytest.fail("there is no end to it")
+
+
+def _next_save(lib, at):
+    try:
+        asyncio.run(lib.owner_write(*SECOND))
+    except service.ToolError as e:
+        pytest.fail(f"{at}: {e}")
+    _saved(lib, "# Second\n")
+
+
+@pytest.mark.parametrize("edit, answer", [("", ENDED), ("", FAILED), (OWN, ENDED), (REL, ENDED)],
+                         ids=["ended", "failed", "ended, an edit", "ended, an edit of the same file"])
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_a_git_that_ends_or_fails_at_any_command_does_no_harm(tmp_path, monkeypatch, work, side, edit, answer):
+    def make(turn):
+        (tmp_path / str(turn)).mkdir()
+        lib, seed, _ = _ready(tmp_path / str(turn))
+        (seed / OWN).write_text("# A, theirs\n")
+        _push_upstream(seed)
+        return lib
+
+    def then(lib):
+        if edit:
+            mine = lib.root / edit
+            mine.write_text((mine.read_text() if mine.exists() else "") + "MINE\n")
+    for lib, at in _each_command(monkeypatch, make, work, side, answer, then):
         asyncio.run(lib.refresh(force=True))
         if edit:
-            assert "MINE" in mine.read_text(), at
+            assert "MINE" in (lib.root / edit).read_text(), at
             assert (lib.refresh_state, lib.changed_paths) == ("dirty", [edit]), at
-            mine.rename(folder / "mine")  # the owner puts the file back as it was
+            (lib.root / edit).rename(lib.root.parent / "mine")  # the owner puts the file back as it was
             if _git_out(lib.root, "ls-files", edit):
                 _git_out(lib.root, "restore", edit)
         else:
             assert lib.refresh_state == "ok", (at, lib.refresh_error)
-        try:
-            asyncio.run(lib.owner_write(*SECOND))
-        except service.ToolError as e:
-            pytest.fail(f"{at}: {e}")
-        _saved(lib, "# Second\n")
-    pytest.fail("there is no end to it")
+        _next_save(lib, at)
+
+
+@pytest.mark.parametrize("answer", [ENDED, FAILED], ids=["ended", "failed"])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_a_git_that_ends_or_fails_at_any_command_of_a_first_copy_does_no_harm(tmp_path, monkeypatch, side, answer):
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "t"), monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@t")
+
+    def make(turn):
+        (tmp_path / str(turn)).mkdir()
+        return _new(tmp_path / str(turn))[0]
+    for lib, at in _each_command(monkeypatch, make, "refresh", side, answer):
+        assert lib.refresh_state == "ok" or lib.refresh_error, at
+        asyncio.run(lib.refresh(force=True))
+        assert lib.refresh_state == "ok", (at, lib.refresh_error)
+        _whole(lib)
+        _next_save(lib, at)
 
 
 def test_a_clone_whose_branch_is_damaged_is_not_taken_for_an_empty_one(tmp_path):
