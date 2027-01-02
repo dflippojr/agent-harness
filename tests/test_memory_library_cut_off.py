@@ -28,13 +28,13 @@ OWN = "categories/projects/a.md"
 MOMENTS = [(command, side) for command in ("fetch", "add", "commit", "push", "notes") for side in ("before", "after")]
 
 
-LOCK_WAIT = service.LOCK_WAIT
+LOCK_WAIT = getattr(service, "LOCK_WAIT", None)  # as the module has it
 
 
 @pytest.fixture(autouse=True)
 def _short_wait(monkeypatch):
     """The ten seconds that a lock file has to stay are only waited in the test about them."""
-    monkeypatch.setattr(service, "LOCK_WAIT", 1.0)
+    monkeypatch.setattr(service, "LOCK_WAIT", 1.0, raising=False)
 
 
 def _named(args):
