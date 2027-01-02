@@ -497,7 +497,7 @@ credential, path and long-token rules and `bidi-control` on that text (forms `gi
 HTML does not show what the browser does next (hidden ruby text, `dir` reordering, math and Mermaid drawn by scripts),
 so every rule above stays. A body those rules reject is never sent, and validated metadata is never rendered. If the
 call fails, returns nothing or takes more than 30 seconds, rule `markdown-render` fails the body closed; the warning says
-which, without the body or `gh`'s output. `tests/fixtures/review_markdown/rendered.json` holds GitHub's real answers for
+which, and for a call out of time how far it got, without the body or `gh`'s output. `tests/fixtures/review_markdown/rendered.json` holds GitHub's real answers for
 the scan's test payloads (regenerate it with `Update-RenderedFixtures.ps1` beside it), so the tests make no network
 calls; it also records which fail-closed rejections GitHub renders harmlessly, the candidates for relaxing a rule in a
 separate, reviewed change. Known

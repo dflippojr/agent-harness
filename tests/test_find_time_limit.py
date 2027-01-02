@@ -597,12 +597,30 @@ def test_a_worker_that_computes_on_the_only_processor_is_not_a_hold():
 
 def test_a_hold_just_over_the_bound_on_the_only_processor_is_counted():
     """A thread that really holds the lock, for 0.13 s of CPU (the clock for it moves in steps of 15.6 ms on Windows):
-    running ahead of it does not give the watch's threads the lock. The message names the step and the thread."""
+    running ahead of it does not give the watch's threads the lock."""
     watch = _beside(_holding_the_interpreter_lock(1.3 * MAX_HOLD_SECONDS))
-    with pytest.raises(AssertionError, match="the event loop was held") as failure:
+    with pytest.raises(AssertionError, match="the event loop was held"):
         assert_loop_free(watch)
-    assert re.search(r"around the longest gap, thread asyncio_0: .* -> step \(test_find_time_limit\.py:\d+\)",
-                     str(failure.value)), failure.value
+
+
+def test_the_failure_message_says_where_each_thread_was_around_the_longest_gap():
+    """The last tick before the gap and the first one after it count, and a thread that began or ended in it shows."""
+    watch = _trace(("hold", 0.12))  # from 0.1 s to 0.22 s
+    watch.places = [(0.05, {"worker": "early (a.py:1)"}), (0.09, {"worker": "parse (a.py:2)", "old": "end (b.py:1)"}),
+                    (0.23, {"worker": "scan (a.py:3)", "new": "start (c.py:1)"}), (0.3, {"worker": "late (a.py:4)"})]
+    with pytest.raises(AssertionError) as failure:
+        assert_loop_free(watch)
+    assert [line for line in str(failure.value).splitlines() if line.startswith("around")] == [
+        "around the longest gap, thread new: none -> start (c.py:1)",
+        "around the longest gap, thread old: end (b.py:1) -> none",
+        "around the longest gap, thread worker: parse (a.py:2) -> scan (a.py:3)"]
+
+
+def test_a_watched_call_notes_where_its_threads_are():
+    """Each of the witness's ticks notes the other threads: a function, a file's name without its folder, a line."""
+    _, _, watch = _measured(lambda: asyncio.to_thread(time.sleep, 0.05))
+    loops = {where[threading.current_thread().name] for _, where in watch.places}
+    assert loops and all(re.fullmatch(r"[\w<>]+ \([\w<>.-]+:\d+\)", place) for place in loops), loops
 
 
 @pytest.mark.parametrize("refused", ["", "the system refused it"], ids=["granted", "refused"])
