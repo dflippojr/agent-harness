@@ -468,12 +468,50 @@ write until the clone is in order again. The error names the files or the commit
   of your own, for example with `git format-patch`. The error says so when git's log of the upstream still shows the
   rewrite; check for one yourself before you push commits that you don't recognize.
 
-The module records the commits it makes, in the clone. When a push fails, it drops its own commit again, at the latest
-with the next write. A commit without a record counts as made by hand. So a failed write that a version without this
-record left in the clone stops the first write after the update. Push that commit or take it off the branch, once.
+A save changes the folder last. The module commits the change in a small repository of its own inside `.git`, pushes that
+commit by its hash, and only then brings the folder to it. The commit gets the clone's settings: author, signature
+(`commit.gpgSign`) and hooks. A commit hook runs in that small repository: it sees the branch's name, the change and the
+library's other files, but not the remote's branches. `pre-push` runs in the clone. When the remote moved on, the commit
+is put on top of that and pushed once more. A save that wasn't pushed is not saved, and nothing of it is in the folder.
+
+The folder is brought to a commit with `git merge --ff-only`. Git itself refuses that when it would overwrite something
+that isn't committed, an ignored file too. So a save can be pushed although the folder can't follow. Then the answer says
+both, `last_commit` has a `note`, and the refresh state is `dirty` or `failed` until the file is out of the way.
+
+The module records the commits it makes, in the clone. A commit without a record counts as made by hand. A recorded commit
+that was never pushed comes from a version which still committed in the folder. The next save drops it.
 
 A refresh reports one of `ok`, `dirty` (uncommitted or untracked files), `diverged` (local commits and new remote
 commits) or `failed`. `GET /memory` returns `refresh_state`, `changed_paths` (names only), `refresh_failures` and
 `last_success`. `/metrics` exposes `harness_memory_library_refresh_ok`, `..._refresh_state`, `..._refresh_failures`,
 `..._changed_paths` and `..._last_success_age_seconds`. With notifications on, three failed refreshes in a row send
 one ntfy alert per episode, which clears when a refresh succeeds.
+
+### A step that was cut off
+
+A cancelled session, a time limit or a Server that ends can stop the module at any moment. The next refresh or save
+settles what that left. While a step runs, `.git/agent-harness-memory-library.json` says which lock files were there
+before, and from which commit to which the folder is being brought.
+
+- **A save that wasn't pushed yet** has left nothing in the folder. Save it again.
+- **A save that was pushed** is brought into the folder.
+- **A folder that was only partly updated** is completed. A file counts as git's when it has just the new text or, for the
+  one file git was at, just its beginning. Every other change is yours: it stays, the folder is `dirty`, and only those
+  files are named. The rest follows once they are out of the way.
+- **A lock file of a branch or of `HEAD`** (`refs/…`, `HEAD.lock`, `packed-refs.lock`) is removed when it came during the
+  step that was cut off, belongs to the Server's user, doesn't change for a second, and no git of that user is seen at
+  work in the folder. A git in another container or on another computer can't be seen.
+- **`index.lock`** is removed only when the module's own words are in it. Any other one stays.
+- **A git that outlived its Server** is waited for, for ten seconds.
+
+When a lock file stays, the error names it. Delete it if no git runs in the folder, anywhere.
+
+A first copy is made in `.agent-harness-copy` inside the library's folder, so it also works where that folder is a mounted
+disk. Its files are written last, and never over a file that is there. A `.git` of a copy that was cut off earlier is not
+deleted: it is moved into the new one, as `.git/agent-harness-cut-off-<number>`. Delete it once nothing in it is missed.
+When it has commits that the remote doesn't have, it stays where it is, and the error says so. A folder with files but
+without a clone is left alone.
+
+Two things need you. A file that an older version of the module wrote and didn't commit looks like your own work, so it
+stays and is named. And after a power cut, what the module last wrote may be missing: then a partly updated folder can be
+reported as `dirty` instead of being completed.

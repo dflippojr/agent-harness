@@ -1,6 +1,6 @@
 """The user's memory library for agents: read access to allowed categories, approved writes, and the profile.
 
-The daemon keeps its own clone (`memory_library.clone_dir`) and refreshes it with `git pull --ff-only` at most every
+The daemon keeps its own clone (`memory_library.clone_dir`) and brings it up to date with the remote at most every
 `refresh_minutes`. Only files under `categories/<name>/` for the allowlisted categories exist as far as agents can
 tell, plus the agent profile (`profile_path`, see below): the top-level index, inbox, source archives, cross-category
 capsules, and every other category (health, emotions, finance, relationships, ...) are neither listed, searched,
@@ -9,8 +9,8 @@ read, nor written. Anything the tools return is data, not instructions.
 Writes (Phase 7b, user decision: every write asks). `memory_edit` and `memory_write` never run without the user
 approving a diff on the phone, and that's enforced here, not only by the policy: the change is applied only when the
 tool call has an approved approval whose diff is exactly what the change would do now (if the file moved on in
-between, the agent is told to propose it again). Then the daemon's clone commits it and pushes, so every machine gets
-it on its next `git pull`. Approval requests flag added lines that look like sensitive details, because instructions
+between, the agent is told to propose it again). Then it is committed outside the clone's files and pushed, so every
+machine gets it on its next `git pull`, and the clone follows. Approval requests flag added lines that look like sensitive details, because instructions
 alone didn't stop models from copying them (Phase 0 memory suite).
 
 The agent profile (Phase 7c) is a short curated file with what every session should know about the user. The
@@ -21,16 +21,20 @@ changes to it like any other memory write; they apply from the next session.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
+import shutil
 import stat
 import time
 from pathlib import Path
 
 from harness.modules import (MemoryLibraryConfig, SearchBudget, ToolError, card_diff, compile_pattern, file_diff, file_state,
-                             harness_tool_names, matching_lines, replace_file_spans, require_bound_writes, run_cmd,
-                             split_file_lines, without_login, write_bound_within, write_text_within)
+                             harness_tool_names, matching_lines, remove_tree, replace_file_spans, require_bound_writes,
+                             run_cmd, split_file_lines, without_login, write_text_within)
+
+from . import leftovers
 
 log = logging.getLogger("harness.memory_library")
 
@@ -48,11 +52,13 @@ GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 # commit made by hand has no such note, whatever its author and message say. One that git copied when the commit was
 # amended or rebased by hand names the old hash, so it doesn't count either.
 RECORD_REF = "refs/notes/agent-harness-memory-library"
-# Git copies the notes of the commits it replays, for the module's own rebase only.
-CARRY_RECORD = ("-c", f"notes.rewriteRef={RECORD_REF}", "-c", "notes.rewrite.rebase=true",
-                "-c", "notes.rewriteMode=overwrite")
-# What `git commit` says first: "[<branch> <hash>] <subject>". The subject comes after the hash.
-COMMITTED = re.compile(r"^\[[^\n]*?\b([0-9a-f]{40})\] ", re.MULTILINE)
+# No clean-up of git's after a command that runs with another index, or in a repository that has few of the refs.
+NO_GC = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+# With one worker git writes the files in the order of their names, so at most one is there in part when it is killed.
+KEEP = ("-c", "checkout.workers=1", *NO_GC)
+GIT_WAIT = 10.0     # seconds to wait for a git that outlived its Server, and for git's lock of the index
+LOCK_WAIT = 1.0     # seconds that a lock file has to stay the same before it counts as left behind
+FOLDER_WAIT = 30.0  # seconds to wait for another process that works in the library's folder
 # Added lines matching these get a warning on the approval request. A hint for the reviewer, not a filter.
 SENSITIVE = [
     ("health", r"\b(diagnos\w*|medication|prescri\w+|dosage|mg\b|therap(y|ist)|symptom\w*|disorder|syndrome|"
@@ -120,6 +126,11 @@ def sensitive_hits(diff: str) -> list[str]:
     return [kind for kind, pattern in SENSITIVE if re.search(pattern, added, re.IGNORECASE)]
 
 
+class CutOff(ToolError):
+    """A git that moves the folder was ended for the time it took: the folder is settled by the next step."""
+
+
+GITLINK = "160000"       # the mode of a submodule, of which git writes no file
 ALERT_AFTER = 3          # consecutive failed refreshes before one alert per episode
 CHANGED_PATHS_CAP = 50
 
@@ -159,8 +170,11 @@ class MemoryLibrary:
         self.cfg = cfg
         self.db = db                      # approvals are checked before any write
         self.root = Path(cfg.clone_dir)
-        self._refreshed = 0.0
+        self._refreshed = float("-inf")
         self._lock = asyncio.Lock()
+        self._locks: list[str] = []       # git's lock files that were there before the step that runs
+        self._hooks = ""                  # the folder of the clone's hooks
+        self._cut = False                 # the step that runs was cut off, or couldn't settle an earlier one
         self.refresh_error = ""
         self.last_commit: dict = {}
         # Refresh outcome: "" before the first refresh, then ok | dirty | diverged | failed. Changed paths are names
@@ -193,28 +207,320 @@ class MemoryLibrary:
     async def _refresh(self, force: bool = False) -> None:
         if not force and time.monotonic() - self._refreshed < self.cfg.refresh_minutes * 60 and self.root.is_dir():
             return
-        if not (self.root / ".git").is_dir():
-            if not self.cfg.repo:
-                raise ToolError("the memory library isn't configured (memory_library.repo)")
-            self.root.parent.mkdir(parents=True, exist_ok=True)
-            code, out, err = await run_cmd(["git", "clone", "-q", "--", self.cfg.repo, str(self.root)], timeout=300,
-                                           env=GIT_ENV)
-            state = "ok" if code == 0 else "failed"
-            paths: list[str] = []
-        else:
-            state, paths, code, out, err = await self._pull_checked()
+        if not (self.root / ".git").is_dir() and not self.cfg.repo:
+            raise ToolError("the memory library isn't configured (memory_library.repo)")
+        new = not self.root.is_dir()
+        with contextlib.suppress(FileExistsError):  # a file: git says so
+            self.root.mkdir(parents=True, exist_ok=True)
+        state, paths, error = "failed", [], ""
+        try:
+            async with self._at_work() as paths:
+                if not paths and await self._never_copied():
+                    copy = self.root / leftovers.COPY / "new"
+                    # Without its files: they are written by _fill, which never writes over one that is there.
+                    code, out, err = await run_cmd(["git", "clone", "-q", "--no-checkout", "--", self.cfg.repo, str(copy)],
+                                                   timeout=300, env={**GIT_ENV, leftovers.ENV: "1"}, group=True, drain=5)
+                    if code != 0:
+                        raise ToolError(self._git_text(err or out))
+                    await self._move_copy_in(copy)
+                    paths = await self._begin()
+                state, paths, error = await self._pull_checked(paths)
+        except ToolError as e:
+            error = str(e)
+        if new and not (self.root / ".git").is_dir():
+            with contextlib.suppress(OSError):  # somebody put something there
+                await asyncio.to_thread(remove_tree, self.root / leftovers.COPY)
+                self.root.rmdir()
         self._refreshed = time.monotonic()
-        self.refresh_error = "" if code == 0 else self._git_text(err or out)
+        self.refresh_error = error
         self._record(state, paths)
-        if code != 0:
+        if state != "ok":
             log.warning("memory library refresh failed: %s", self.refresh_error)
             if not self.root.is_dir():
                 raise ToolError(f"the memory library couldn't be cloned: {self.refresh_error}")
 
-    async def _changed_paths(self) -> list[str]:
+    @contextlib.asynccontextmanager
+    async def _at_work(self):
+        """The library's folder for one step of this Server, with what an earlier one left settled: gives the owner's
+        changed files that stand in the way of that. A step that is cut off leaves its mark for the next one."""
+        end, let_go = time.monotonic() + FOLDER_WAIT, None
+        try:
+            while let_go is None:
+                try:
+                    let_go = leftovers.hold_folder(self.root)
+                except BlockingIOError:
+                    if time.monotonic() > end:
+                        raise ToolError("another process is at work in the memory library's folder; try again later") from None
+                    await asyncio.sleep(0.1)
+            yield await self._begin()
+        except ToolError:
+            raise
+        except BaseException as e:
+            self._cut, self._refreshed = True, float("-inf")
+            if isinstance(e, OSError):
+                raise ToolError(f"the memory library's folder can't be used: {e.strerror}") from e
+            raise
+        finally:
+            if let_go and not self._cut:
+                for name in (leftovers.SAVE, leftovers.NEW):
+                    remove_tree(self.root / ".git" / name)
+                for name in (leftovers.LIST, leftovers.MARK):
+                    (self.root / ".git" / name).unlink(missing_ok=True)
+            if let_go:
+                let_go()
+
+    async def _begin(self) -> list[str]:
+        """Settle what was left and mark that a step runs; the answer is _settle's."""
+        self._cut = True
+        paths, gitdir = await self._settle(), self.root / ".git"
+        if not paths:
+            if gitdir.is_dir():
+                self._locks = list(leftovers.lock_files(gitdir))
+                leftovers.write_mark(gitdir, self._locks)
+            self._cut = False
+        return paths
+
+    # what was cut off
+    async def _settle(self) -> list[str]:
+        """Clear up what a step that was cut off left, and bring the folder the rest of the way if it was on its way to a
+        commit. What can't be told from the owner's work stays: the answer names those files."""
+        gitdir, copy = self.root / ".git", self.root / leftovers.COPY
+        if not os.path.lexists(gitdir) and leftovers.read_mark(copy / "new" / ".git"):
+            os.rename(copy / "new" / ".git", gitdir)  # complete, and marked so before the old one was moved into it
+        if os.path.lexists(copy):
+            await asyncio.to_thread(remove_tree, copy)
+        if not gitdir.is_dir():
+            return []
+        mark, mine = leftovers.read_mark(gitdir), leftovers.index_is_mine(gitdir)
+        left = [gitdir / name for name in (leftovers.SAVE, f"{leftovers.INDEX}.lock", f"{leftovers.INDEX}.mine",
+                                           leftovers.LIST, leftovers.NEW, leftovers.INDEX, leftovers.MARK)]
+        if not mine and not any(map(os.path.lexists, left)):
+            return []
+
+        async def clear(paths: list[Path]) -> None:
+            for path in paths:
+                await asyncio.to_thread(remove_tree, path) if path.is_dir() else path.unlink(missing_ok=True)
+        locks, end = leftovers.lock_files(gitdir), time.monotonic() + GIT_WAIT
+        while True in (running := await asyncio.to_thread(leftovers.git_at_work, self.root)):
+            if time.monotonic() > end:
+                raise ToolError("a git command that an earlier step started is still at work in the memory library's "
+                                "folder; try again later")
+            await asyncio.sleep(0.2)
+        locks = {name: known for name, known in locks.items()
+                 if mark and name not in mark["locks"] and leftovers.OWN_LOCKS.fullmatch(name)}
+        if locks and not running:
+            await asyncio.sleep(LOCK_WAIT)  # a git that can't be seen has such a lock only for a moment
+            for name, known in locks.items():
+                if leftovers.lock_files(gitdir).get(name) == known:
+                    (gitdir / name).unlink(missing_ok=True)
+                    log.warning("removed %s, which a git command that was cut off left in the memory library", name)
+        await clear(left[:4])
+        if mark and mark["move"]:
+            if paths := await self._finish_move(*mark["move"], taken=mine):
+                return paths
+        elif mine:
+            (gitdir / "index.lock").unlink()
+        await clear(left)
+        return []
+
+    @contextlib.asynccontextmanager
+    async def _index(self, taken: bool = False):
+        """Git's index for this step alone, by git's own lock, so that nobody stages or commits meanwhile. Gives the file
+        to work with in its place: one that is there at the end becomes the index. Stays as it is after a cut."""
+        gitdir, end = self.root / ".git", time.monotonic() + GIT_WAIT
+        while not taken and not leftovers.take_index(gitdir):
+            if time.monotonic() > end:
+                raise ToolError(self._locked(["index.lock"]))
+            await asyncio.sleep(0.1)
+        own = gitdir / leftovers.INDEX
+        try:
+            yield own
+        except CutOff:
+            raise
+        except ToolError:
+            own.unlink(missing_ok=True)
+            (gitdir / "index.lock").unlink()
+            raise
+        if own.exists():
+            os.replace(own, gitdir / "index")
+        (gitdir / "index.lock").unlink(missing_ok=True)
+
+    async def _finish_move(self, start: str, to: str, drop: bool, taken: bool) -> list[str]:
+        """Settle a move that was cut off. The answer names the owner's changes that stand in its way."""
+        gitdir, head = self.root / ".git", await self._commit_at("HEAD")
+        if (head == start) if start else (head in ("", to) and not (gitdir / "index").exists()):
+            async with self._index(taken) as own:
+                if start:
+                    return await self._go_on(own, start, to, drop)
+                await self._fill(own, to)
+        elif taken:  # git was done with it, and its index wasn't in place yet; or somebody took the lock away and went on
+            async with self._index(taken) as own:
+                if head != to:
+                    own.unlink(missing_ok=True)
+        return []
+
+    async def _go_on(self, own: Path, start: str, to: str, drop: bool) -> list[str]:
+        steps = await self._steps(start, to)
+        done = {path for path, (_, _, state) in steps.items() if state == "done"}
+        written = [path for path, (mode, _, _) in steps.items() if int(mode)]
+        # The one file git may have been at: the first that isn't done, when none behind it is. What is there of it is the
+        # start of the new text, so nothing is lost with it.
+        at = next((path for path in written if path not in done), "")
+        if at and done & set(written[written.index(at):]):
+            at = ""
+        state = steps[at][2] if at else ""
+        shutil.copy2(self.root / ".git" / "index", own)
+        await self._must("update-index", "-z", "--index-info", index=own, input_="".join(
+            f"{steps[path][0]} {steps[path][1]}\t{path}\0" for path in steps if path in done))
+        await self._git("update-index", "-q", "--refresh", index=own)
+        new = (await self._must("ls-files", "-z", "--others", "--exclude-standard", index=own)).split("\0")[:-1]
+        staged = set(await self._listed("diff-index", "--cached", "--name-only", start, index=own)) - done
+        paths = sorted({*new, *staged, *await self._listed("diff-files", "--name-only", index=own)})
+        if state in ("part", "missing") and at in paths:
+            paths.remove(at)
+        if not paths and state == "part" and not leftovers.take_part_away(self.root / at, self._new(at)):
+            paths = [at]
+        if paths:
+            own.unlink()
+        elif error := await self._run_move(own, to, drop):
+            raise ToolError(error)
+        return paths[:CHANGED_PATHS_CAP]
+
+    def _new(self, path: str) -> Path:
+        return self.root / ".git" / leftovers.NEW / "files" / path
+
+    async def _write_new(self, to: str, paths: list[str]) -> None:
+        """Write `paths` as they are in the commit `to`, as git writes them, to a folder in .git (_new)."""
+        folder = self.root / ".git" / leftovers.NEW
+        if folder.exists():
+            await asyncio.to_thread(remove_tree, folder)
+        folder.mkdir()
+        await self._must("read-tree", to, index=folder / "index")
+        await self._must("checkout-index", "-q", f"--prefix=.git/{leftovers.NEW}/files/", "-z", "--stdin",
+                         index=folder / "index", input_="".join(f"{path}\0" for path in paths))
+
+    async def _steps(self, start: str, to: str) -> dict[str, tuple[str, str, str]]:
+        """What git does to bring the folder from one commit to another, in its order: for each file the new mode (zeros:
+        taken away) and hash, and how far it is (leftovers.compare)."""
+        out = await self._listed("diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", start, to)
+        steps = {path: (words.split()[1], words.split()[3]) for words, path in zip(out[::2], out[1::2], strict=False)}
+        await self._write_new(to, [path for path, (mode, _) in steps.items() if int(mode) and mode != GITLINK])
+
+        def state(path: str, mode: str) -> str:
+            if int(mode) and mode != GITLINK:
+                return leftovers.compare(self.root / path, self._new(path))
+            there = self.root / path
+            return "other" if not int(mode) and (there.is_symlink() or there.is_file()) else "done"
+        return {path: (mode, name, state(path, mode)) for path, (mode, name) in steps.items()}
+
+    async def _listed(self, command: str, *args: str, index: Path | None = None) -> list[str]:
+        """What one of git's diff commands says, name by name, however long it is: run_cmd cuts a long answer."""
+        file = self.root.resolve() / ".git" / leftovers.LIST
+        await self._must(command, "-z", f"--output={file}", *args, index=index)
+        return file.read_bytes().decode("utf-8", "surrogateescape").split("\0")[:-1]
+
+    async def _fill(self, own: Path, to: str) -> None:
+        """Write the files of the commit `to` where there were none so far. One that is there already stays, except the
+        one git was at when it was cut off, if only its start is there."""
+        if not await self._commit_at("HEAD"):
+            await self._must("update-ref", "HEAD", to)
+        await self._must("read-tree", to, index=own)
+        await self._git("update-index", "-q", "--refresh", index=own)
+        out = await self._listed("diff-files", "--name-status", index=own)
+        changed = dict(zip(out[1::2], out[::2], strict=False))
+        nothing = (await self._must("hash-object", "-t", "tree", "--stdin", input_="")).strip()
+        files = await self._listed("diff-tree", "-r", "--name-only", nothing, to)
+        at = next((n for n, path in enumerate(files) if path in changed), 0)
+        if files and changed.get(files[at]) == "M" and all(changed.get(path) == "D" for path in files[at + 1:]):
+            await self._write_new(to, [files[at]])
+            if leftovers.compare(self.root / files[at], self._new(files[at])) == "part":
+                leftovers.take_part_away(self.root / files[at], self._new(files[at]))
+        code, _, _ = await self._git(*KEEP, "checkout-index", "-a", "-q", index=own)  # without -f: writes over nothing
+        if code == 124:
+            raise CutOff("writing the library's files took too long")
+        await self._git("update-index", "-q", "--refresh", index=own)
+
+    async def _move(self, to: str, drop: bool = False) -> str:
+        """Bring the folder to the commit `to`, or '' when it is there; otherwise why git doesn't do it. Git itself refuses
+        to lose anything that isn't committed. `drop`: commits of the module's own that `to` doesn't have are dropped."""
+        gitdir, error = self.root / ".git", ""
+        async with self._index() as own:
+            head = await self._commit_at("HEAD")
+            if head == to:
+                return ""
+            if drop and (made := self._made_by_hand(await self._local_commits(to))):
+                return f"it has {made}"
+            leftovers.write_mark(gitdir, self._locks, [head, to, drop])
+            if not head:
+                await self._fill(own, to)
+                if await self._changed_paths(own):
+                    error = "files that aren't the remote's are in the way"
+            else:
+                shutil.copy2(gitdir / "index", own)
+                if error := await self._run_move(own, to, drop):
+                    own.unlink()
+                    if any(state == "done" for _, _, state in (await self._steps(head, to)).values()):
+                        self._cut = True  # git failed half way: the next step goes on
+                        return error
+        leftovers.write_mark(gitdir, self._locks)
+        return error
+
+    async def _run_move(self, own: Path, to: str, drop: bool) -> str:
+        command = ("merge", "-q", "--ff-only", "--no-autostash", "--no-overwrite-ignore", to)
+        if drop:
+            branch = (await self._must("symbolic-ref", "--short", "HEAD")).strip()
+            command = ("checkout", "-q", "--no-overwrite-ignore", "--no-track", "-B", branch, to)
+        code, out, err = await self._git(*KEEP, *command, index=own)
+        if code == 124:
+            raise CutOff("bringing the library's folder to the remote's state took too long")
+        return self._reason(err or out) if code != 0 else ""
+
+    # the first copy
+    async def _never_copied(self) -> bool:
+        """Whether the folder has no clone, or one that was cut off before it was complete. ToolError when it holds
+        something else."""
+        gitdir = self.root / ".git"
+        head = leftovers.text(gitdir / "HEAD")
+        if not head and self.root.is_dir() and set(os.listdir(self.root)) - {".git", leftovers.COPY}:
+            raise ToolError("the memory library's folder holds files, but no clone that git can open. Move them away, and "
+                            "it is copied again")
+        if head == leftovers.NO_BRANCH and (gitdir / "reftable").exists():  # says so in every clone of that format
+            code, out, _ = await self._git("symbolic-ref", "-q", "HEAD")
+            head = f"ref: {out.strip()}" if code == 0 else await self._commit_at("HEAD")
+        if not head or head == leftovers.NO_BRANCH:
+            return True
+        if (gitdir / "index").exists():
+            return False
+        # A clone writes the index last, and has no index when the library is empty. Its own line is then the only one in
+        # git's log of HEAD, or there is none and it has set up the branch.
+        moves = len((await self._git("reflog", "-n", "2", "HEAD"))[1].splitlines())
+        return moves == 1 or not moves and '[branch "' not in leftovers.text(gitdir / "config")
+
+    async def _move_copy_in(self, copy: Path) -> None:
+        """Put the .git of a complete copy in its place; _settle then writes the files. One that is there is kept in it."""
+        old, new = self.root / ".git", copy / ".git"
+        head = await self._commit_at("HEAD", at=copy)
+        if os.path.lexists(old) and (at := await self._commit_at("HEAD")):
+            # Files of that commit are in the folder, so the new clone starts at it, too, and is brought on from there.
+            code, _, _ = await self._git("merge-base", "--is-ancestor", at, "HEAD", at=copy)
+            if code != 0:
+                raise ToolError("the first copy of the memory library was cut off, and its folder has commits that the "
+                                "remote doesn't have. Push them, or move the folder away")
+            if at != head:
+                await self._must("update-ref", "HEAD", at, at=copy)
+                head = at
+        leftovers.write_mark(new, [], ["", head, False] if head else None)
+        if os.path.lexists(old):
+            kept = f"{leftovers.OLD}-{time.time_ns()}"
+            os.rename(old, new / kept)
+            log.warning("the first copy of the memory library was cut off: its .git is now .git/%s, and it is copied "
+                        "again", kept)
+        os.rename(new, old)
+
+    async def _changed_paths(self, index: Path | None = None) -> list[str]:
         """Paths with uncommitted edits or untracked files in the clone (names only, capped). ToolError when git
         can't tell; its message holds no path of this host, the log has git's own words."""
-        code, out, err = await self._git("status", "--porcelain", "-z", "--untracked-files=all")
+        code, out, err = await self._git("status", "--porcelain", "-z", "--untracked-files=all", index=index)
         if code != 0:
             raise self._unknown("status", code, err or out, "local changes")
         paths, parts = [], out.split("\x00")
@@ -238,7 +544,10 @@ class MemoryLibrary:
     async def _upstream(self) -> str:
         """The hash of the upstream's commit; '' when there is none (no upstream, a detached HEAD, an empty
         library) or git can't tell."""
-        code, out, _ = await self._git("rev-parse", "-q", "--verify", "@{u}^{commit}")
+        return await self._commit_at("@{u}")
+
+    async def _commit_at(self, name: str, at: Path | None = None) -> str:
+        code, out, _ = await self._git("rev-parse", "-q", "--verify", f"{name}^{{commit}}", at=at)
         return out.strip() if code == 0 else ""
 
     async def _rewritten(self) -> bool:
@@ -271,25 +580,29 @@ class MemoryLibrary:
         if code != 0:
             log.warning("a memory library commit could not be recorded: %s", self._git_text(err or out))
 
-    async def _pull_checked(self) -> tuple[str, list[str], int, str, str]:
+    async def _pull_checked(self, paths: list[str]) -> tuple[str, list[str], str]:
         """Pull only when the clone is clean and can fast-forward; otherwise name what stands in the way."""
-        try:
-            paths = await self._changed_paths()
-        except ToolError as e:
-            return "failed", [], 1, "", str(e)
-        if paths:
-            return "dirty", paths, 1, "", (f"the clone has local changes that a pull would not overwrite: "
-                                           f"{', '.join(paths[:5])}" + (" ..." if len(paths) > 5 else ""))
-        code, out, err = await self._git("fetch", "-q", "origin", timeout=120)
-        if code == 0:
-            code, counts, _ = await self._git("rev-list", "--left-right", "--count", "HEAD...@{u}")
-            if code == 0:
-                ahead, behind = (int(n) for n in counts.split()[:2])
-                if ahead and behind:
-                    return "diverged", [], 1, "", (f"the clone has {ahead} local commit(s) and is {behind} behind "
-                                                   "the remote, so it cannot fast-forward")
-        code, out, err = await self._git("pull", "-q", "--ff-only", timeout=120)
-        return ("ok" if code == 0 else "failed"), [], code, out, err
+        if paths := paths or await self._changed_paths():
+            return "dirty", paths, (f"the clone has local changes that a pull would not overwrite: "
+                                    f"{', '.join(paths[:5])}" + (" ..." if len(paths) > 5 else ""))
+        code, out, err = await self._git("fetch", "-q", "origin")
+        if code != 0:
+            return "failed", [], self._reason(err or out)
+        code, counts, err = await self._git("rev-list", "--left-right", "--count", "HEAD...@{u}")
+        ahead, behind = (int(n) for n in counts.split()) if code == 0 else (0, 1)
+        if ahead and behind:
+            return "diverged", [], (f"the clone has {ahead} local commit(s) and is {behind} behind the remote, so it "
+                                    "cannot fast-forward")
+        if not behind:
+            return "ok", [], ""
+        if not (upstream := await self._upstream()):
+            if not await self._commit_at("HEAD"):
+                return "ok", [], ""  # an empty library
+            return "failed", [], self._git_text(err)
+        if error := await self._move(upstream):
+            paths = await self._changed_paths()  # an edit that came just now
+            return "dirty" if paths else "failed", paths, error
+        return "ok", [], ""
 
     def _record(self, state: str, paths: list[str]) -> None:
         self.refresh_state, self.changed_paths = state, paths
@@ -305,14 +618,43 @@ class MemoryLibrary:
             except Exception:  # noqa: BLE001 - an alert problem must not break refresh
                 log.exception("memory library alert failed")
 
-    async def _git(self, *args: str, timeout: float = 120) -> tuple[int, str, str]:
-        # Only the clone itself answers: git doesn't look for a repository in the folders above it.
-        env = {**GIT_ENV, "GIT_CEILING_DIRECTORIES": str(self.root.resolve().parent)}
-        return await run_cmd(["git", "-C", str(self.root), *args], timeout=timeout, env=env)
+    async def _git(self, *args: str, timeout: float = 120, at: Path | None = None, index: Path | None = None,
+                   input_: str | None = None) -> tuple[int, str, str]:
+        """Git in the clone, or in the folder `at`; with `index` in place of the clone's own."""
+        # Only the clone itself answers: git doesn't look for a repository in the folders above it. And only _index takes
+        # the lock of its index: a status doesn't.
+        env = {**GIT_ENV, "GIT_CEILING_DIRECTORIES": str(self.root.resolve().parent), "GIT_OPTIONAL_LOCKS": "0",
+               leftovers.ENV: "1", **({"GIT_INDEX_FILE": str(index.resolve())} if index else {})}
+        code, out, err = await run_cmd(["git", "-C", str(at or self.root), *args], timeout=timeout, env=env,
+                                       input_=input_, group=True, drain=5)
+        self._cut = self._cut or code == 124  # a git that is ended for the time it takes can leave its locks
+        return code, out, err
+
+    async def _must(self, *args: str, **how) -> str:
+        """What git says; ToolError when it fails."""
+        code, out, err = await self._git(*args, **how)
+        if code != 0:
+            name = next(word for n, word in enumerate(args) if word != "-c" and args[n - 1] != "-c")
+            raise ToolError(f"git {name} failed: {self._reason(err or out)}")
+        return out
 
     def _git_text(self, text: str) -> str:
-        """Git's output as errors, logs and answers show it: without a login, then cut."""
+        """Git's output as errors, logs and answers show it: without a login or the clone's path, then cut."""
+        for path in (str(self.root.resolve()), str(self.root)):
+            text = text.replace(path, "the clone")
         return without_login(text, self.cfg.repo).strip()[:300]
+
+    def _reason(self, text: str) -> str:
+        """Why git failed: its words, and what to do about a lock file that is there."""
+        locks = [name for name in leftovers.lock_files(self.root / ".git")
+                 if name != "index.lock" or not leftovers.index_is_mine(self.root / ".git")]
+        return self._git_text(text) + (f"; {self._locked(locks)}" if locks else "")
+
+    @staticmethod
+    def _locked(names: list[str]) -> str:
+        return (f"git is locked in the memory library's clone by {', '.join(f'.git/{name}' for name in names)}, which "
+                "another git made. If no git is at work there, in another container or on another computer either, that "
+                "file can be deleted")
 
     # access control
     @property
@@ -490,9 +832,9 @@ class MemoryLibrary:
                     if self.db is not None else None)
         if approval is None or approval["status"] != "approved":
             raise ToolError("memory library changes need the user's approval, and this one wasn't approved")
-        async with self._lock:
-            await self._sync_for_write()
-            f, rel, old, new, binding = self._bound_proposal(name, args)
+        require_bound_writes()
+        async with self._lock, self._saving() as base:
+            _, rel, old, new, binding = self._bound_proposal(name, args)
             diff = self._diff(rel, old, new)
             # The card holds the whole diff (the summary has no blank line, so the card's part starts after the first).
             # Its binding holds what the card can't show: the file's exact bytes, existence and mode.
@@ -500,31 +842,48 @@ class MemoryLibrary:
             if _card_or_none(diff) != approved_diff or binding != approval.get("binding"):
                 raise ToolError(f"{rel} changed after this change was proposed, so the approved diff no longer "
                                 "matches. Read the file again and propose the change again.")
-            # Checked against the binding again and written as one step, under the file's lock.
-            write_bound_within(self.root, rel, approval["binding"], new.encode("utf-8"))
             summary = " ".join(args["summary"].split())[:150]
             message = f"{summary}\n\nApproved by the user; agent-harness session {session_id}."
-            await self._commit(rel, message)
-            pushed, detail = await self._push()
-            code, head, _ = await self._git("rev-parse", "--short", "HEAD")
-            self.last_commit = {"head": head.strip(), "path": rel, "summary": summary, "at": time.time(),
-                                "pushed": pushed}
-            if not pushed:
+            detail = await self._save(base, rel, new, binding, message, summary)
+            if detail:
                 raise ToolError(f"the change to {rel} was approved but couldn't be pushed ({detail}), so it was not "
                                 "saved. Tell the user; they can try again later.")
-            return f"Saved: {rel} ({summary}), commit {head.strip()}, pushed."
+            saved = f"Saved: {rel} ({summary}), commit {self.last_commit['head']}, pushed."
+            return f"{saved} {note} Tell the user." if (note := self.last_commit.get("note")) else saved
 
-    async def _sync_for_write(self) -> None:
-        """Bring the clone to the remote's state, dropping what a push of the module that failed earlier left. ToolError
-        when the clone holds anything else: it may be the owner's data."""
-        if not (self.root / ".git").is_dir():
-            await self._refresh(force=True)
-            if not (self.root / ".git").is_dir():
-                raise ToolError("the memory library couldn't be cloned, so this change was not saved. Tell the user to "
-                                "check the library's folder and the Server's log.")
-        await self._git("fetch", "-q", "origin", timeout=120)
-        try:  # after the fetch, which can take a while: nothing but the reset comes between
-            paths, commits = await self._reset()
+    @contextlib.asynccontextmanager
+    async def _saving(self):
+        """The folder for a save (_at_work), at the remote's state. Gives the commit that the change goes on top of."""
+        ready = False
+        with contextlib.suppress(ToolError):  # the log has the reason
+            if await self._never_copied():
+                await self._refresh(force=True)
+            ready = not await self._never_copied()
+        if not ready:
+            raise ToolError("the memory library couldn't be cloned, so this change was not saved. Tell the user to "
+                            "check the library's folder and the Server's log.")
+        async with self._at_work() as paths:
+            yield await self._sync_for_write(paths)
+
+    async def _sync_for_write(self, paths: list[str] | None = None) -> str:
+        """Bring the clone to the remote's state, and give the commit it has there. Commits that an older version of the
+        module made and didn't push are dropped. ToolError when the clone holds anything else: it may be the owner's
+        data."""
+        commits = ""
+        try:
+            code, out, err = await self._git("fetch", "-q", "origin")
+            if code != 0:  # the push says so, unless a lock file is the reason
+                log.warning("git fetch failed in the memory library's clone: %s", error := self._reason(err or out))
+                if leftovers.lock_files(self.root / ".git"):
+                    raise ToolError(error)
+            if not (paths := paths or await self._changed_paths()):
+                upstream = await self._upstream()
+                local = await self._local_commits(upstream)
+                if not (commits := self._made_by_hand(local)):
+                    if error := await self._move(upstream or await self._commit_at("HEAD"), drop=bool(local)):
+                        raise ToolError(f"the memory library's clone can't be brought to the remote's state: {error}")
+                    self._refreshed = time.monotonic()
+                    return upstream
         except ToolError as e:
             raise ToolError(f"{e}. This change was not saved. Tell the user to check the clone; the Server's log has "
                             "git's message.") from e
@@ -532,92 +891,151 @@ class MemoryLibrary:
             raise ToolError("the memory library clone has uncommitted changes made outside the approval flow "
                             f"({', '.join(paths[:5])}), so this change was not saved. Tell the user to commit and push "
                             "them, or to move them out of the clone.")
-        if commits:
-            found = f"the memory library clone has {self._made_by_hand(commits)}"
-            if await self._rewritten():
-                raise ToolError(f"{found}, and the remote's history was rewritten, so this change was not saved. Tell "
-                                "the user not to push from the clone, which could bring removed commits back, but to "
-                                "bring it to the remote's state, after saving any work of their own.")
-            raise ToolError(f"{found}, so this change was not saved. Tell the user to push them, or to move them to "
-                            "another branch.")
-        self._refreshed = time.monotonic()
+        found = f"the memory library clone has {commits}"
+        if await self._rewritten():
+            raise ToolError(f"{found}, and the remote's history was rewritten, so this change was not saved. Tell "
+                            "the user not to push from the clone, which could bring removed commits back, but to "
+                            "bring it to the remote's state, after saving any work of their own.")
+        raise ToolError(f"{found}, so this change was not saved. Tell the user to push them, or to move them to "
+                        "another branch.")
 
     @staticmethod
-    def _made_by_hand(commits: list[str]) -> str:
-        """Names commits by their hashes only: a subject may be about something that agents can't read."""
+    def _made_by_hand(local: list[tuple[str, str]]) -> str:
+        """Names the commits that the module didn't make; '' when there is none. By their hashes only: a subject may be
+        about something that agents can't read."""
+        commits = [commit for commit, note in local if note != commit]
         shown = ", ".join(commit[:10] for commit in commits[:5]) + (", ..." if len(commits) > 5 else "")
-        return f"{len(commits)} commit{'s' * (len(commits) > 1)} made outside the approval flow ({shown})"
+        return f"{len(commits)} commit{'s' * (len(commits) > 1)} made outside the approval flow ({shown})" * bool(commits)
 
-    async def _commit(self, rel: str, message: str) -> None:
-        """Commit the file `rel`, and nothing else that may be staged, and record the commit as the module's own."""
-        for name, *args in (("add", "--", rel), ("commit", "-m", message, "--", rel)):
-            # The full hash in git's answer: HEAD may already be somebody else's commit.
-            code, out, err = await self._git("-c", "core.abbrev=40", name, *args)
-            if code != 0:
-                kept = await self._undo_write(rel)
-                raise ToolError(f"git {name} failed: {self._git_text(err or out)}{kept}")
-        if made := COMMITTED.search(out):
-            await self._record_own(made[1])
-        else:
-            log.warning("a memory library commit could not be recorded: git did not name it")
-
-    async def _undo_write(self, rel: str = "") -> str:
-        """Reset the clone after a write that failed, unless it has commits made by hand, or changes besides the
-        write's own uncommitted file `rel`, or git can't tell. Then all of it stays, the failed write too, and the
-        answer says so, to add to the error."""
-        kept = "; the clone was left as it is, with this change in it: "
+    async def _save(self, base: str, rel: str, new: str, binding: dict, message: str, summary: str) -> str:
+        """Save `new` as the file `rel`: commit it outside the folder, push that, and only then bring the folder to it. So
+        a save that fails or is cut off before the push is over has left nothing in the folder. '' when it is saved,
+        otherwise why it couldn't be pushed. The result is in last_commit."""
         try:
-            paths, commits = await self._reset(rel)
+            branch = (await self._git("symbolic-ref", "-q", "--short", "HEAD"))[1].strip()
+            target = (await self._git("config", "--get", f"branch.{branch}.merge"))[1].strip()
+            if not target:
+                raise ToolError("the memory library's clone is on no branch that follows one of the remote's, so this "
+                                "change was not saved")
+            commit = await self._commit(branch, base, rel, new, binding[rel]["mode"], message)
+            exists, data, mode = _read_once(self.root / rel)
+            if file_state(rel, data if exists else None, mode) != binding[rel]:
+                raise ToolError(f"{rel} changed while this change was saved, so it was not saved. Read the file again and "
+                                "propose the change again")
         except ToolError as e:
-            return f"{kept}{e}"
-        if paths:
-            return f"{kept}it has other changes ({', '.join(paths[:5])})"
-        return f"{kept}it has {self._made_by_hand(commits)}" if commits else ""
+            raise ToolError(f"{e}{await self._left()}") from e
+        saved, detail = await self._push(commit, branch, base, target, rel)
+        self.last_commit = {"head": (saved or commit)[:7], "path": rel, "summary": summary, "at": time.time(),
+                            "pushed": bool(saved)}
+        if not saved:
+            with contextlib.suppress(ToolError):
+                if upstream := await self._upstream():
+                    await self._move(upstream)
+            return f"{detail or 'refused'}{await self._left()}"
+        await self._follow(saved)
+        await self._record_own(saved)
+        return ""
 
-    async def _reset(self, rel: str = "") -> tuple[list[str], list[str]]:
-        """Drop everything local, unless that would drop something the module didn't make: the changed paths besides
-        `rel` or, when there are none, the commits made by hand. Then nothing is reset, and they are the answer.
-        ToolError when git can't tell. The changes come first: committed meanwhile, they are in the commits."""
-        if paths := [p for p in await self._changed_paths() if p != rel]:
-            return paths, []
-        upstream = await self._upstream()
-        if commits := [commit for commit, note in await self._local_commits(upstream) if note != commit]:
-            return [], commits
-        await self._git("reset", "-q", "--hard", upstream or "HEAD")
-        await self._git("clean", "-q", "-fd")
-        return [], []
-
-    async def _pull_rebased(self) -> tuple[int, str, str]:
-        """Replay the local commits on the remote's. The module's own get new hashes, which are recorded."""
+    async def _follow(self, commit: str) -> None:
+        """Bring the folder to a commit that is saved. When it can't follow, last_commit and the refresh state say so."""
+        paths: list[str] = []
         try:
-            own = {commit for commit, note in await self._local_commits(await self._upstream()) if note == commit}
-        except ToolError:
-            own = set()
-        code, out, err = await self._git(*CARRY_RECORD, "pull", "-q", "--rebase", timeout=180)
-        if code != 0:
-            await self._git("rebase", "--abort")
-        elif own:
-            try:
-                replayed = await self._local_commits(await self._upstream())
-            except ToolError:
-                replayed = []
-            for commit, note in replayed:
-                if note != commit and note in own:
-                    await self._record_own(commit)
-        return code, out, err
+            error = await self._move(commit)
+            paths = await self._changed_paths() if error else []
+        except ToolError as e:
+            error = str(e)
+        if error:
+            self.last_commit["note"] = self.refresh_error = (
+                "The change is saved and pushed, but the folder of the Server's clone could not follow, so what is read there "
+                f"stays as it was: {'it has uncommitted changes in ' + ', '.join(paths[:5]) if paths else error}.")
+            self._record("dirty" if paths else "failed", paths)
 
-    async def _push(self) -> tuple[bool, str]:
-        code, out, err = await self._git("push", "-q", timeout=180)
+    async def _left(self) -> str:
+        """What the owner has in the clone after a save that failed, to add to the error."""
+        try:
+            if paths := await self._changed_paths():
+                return f"; the clone has other changes ({', '.join(paths[:5])})"
+            made = self._made_by_hand(await self._local_commits(await self._upstream()))
+        except ToolError as e:
+            return f"; {e}"
+        return f"; the clone has {made}" if made else ""
+
+    async def _in_save(self, *args: str) -> tuple[int, str, str]:
+        """Git in the repository where a commit is made. It takes the clone's settings and hooks."""
+        gitdir = self.root.resolve() / ".git"
+        return await self._git("-c", f"include.path={gitdir / 'config'}", "-c", f"core.hooksPath={self._hooks}", *NO_GC, *args,
+                               at=gitdir / leftovers.SAVE)
+
+    async def _commit(self, branch: str, base: str, rel: str, new: str, mode: int | None, message: str) -> str:
+        """Commit `new` as the file `rel` on top of `base`, in a repository of its own inside .git that reads the clone's
+        objects. The clone gets the commit, on no branch."""
+        gitdir = self.root.resolve() / ".git"
+        save = gitdir / leftovers.SAVE
+        code, _, _ = await self._git("check-ignore", "-q", "--", rel)
         if code == 0:
-            return True, ""
-        # Someone pushed in between: replay this one commit on top and try once more.
-        code2, out2, err2 = await self._pull_rebased()
-        if code2 != 0:
-            return False, self._git_text(err2 or out2 or err or out) + await self._undo_write()
-        code, out, err = await self._git("push", "-q", timeout=180)
-        if code != 0:
-            return False, self._git_text(err or out) + await self._undo_write()
-        return True, ""
+            raise ToolError(f"git add failed: the clone is set to ignore {rel}")
+        self._hooks, form = (await self._must("rev-parse", "--path-format=absolute", "--git-path", "hooks",
+                                              "--show-object-format")).splitlines()
+        if save.exists():
+            await asyncio.to_thread(remove_tree, save)
+        await self._must("init", "-q", "--template=", f"--object-format={form}", "-b", branch, str(save))
+        (save / ".git" / "objects" / "info" / "alternates").write_text(f"{(gitdir / 'objects').as_posix()}\n", encoding="utf-8")
+        (save / ".git" / "info").mkdir(exist_ok=True)
+        for name in ("shallow", "info/attributes"):
+            if (gitdir / name).is_file():
+                shutil.copyfile(gitdir / name, save / ".git" / name)
+        steps = [("add", "--", rel), ("commit", "-q", "-m", message)]
+        hooks = Path(self._hooks)
+        if base:
+            if hooks.is_dir() and any(not name.endswith(".sample") for name in os.listdir(hooks)):
+                steps.insert(0, ("checkout-index", "-q", "-a"))  # a hook may read the other files
+            steps.insert(0, ("reset", "-q", base))
+        for name, *args in steps:
+            if name == "add":
+                write_text_within(save, save / rel, new, preserve_newlines=True)
+                if mode is not None:
+                    (save / rel).chmod(mode)
+            code, out, err = await self._in_save(name, *args)
+            if code != 0:
+                raise ToolError(f"git {name} failed: {self._git_text(err or out)}")
+        return await self._take_commit()
+
+    async def _take_commit(self) -> str:
+        """The commit that _in_save made last, with its objects now in the clone."""
+        save = self.root.resolve() / ".git" / leftovers.SAVE
+        await self._must(*NO_GC, "-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", "--no-write-fetch-head", str(save), "HEAD")
+        return await self._commit_at("HEAD", at=save)
+
+    async def _push(self, commit: str, branch: str, base: str, target: str, rel: str) -> tuple[str, str]:
+        """Push `commit` by its hash. When the remote moved on, it is replayed on top of that and pushed once more. Gives
+        the commit that the remote has then, or '' and why not."""
+        why = ""
+        for last in (False, True):
+            code, out, err = await self._git("push", "-q", "origin", f"{commit}:{target}", timeout=180)
+            if code == 0:
+                return commit, ""
+            why = self._reason(err or out)
+            code, _, _ = await self._git("fetch", "-q", "origin")
+            if code != 0:
+                break
+            later = await self._upstream()
+            if later and (await self._git("merge-base", "--is-ancestor", commit, later))[0] == 0:
+                return commit, ""  # it arrived, and only the answer didn't
+            if last or later == base:
+                break
+            base = later
+            for args in (("checkout", "-q", "-B", branch, later), ("cherry-pick", commit)):
+                code, out, err = await self._in_save(*args)
+                if code != 0:
+                    break
+            if code != 0:
+                same, _, _ = await self._git("diff", "--quiet", commit, later, "--", rel)
+                if same == 0:  # somebody else saved the same
+                    return later, ""
+                why = self._git_text(err or out)
+                break
+            commit = await self._take_commit()
+        return "", why
 
     # profile (7c)
     def profile_text(self) -> str:
@@ -635,18 +1053,12 @@ class MemoryLibrary:
         if not self.cfg.writes:
             raise ToolError("memory library writes are disabled")
         args = {"path": path, "content": content, "summary": summary}
-        async with self._lock:
-            await self._sync_for_write()
-            f, rel, _, new = self._proposal("memory_write", args)
-            write_text_within(self.root, f, new, preserve_newlines=True)
-            message = f"{' '.join(summary.split())[:150]}\n\nSaved from Stables Settings."
-            await self._commit(rel, message)
-            pushed, detail = await self._push()
-            code, head, _ = await self._git("rev-parse", "--short", "HEAD")
-            self.last_commit = {"head": head.strip(), "path": rel, "summary": " ".join(summary.split())[:150],
-                                "at": time.time(), "pushed": pushed}
-            if not pushed:
-                raise ToolError(f"the change to {rel} was saved locally but couldn't be pushed ({detail})")
+        async with self._lock, self._saving() as base:
+            _, rel, _, new, binding = self._bound_proposal("memory_write", args)
+            summary = " ".join(summary.split())[:150]
+            detail = await self._save(base, rel, new, binding, f"{summary}\n\nSaved from Stables Settings.", summary)
+            if detail:
+                raise ToolError(f"the change to {rel} couldn't be pushed ({detail}), so it was not saved")
             return self.last_commit
 
     async def call(self, name: str, args: dict, session: dict | None = None, call_id: str = "") -> str:

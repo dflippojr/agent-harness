@@ -5855,6 +5855,10 @@
             "title": "Head",
             "type": "string"
           },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
           "path": {
             "title": "Path",
             "type": "string"
