@@ -270,7 +270,7 @@ def test_a_cancelled_session_ends_and_the_next_session_can_save(tmp_path, monkey
 def _on_commit(root, name, body, folder=".git/hooks"):
     hook = root / folder / name
     hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_text("#!/bin/sh\n" + body + "\n")
+    hook.write_text("#!/bin/sh\n" + body + "\n", newline="\n")
     hook.chmod(0o755)
 
 
@@ -282,7 +282,7 @@ def test_the_hooks_of_the_clone_run_for_a_save(tmp_path, folder):
     if folder != ".git/hooks":
         _git_out(lib.root, "config", "core.hooksPath", folder)
         (lib.root / ".git" / "info").mkdir(exist_ok=True)
-        (lib.root / ".git" / "info" / "exclude").write_text(f"{folder}\n")
+        (lib.root / ".git" / "info" / "exclude").write_text(f"{folder}\n", newline="\n")
     _on_commit(lib.root, "pre-commit", f'echo "$(git symbolic-ref --short HEAD) $(git diff --cached --name-only) '
                                        f'$(cat {OWN})" >> "{log}"\n! grep -q Refused {REL}', folder)
     _on_commit(lib.root, "commit-msg", 'echo "Checked-by: hook" >> "$1"', folder)
@@ -300,7 +300,8 @@ def test_a_save_is_signed_and_has_the_author_that_the_clone_sets(tmp_path, monke
     for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"):
         monkeypatch.delenv(name, raising=False)
     signer = tmp_path / "signer"
-    signer.write_text('#!/bin/sh\ncat >/dev/null\necho "[GNUPG:] SIG_CREATED " >&2\necho "made-up signature"\n')
+    signer.write_text('#!/bin/sh\ncat >/dev/null\necho "[GNUPG:] SIG_CREATED " >&2\necho "made-up signature"\n',
+                      newline="\n")
     signer.chmod(0o755)
     for name, value in (("gpg.program", signer.as_posix()), ("commit.gpgSign", "true"), ("user.name", "The Owner"),
                         ("user.email", "t@t")):
@@ -392,7 +393,8 @@ def _hook(root, name, body):
     here, go = root.parent / f"{name}.here", root.parent / f"{name}.go"
     hook = hooks / name
     hook.write_text(f'#!/bin/sh\n{body}\ntouch "{here.as_posix()}"\n'
-                    f'n=0; while [ ! -e "{go.as_posix()}" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n')
+                    f'n=0; while [ ! -e "{go.as_posix()}" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n',
+                    newline="\n")
     hook.chmod(0o755)
     return hook, here, go
 
@@ -467,7 +469,7 @@ def test_the_index_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch, c
     lib, _, note = _ready(tmp_path)
     again = _ended(lib, cut)
     tool = shutil.which("git")
-    if not seen:
+    if not seen and os.name != "nt":  # git runs from no other folder there
         tool = shutil.copy(tool, tmp_path / ("owner-tool" + Path(tool).suffix))
     hook, here, go = _hook(lib.root, "pre-commit", "")
     note.write_text("# A\nmine\n")
@@ -626,7 +628,7 @@ def test_the_answer_to_a_save_from_settings_says_that_the_folder_could_not_follo
 
 def _ignored(lib, *names):
     (lib.root / ".git" / "info").mkdir(exist_ok=True)
-    (lib.root / ".git" / "info" / "exclude").write_text("\n".join(names) + "\n")
+    (lib.root / ".git" / "info" / "exclude").write_text("\n".join(names) + "\n", newline="\n")
 
 
 @pytest.mark.parametrize("work", ["refresh", "save"])
@@ -802,12 +804,12 @@ def _slow_checkout(lib, seed):
     for args in (("add", "."), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two"), ("push", "-q")):
         _git_out(seed, *args)
     hook, here, go = _hook(lib.root, "smudge", "")
-    with hook.open("a") as f:
+    with hook.open("a", newline="\n") as f:
         f.write("cat\n")
     _git_out(lib.root, "config", "filter.slow.smudge", f'sh "{hook.as_posix()}"')
     attributes = lib.root / ".git" / "info" / "attributes"
     attributes.parent.mkdir(exist_ok=True)
-    attributes.write_text("categories/projects/c.md filter=slow\n")
+    attributes.write_text("categories/projects/c.md filter=slow\n", newline="\n")
     return attributes, here, go
 
 
@@ -971,7 +973,7 @@ def _really_killed_copy(lib, when):
         return _killed_copy(lib.root)
     here, slow = lib.root.parent / "clone.here", lib.root.parent / "template" / "hooks" / "reference-transaction"
     slow.parent.mkdir(parents=True)
-    slow.write_text(f'#!/bin/sh\ntouch "{here.as_posix()}"\nsleep 20\n')
+    slow.write_text(f'#!/bin/sh\ntouch "{here.as_posix()}"\nsleep 20\n', newline="\n")
     slow.chmod(0o755)
     how = ["-u", slow.as_posix()] if when == "asking" else [f"--template={slow.parent.parent.as_posix()}"]
     lib.cfg.repo = Path(lib.cfg.repo).as_uri()  # not copied file by file
