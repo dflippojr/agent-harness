@@ -18,7 +18,7 @@ from harness.llm import Completion
 from harness.manager import Manager
 from harness.verify import parse_generic, parse_pytest, run_verify
 
-from loop_watch import assert_loop_free, watching
+from loop_watch import assert_loop_free, heap_frozen, watching
 from test_daemon import Script, call, events, make_cfg, wait_status
 from waits import scaled
 
@@ -91,11 +91,13 @@ def seconds(reader, log: str) -> float:
 
 def assert_in_proportion(reader, log, long: int, parts: int, room: float = 3) -> None:
     """A log of `long` characters is read in at most `room` times the time that `parts` logs take which are as long
-    together. The time is this thread's own, and the least of several counts, so that a busy computer doesn't decide."""
+    together. The time is this thread's own, and the least of several counts, so that a busy computer doesn't decide.
+    A garbage collection doesn't go through what earlier tests left."""
     whole, part = log(long), log(long // parts)
     at_once = one_by_one = float("inf")
     for _ in range(5):
-        one_by_one, at_once = min(one_by_one, parts * seconds(reader, part)), min(at_once, seconds(reader, whole))
+        with heap_frozen():
+            one_by_one, at_once = min(one_by_one, parts * seconds(reader, part)), min(at_once, seconds(reader, whole))
         if at_once < one_by_one * room:
             return
         if at_once > one_by_one * room * 3:      # no other run makes up for that
@@ -348,7 +350,7 @@ def test_a_long_log_leaves_the_event_loop_free(tmp_path, monkeypatch):
         (result,) = events(m, s["id"], "tool_result")
         await m.stop()
         return result
-    with watching() as watch:
+    with heap_frozen(), watching() as watch:
         result = asyncio.run(watch.run(body))
     assert not isinstance(result, Exception), result
     assert result["output"].startswith("verify: ") and " failed (1 checks)" in result["output"]

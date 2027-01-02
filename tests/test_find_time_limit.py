@@ -8,7 +8,6 @@ their results (tests/test_phase6.py, tests/test_phase7.py and the module tests c
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import gc
 import importlib
 import threading
@@ -28,7 +27,8 @@ from harness.web_tools import WebTools
 from harness_modules.memory_library import service as memory_service
 from harness_modules.search.service import find_passages
 import loop_watch
-from loop_watch import HEARTBEAT_SECONDS, MAX_HOLD_SECONDS, Beat, Watch, assert_loop_free, tick_seconds, watching
+from loop_watch import (HEARTBEAT_SECONDS, MAX_HOLD_SECONDS, Beat, Watch, assert_loop_free, heap_frozen, tick_seconds,
+                        watching)
 from test_daemon import make_cfg
 
 # The standard library engine (which the Mac runner matches with, in its child process) takes minutes over this text,
@@ -191,26 +191,10 @@ CHEAP_THEN_DEAR = "[\\x00-\\uffff" + "".join(chr(0x20000 + 2 * i) for i in range
 PREPARE_MARGIN_SECONDS = 0.7  # past the time limit, for the work in flight when it runs out
 
 
-@contextlib.contextmanager
-def _heap_frozen():
-    """Keeps the test process's own heap out of a measured call. A full garbage collection pass walks every object in
-    the process and holds the interpreter lock while it does: in a test worker that has run thousands of tests one
-    pass took 0.2-1.3 s in CI, whatever the code under test did (a Server just started holds about 124,000 objects, a
-    pass of about 0.02 s). gc.freeze() puts every object there is now out of the collector's reach until
-    gc.unfreeze(), so a pass during the call walks only what the call made; the collection before it leaves no
-    garbage frozen."""
-    gc.collect()
-    gc.freeze()
-    try:
-        yield
-    finally:
-        gc.unfreeze()
-
-
 def _measured(work):
     """(the work's result or exception, how long it took, the Watch over it), with the work in a new event loop and the
     process's heap frozen for it. The watch is ready before the call's clock starts."""
-    with _heap_frozen(), watching() as watch:
+    with heap_frozen(), watching() as watch:
         started = time.perf_counter()
         outcome = asyncio.run(watch.run(work))
         elapsed = time.perf_counter() - started
