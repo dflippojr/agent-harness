@@ -198,7 +198,8 @@ def test_an_apps_context_blocks_do_not_push_the_request_out(tmp_path, while_runn
     for request in model.requests[4:]:
         got = texts(request)
         assert LICENCE in got and blocks not in got
-        assert "can be missing to save room" in got[3]
+        assert got[3] == "1 information message(s) from an app are left out here to save room."
+        assert "can be missing to save room" in got[4]
 
 
 def test_blocks_that_fill_the_context_cost_no_request_in_the_reset_they_cause(tmp_path):

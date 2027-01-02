@@ -353,7 +353,9 @@ class NotesEventData(TypedDict):
 class CompactionEventData(TypedDict):
     """The context was compacted. `tier` is `mask`, `trim`, `elide`, `summary` or `round_reset`; each tier carries the
     counts it has. A summary pass adds its own token counts and the session's `totals`. `newest_message_shortened` is
-    true on a round reset after which the model sees only the start and the end of the newest message."""
+    true on a round reset after which the model sees only the start and the end of the newest message.
+    `app_context_left_out` counts the messages with an app's context blocks that this pass left out for the model. One
+    message holds all the blocks of one call."""
     tier: str
     tokens_before: NotRequired[int]
     tokens_after: NotRequired[int]
@@ -363,6 +365,7 @@ class CompactionEventData(TypedDict):
     summary_averted: NotRequired[bool]
     reason: NotRequired[str]
     newest_message_shortened: NotRequired[bool]
+    app_context_left_out: NotRequired[int]
     summary: NotRequired[str]
     summarized_messages: NotRequired[int]
     prompt_tokens: NotRequired[int]

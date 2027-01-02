@@ -353,6 +353,9 @@ def _print_event(t: str, d: dict, args) -> None:
         print(f"  {color}← {_shown(d['name'])}{RESET} {DIM}({d['seconds']}s){RESET}")
         print(DIM + indent(d["output"], None if args.full else 12) + RESET)
     elif t == "compaction":
+        told = "; the newest message was shortened for the model" if d.get("newest_message_shortened") else ""
+        if d.get("app_context_left_out"):
+            told += f"; app context messages left out for the model: {d['app_context_left_out']}"
         if d.get("tier") == "mask":
             saved = int(d.get("tokens_saved") or 0)
             print(f"{DIM}Replaced old tool outputs with recoverable receipts (~{saved} tokens saved){RESET}")
@@ -360,10 +363,10 @@ def _print_event(t: str, d: dict, args) -> None:
             saved = int(d.get("tokens_saved") or 0)
             print(f"{DIM}Removed repeated, stale and noisy tool output (~{saved} tokens saved){RESET}")
         elif d.get("tier") == "round_reset":
-            short = "; the newest message was shortened for the model" if d.get("newest_message_shortened") else ""
-            print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{short}{RESET}")
+            print(f"{DIM}round reset: ~{d['tokens_before']} → ~{d['tokens_after']} tokens{told}{RESET}")
         else:
-            print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens{RESET}")
+            print(f"{DIM}context compacted ({d['tier']}): ~{d['tokens_before']} → ~{d['tokens_after']} tokens"
+                  f"{told}{RESET}")
     elif t == "error":
         print(f"{RED}{t}: {_shown(d.get('message') or d.get('error'))}{RESET}")
     elif t == "stuck":
