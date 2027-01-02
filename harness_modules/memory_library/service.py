@@ -127,7 +127,12 @@ def sensitive_hits(diff: str) -> list[str]:
 
 
 class CutOff(ToolError):
-    """A git that moves the folder was ended for the time it took: the folder is settled by the next step."""
+    """A git that moves the folder was ended before it was done: the next step settles the folder."""
+
+
+def _ended(code: int) -> bool:
+    """Whether git was ended, by a signal or for the time it took. It says nothing then."""
+    return code == 124 or code < 0
 
 
 GITLINK = "160000"       # the mode of a submodule, of which git writes no file
@@ -439,9 +444,11 @@ class MemoryLibrary:
             await self._write_new(to, [files[at]])
             if leftovers.compare(self.root / files[at], self._new(files[at])) == "part":
                 leftovers.take_part_away(self.root / files[at], self._new(files[at]))
-        code, _, _ = await self._git(*KEEP, "checkout-index", "-a", "-q", index=own)  # without -f: writes over nothing
-        if code == 124:
-            raise CutOff("writing the library's files took too long")
+        code, out, err = await self._git(*KEEP, "checkout-index", "-a", "-q", index=own)  # without -f: writes over nothing
+        if _ended(code):
+            raise CutOff(f"git was ended while it wrote the library's files (exit code {code})")
+        if code != 0 and "D" in (await self._listed("diff-files", "--name-status", index=own))[::2]:
+            raise ToolError(self._reason(err or out))  # not only because of files that are there
         await self._git("update-index", "-q", "--refresh", index=own)
 
     async def _move(self, to: str, drop: bool = False) -> str:
@@ -455,6 +462,7 @@ class MemoryLibrary:
             if drop and (made := self._made_by_hand(await self._local_commits(to))):
                 return f"it has {made}"
             leftovers.write_mark(gitdir, self._locks, [head, to, drop])
+            cut, self._cut = self._cut, True  # until it is known how the move ended, the mark stays
             if not head:
                 await self._fill(own, to)
                 if await self._changed_paths(own):
@@ -464,9 +472,9 @@ class MemoryLibrary:
                 if error := await self._run_move(own, to, drop):
                     own.unlink()
                     if any(state == "done" for _, _, state in (await self._steps(head, to)).values()):
-                        self._cut = True  # git failed half way: the next step goes on
-                        return error
+                        return error  # git failed half way: the next step goes on
         leftovers.write_mark(gitdir, self._locks)
+        self._cut = cut
         return error
 
     async def _run_move(self, own: Path, to: str, drop: bool) -> str:
@@ -475,8 +483,8 @@ class MemoryLibrary:
             branch = (await self._must("symbolic-ref", "--short", "HEAD")).strip()
             command = ("checkout", "-q", "--no-overwrite-ignore", "--no-track", "-B", branch, to)
         code, out, err = await self._git(*KEEP, *command, index=own)
-        if code == 124:
-            raise CutOff("bringing the library's folder to the remote's state took too long")
+        if _ended(code):
+            raise CutOff(f"git was ended while it brought the library's folder to the remote's state (exit code {code})")
         return self._reason(err or out) if code != 0 else ""
 
     # the first copy
@@ -613,6 +621,7 @@ class MemoryLibrary:
         if state == "ok":
             self.failures, self._alerted = 0, False
             self.last_success = time.time()
+            self.last_commit = {key: value for key, value in self.last_commit.items() if key != "note"}  # it has followed
             return
         self.failures += 1
         if self.failures >= ALERT_AFTER and not self._alerted and self.alert is not None:
@@ -631,7 +640,7 @@ class MemoryLibrary:
                leftovers.ENV: "1", **({"GIT_INDEX_FILE": str(index.resolve())} if index else {})}
         code, out, err = await run_cmd(["git", "-C", str(at or self.root), *args], timeout=timeout, env=env,
                                        input_=input_, group=True, drain=5)
-        self._cut = self._cut or code == 124  # a git that is ended for the time it takes can leave its locks
+        self._cut = self._cut or _ended(code)  # it can have left its locks
         return code, out, err
 
     async def _must(self, *args: str, **how) -> str:
@@ -652,7 +661,7 @@ class MemoryLibrary:
         """Why git failed: its words, and what to do about a lock file that is there."""
         locks = [name for name in leftovers.lock_files(self.root / ".git")
                  if name != "index.lock" or not leftovers.index_is_mine(self.root / ".git")]
-        return self._git_text(text) + (f"; {self._locked(locks)}" if locks else "")
+        return (self._git_text(text) or "git gave no reason") + (f"; {self._locked(locks)}" if locks else "")
 
     @staticmethod
     def _locked(names: list[str]) -> str:

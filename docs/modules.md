@@ -498,6 +498,7 @@ before, and from which commit to which the folder is being brought.
 - **A folder that was only partly updated** is completed. A file counts as git's when it has just the new text or, for the
   one file git was at, just its beginning. Every other change is yours: it stays, the folder is `dirty`, and only those
   files are named. The rest follows once they are out of the way.
+  If you emptied or deleted just the file git was at, it is written again.
 - **A lock file of a branch or of `HEAD`** (`refs/…`, `HEAD.lock`, `packed-refs.lock`) is removed when it came during the
   step that was cut off, belongs to the Server's user, doesn't change for a second, and no git of that user is seen at
   work in the folder. A git in another container or on another computer can't be seen.
