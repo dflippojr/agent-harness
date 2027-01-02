@@ -1640,35 +1640,24 @@ class Runner(HostedRuns):
                 cache_box["tokens"] = None if cache < 0 else cache
             await reading(processed, total, cache)
 
-        run = s["run"]
-        before = copy.deepcopy(run)  # what the row held: the turn writes back only what it changed (#1189)
         await self.refresh_artifact_availability(s)  # the turn's schemas and result formatting read its answer
-        tools = self.tool_schemas(s, ws)
-        try:
-            sent = self._outgoing(s)
-            completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
-        except llm.LLMError as e:
-            if not llm.is_context_overflow(e):
-                raise
-            # The size estimate was short: compact now and try again. Each further refusal costs at least one message
-            # with an app's context blocks, and the run ends when none is left.
-            known, completion = self.log_senders(s), None
-            s = await self._compact_on_overflow(s, llm.refused_tokens(e), known)
-            while completion is None:
-                run = s["run"]
-                before = copy.deepcopy(run)
-                tools = self.tool_schemas(s, ws)
+        known, tried = None, set()
+        while True:
+            run = s["run"]
+            before = copy.deepcopy(run)  # what the row held: the turn writes back only what it changed (#1189)
+            tools = self.tool_schemas(s, ws)
+            try:
                 sent = self._outgoing(s)
-                try:
-                    completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
-                except llm.LLMError as again:
-                    if not llm.is_context_overflow(again):
-                        raise
-                    counted = llm.refused_tokens(again) or model.context_tokens + 1
-                    given = self._give_up_information(s, s["context"], counted, known)
-                    if given is None:
-                        raise llm.LLMError(f"{again}. {WINDOW_FULL}", again.retryable) from again
-                    s = given
+                completion = await self._call_with_retries(sid, model, sent, tools, stream, reading_with_cache, run)
+                break
+            except llm.LLMError as e:
+                if not llm.is_context_overflow(e):
+                    raise
+                known = self.log_senders(s) if known is None else known  # it reads the whole event log: once a turn
+                shorter = await self._compact_on_overflow(s, llm.refused_tokens(e), known, tried)
+                if shorter is None:
+                    raise llm.LLMError(f"{e}. {WINDOW_FULL}", e.retryable) from e
+                s = shorter
         with telemetry.span("completion_commit"):
             stream.flush()
             if completion.cache_tokens is None and cache_box["seen"]:
@@ -3115,20 +3104,20 @@ class Runner(HostedRuns):
         count = authorship.left_out(after) - authorship.left_out(before)
         return {"app_context_left_out": count} if count > 0 else {}
 
-    def _give_up_information(self, s: dict, context: list, counted: int, known: dict,
+    def _give_up_information(self, s: dict, context: list, counted: int, known: dict, at_least_one: bool = False,
                              enough: bool = False) -> dict | None:
         """`context` stored without the oldest context blocks of an app, so that by the estimate it leaves room for a
         reply. `s`, as it was sent, took `counted` tokens by the server's count and was too long, so the window is taken
         to be no larger than that. The estimate goes by the average density of all of `s`: where masking took a dense
-        result, a block can go although there was room. None if there is none to give up, no need to, or not `enough`."""
+        result, a block can go although there was room. `at_least_one`: `context` is as the server refused it, so
+        it can't stay as it is, whatever the estimate says. None if there is none to give up, no need to, or not `enough`."""
         sid, model = s["id"], self.cfg.models[s["model"]]
         tools = len(json.dumps(self.tool_schemas(s, self.workspace(s))))
         ratio = (sum(compaction.message_chars(m) for m in s["context"]) + tools) / counted
         window = min(model.context_tokens, counted)
         room = (window - min(model.max_tokens, window // 2)) * ratio - tools
         size = sum(compaction.message_chars(m) for m in context)
-        # What was too long as it is can't stay as it is, whatever number the server gave.
-        new = authorship.without_information(context, known, size - room, at_least_one=context is s["context"])
+        new = authorship.without_information(context, known, size - room, at_least_one)
         after = sum(compaction.message_chars(m) for m in new)
         if new is context or enough and after > room:
             return None
@@ -3248,22 +3237,44 @@ class Runner(HostedRuns):
                                                    "characters_saved": masked_chars})
         await self.db.for_session(sid).awrite(mask_results)
 
-    async def _compact_on_overflow(self, s: dict, refused: int = 0, known: dict | None = None) -> dict:
-        """The model server rejected the prompt as too long, `refused` tokens where it says so: a round reset if a state
-        is saved and that makes the context fit, otherwise one summary pass whatever `summarize_at` says. Without a
-        state an app's context blocks go first if that is enough: a summary puts the requests in other words."""
+    async def _compact_on_overflow(self, s: dict, refused: int = 0, known: dict | None = None,
+                                   tried: set[str] | None = None) -> dict | None:
+        """The model server rejected the prompt as too long, `refused` tokens where it says so. This is the one list of
+        the ways to make room then, from the cheapest for the person to the last. `tried` goes from call to call of one
+        turn. None: all of them were tried, and the run ends.
+
+        At the first refusal the estimate decides:
+        1. Results that a mask batch hasn't reached yet are masked.
+        2. With a saved state the round is reset. Without one an app's context blocks go, if that is enough.
+        3. If 2 doesn't make the context fit, an elide and summary pass, whatever `summarize_at` says.
+        At each later one the estimate was wrong, and it decides no more whether a way is tried:
+        4. At least one more message with an app's blocks goes, until none is left.
+        5. Once, a pass like 3 that goes by the size of what was refused. If it changes nothing, the run ends. It is
+           behind the blocks because it puts the requests in other words, and it is there at all because a run that
+           goes on is worth more than both."""
+        tried = set() if tried is None else tried
         n = self.cfg.models[s["model"]].context_tokens
+        counted, known = refused or n + 1, self.log_senders(s) if known is None else known
         cpt = s["run"].get("chars_per_token", 3.0)
         overhead = int(len(json.dumps(self.tool_schemas(s, self.workspace(s)))) / cpt)
         before = compaction.estimate_tokens(s["context"], cpt) + overhead
-        context = s["context"]
-        if self.cfg.mask_batch_at and self.artifact_tool_available(s):  # results a batch hasn't reached yet go first
-            context, artifacts, masked_chars = self._mask_used_results(
-                s, self._tool_outcomes(s["id"], s["context"]))
+        context, artifacts = s["context"], {}
+        if "first" in tried:
+            if given := self._give_up_information(s, context, counted, known, at_least_one=True):
+                return given
+            if "last" in tried:
+                return None
+            tried.add("last")
+            size = sum(compaction.message_chars(m) for m in context)
+            last = await self._elide_and_summarize(s, context, before, cpt, overhead, overflow=True,
+                                                   window=min(n * cpt, size * min(1, n / counted)))
+            return None if last["context"] == context else last
+        tried.add("first")
+        if self.cfg.mask_batch_at and self.artifact_tool_available(s):
+            context, artifacts, masked_chars = self._mask_used_results(s, self._tool_outcomes(s["id"], s["context"]))
             await self._store_masked(s["id"], context, artifacts, masked_chars, cpt)
-        counted, known = refused or n + 1, self.log_senders(s) if known is None else known
         if not self.has_valid_saved_state(s):
-            if given := self._give_up_information(s, context, counted, known, enough=True):
+            if given := self._give_up_information(s, context, counted, known, at_least_one=not artifacts, enough=True):
                 return given
         else:
             s = self._round_reset(s, context, before, cpt, overhead, counted, reason="overflow", known=known)
@@ -3273,9 +3284,12 @@ class Runner(HostedRuns):
         return await self._elide_and_summarize(s, context, before, cpt, overhead, overflow=True)
 
     async def _elide_and_summarize(self, s: dict, context: list, before: int, cpt: float, overhead: int,
-                                   overflow: bool = False, outcomes: dict | None = None) -> dict:
+                                   overflow: bool = False, outcomes: dict | None = None, window: float = 0) -> dict:
+        """`window`: the characters that the window holds, where a refusal shows that the estimate is too high. Then a
+        pass that finds nothing to shorten or to summarize leaves `s` as it is and says nothing."""
         sid = s["id"]
         n = self.cfg.models[s["model"]].context_tokens
+        chars = window or n * cpt
         with telemetry.span("compaction", {"harness.tokens_before": before}) as span:
             context = await self._trim(s, context, cpt, outcomes)
             context, _ = compaction.elide(context)
@@ -3287,9 +3301,11 @@ class Runner(HostedRuns):
             if overflow:
                 data["reason"] = "overflow"
             if overflow or after >= self.cfg.summarize_at * n:
-                split = compaction.split_for_summary(context, keep_chars=int(self.cfg.keep_recent * n * cpt))
+                split = compaction.split_for_summary(context, keep_chars=int(self.cfg.keep_recent * chars))
+                if window and not split and context == s["context"]:
+                    return s
                 if split:
-                    context = await self._summarize_context(s, context, split, data, before, cpt, overhead)
+                    context = await self._summarize_context(s, context, split, data, before, cpt, overhead, chars)
             data["context_tokens"] = n
             span.set({"harness.compaction_tier": data["tier"], "harness.tokens_after": data.get("tokens_after"),
                       "harness.compaction_reason": data.get("reason", "threshold")})
@@ -3335,8 +3351,9 @@ class Runner(HostedRuns):
         return compaction.mask_used_results(s["context"], outcomes, self.cfg.mask_min_chars, full_outputs)
 
     async def _summarize_context(self, s: dict, context: list, split: tuple[int, int], data: dict, before: int,
-                                 cpt: float, overhead: int) -> list:
-        """Replace the oldest messages with a model-written summary; `data` gets the compaction details."""
+                                 cpt: float, overhead: int, chars: float) -> list:
+        """Replace the oldest messages with a model-written summary; `data` gets the compaction details. `chars`: what
+        the window holds."""
         sid = s["id"]
         model = self.cfg.models[s["model"]]
         n = model.context_tokens
@@ -3344,7 +3361,7 @@ class Runner(HostedRuns):
         # Persisted, so a client that opens the session mid-summary still shows it.
         await self.bus.aemit(sid, "compaction_started", {"messages": end - start, "tokens_before": before,
                                                   "context_tokens": n})
-        request = compaction.summary_request(context, start, end, max_chars=int(0.45 * n * cpt),
+        request = compaction.summary_request(context, start, end, max_chars=int(0.45 * chars),
                                              known=s["run"].get("summary", ""), notes=s["run"].get("notes", ""),
                                              known_notes=s["run"].get("summary_notes", ""))
         written = {"tokens": 0, "last": 0.0}
