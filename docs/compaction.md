@@ -128,8 +128,9 @@ With it on, a pass before a model call works like this:
    context, and freeing it is no reason to reset the conversation.
 5. **A prompt the server rejects as too long** masks everything eligible before
    the forced summary, so the summary and the retry don't carry whole results a
-   batch had not reached. It still summarizes, as
-   [overflow compaction](#overflow-compaction) always does.
+   batch had not reached. What was masked is no reason to leave that summary out;
+   a reset, or leaving out blocks of an App, can be one, as
+   [overflow compaction](#overflow-compaction) says.
 
 `python -m bakeoff.trim_bench --mask-compare` replays the transcripts from the
 [benchmark](#benchmark) below, plus a `grep` loop modelled on the study's worst
@@ -415,15 +416,97 @@ Compaction normally runs before a model call, on an estimated size. When the
 estimate is short and llama-server rejects the prompt (HTTP 400 with
 `request (N tokens) exceeds the available context size (M tokens), try
 increasing it`, the message of the pinned b10950 build; the match is
-`llm.CONTEXT_OVERFLOW`), the runner makes room and retries the call once. With a
-valid saved state it [resets the round](#round-reset), and for that reset goes by
-the number of tokens in the server's message instead of the estimate. Without
-one, or when the context is still too long after the reset, it runs one forced
-elide-and-summary pass, whatever `summarize_at` says. Each step emits a
-`compaction` event like a threshold one plus `reason: "overflow"`; its `tier` is
-`round_reset`, `summary`, or `elide` when there was too little to summarize or
-the summary call failed. If the retry is rejected too, the run fails as it did
-before. Other HTTP 400 errors are not retried.
+`llm.CONTEXT_OVERFLOW`), the runner makes room and retries the call. The ways to
+make room stand in one list in the code (`Runner._compact_on_overflow`), and the
+runner goes down it until the server takes the prompt or nothing is left (#1394).
+
+At the first refusal, the estimate decides:
+
+1. Old tool results that a [mask batch](#batched-masking) hasn't reached yet
+   are masked.
+2. With a valid saved state it [resets the round](#round-reset), and for that reset
+   goes by the number of tokens in the server's message instead of the estimate.
+   Without one, it leaves out [context blocks of an App](#a-full-window) if that
+   alone makes enough room.
+3. If that isn't enough, it runs one forced elide-and-summary pass, whatever
+   `summarize_at` says.
+
+When the server refuses a retry, the estimate was wrong, and it no longer decides
+whether one of these two steps is tried:
+
+4. At least one more message with blocks of an App goes before each further try,
+   until none is left, whatever number of tokens the server names.
+5. One last elide-and-summary pass runs, also if there was one in step 3. Which
+   messages the summary covers, and how long its own prompt can be, goes by the size
+   of the refused prompt where the estimate allows more. So older work goes into the
+   summary that step 3 would keep for a larger window. Trimming and shortening old
+   tool results still go by `context_tokens` and the last messages. If this pass
+   changes nothing, the prompt isn't sent again.
+
+A run can still end although there was a way left: the server can refuse the last
+summary's own prompt too, also with a window as large as `context_tokens`, and the
+runner doesn't try a shorter one.
+
+The blocks go before that last pass because a summary puts the person's requests in
+other words, also those that a reset has kept. The pass is there because a run that
+goes on is worth more than that.
+
+Masking emits a [`mask` event](#the-mask-event). Each other step emits a `compaction`
+event like a threshold one plus `reason: "overflow"`. Its `tier` is `round_reset`,
+`summary`, or `elide` when only blocks were left out, there was too little to
+summarize or the summary call failed. Step 5 emits none if there was nothing to
+shorten or to summarize. Other HTTP 400 errors are not retried.
+
+### A full window
+
+What an App sends as context blocks can fill the window, also after the model's
+last reply, where a reset keeps everything. So when the server refuses a prompt,
+blocks are left out, oldest first, until the context has room for a reply by the
+estimate (#1394). The estimate spreads the server's count for the whole prompt evenly
+over its characters. If masking, a reset or a summary already made that room by the
+estimate, no more blocks go before the next try. All the blocks of one call to the App's context route are one
+message, and go together. No more of these messages go than are needed: what each one
+frees is counted together with the note that comes in its place.
+
+So a block can go although there was room without that: when masking took a result
+with many tokens a character, what is left counts as larger than it is. And when the
+server's own output limit ended a reply, not the window, the window counts as smaller
+than it is, and more blocks can go than needed.
+
+With the list above, one turn asks the model server at most three times more than
+there are messages with blocks, not counting a summary's own call and tries after
+another error. A server whose window is smaller than `context_tokens` gets a shorter
+prompt in the same way.
+
+A reply that the window cut off costs blocks too, before the next call: in a reset
+if the state is valid, otherwise only the blocks if they are enough. If they
+aren't, the elide-and-summary pass runs as its thresholds say, and blocks go as far
+as there is still no room.
+
+- A reset never leaves out or shortens what the person sent because a block needs
+  the room. The limits under [Later requests](#later-requests) still apply to it.
+  A session without a saved state can reach `summarize_at` because of a block: the
+  summary then covers requests, in some cases the newest one too, and the next reset
+  puts back what fits those limits. The last step after a refusal can do the same,
+  also with a saved state.
+- The model reads a note with the number of messages that are left out, also after a
+  later reset or summary. They don't come back: the App has to send the blocks again
+  if they still matter.
+- The `compaction` event has `app_context_left_out` with the number of messages with
+  blocks that this pass left out, also when an ordinary reset had no room for them or
+  a summary none to carry them to the next reset. The transcript and the command
+  line say so on the compaction's line ("app context messages left out for the
+  model"). The transcript still has the blocks themselves.
+- Blocks sent with the start of a session are part of its system prompt and stay.
+- Only a refusal in llama-server's words counts as one. With a server that refuses in
+  other words the run fails with that server's message and no block is left out, also
+  where a reset kept older requests beside blocks that fill the window.
+
+When the server still refuses after the last step, or that step changes nothing, the
+run fails with `model_error`. The error has the server's message, says that the
+window is full, and tells the person to start a new session or to rewind this one to
+an earlier checkpoint if it has one. A run whose replies the window keeps cutting off, with no
+block left, isn't refused: it ends with `empty_replies` and without that error.
 
 ## Round reset
 
@@ -471,7 +554,7 @@ and no request.
 | A message during a run | Kept as a request |
 | A fork's instruction | Kept as a request, after those the fork inherits. In a fork that starts from a transcript digest it is part of the pinned first message |
 | An App's message | Kept as a request |
-| An App's context blocks, sent after the start | Kept as information, in the room that requests leave |
+| An App's context blocks, sent after the start | Kept as information, in the room that requests leave. In the latest exchange they stay until [the window is full](#a-full-window) |
 | An answer to something the agent asked | There is no question tool: the answer is a later message, so it is kept as a request |
 | The note on a denied approval | Not kept once it is older than the latest exchange: it is part of a tool result |
 
@@ -479,8 +562,8 @@ The kept messages share a limit of 0.3 characters for each token of the window:
 19,660 characters for 65,536 tokens, a tenth of the window at three characters a
 token. The limit is lower where less than that is left of the window after the
 first message, the saved state, the latest exchange and a reply of `max_tokens`.
-Messages in the latest exchange stay in any case, and its requests use up the
-limit too. Above the limit:
+Requests in the latest exchange stay in any case, and use up the limit too. An
+App's context blocks there take no room from older requests. Above the limit:
 
 - The newest request stays whole, also when it alone is over the limit: it is
   what the model is working on. One of up to 2,000 characters is never cut, even
@@ -493,7 +576,8 @@ limit too. Above the limit:
 - Older requests get the room that is left, the newer ones first. Those that
   don't fit are left out, but the newest of them is shortened to its start and
   its end when at least 1,000 characters of room remain.
-- Context blocks come last, and are left out when they don't fit.
+- Older context blocks come last, and are left out when they don't fit. A note says
+  how many messages with blocks are left out.
 - The note on requests says that others can be missing. Where no older request is
   kept, a note says that some earlier messages are left out.
 
