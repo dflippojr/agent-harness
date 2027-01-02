@@ -445,6 +445,19 @@ def test_a_sub_agents_request_is_the_same_as_the_main_agents(item, method, param
     assert asked[0].decidable is (method != PERMISSIONS_APPROVAL)
 
 
+@pytest.mark.parametrize("main_thread", [MAIN, None], ids=["both-are-named", "the-main-one-is-not"])
+@pytest.mark.parametrize("order", [(MAIN, SUB), (SUB, MAIN)], ids=["main-first", "sub-agent-first"])
+def test_the_same_tool_call_of_two_agents_is_asked_for_each_ones_own(order, main_thread):
+    """A harness tool's request names no call, only the thread."""
+    _, method, params = REQUESTS["a-harness-tool"]
+    codex = main_known()
+    named = {MAIN: main_thread, SUB: SUB}
+    for thread in order:
+        codex.translate(begins(named[thread], {**SEARCH, "id": f"search-of-{thread}"}))
+    asked = [codex.translate({"id": 100, **says(method, named[thread], **params)})[0] for thread in (MAIN, SUB)]
+    assert [request.call_id for request in asked] == [f"search-of-{MAIN}", f"search-of-{SUB}"]
+
+
 def test_a_person_decides_a_sub_agents_approval_and_the_run_goes_on(tmp_path):
     m = codex_manager(tmp_path, [started(MAIN), started(SUB), begins(SUB, command(SUB)), asks(SUB), "read",
                                  ends(SUB, command(SUB, "completed")), *works(SUB)[1:], ended(SUB), *THE_END])
