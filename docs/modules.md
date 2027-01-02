@@ -475,13 +475,22 @@ library's other files, but not the remote's branches. `pre-push` runs in the clo
 is put on top of that and pushed once more. A save that wasn't pushed is not saved, and nothing of it is in the folder.
 
 A save pushes only itself, to the branch of `origin` that the clone's branch follows, whatever git's settings for pushes
-are. The remote takes it only while that branch is where the last fetch found it. Two kinds of clone can't save:
+are. The remote takes it only while that branch is where the last fetch found it. Three things stop a save until you act:
 
 - **The clone's branch follows another remote, a local branch or nothing.** Let it follow the library's branch:
   `git branch -u origin/<branch>`.
 - **The file goes through a git filter**, as with Git LFS. Such a filter can keep the text in the `.git` it runs in, and
   the small repository goes away after the save. Change that file with git, in a clone of your own. A filter on another
   file can stop a save too: when the clone has commit hooks, or when the remote got that file during the save.
+- **The library's branch was deleted or renamed on the remote.** Without `fetch.prune` the push is refused with
+  `stale info`. With it, the error names commits made outside the approval flow. There is one exception: with
+  `fetch.prune`, and when another branch of `origin` has the clone's commits too, as after a rename, a save goes through
+  and makes the old branch again.
+  - Deleted by mistake: make it again from the Server's clone, with `git push origin HEAD:refs/heads/<branch>`. That
+    pushes every commit the clone has, so don't do it when the branch was deleted to remove something.
+  - Renamed: in the Server's clone, `git fetch origin`, then `git branch -u origin/<new branch>`. If a save has made the
+    old branch again, first merge that one into the new branch in a clone of your own, and push it. Otherwise what was
+    saved there stays on the old branch only.
 
 The folder is brought to a commit with `git merge --ff-only`. Git itself refuses that when it would overwrite something
 that isn't committed, an ignored file too. So a save can be pushed although the folder can't follow. Then the answer says
@@ -513,8 +522,12 @@ before, and from which commit to which the folder is being brought.
   work in the folder. A git in another container or on another computer can't be seen.
 - **`index.lock`** is removed only when the module's own words are in it. Any other one stays.
 - **A git that outlived its Server** is waited for, for ten seconds.
-- **A git that was ended on its own, or failed,** counts as no answer, not as a fact about the clone. The step stops there
-  when it needs one, and the next one settles the folder.
+- **A git that was ended on its own** counts as no answer, not as a fact about the clone. The step stops there, and the
+  next one settles the folder. Only after a push does the module go on, to look whether the commit arrived.
+- **A git that failed** stops the step where the module has to know which commit the clone or the new change is at.
+  Elsewhere the step can go on, or the error can name another reason. For example, when git can't read the branch's
+  settings, a save is refused because the clone "is on no branch that follows one of the remote's". When the fetch
+  before a save fails, the push decides.
 
 When a lock file stays, the error names it. Delete it if no git runs in the folder, anywhere.
 
