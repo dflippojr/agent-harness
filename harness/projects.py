@@ -560,11 +560,12 @@ def workspace_args(git_args: Sequence[str], own_index: Path | None = None) -> li
 
 def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: str | None = None,
          env: dict | None = None, cwd: str | None = None, lossless: bool = False, trusted: bool = False,
-         own_index: Path | None = None) -> GitResult:
+         own_index: Path | None = None, umask: int = -1) -> GitResult:
     """`lossless`: stdout is decoded with surrogate escapes and no newline translation, so
     `out.encode("utf-8", "surrogateescape")` gives git's exact bytes back, and `input_` is encoded the same way.
     `trusted`: the command is for the owner's source repository, so it runs as given; any other goes through
-    `workspace_args`, which `own_index` is for, and fetches no missing object."""
+    `workspace_args`, which `own_index` is for, and fetches no missing object. `umask`, where the system has one, is for the
+    files that git writes."""
     command = list(git_args) if trusted else workspace_args(git_args, own_index)
     if not trusted:
         env = {**(os.environ if env is None else env), **NO_LAZY_FETCH}
@@ -575,7 +576,7 @@ def _run(git_args: list[str], timeout: float = 600, check: bool = True, input_: 
             capture_output=True, text=not lossless, encoding=None if lossless else "utf-8",
             errors=None if lossless else "replace",
             timeout=timeout, stdin=None if input_ is not None else subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, cwd=cwd, umask=umask,
         )
     except subprocess.TimeoutExpired as e:  # its text is the whole command
         raise subprocess.TimeoutExpired([without_login(arg, arg) for arg in ("git", *git_args)], e.timeout) from None
