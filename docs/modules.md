@@ -474,6 +474,15 @@ commit by its hash, and only then brings the folder to it. The commit gets the c
 library's other files, but not the remote's branches. `pre-push` runs in the clone. When the remote moved on, the commit
 is put on top of that and pushed once more. A save that wasn't pushed is not saved, and nothing of it is in the folder.
 
+A save pushes only itself, to the branch of `origin` that the clone's branch follows, whatever git's settings for pushes
+are. The remote takes it only while that branch is where the last fetch found it. Two kinds of clone can't save:
+
+- **The clone's branch follows another remote, a local branch or nothing.** Let it follow the library's branch:
+  `git branch -u origin/<branch>`.
+- **The file goes through a git filter**, as with Git LFS. Such a filter can keep the text in the `.git` it runs in, and
+  the small repository goes away after the save. Change that file with git, in a clone of your own. With commit hooks in
+  the clone, a filter on another file can stop a save too.
+
 The folder is brought to a commit with `git merge --ff-only`. Git itself refuses that when it would overwrite something
 that isn't committed, an ignored file too. So a save can be pushed although the folder can't follow. Then the answer says
 both, `last_commit` has a `note`, and the refresh state is `dirty` or `failed` until the file is out of the way.
@@ -500,10 +509,12 @@ before, and from which commit to which the folder is being brought.
   files are named. The rest follows once they are out of the way.
   If you emptied or deleted just the file git was at, it is written again.
 - **A lock file of a branch or of `HEAD`** (`refs/…`, `HEAD.lock`, `packed-refs.lock`) is removed when it came during the
-  step that was cut off, belongs to the Server's user, doesn't change for a second, and no git of that user is seen at
+  step that was cut off, belongs to the Server's user, doesn't change for ten seconds, and no git of that user is seen at
   work in the folder. A git in another container or on another computer can't be seen.
 - **`index.lock`** is removed only when the module's own words are in it. Any other one stays.
 - **A git that outlived its Server** is waited for, for ten seconds.
+- **A git that was ended on its own** has said nothing: no exit code or empty answer of it counts as a fact about the
+  clone. The step stops there, and the next one settles the folder.
 
 When a lock file stays, the error names it. Delete it if no git runs in the folder, anywhere.
 
