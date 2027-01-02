@@ -640,8 +640,10 @@ CODEX_TOOLS_ONLY_OVERRIDES = (
     'web_search="disabled"',                          # hosted web_search and the standalone web.run
     "tools.update_plan.enabled=false",
     "tools.experimental_request_user_input.enabled=false",
+    # Sub-agents. Each of their settings is off: this one, `multi_agent` and `multi_agent_v2`.
+    "agents.enabled=false",
     *(f"features.{name}=false" for name in (
-        "shell_tool", "unified_exec", "view_image", "code_mode", "multi_agent", "apps", "plugins",
+        "shell_tool", "unified_exec", "view_image", "code_mode", "multi_agent", "multi_agent_v2", "apps", "plugins",
         "tool_suggest", "image_generation", "goals", "sleep_tool", "memories", "browser_use", "computer_use",
         "skill_mcp_dependency_install")),
 )

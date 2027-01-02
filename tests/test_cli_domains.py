@@ -22,7 +22,7 @@ from harness import config as config_mod
 from harness.cli_backends import ClaudeSession, CliBackendError, CodexSession, CursorSession, ready_domain
 from harness.cli_erase import erase
 from harness.config import BackendConfig, SandboxConfig
-from harness.mcp_server import MCP_SERVER, RELAY_PORT
+from harness.mcp_server import MCP_SERVER, RELAY_PORT, TOKEN_ENV, McpRelay
 
 SESSIONS = {"claude": ClaudeSession, "codex": CodexSession, "cursor": CursorSession}
 
@@ -1373,6 +1373,130 @@ def test_both_permission_features_stay_off_whatever_name_a_config_file_uses(
         "python3", "/workspace/features.py", "-c", 'projects={"/workspace"={trust_level="trusted"}}',
         *(passed if flags else ())]), requirements)
     assert json.loads(out) == {"exec_permission_approvals": False, "request_permissions_tool": False}
+
+
+# Starts a thread with no environment as the daemon does and prints the names of the tools that the session offers: to
+# the model directly (some models get them in the input), to the model's scripts, and through the tool search. Then the
+# same for the thread when it is resumed from a file of an older form. The model's API and the harness server are
+# stand-ins: the first answers a turn once with a script that lists its tools, or with a search.
+_CODEX_OFFERED = r"""
+import http.server, json, os, pathlib, re, subprocess, sys, threading
+model, mcp_port, *extra = sys.argv[1:]
+bodies = []
+def flat(tools):
+    names = []
+    for tool in tools:
+        inner = tool.get('tools')
+        names += [tool['name'] + '.' + t['name'] for t in inner] if inner else [tool.get('name') or tool['type']]
+    return sorted(names)
+def offered(body):
+    return flat((body.get('tools') or []) + [t for i in body['input'] if i.get('type') == 'additional_tools' for t in i['tools']])
+def sse(kind, data): return f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n".encode()
+class Quiet(http.server.BaseHTTPRequestHandler):
+    def body(self): return json.loads(self.rfile.read(int(self.headers.get('content-length', 0))))
+    def do_GET(self): self.send_response(405); self.end_headers()
+    def log_message(self, *a): pass
+class Model(Quiet):
+    def do_POST(self):
+        bodies.append(self.body())
+        names = set(offered(bodies[0]))
+        item = {'type': 'message', 'role': 'assistant', 'id': 'msg_1', 'content': [{'type': 'output_text', 'text': 'done'}]}
+        if len(bodies) == 1 and {'exec', 'functions.exec'} & names:
+            item = {'type': 'custom_tool_call', 'id': 'ctc_1', 'call_id': 'call_1', 'name': 'exec',
+                    'input': "text('IN SCRIPTS ' + JSON.stringify(ALL_TOOLS.map(t => t.name)))"}
+        elif len(bodies) == 1 and 'tool_search' in names:
+            item = {'type': 'tool_search_call', 'id': 'tsc_1', 'call_id': 'call_1', 'status': 'completed', 'execution': 'client',
+                    'arguments': {'query': 'get rate run command file patch image web agent spawn send wait plan goal', 'limit': 100}}
+        rid = f'resp_{len(bodies)}'
+        usage = {'input_tokens': 1, 'input_tokens_details': None, 'output_tokens': 1, 'output_tokens_details': None, 'total_tokens': 2}
+        self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
+        self.wfile.write(sse('response.created', {'response': {'id': rid}}) + sse('response.output_item.done', {'item': item})
+                         + sse('response.completed', {'response': {'id': rid, 'usage': usage}}))
+class Harness(Quiet):
+    def do_POST(self):
+        m = self.body()
+        if 'id' not in m: self.send_response(202); self.end_headers(); return
+        result = {'initialize': lambda: {'protocolVersion': m['params']['protocolVersion'], 'capabilities': {'tools': {}},
+                                         'serverInfo': {'name': 'harness', 'version': '1'}},
+                  'tools/list': lambda: {'tools': [{'name': 'get_rate', 'description': 'Get a rate', 'inputSchema': {'type': 'object'}}]}}
+        answer = {'result': result[m['method']]()} if m['method'] in result else {'error': {'code': -32601, 'message': 'no'}}
+        data = json.dumps({'jsonrpc': '2.0', 'id': m['id'], **answer}).encode()
+        self.send_response(200); self.send_header('content-type', 'application/json')
+        self.send_header('content-length', str(len(data))); self.end_headers(); self.wfile.write(data)
+def serve(handler, port):
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_port
+serve(Harness, int(mcp_port))
+extra += ['-c', f'openai_base_url="http://127.0.0.1:{serve(Model, 0)}/v1"']
+common = {'cwd': '/workspace', 'model': model, 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'environments': []}
+def turn(method, **params):
+    bodies.clear()
+    p = subprocess.Popen(['codex', 'app-server', '--stdio', *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    def send(m): p.stdin.write(json.dumps(m) + '\n'); p.stdin.flush()
+    def until(found):
+        for line in p.stdout:
+            m = json.loads(line)
+            if found(m): return m
+    def req(i, method, params):
+        send({'id': i, 'method': method, 'params': params})
+        return until(lambda m: m.get('id') == i)
+    req(1, 'initialize', {'clientInfo': {'name': 't', 'version': '1'}, 'capabilities': {'experimentalApi': True}})
+    send({'method': 'initialized'})
+    thread = req(2, method, {**common, 'sandbox': 'read-only', **params})['result']['thread']['id']
+    req(3, 'turn/start', {**common, 'threadId': thread, 'input': [{'type': 'text', 'text': 'hello'}]})
+    until(lambda m: m.get('method') == 'turn/completed')
+    p.stdin.close(); p.wait(30)
+    after = [i for i in bodies[-1]['input'] if i.get('type') in ('custom_tool_call_output', 'tool_search_output')][-1:]
+    said = [part['text'] for item in after if item.get('type') == 'custom_tool_call_output' for part in item['output']]
+    print('OFFERED ' + json.dumps({
+        'direct': offered(bodies[0]),
+        'scripts': [name for text in said if 'IN SCRIPTS ' in text for name in json.loads(text.split('IN SCRIPTS ')[1])],
+        'search': [name for item in after if item.get('type') == 'tool_search_output' for name in flat(item['tools'])]}))
+    return thread
+thread = turn('thread/start', baseInstructions='x')
+(file,) = pathlib.Path(os.environ['CODEX_HOME'], 'sessions').rglob(f'*{thread}*.jsonl')
+text, cut = re.subn(r',"multi_agent_version":"\w+"', '', file.read_text())
+assert cut and 'multi_agent_version' not in text
+file.write_text(text)
+turn('thread/resume', threadId=thread)
+"""
+# What a session with no environment offers beside the harness server's tools: scripts of the model (`exec` and `wait`);
+# the MCP resource tools; the skills tools, which list and read only skills that Codex knows; the search among the
+# session's tools; and, if the model's entry in Codex's model list names them, the time and `request_user_input_async`,
+# whose question is a message in the session.
+_CODEX_RESOURCES = {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}
+_CODEX_OFFERS = {
+    "direct": {"functions.exec", "functions.wait", "exec", "wait", "functions.request_user_input_async", "skills.list",
+               "skills.read", "tool_search", *_CODEX_RESOURCES},
+    "scripts": {"skills__list", "skills__read", "clock__curr_time", "mcp__harness__get_rate", *_CODEX_RESOURCES},
+    "search": {"mcp__harness.get_rate"},
+}
+
+
+@pytest.mark.docker
+@needs_docker
+@pytest.mark.parametrize("kind", [{"tools_only": True}, {"split": True}], ids=["App-tools-only", "split"])
+@pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-astra"])
+def test_a_codex_session_without_an_environment_offers_only_these_tools(tmp_path, model, kind):
+    (tmp_path / "offered.py").write_text(_CODEX_OFFERED, encoding="utf-8")
+    for path in [tmp_path, *tmp_path.rglob("*")]:
+        path.chmod(0o777 if path.is_dir() else 0o666)
+    relay = McpRelay(session_id="t-offered", backend=_standard("codex"), server=None)
+    command = CodexSession(session_id="t-offered", workspace=tmp_path, backend=_standard("codex"),
+                           sandbox=SandboxConfig(), system_prompt="s", mcp=relay, mcp_token="t", **kind).command()
+    out = _codex_session_script(tmp_path, shlex.join([
+        "env", f"{TOKEN_ENV}=t", "python3", "/workspace/offered.py", model, str(RELAY_PORT),
+        *command[command.index("--stdio") + 1:]]))
+    threads = [json.loads(line.removeprefix("OFFERED ")) for line in out.splitlines() if line.startswith("OFFERED ")]
+    assert len(threads) == 2  # the new one and the resumed one
+    plan = {"update_plan"} if "split" in kind else set()  # split mode keeps the plan tool, which touches no environment
+    for offered in threads:
+        for where, names in offered.items():
+            assert set(names) <= _CODEX_OFFERS[where] | plan, where
+        # The harness server's tool and the resource tools are there, so the lists are those of a session that has it.
+        assert {"mcp__harness__get_rate", "mcp__harness.get_rate"} & {*offered["scripts"], *offered["search"]}
+        assert _CODEX_RESOURCES <= {*offered["scripts"], *offered["direct"]}
 
 
 @pytest.mark.docker
