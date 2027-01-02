@@ -431,16 +431,21 @@ At the first refusal, the estimate decides:
 3. If that isn't enough, it runs one forced elide-and-summary pass, whatever
    `summarize_at` says.
 
-When the server refuses a retry, the estimate was wrong, and no way is skipped
-because of it any more:
+When the server refuses a retry, the estimate was wrong, and it no longer decides
+whether one of these two steps is tried:
 
 4. At least one more message with blocks of an App goes before each further try,
    until none is left, whatever number of tokens the server names.
-5. One last elide-and-summary pass runs, also if there was one in step 3. What it
-   keeps whole, and how long the summary's own prompt can be, goes by the size of the
-   refused prompt where the estimate allows more. So older work goes into the summary
-   that step 3 would keep for a larger window. If this pass changes nothing, the
-   prompt isn't sent again.
+5. One last elide-and-summary pass runs, also if there was one in step 3. Which
+   messages the summary covers, and how long its own prompt can be, goes by the size
+   of the refused prompt where the estimate allows more. So older work goes into the
+   summary that step 3 would keep for a larger window. Trimming and shortening old
+   tool results still go by `context_tokens` and the last messages. If this pass
+   changes nothing, the prompt isn't sent again.
+
+A run can still end although there was a way left: the server can refuse the last
+summary's own prompt too, also with a window as large as `context_tokens`, and the
+runner doesn't try a shorter one.
 
 The blocks go before that last pass because a summary puts the person's requests in
 other words, also those that a reset has kept. The pass is there because a run that

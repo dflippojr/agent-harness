@@ -3241,17 +3241,19 @@ class Runner(HostedRuns):
                                    tried: set[str] | None = None) -> dict | None:
         """The model server rejected the prompt as too long, `refused` tokens where it says so. This is the one list of
         the ways to make room then, from the cheapest for the person to the last. `tried` goes from call to call of one
-        turn. None: all of them were tried, and the run ends.
+        turn. None: the list is at its end, and so is the run.
 
         At the first refusal the estimate decides:
         1. Results that a mask batch hasn't reached yet are masked.
         2. With a saved state the round is reset. Without one an app's context blocks go, if that is enough.
         3. If 2 doesn't make the context fit, an elide and summary pass, whatever `summarize_at` says.
-        At each later one the estimate was wrong, and it decides no more whether a way is tried:
+        At each later one the estimate was wrong, and it no longer decides whether 4 or 5 is tried:
         4. At least one more message with an app's blocks goes, until none is left.
-        5. Once, a pass like 3 that goes by the size of what was refused. If it changes nothing, the run ends. It is
-           behind the blocks because it puts the requests in other words, and it is there at all because a run that
-           goes on is worth more than both."""
+        5. Once, a pass like 3. Which messages its summary covers and how long the summary's own prompt can be goes by
+           the size of what was refused. If it changes nothing, the run ends. It is behind the blocks because it puts
+           the requests in other words, and it is there at all because a run that goes on is worth more than both.
+
+        A way can be left at the end: where the server refuses the last summary's own prompt, no shorter one is tried."""
         tried = set() if tried is None else tried
         n = self.cfg.models[s["model"]].context_tokens
         counted, known = refused or n + 1, self.log_senders(s) if known is None else known
@@ -3285,8 +3287,9 @@ class Runner(HostedRuns):
 
     async def _elide_and_summarize(self, s: dict, context: list, before: int, cpt: float, overhead: int,
                                    overflow: bool = False, outcomes: dict | None = None, window: float = 0) -> dict:
-        """`window`: the characters that the window holds, where a refusal shows that the estimate is too high. Then a
-        pass that finds nothing to shorten or to summarize leaves `s` as it is and says nothing."""
+        """`window`: the characters that the window holds, where a refusal shows that the estimate is too high. Only the
+        summary goes by it: what it covers and how long its own prompt can be. Trim and elide don't. With it, a pass
+        that finds nothing to shorten or to summarize leaves `s` as it is and says nothing."""
         sid = s["id"]
         n = self.cfg.models[s["model"]].context_tokens
         chars = window or n * cpt
