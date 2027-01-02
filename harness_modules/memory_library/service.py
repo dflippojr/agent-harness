@@ -223,7 +223,7 @@ class MemoryLibrary:
                     code, out, err = await run_cmd(["git", "clone", "-q", "--no-checkout", "--", self.cfg.repo, str(copy)],
                                                    timeout=300, env={**GIT_ENV, leftovers.ENV: "1"}, group=True, drain=5)
                     if code != 0:
-                        raise ToolError(self._git_text(err or out))
+                        raise ToolError(self._git_text(err or out) or f"git clone was ended (exit code {code})")
                     await self._move_copy_in(copy)
                     paths = await self._begin()
                 state, paths, error = await self._pull_checked(paths)
@@ -478,7 +478,9 @@ class MemoryLibrary:
             branch = (await self._must("symbolic-ref", "--short", "HEAD")).strip()
             command = ("checkout", "-q", "--no-overwrite-ignore", "--no-track", "-B", branch, to)
         code, out, err = await self._git(*KEEP, *command, index=own)
-        return self._reason(err or out) if code != 0 else ""
+        if code == 0 or await self._commit_at("HEAD") == to:  # git moves HEAD last
+            return ""
+        return self._reason(err or out)
 
     # the first copy
     async def _never_copied(self) -> bool:
@@ -490,8 +492,10 @@ class MemoryLibrary:
             raise ToolError("the memory library's folder holds files, but no clone that git can open. Move them away, and "
                             "it is copied again")
         if head == leftovers.NO_BRANCH and (gitdir / "reftable").exists():  # says so in every clone of that format
+            if (gitdir / "index").exists():
+                return False
             code, out, _ = await self._git("symbolic-ref", "-q", "HEAD")
-            head = f"ref: {out.strip()}" if code == 0 else await self._commit_at("HEAD")
+            head = f"ref: {out.strip()}" if code == 0 else ""
         if not head or head == leftovers.NO_BRANCH:
             return True
         if (gitdir / "index").exists():
@@ -505,7 +509,10 @@ class MemoryLibrary:
         """Put the .git of a complete copy in its place; _settle then writes the files. One that is there is kept in it."""
         old, new = self.root / ".git", copy / ".git"
         head = await self._commit_at("HEAD", at=copy)
-        if os.path.lexists(old) and (at := await self._commit_at("HEAD")):
+        # One that git can't open has no commit to go by. It is only moved aside, and no file in the folder is written over.
+        code, at, _ = await self._git("rev-parse", "-q", "--verify", "HEAD^{commit}")
+        if os.path.lexists(old) and code == 0:
+            at = at.strip()
             # Files of that commit are in the folder, so the new clone starts at it, too, and is brought on from there.
             code, _, _ = await self._git("merge-base", "--is-ancestor", at, "HEAD", at=copy)
             if code != 0:
@@ -547,13 +554,15 @@ class MemoryLibrary:
                          "can't be ruled out")
 
     async def _upstream(self) -> str:
-        """The hash of the upstream's commit; '' when there is none (no upstream, a detached HEAD, an empty
-        library) or git can't tell."""
+        """The hash of the upstream's commit; '' when there is none (no upstream, a detached HEAD, an empty library)."""
         return await self._commit_at("@{u}")
 
     async def _commit_at(self, name: str, at: Path | None = None) -> str:
-        code, out, _ = await self._git("rev-parse", "-q", "--verify", f"{name}^{{commit}}", at=at)
-        return out.strip() if code == 0 else ""
+        """The hash of the commit `name`; '' when there is none. ToolError when git can't tell."""
+        code, out, err = await self._git("rev-parse", "-q", "--verify", f"{name}^{{commit}}", at=at)
+        if code != 0 and (code != 1 or (out + err).strip()):  # it says no with 1, and nothing else
+            raise self._unknown("rev-parse", code, err or out, "a commit")
+        return out.strip()
 
     async def _rewritten(self) -> bool:
         """Whether the clone still has a commit that the upstream once ended at and no longer holds. Git's log of the

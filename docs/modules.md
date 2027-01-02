@@ -480,8 +480,8 @@ are. The remote takes it only while that branch is where the last fetch found it
 - **The clone's branch follows another remote, a local branch or nothing.** Let it follow the library's branch:
   `git branch -u origin/<branch>`.
 - **The file goes through a git filter**, as with Git LFS. Such a filter can keep the text in the `.git` it runs in, and
-  the small repository goes away after the save. Change that file with git, in a clone of your own. With commit hooks in
-  the clone, a filter on another file can stop a save too.
+  the small repository goes away after the save. Change that file with git, in a clone of your own. A filter on another
+  file can stop a save too: when the clone has commit hooks, or when the remote got that file during the save.
 
 The folder is brought to a commit with `git merge --ff-only`. Git itself refuses that when it would overwrite something
 that isn't committed, an ignored file too. So a save can be pushed although the folder can't follow. Then the answer says
@@ -513,8 +513,8 @@ before, and from which commit to which the folder is being brought.
   work in the folder. A git in another container or on another computer can't be seen.
 - **`index.lock`** is removed only when the module's own words are in it. Any other one stays.
 - **A git that outlived its Server** is waited for, for ten seconds.
-- **A git that was ended on its own** has said nothing: no exit code or empty answer of it counts as a fact about the
-  clone. The step stops there, and the next one settles the folder.
+- **A git that was ended on its own, or failed,** counts as no answer, not as a fact about the clone. The step stops there
+  when it needs one, and the next one settles the folder.
 
 When a lock file stays, the error names it. Delete it if no git runs in the folder, anywhere.
 
