@@ -829,6 +829,21 @@ def test_a_save_is_only_pushed_to_where_the_remote_s_state_is(tmp_path, setting,
         assert _git_out(there, "log", "--format=%s", "main") == before and not (lib.root / REL).exists()
 
 
+@pytest.mark.parametrize("library", ["with files", "empty"])
+def test_nothing_is_pushed_when_git_does_not_name_the_commit(tmp_path, monkeypatch, library):
+    """A push of no commit would delete the remote's branch."""
+    lib, _, _ = _ready(tmp_path)
+    if library == "empty":
+        lib.cfg.repo, lib.root = str(tmp_path / "empty.git"), tmp_path / "second"
+        _git_out(tmp_path, "init", "-q", "--bare", "-b", "main", lib.cfg.repo)
+        asyncio.run(lib.refresh(force=True))
+        _git_out(lib.root, "config", "user.name", "t"), _git_out(lib.root, "config", "user.email", "t@t")
+    in_save = str(lib.root.resolve() / ".git" / service.leftovers.SAVE)
+    ran = _on_git(monkeypatch, **{"rev-parse": lambda args: (128, "", "no answer") if args[2] == in_save else None})
+    assert "git rev-parse failed" in _error(lib.owner_write(*SECOND))
+    assert "push" not in ran
+
+
 def test_a_commit_that_was_taken_out_of_the_remote_does_not_come_back_with_a_save(tmp_path):
     """The clone is set to keep its own idea of the remote's branch, so a fetch fails instead of taking it back."""
     lib, seed, _ = _ready(tmp_path)
@@ -869,6 +884,7 @@ def _filter(lib, where):
 def test_a_save_of_a_file_with_a_filter_is_refused_and_changes_nothing(tmp_path, where):
     lib, _, _ = _ready(tmp_path)
     _filter(lib, where)
+    lib.cfg.categories = ["projects"]
     (lib.root / REL).write_text("# Before\n")
     _git_out(lib.root, "add", REL), _git_out(lib.root, "commit", "-qm", "before"), _git_out(lib.root, "push", "-q")
     head = _git_out(lib.root, "rev-parse", "HEAD")
