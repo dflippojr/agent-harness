@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import projects, storage
-from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Plan, Store, eligible, end_open_state, files_of, git_state,
+from .checkpoints import (CAP, TURN_RUN_KEYS, UNSETTLED, Plan, Store, eligible, end_open_state, git_state,
                           head_and_branch, put_git_state, put_open_state, ref_name, reset_branch, tracked_files)
 from .projects import GitError, Refusal, git_could_not, several, tell
 
@@ -261,8 +261,7 @@ class Checkpointer:
         saved = store.load_turn(turn)
         with tempfile.TemporaryDirectory(prefix="harness-ckpt-") as tmp:
             tracked = tracked_files(workspace) if host_git else set()
-            commit = files_of(workspace, ckpt["head"]) if host_git else set()
-            plan = store.plan(workspace, ckpt["sha"], Path(tmp), tracked, commit)
+            plan = store.plan(workspace, ckpt["sha"], Path(tmp), tracked, ckpt["head"] if host_git else "")
             locked = store.busy(workspace, plan)
             if locked:
                 raise Refusal("nothing was rewound: files another program has open (close them and retry): "
@@ -387,7 +386,7 @@ class Checkpointer:
             git_fields = self._fork_clone(parent, ckpt, new_sid, workspace)
         fork = Store(source.base.parent / new_sid)
         fork.import_from(source, ckpt["sha"], ref_name(new_sid, turn))
-        failures = fork.restore(workspace, ckpt["sha"])
+        failures = fork.restore(workspace, ckpt["sha"], session=Path(parent["workspace"]))
         if failures:
             raise Refusal("could not rebuild the workspace at that checkpoint: " + several(failures, "; "), 500)
         if clone:
