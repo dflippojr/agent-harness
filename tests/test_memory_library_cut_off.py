@@ -28,6 +28,12 @@ OWN = "categories/projects/a.md"
 MOMENTS = [(command, side) for command in ("fetch", "add", "commit", "push", "notes") for side in ("before", "after")]
 
 
+@pytest.fixture(autouse=True)
+def _short_wait(monkeypatch):
+    """The ten seconds that a lock file has to stay are only waited in the test about them."""
+    monkeypatch.setattr(service, "LOCK_WAIT", 1.0)
+
+
 def _named(args):
     """The git command of a command line, behind `-C <folder>` and `-c <setting>`."""
     words = args[3:] if args[1] == "-C" else args[1:]
@@ -515,6 +521,32 @@ def test_the_branch_lock_of_a_running_git_is_not_removed(tmp_path, monkeypatch):
     assert _git_out(lib.root, "rev-parse", "HEAD")[:10] in _error(again.owner_write(*SECOND))
 
 
+def test_a_branch_lock_that_goes_within_ten_seconds_is_not_removed(tmp_path, monkeypatch):
+    """A git that can't be seen has the branch locked for some seconds, after a save was cut off."""
+    monkeypatch.undo()
+    lib, _, note = _ready(tmp_path)
+    again = _ended(lib, "commit")
+    monkeypatch.setattr(service.leftovers, "git_at_work", lambda _root: [])
+    hook, here, go = _hook(lib.root, LOCKED["folder"][0], '[ "$1" = prepared ] && grep -q " refs/heads/main" || exit 0')
+    note.write_text("# A\nmine\n")
+    owner = subprocess.Popen(["git", "commit", "-qam", "mine"], cwd=lib.root)
+
+    async def check():
+        save = asyncio.create_task(again.owner_write(*SECOND))
+        await asyncio.sleep(4)
+        go.touch()
+        with pytest.raises(service.ToolError, match="1 commit made outside the approval flow"):
+            await save
+    try:
+        _until(here.exists)
+        asyncio.run(check())
+    finally:
+        go.touch()
+        assert owner.wait(timeout=60) == 0
+    _let_go(hook, go)
+    assert _git_out(lib.root, "log", "-1", "--format=%s") == "mine"
+
+
 @pytest.mark.parametrize("name", ["index.lock", "refs/remotes/origin/main.lock"])
 @pytest.mark.parametrize("when", ["before the save", "after a cut"])
 def test_a_lock_of_somebody_else_is_kept_and_the_error_says_what_to_do(tmp_path, monkeypatch, name, when):
@@ -705,6 +737,165 @@ def test_a_save_where_no_branch_follows_the_remote_says_so(tmp_path, at):
     assert not (lib.root / REL).exists()
 
 
+# ------------------------------------------------------------------- what is pushed: the remote's state and the save on top
+
+def _second_remote(lib, name="other"):
+    """A remote of the owner's that has a commit which origin doesn't have. The clone's branch has it, too."""
+    other = lib.root.parent / f"{name}.git"
+    _git_out(lib.root.parent, "clone", "-q", "--bare", lib.cfg.repo, str(other))
+    _git_out(lib.root, "remote", "add", name, str(other))
+    (lib.root / "own.md").write_text("private\n")
+    _git_out(lib.root, "add", "own.md"), _git_out(lib.root, "commit", "-qm", "not for origin")
+    _git_out(lib.root, "push", "-q", name, "main")
+    return other
+
+
+def _not_at(repo, *branches):
+    for branch in branches or ["main"]:
+        assert "not for origin" not in _git_out(repo, "log", "--format=%s", branch)
+
+
+def _config(lib, *settings):
+    for name, value in settings:
+        _git_out(lib.root, "config", *(("--add",) if name.endswith("fetch") else ()), name, value)
+
+
+@pytest.mark.parametrize("follows", ["a local branch", "a second remote", "a second remote, by its address", "nothing that is there"])
+def test_a_commit_that_origin_does_not_have_is_never_pushed_by_a_save(tmp_path, follows):
+    lib, _, _ = _ready(tmp_path)
+    other = _second_remote(lib)
+    if follows == "a local branch":
+        _git_out(lib.root, "switch", "-q", "-c", "mine", "--track", "main")
+    elif follows == "nothing that is there":  # git has no name for origin's branch then, and only `other` has the commit
+        _git_out(lib.root, "config", "--unset-all", "remote.origin.fetch")
+        _config(lib, ("remote.origin.fetch", "+refs/heads/else*:refs/remotes/origin/else*"))
+        _git_out(lib.root, "update-ref", "-d", "refs/remotes/origin/main")
+    else:
+        _git_out(lib.root, "branch", "-q", "-u", "other/main")
+        if "address" in follows:
+            _config(lib, ("branch.main.remote", str(other)))
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    error = _error(lib.owner_write(*SECOND))
+    assert "not saved" in error and ("git branch -u origin/" in error or "made outside the approval flow" in error)
+    _not_at(lib.cfg.repo)
+    assert _git_out(lib.root, "-C", lib.cfg.repo, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert _git_out(lib.root, "rev-parse", "HEAD") == head and not (lib.root / REL).exists()
+
+
+SETTINGS = {
+    "remote.pushDefault": [("remote.pushDefault", "other")],
+    "branch.<name>.pushRemote": [("branch.main.pushRemote", "other")],
+    "push.default matching": [("push.default", "matching")],
+    "push.default nothing": [("push.default", "nothing")],
+    "several fetch refspecs": [("remote.origin.fetch", "+refs/heads/main:refs/remotes/else/main"),
+                               ("remote.origin.fetch", "+refs/heads/*:refs/remotes/more/*")],
+    "remote.<name>.push": [("remote.origin.push", "refs/heads/*:refs/heads/*")],
+    "push.followTags": [("push.followTags", "true")],
+}
+
+
+@pytest.mark.parametrize("settings", SETTINGS.values(), ids=SETTINGS)
+def test_a_save_pushes_just_itself_to_origin_whatever_the_push_settings_are(tmp_path, settings):
+    """The owner has a commit on another branch, and a tag, that origin doesn't have."""
+    lib, _, _ = _ready(tmp_path)
+    other = _second_remote(lib)
+    _git_out(lib.root, "branch", "mine"), _git_out(lib.root, "reset", "-q", "--keep", "origin/main")
+    _git_out(lib.root, "tag", "-am", "not for origin", "private")
+    _config(lib, *settings)
+    before = _git_out(other, "for-each-ref")
+    asyncio.run(lib.owner_write(*SECOND))
+    _saved(lib, "# Second\n")
+    assert _git_out(lib.cfg.repo, "for-each-ref", "--format=%(refname)") == "refs/heads/main"
+    assert _git_out(lib.cfg.repo, "log", "--format=%s", "main") == "another\none"
+    assert _git_out(other, "for-each-ref") == before
+
+
+@pytest.mark.parametrize("setting", ["url.<x>.pushInsteadOf", "remote.<name>.pushurl"])
+@pytest.mark.parametrize("same", [True, False], ids=["the same state", "another state"])
+def test_a_save_is_only_pushed_to_where_the_remote_s_state_is(tmp_path, setting, same):
+    """Git pushes to another address than it fetches from."""
+    lib, seed, _ = _ready(tmp_path)
+    there = tmp_path / "there.git"
+    _git_out(tmp_path, "clone", "-q", "--bare", lib.cfg.repo, str(there))
+    if not same:
+        _push_upstream(seed)
+    _config(lib, (f"url.{there}.pushInsteadOf", lib.cfg.repo) if "url." in setting else ("remote.origin.pushurl", str(there)))
+    before = _git_out(there, "log", "--format=%s", "main")
+    if same:
+        asyncio.run(lib.owner_write(*SECOND))
+        assert _git_out(there, "log", "--format=%s", "main") == f"another\n{before}"
+    else:
+        assert "not saved" in _error(lib.owner_write(*SECOND))
+        assert _git_out(there, "log", "--format=%s", "main") == before and not (lib.root / REL).exists()
+
+
+def test_a_commit_that_was_taken_out_of_the_remote_does_not_come_back_with_a_save(tmp_path):
+    """The clone is set to keep its own idea of the remote's branch, so a fetch fails instead of taking it back."""
+    lib, seed, _ = _ready(tmp_path)
+    old = _git_out(seed, "rev-parse", "HEAD")
+    _push_upstream(seed)
+    asyncio.run(lib.refresh(force=True))
+    _git_out(lib.root, "config", "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*")
+    _git_out(lib.cfg.repo, "update-ref", "refs/heads/main", old)
+    assert "not saved" in _error(lib.owner_write(*SECOND))
+    assert _git_out(lib.cfg.repo, "log", "--format=%s", "main") == "one" and not (lib.root / REL).exists()
+
+
+# --------------------------------------------------------------------------------------------- a filter that keeps the text
+
+def _filter(lib, where):
+    """A filter that keeps a file's text in the .git it runs in, and gives git only a name for it, as Git LFS does."""
+    scripts = {"clean": 'd="$(git rev-parse --absolute-git-dir)/store"; mkdir -p "$d"; cat > "$d/new"\n'
+                        'h=$(git hash-object --no-filters "$d/new"); mv "$d/new" "$d/$h"; echo "kept $h"',
+               "smudge": 'read -r _ h; cat "$(git rev-parse --absolute-git-dir)/store/$h"'}
+    for name, body in scripts.items():
+        script = lib.root.parent / f"{name}.sh"
+        script.write_text(f"#!/bin/sh\n{body}\n", newline="\n")
+        _git_out(lib.root, "config", f"filter.keep.{name}", f'sh "{script.as_posix()}"')
+    _git_out(lib.root, "config", "filter.keep.required", "true")
+    line = f"{REL} filter=keep\n"
+    if where == ".gitattributes":
+        (lib.root / where).write_text(line, newline="\n")
+        _git_out(lib.root, "add", where), _git_out(lib.root, "commit", "-qm", "filter"), _git_out(lib.root, "push", "-q")
+    elif where == "info/attributes":
+        (lib.root / ".git" / "info").mkdir(exist_ok=True)
+        (lib.root / ".git" / where).write_text(line, newline="\n")
+    else:
+        (lib.root.parent / "attributes").write_text(line, newline="\n")
+        _git_out(lib.root, "config", "core.attributesFile", (lib.root.parent / "attributes").as_posix())
+
+
+@pytest.mark.parametrize("where", [".gitattributes", "info/attributes", "core.attributesFile"])
+def test_a_save_of_a_file_with_a_filter_is_refused_and_changes_nothing(tmp_path, where):
+    lib, _, _ = _ready(tmp_path)
+    _filter(lib, where)
+    (lib.root / REL).write_text("# Before\n")
+    _git_out(lib.root, "add", REL), _git_out(lib.root, "commit", "-qm", "before"), _git_out(lib.root, "push", "-q")
+    head = _git_out(lib.root, "rev-parse", "HEAD")
+    error = _error(lib.owner_write(*SECOND))
+    assert "filter" in error and "keep" in error and "not saved" in error
+    assert (lib.root / REL).read_text() == "# Before\n" and _git_out(lib.root, "status", "--porcelain") == ""
+    assert _git_out(lib.root, "rev-parse", "HEAD") == _git_out(lib.cfg.repo, "rev-parse", "main") == head
+    asyncio.run(lib.owner_write(OWN, "# A, new\n", "another file"))  # one without a filter
+    _saved(lib, "# A, new\n", OWN)
+
+
+def test_a_save_of_a_file_that_gets_a_filter_meanwhile_is_refused(tmp_path, monkeypatch):
+    lib, seed, _ = _ready(tmp_path)
+    asked = []
+
+    def meanwhile(_args):
+        if not asked:
+            (seed / ".gitattributes").write_text(f"{REL} filter=keep\n", newline="\n")
+            _push_upstream(seed)
+        asked.append(1)
+    _on_git(monkeypatch, push=meanwhile)
+    assert "filter" in _error(lib.owner_write(*SECOND)) and len(asked) == 1
+    assert _git_out(lib.cfg.repo, "log", "--format=%s", "main") == "two\none"
+
+
+# ------------------------------------------------------------------------------------------------------------------- errors
+
 def test_a_folder_that_can_not_be_written_is_still_read_and_says_so(tmp_path, monkeypatch):
     lib, _, _ = _ready(tmp_path)
     lib.cfg.categories, lib.cfg.refresh_minutes = ["projects"], 0
@@ -884,6 +1075,65 @@ def test_a_git_that_is_killed_while_the_server_lives_is_no_success(tmp_path, wor
     asyncio.run(check())
     _saved(lib, "# Second\n")
     assert (lib.root / "categories/projects/d.md").read_text() == "# d.md\n"
+
+
+@pytest.mark.parametrize("edit", ["", OWN, REL], ids=["no edit", "an edit", "an edit of the same file"])
+@pytest.mark.parametrize("side", ["before", "after"])
+@pytest.mark.parametrize("work", ["refresh", "save"])
+def test_a_git_that_ends_at_any_command_does_no_harm(tmp_path, monkeypatch, work, side, edit):
+    """Each command of a refresh and of a save in turn ends with no answer, before or after it did its work."""
+    for turn in range(60):
+        folder = tmp_path / str(turn)
+        folder.mkdir()
+        lib, seed, _ = _ready(folder)
+        (seed / OWN).write_text("# A, theirs\n")
+        _push_upstream(seed)
+        mine, real, ran = lib.root / (edit or OWN), service.run_cmd, []
+
+        async def run_cmd(args, real=real, ran=ran, mine=mine, turn=turn, **kwargs):
+            ran.append(_named(args))
+            if len(ran) != turn + 1:
+                return await real(args, **kwargs)
+            if side == "after":
+                await real(args, **kwargs)
+            if edit:
+                mine.write_text((mine.read_text() if mine.exists() else "") + "MINE\n")
+            return -9, "", ""
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "run_cmd", run_cmd)
+            with contextlib.suppress(service.ToolError):
+                asyncio.run(lib.owner_write(*PROFILE) if work == "save" else lib.refresh(force=True))
+        if len(ran) <= turn:
+            assert turn > 5
+            return
+        at = f"{ran[turn]}, command {turn + 1}"
+        asyncio.run(lib.refresh(force=True))
+        if edit:
+            assert "MINE" in mine.read_text(), at
+            assert (lib.refresh_state, lib.changed_paths) == ("dirty", [edit]), at
+            mine.rename(folder / "mine")  # the owner puts the file back as it was
+            if _git_out(lib.root, "ls-files", edit):
+                _git_out(lib.root, "restore", edit)
+        else:
+            assert lib.refresh_state == "ok", (at, lib.refresh_error)
+        try:
+            asyncio.run(lib.owner_write(*SECOND))
+        except service.ToolError as e:
+            pytest.fail(f"{at}: {e}")
+        _saved(lib, "# Second\n")
+    pytest.fail("there is no end to it")
+
+
+def test_a_clone_whose_branch_is_damaged_is_not_taken_for_an_empty_one(tmp_path):
+    """Git says just the same of it: that there is no commit."""
+    lib, seed, note = _ready(tmp_path)
+    _push_upstream(seed)
+    branch, index = lib.root / ".git" / "refs" / "heads" / "main", (lib.root / ".git" / "index").read_bytes()
+    branch.write_text("junk\n")
+    asyncio.run(lib.refresh(force=True))
+    assert lib.refresh_state != "ok" and "not saved" in _error(lib.owner_write(*SECOND))
+    assert (lib.root / ".git" / "index").read_bytes() == index and note.read_text() == "# A\n"
+    assert branch.read_text() == "junk\n"
 
 
 def _half_way(lib, seed, part=None):
