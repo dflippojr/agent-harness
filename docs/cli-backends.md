@@ -263,6 +263,27 @@ all        bash-only     4   3/4 (75%)     186,900          11,500  0.7332  0.18
 These numbers are made up to show the format. Read the per-type rows, not `all`: a cheaper profile that loses edit
 tasks is not a saving.
 
+## When Codex runs sub-agents
+
+Codex says what each of its agents does on one connection, with the `threadId` of the agent's own thread. The run is the
+main agent's: its thread is the one that Codex names in its answer to `thread/start` or `thread/resume`, and the same id
+is used to go on after a restart. What names another thread is a sub-agent's:
+
+| What Codex says of a sub-agent | What the harness does |
+| --- | --- |
+| its turn starts or ends, is interrupted or fails | nothing: the run goes on |
+| text and reasoning | not shown and not stored |
+| token counts | not counted, not in the session's totals either |
+| tool calls and their results | recorded in the session, like the main agent's. A built-in tool stops a session that has none |
+| approval requests | asked, like the main agent's. While a person decides, the harness reads nothing else of Codex |
+| an `error` notice, also one with `willRetry: true` | nothing: the run goes on, and the main agent's connection counts as it was |
+
+`account/rateLimits/updated` names no thread. The limits are the account's, so a report counts whichever agent's answer
+brought it, and a reached limit makes the session wait. A record without a `threadId` is the main agent's.
+
+A message that is sent meanwhile goes to the main agent's turn. When that turn ends, or the session is cancelled, the
+harness stops Codex, and a sub-agent that still works ends with it.
+
 ## When Codex loses the connection to its provider
 
 Codex says whether an `error` notice ends the turn, in its field `willRetry`:
